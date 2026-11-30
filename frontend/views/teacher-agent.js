@@ -3175,10 +3175,11 @@
     const chatHTML = (activeMsgs.length || streamMsgHTML)
       ? activeMsgs.map((m, msgIdx) => {
           if (m.role === "user") {
-            const imgs = (m.attachments || []).filter((a) => a.kind === "image" && a.dataUrl);
-            const docBadges = (m.attachments || []).filter((a) => a.kind !== "image");
+            const atts = Array.isArray(m.attachments) ? m.attachments : [];
+            const imgs = atts.filter((a) => a && a.kind === "image" && (a.dataUrl || a.url));
+            const docBadges = atts.filter((a) => a && (a.kind !== "image" || !(a.dataUrl || a.url)));
             const attHTML = (imgs.length || docBadges.length)
-              ? `<div class="ta-msg-thumbs">${imgs.map((a) => `<img class="ta-msg-thumb" src="${esc(a.dataUrl)}" alt="${esc(a.name)}">`).join("")}${docBadges.map((a) => `<span class="ta-pill">${esc(a.name)}</span>`).join("")}</div>`
+              ? `<div class="ta-msg-thumbs">${imgs.map((a) => `<img class="ta-msg-thumb" src="${esc(a.dataUrl || a.url)}" alt="${esc(a.name)}">`).join("")}${docBadges.map((a) => `<span class="ta-pill">${esc(a.name)}</span>`).join("")}</div>`
               : "";
             const userMsgKey = String(m.id || `u-${msgIdx}`);
             const isCopied = state.copiedMsgKey === userMsgKey;
@@ -4377,6 +4378,10 @@
     const clean = String(text || "").trim();
     const pendingList = state.pendingFiles.length ? state.pendingFiles.slice() : (state.pendingFile ? [state.pendingFile] : []);
     if (!clean && !pendingList.length) return;
+    const readyWaiters = pendingList.map((a) => a && a._readyPromise).filter(Boolean);
+    if (readyWaiters.length) {
+      await Promise.all(readyWaiters.map((p) => p.catch(() => null)));
+    }
     const shown = clean || (pendingList[0].kind === "image"
       ? `Фото: ${pendingList.map((a) => a.name).join(", ")}`
       : `Проверь работу ${pendingList[0].name}`);
@@ -4388,6 +4393,13 @@
     const modelLabel = `${md.name}${md.sub ? " · " + md.sub : ""}`;
     const textFile = pendingList.find((a) => a.kind !== "image") || null;
     const imgFiles = pendingList.filter((a) => a.kind === "image");
+    const attachmentImages = imgFiles
+      .filter((x) => x && x.dataUrl && String(x.dataUrl).indexOf("data:image/") === 0)
+      .map((x) => ({
+        name: x.name,
+        dataUrl: x.dataUrl,
+        mimeType: x.mimeType || ""
+      }));
     state.modelMenuOpen = false;
     state.modelSubmenu = "";
     state.modelSlideDir = "";
@@ -4551,7 +4563,7 @@
     const curModelObj = modelsCat.find((m) => m && m.id === state.selectedModel) || null;
     const wireEffort = curModelObj && curModelObj.hasThinking ? effortToWire(getModelEffort(curModelObj)) : "";
     const canStreamTurn = Boolean(
-      !(isWork && textFile && textFile.rawFile && typeof FormData !== "undefined") &&
+      !(isWork && textFile && textFile.rawFile && !attachmentImages.length && typeof FormData !== "undefined") &&
       typeof fetch === "function" &&
       typeof TextDecoder !== "undefined" &&
       typeof ReadableStream !== "undefined"
@@ -4632,7 +4644,7 @@
         patchStreamBubbleDom(false, false);
       };
       if (isWork) {
-        if (textFile && textFile.rawFile && typeof FormData !== "undefined") {
+        if (textFile && textFile.rawFile && !attachmentImages.length && typeof FormData !== "undefined") {
           const fd = new FormData();
           fd.append("message", shown);
           if (state.selectedCourse) fd.append("selected_course", state.selectedCourse);
@@ -4647,7 +4659,9 @@
         } else {
           const msgForApi = textFile
             ? shown
-            : (imgFiles.length ? `${shown}\n[Прикреплены фото: ${imgFiles.map((x) => x.name).join(", ")}]` : shown);
+            : (attachmentImages.length
+              ? shown
+              : (imgFiles.length ? `${shown}\n[Прикреплены фото: ${imgFiles.map((x) => x.name).join(", ")}]` : shown));
           const workBody = {
             message: msgForApi,
             model: state.selectedModel,
@@ -4659,6 +4673,7 @@
             selectedCourse: (extra && extra.selectedCourse) || state.selectedCourse || null,
             attachmentText: textFile ? (textFile.text || "") : null,
             attachmentFilename: textFile ? textFile.name : null,
+            attachmentImages,
             forceLocal: useForceLocal,
             attachments: safeAttMeta
           };
@@ -4678,7 +4693,9 @@
       } else {
         const msgForApi = textFile
           ? shown
-          : (imgFiles.length ? `${shown}\n[Прикреплены фото: ${imgFiles.map((x) => x.name).join(", ")}]` : shown);
+          : (attachmentImages.length
+            ? shown
+            : (imgFiles.length ? `${shown}\n[Прикреплены фото: ${imgFiles.map((x) => x.name).join(", ")}]` : shown));
         const chatBody = {
           message: msgForApi,
           model: state.selectedModel,
@@ -4687,6 +4704,7 @@
           selectedCourse: (extra && extra.selectedCourse) || state.selectedCourse || null,
           attachmentText: textFile ? (textFile.text || "") : null,
           attachmentFilename: textFile ? textFile.name : null,
+          attachmentImages,
           forceLocal: useForceLocal,
           attachments: safeAttMeta
         };
@@ -5204,6 +5222,60 @@
     else if (key === "cnNote") state.cancelForm.note = val;
   }
 
+  function compressImageDataUrl(rawDataUrl) {
+    const clean = String(rawDataUrl || "");
+    if (
+      !clean ||
+      clean.indexOf("data:image/") !== 0 ||
+      typeof Image === "undefined" ||
+      typeof document === "undefined" ||
+      typeof document.createElement !== "function"
+    ) {
+      return Promise.resolve(clean);
+    }
+    return new Promise((resolve) => {
+      try {
+        const img = new Image();
+        img.onload = () => {
+          try {
+            const w = Number(img.naturalWidth || img.width || 0);
+            const h = Number(img.naturalHeight || img.height || 0);
+            if (!w || !h || (Math.max(w, h) <= 1536 && clean.length <= 450000)) {
+              resolve(clean);
+              return;
+            }
+            const scale = Math.min(1, 1536 / Math.max(w, h));
+            const tw = Math.max(1, Math.round(w * scale));
+            const th = Math.max(1, Math.round(h * scale));
+            const canvas = document.createElement("canvas");
+            if (!canvas || typeof canvas.getContext !== "function") {
+              resolve(clean);
+              return;
+            }
+            canvas.width = tw;
+            canvas.height = th;
+            const ctx = canvas.getContext("2d");
+            if (!ctx) {
+              resolve(clean);
+              return;
+            }
+            ctx.fillStyle = "#ffffff";
+            ctx.fillRect(0, 0, tw, th);
+            ctx.drawImage(img, 0, 0, tw, th);
+            const jpegUrl = canvas.toDataURL("image/jpeg", 0.84);
+            resolve(jpegUrl && jpegUrl.length < clean.length ? jpegUrl : clean);
+          } catch (e) {
+            resolve(clean);
+          }
+        };
+        img.onerror = () => resolve(clean);
+        img.src = clean;
+      } catch (e) {
+        resolve(clean);
+      }
+    });
+  }
+
   function onFilesChange(fileList) {
     const arr = Array.from(fileList || []).filter(Boolean);
     if (!arr.length) return;
@@ -5217,23 +5289,43 @@
         id: `att-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
         name: fname || (isImg ? "photo.png" : "submission.sql"),
         kind: isImg ? "image" : "file",
+        mimeType: ftype,
         dataUrl: "",
         rawFile: file,
-        text: ""
+        text: "",
+        _readyPromise: null
       };
       state.pendingFiles.push(item);
       if (!isImg) state.pendingFile = item;
       if (typeof FileReader !== "undefined" && !isBinaryDoc) {
-        try {
-          const reader = new FileReader();
-          reader.onload = () => {
-            if (isImg) item.dataUrl = String(reader.result || "");
-            else item.text = String(reader.result || "");
-            renderApp();
-          };
-          if (isImg) reader.readAsDataURL(file);
-          else reader.readAsText(file);
-        } catch (e) { /* игнор */ }
+        item._readyPromise = new Promise((resolve) => {
+          try {
+            const reader = new FileReader();
+            reader.onload = () => {
+              const rawRes = String(reader.result || "");
+              if (isImg) {
+                compressImageDataUrl(rawRes).then((finalUrl) => {
+                  item.dataUrl = finalUrl || rawRes;
+                  renderApp();
+                  resolve(item.dataUrl);
+                }, () => {
+                  item.dataUrl = rawRes;
+                  renderApp();
+                  resolve(item.dataUrl);
+                });
+              } else {
+                item.text = rawRes;
+                renderApp();
+                resolve(item.text);
+              }
+            };
+            reader.onerror = () => resolve(null);
+            if (isImg) reader.readAsDataURL(file);
+            else reader.readAsText(file);
+          } catch (e) {
+            resolve(null);
+          }
+        });
       }
     });
     renderApp();

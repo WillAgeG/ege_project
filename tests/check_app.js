@@ -9286,6 +9286,104 @@
       !envTeacherAgent.elements.get("main").innerHTML.includes("ta-ag-thumb-item"),
       "expected removing attached photo to clear thumbnail strip"
     );
+    {
+      const prevFetch = globalThis.fetch;
+      const stSnap = globalThis.EGE.views.teacherAgent._state;
+      const savedData = JSON.parse(JSON.stringify(stSnap.data));
+      const savedMsgs = stSnap.chatMessages.slice();
+      const savedActiveChat = stSnap.activeChatSessionId;
+      const postedPayloads = [];
+      const tinyPng = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
+      const mockMsgs = [
+        {
+          id: "vu-1",
+          role: "user",
+          content: "Что в этом файле есть?",
+          meta: {
+            attachments: [{ name: "photo.png", kind: "image", dataUrl: tinyPng }]
+          }
+        },
+        {
+          id: "va-1",
+          role: "assistant",
+          content: "На фото красный квадрат.",
+          modelLabel: "Claude Opus 5.5 · XHigh",
+          meta: {}
+        }
+      ];
+      globalThis.fetch = async (url, init) => {
+        const u = String(url || "");
+        const mkResp = (obj) => ({
+          ok: true,
+          status: 200,
+          headers: { get: () => "application/json" },
+          text: async () => JSON.stringify(obj),
+          json: async () => obj
+        });
+        if (u.includes("/chat-sessions/") && u.includes("/messages")) {
+          const parsedBody = JSON.parse(String((init && init.body) || "{}"));
+          postedPayloads.push(parsedBody);
+          return mkResp({
+            ok: true,
+            reply: "На фото красный квадрат.",
+            session: { id: "vision-chat-1", title: "Фото", model: "claude-opus-5-5" },
+            messages: mockMsgs
+          });
+        }
+        if (u.includes("/state")) {
+          return mkResp({
+            ok: true,
+            model: "claude-opus-5-5",
+            configured: true,
+            chatSessions: [{ id: "vision-chat-1", title: "Фото", model: "claude-opus-5-5" }],
+            activeChatSessionId: "vision-chat-1",
+            activeChatMessages: mockMsgs,
+            workSessions: []
+          });
+        }
+        return mkResp({ ok: true });
+      };
+      try {
+        stSnap.chatMessages = [];
+        stSnap.messages = stSnap.chatMessages;
+        stSnap.activeChatSessionId = "vision-chat-1";
+        stSnap.pendingFiles.push({
+          id: "att-vis-1",
+          name: "photo.png",
+          kind: "image",
+          mimeType: "image/png",
+          dataUrl: tinyPng,
+          text: ""
+        });
+        globalThis.EGE.views.teacherAgent.onInput("Что в этом файле есть?", "ta-chat-input", { taInput: "chatInput" });
+        envTeacherAgent.emitDoc("submit", { target: { closest: () => ({ dataset: { f: "ta-chat-form" } }) }, preventDefault() {} });
+        await flushMicrotasks(12);
+        assert(
+          postedPayloads.length === 1 &&
+          Array.isArray(postedPayloads[0].attachmentImages) &&
+          postedPayloads[0].attachmentImages.length === 1 &&
+          postedPayloads[0].attachmentImages[0].dataUrl === tinyPng &&
+          !String(postedPayloads[0].message || "").includes("[Прикреплены фото:"),
+          "expected sendChat to include attachmentImages dataUrl in request JSON without [Прикреплены фото:] text"
+        );
+        const visHtml = envTeacherAgent.elements.get("main").innerHTML;
+        assert(
+          visHtml.includes('class="ta-msg-thumb"') &&
+          visHtml.includes(tinyPng) &&
+          visHtml.includes("На фото красный квадрат."),
+          "expected user bubble to keep image thumbnail after server response arrives"
+        );
+      } finally {
+        if (typeof prevFetch === "undefined") delete globalThis.fetch;
+        else globalThis.fetch = prevFetch;
+        stSnap.data = savedData;
+        stSnap.chatMessages = savedMsgs;
+        stSnap.messages = savedMsgs;
+        stSnap.activeChatSessionId = savedActiveChat;
+        clickAction(envTeacherAgent, { a: "ta-main-mode", mode: "chat" });
+        await flushMicrotasks(1);
+      }
+    }
     clickAction(envTeacherAgent, { a: "ta-model-menu-toggle" });
     await flushMicrotasks(1);
     const taModelPopHtml = envTeacherAgent.elements.get("main").innerHTML;

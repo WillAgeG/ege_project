@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import io
 from pathlib import Path
 import re
 import shutil
@@ -11,6 +13,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 
 from fastapi import HTTPException, Request
+from PIL import Image, ImageOps, UnidentifiedImageError
 from pydantic import BaseModel, Field
 
 from ..config import Settings
@@ -109,6 +112,7 @@ class ChatRequest(BaseModel):
     selectedCourse: str | None = None
     attachmentText: str | None = Field(default=None, max_length=25000)
     attachmentFilename: str | None = Field(default=None, max_length=255)
+    attachmentImages: list[dict[str, Any]] = Field(default_factory=list)
     forceLocal: bool = False
     mode: str = Field(default="work", max_length=16)
     permMode: str = Field(default="turbo", max_length=16)
@@ -225,6 +229,7 @@ class SessionMessageRequest(BaseModel):
     activeDraftId: str | None = None
     attachmentText: str | None = Field(default=None, max_length=25000)
     attachmentFilename: str | None = Field(default=None, max_length=255)
+    attachmentImages: list[dict[str, Any]] = Field(default_factory=list)
     forceLocal: bool = False
     permMode: str | None = Field(default=None, max_length=16)
     projectId: str | None = Field(default=None, max_length=64)
@@ -641,17 +646,183 @@ def _build_state_payload(
     }
 
 
-def _safe_att_list(items: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+_MAX_CHAT_IMAGES = 4
+_MAX_CHAT_IMAGE_BYTES = 8 * 1024 * 1024
+_MAX_CHAT_IMAGES_TOTAL_BYTES = 16 * 1024 * 1024
+_MAX_CHAT_IMAGE_DIM = 1600
+_CHAT_THUMB_DIM = 160
+_MAX_CHAT_THUMB_DATAURL_CHARS = 32_000
+_IMG_DATA_URL_RE = re.compile(
+    r"^data:image/(jpeg|jpg|png|webp|gif);base64,([A-Za-z0-9+/=\s]+)$",
+    re.IGNORECASE,
+)
+
+
+def _image_to_rgb(img: Image.Image) -> Image.Image:
+    has_alpha = img.mode in {"RGBA", "LA"} or (img.mode == "P" and "transparency" in img.info)
+    if not has_alpha:
+        return img.convert("RGB")
+    rgba = img.convert("RGBA")
+    bg = Image.new("RGB", rgba.size, (255, 255, 255))
+    bg.paste(rgba, mask=rgba.split()[3])
+    return bg
+
+
+def normalize_attachment_images(
+    raw_images: list[dict[str, Any]] | None,
+    raw_attachments: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Валидирует, нормализует (EXIF + ресайз до 1600px) и готовит миниатюры для изображений чата."""
+    candidates: list[dict[str, Any]] = [
+        item for item in (raw_images or []) if isinstance(item, dict) and item.get("dataUrl")
+    ]
+    if not candidates and raw_attachments:
+        candidates = [
+            item
+            for item in raw_attachments
+            if isinstance(item, dict) and str(item.get("kind") or "") == "image" and item.get("dataUrl")
+        ]
+    if not candidates:
+        return []
+    if len(candidates) > _MAX_CHAT_IMAGES:
+        raise ValueError(f"Можно прикрепить не более {_MAX_CHAT_IMAGES} изображений за один запрос.")
+
+    normalized: list[dict[str, Any]] = []
+    total_raw_bytes = 0
+    for idx, item in enumerate(candidates):
+        raw_url = str(item.get("dataUrl") or "").strip()
+        m = _IMG_DATA_URL_RE.match(raw_url)
+        if not m:
+            raise ValueError("Неподдерживаемый формат изображения. Разрешены только JPEG, PNG, WebP и GIF.")
+        raw_sub = m.group(1).lower()
+        canonical_sub = "jpeg" if raw_sub == "jpg" else raw_sub
+        b64_clean = re.sub(r"\s+", "", m.group(2))
+        try:
+            raw_bytes = base64.b64decode(b64_clean, validate=True)
+        except ValueError as exc:
+            raise ValueError("Не удалось декодировать данные прикреплённого изображения.") from exc
+        if not raw_bytes:
+            raise ValueError("Прикреплённое изображение пустое.")
+        if len(raw_bytes) > _MAX_CHAT_IMAGE_BYTES:
+            raise ValueError("Размер одного изображения не должен превышать 8 МБ.")
+        total_raw_bytes += len(raw_bytes)
+        if total_raw_bytes > _MAX_CHAT_IMAGES_TOTAL_BYTES:
+            raise ValueError("Суммарный размер изображений не должен превышать 16 МБ.")
+
+        try:
+            with Image.open(io.BytesIO(raw_bytes)) as opened:
+                orig_fmt = str(opened.format or "").upper()
+                opened.load()
+                exif_data = opened.getexif()
+                orientation = exif_data.get(274, 1) if exif_data else 1
+                img = ImageOps.exif_transpose(opened)
+        except (UnidentifiedImageError, OSError, ValueError) as exc:
+            raise ValueError("Прикреплённый файл не является корректным изображением.") from exc
+
+        if img.width <= 0 or img.height <= 0:
+            raise ValueError("Прикреплённое изображение имеет нулевой размер.")
+
+        needs_reencode = (
+            max(img.width, img.height) > _MAX_CHAT_IMAGE_DIM
+            or len(raw_bytes) > 1_500_000
+            or orientation not in (None, 1)
+            or orig_fmt not in {"JPEG", "PNG", "WEBP", "GIF"}
+        )
+
+        if needs_reencode:
+            llm_img = img.copy()
+            if max(llm_img.width, llm_img.height) > _MAX_CHAT_IMAGE_DIM:
+                llm_img.thumbnail((_MAX_CHAT_IMAGE_DIM, _MAX_CHAT_IMAGE_DIM), Image.Resampling.LANCZOS)
+            has_alpha = llm_img.mode in {"RGBA", "LA"} or (llm_img.mode == "P" and "transparency" in llm_img.info)
+            encoded_bytes: bytes | None = None
+            llm_mime = "image/jpeg"
+            if has_alpha:
+                png_buf = io.BytesIO()
+                llm_img.save(png_buf, format="PNG", optimize=True)
+                if png_buf.tell() <= 1_200_000:
+                    encoded_bytes = png_buf.getvalue()
+                    llm_mime = "image/png"
+            if encoded_bytes is None:
+                jpg_buf = io.BytesIO()
+                _image_to_rgb(llm_img).save(jpg_buf, format="JPEG", quality=84, optimize=True)
+                encoded_bytes = jpg_buf.getvalue()
+                llm_mime = "image/jpeg"
+            llm_bytes = encoded_bytes
+            llm_data_url = f"data:{llm_mime};base64,{base64.b64encode(llm_bytes).decode('ascii')}"
+        else:
+            llm_bytes = raw_bytes
+            llm_mime = f"image/{canonical_sub}"
+            llm_data_url = f"data:{llm_mime};base64,{b64_clean}"
+
+        thumb_img = img.copy()
+        thumb_img.thumbnail((_CHAT_THUMB_DIM, _CHAT_THUMB_DIM), Image.Resampling.LANCZOS)
+        thumb_buf = io.BytesIO()
+        _image_to_rgb(thumb_img).save(thumb_buf, format="JPEG", quality=72, optimize=True)
+        thumb_data_url = f"data:image/jpeg;base64,{base64.b64encode(thumb_buf.getvalue()).decode('ascii')}"
+        if len(thumb_data_url) > _MAX_CHAT_THUMB_DATAURL_CHARS:
+            thumb_data_url = ""
+
+        clean_name = Path(str(item.get("name") or f"photo-{idx + 1}.jpg").replace("\\", "/")).name.strip()[:120]
+        if not clean_name:
+            clean_name = f"photo-{idx + 1}.jpg"
+
+        normalized.append(
+            {
+                "name": clean_name,
+                "mimeType": llm_mime,
+                "llmDataUrl": llm_data_url,
+                "thumbDataUrl": thumb_data_url,
+                "rawBytes": llm_bytes,
+            }
+        )
+
+    return normalized
+
+
+def _safe_att_list(
+    items: list[dict[str, Any]] | None,
+    *,
+    normalized_images: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
+    norm_list = list(normalized_images or [])
+    used_norm: set[int] = set()
     for item in (items or [])[:6]:
         if not isinstance(item, dict):
             continue
-        out.append(
-            {
-                "name": str(item.get("name") or "")[:120],
-                "kind": str(item.get("kind") or "file")[:24],
-            }
-        )
+        name = str(item.get("name") or "")[:120]
+        kind = str(item.get("kind") or "file")[:24]
+        entry: dict[str, Any] = {"name": name, "kind": kind}
+        if kind == "image":
+            matched_thumb = ""
+            if normalized_images is not None:
+                for idx, ni in enumerate(norm_list):
+                    if idx not in used_norm and (ni.get("name") == name or not name):
+                        used_norm.add(idx)
+                        matched_thumb = str(ni.get("thumbDataUrl") or "")
+                        break
+                if not matched_thumb:
+                    for idx, ni in enumerate(norm_list):
+                        if idx not in used_norm:
+                            used_norm.add(idx)
+                            matched_thumb = str(ni.get("thumbDataUrl") or "")
+                            break
+            else:
+                raw_url = str(item.get("dataUrl") or "").strip()
+                if raw_url and len(raw_url) <= _MAX_CHAT_THUMB_DATAURL_CHARS and _IMG_DATA_URL_RE.match(raw_url):
+                    matched_thumb = raw_url
+            if matched_thumb:
+                entry["dataUrl"] = matched_thumb
+        out.append(entry)
+
+    if normalized_images:
+        for idx, ni in enumerate(norm_list):
+            if idx in used_norm or len(out) >= 6:
+                continue
+            entry = {"name": str(ni.get("name") or "")[:120], "kind": "image"}
+            if ni.get("thumbDataUrl"):
+                entry["dataUrl"] = str(ni["thumbDataUrl"])
+            out.append(entry)
     return out
 
 

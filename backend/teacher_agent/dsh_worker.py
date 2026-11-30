@@ -55,6 +55,9 @@ _SESSION_SLUG_RE = re.compile(r"^[A-Za-z0-9_-]{1,48}$")
 _MAX_STAGED_FILES = 12
 _MAX_FILE_BYTES = 256 * 1024
 _MAX_TOTAL_BYTES = 1024 * 1024
+_MAX_BINARY_STAGED_FILES = 4
+_MAX_BINARY_FILE_BYTES = 8 * 1024 * 1024
+_MAX_BINARY_TOTAL_BYTES = 16 * 1024 * 1024
 _MAX_POOLED_DAEMONS = 4
 
 _DEFAULT_SANDBOX_PERSONA = (
@@ -234,6 +237,21 @@ def session_paths(
     return sess_root, dsh_home, workspace, tmp_dir
 
 
+def _resolve_safe_stage_path(ws_res: Path, raw_name: str) -> tuple[str, Path] | None:
+    if "\x00" in str(raw_name):
+        return None
+    clean_name = Path(str(raw_name or "").replace("\\", "/")).name.strip()
+    if not clean_name or clean_name in {".", ".."} or clean_name.startswith("."):
+        return None
+    clean_name = re.sub(r"[^A-Za-zА-Яа-яЁё0-9._-]", "_", clean_name)[:120]
+    if not clean_name or clean_name in {".", ".."}:
+        return None
+    target = (ws_res / clean_name).resolve()
+    if target.parent != ws_res or target.is_symlink():
+        return None
+    return clean_name, target
+
+
 def stage_workspace_files(
     workspace: Path,
     files: dict[str, str] | None,
@@ -250,19 +268,10 @@ def stage_workspace_files(
     for raw_name, raw_content in files.items():
         if len(staged) >= _MAX_STAGED_FILES:
             break
-        if "\x00" in str(raw_name):
+        resolved = _resolve_safe_stage_path(ws_res, raw_name)
+        if resolved is None:
             continue
-        clean_name = Path(str(raw_name or "").replace("\\", "/")).name.strip()
-        if not clean_name or clean_name in {".", ".."} or clean_name.startswith("."):
-            continue
-        clean_name = re.sub(r"[^A-Za-zА-Яа-яЁё0-9._-]", "_", clean_name)[:120]
-        if not clean_name or clean_name in {".", ".."}:
-            continue
-        target = (ws_res / clean_name).resolve()
-        if target.parent != ws_res:
-            continue
-        if target.is_symlink():
-            continue
+        clean_name, target = resolved
         if not overwrite and target.exists():
             staged.append(clean_name)
             continue
@@ -273,6 +282,40 @@ def stage_workspace_files(
             break
         target.write_bytes(encoded)
         total_bytes += len(encoded)
+        staged.append(clean_name)
+    return sorted(staged)
+
+
+def stage_workspace_binary_files(
+    workspace: Path,
+    files: dict[str, bytes] | None,
+    *,
+    overwrite: bool = True,
+) -> list[str]:
+    """Безопасно раскладывает до 4 бинарных изображений в песочницу (без traversal и симлинков)."""
+    if not files:
+        return []
+    ws_res = workspace.resolve()
+    ws_res.mkdir(parents=True, exist_ok=True)
+    staged: list[str] = []
+    total_bytes = 0
+    for raw_name, raw_content in files.items():
+        if len(staged) >= _MAX_BINARY_STAGED_FILES:
+            break
+        resolved = _resolve_safe_stage_path(ws_res, raw_name)
+        if resolved is None:
+            continue
+        clean_name, target = resolved
+        if not overwrite and target.exists():
+            staged.append(clean_name)
+            continue
+        payload = bytes(raw_content or b"")
+        if not payload or len(payload) > _MAX_BINARY_FILE_BYTES:
+            continue
+        if total_bytes + len(payload) > _MAX_BINARY_TOTAL_BYTES:
+            break
+        target.write_bytes(payload)
+        total_bytes += len(payload)
         staged.append(clean_name)
     return sorted(staged)
 
@@ -1832,6 +1875,34 @@ class DshSandboxWorker:
             return False
         shutil.rmtree(sess_root, ignore_errors=True)
         return True
+
+    def stage_session_binary_files(
+        self,
+        owner_id: str,
+        session_id: str,
+        files: dict[str, bytes] | None,
+    ) -> list[str]:
+        """Раскладывает бинарные вложения (изображения) в workspace сессии без запуска демона."""
+        if not files:
+            return []
+        sess_root, dsh_home, workspace, tmp_dir = session_paths(self.config.root_dir, owner_id, session_id)
+        for p in (sess_root, dsh_home, workspace, tmp_dir):
+            p.mkdir(parents=True, exist_ok=True)
+        return stage_workspace_binary_files(workspace, files)
+
+    def reset_conversation_state(self, owner_id: str, session_id: str) -> None:
+        """Сбрасывает прогретого демона и маркер реплики, сохраняя файлы workspace."""
+        try:
+            sess_root, _, _, _ = session_paths(self.config.root_dir, owner_id, session_id)
+        except ValueError:
+            return
+        pool_key = f"{_owner_slug(owner_id)}:{_session_slug(session_id)}"
+        self._drop_daemon(pool_key)
+        marker_file = sess_root / ".dsh_session_ready"
+        try:
+            marker_file.unlink(missing_ok=True)
+        except OSError:
+            pass
 
     def close(self) -> None:
         self._closed = True

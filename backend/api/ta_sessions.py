@@ -82,6 +82,7 @@ from .ta_common import (
     _resolve_context,
     _safe_att_list,
     _translate_store_err,
+    normalize_attachment_images,
 )
 
 
@@ -966,6 +967,10 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
         owner_id, _, _ = _resolve_context(request, settings)
         if not body.forceLocal:
             _assert_model_subscription_allowed(store, cfg, owner_id, body.model)
+        try:
+            norm_images = normalize_attachment_images(body.attachmentImages)
+        except ValueError as exc:
+            raise _translate_store_err(exc) from exc
         eff_mode = "chat" if str(body.mode or "").strip().lower() == "chat" else "work"
         res = await orch.handle_message(
             message=body.message,
@@ -975,6 +980,7 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
             selected_course=body.selectedCourse,
             attachment_text=body.attachmentText,
             attachment_filename=body.attachmentFilename,
+            attachment_images=norm_images or None,
             force_local=body.forceLocal,
             agent_mode=eff_mode,
             perm_mode=body.permMode,
@@ -1153,10 +1159,11 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
         owner_id: str,
         session_id: str,
         body: SessionMessageRequest,
-    ) -> tuple[dict[str, Any], list[dict[str, str]], dict[str, Any] | None, str]:
+    ) -> tuple[dict[str, Any], list[dict[str, str]], dict[str, Any] | None, str, list[dict[str, Any]]]:
         if not body.forceLocal:
             _assert_model_subscription_allowed(store, cfg, owner_id, body.model)
         try:
+            norm_images = normalize_attachment_images(body.attachmentImages, body.attachments)
             if session_id == "new":
                 sess = store.create_chat_session(
                     owner_id=owner_id,
@@ -1174,7 +1181,9 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
             existing = store.list_chat_messages(sid, owner_id=owner_id)
             history, session_mem = _build_session_history_and_memory(existing)
             user_text = str(body.message or "").strip() or (
-                f"Файл: {body.attachmentFilename}" if body.attachmentFilename else ""
+                f"Файл: {body.attachmentFilename}"
+                if body.attachmentFilename
+                else (f"Фото: {', '.join(x['name'] for x in norm_images)}" if norm_images else "")
             )
             if not user_text:
                 raise ValueError("Пустой запрос в чате.")
@@ -1184,11 +1193,11 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
                 role="user",
                 content=user_text,
                 model_label=body.modelLabel,
-                meta={"attachments": _safe_att_list(body.attachments)},
+                meta={"attachments": _safe_att_list(body.attachments, normalized_images=norm_images)},
             )
         except (LookupError, PermissionError, ValueError) as exc:
             raise _translate_store_err(exc) from exc
-        return sess, history, session_mem, user_text
+        return sess, history, session_mem, user_text, norm_images
 
     async def _run_chat_turn(
         orch: Any,
@@ -1198,6 +1207,7 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
         session_mem: dict[str, Any] | None,
         user_text: str,
         body: SessionMessageRequest,
+        norm_images: list[dict[str, Any]] | None = None,
         on_event: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         sid = sess["id"]
@@ -1222,6 +1232,7 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
             selected_course=body.selectedCourse or sess.get("courseId"),
             attachment_text=body.attachmentText,
             attachment_filename=body.attachmentFilename,
+            attachment_images=norm_images or None,
             force_local=body.forceLocal,
             agent_mode="chat",
             session_memory=session_mem,
@@ -1261,7 +1272,7 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
     ) -> dict[str, Any]:
         store, _, orch, cfg = _components(request)
         owner_id, _, _ = _resolve_context(request, settings)
-        sess, history, session_mem, user_text = _prepare_chat_turn(
+        sess, history, session_mem, user_text, norm_images = _prepare_chat_turn(
             store, cfg, owner_id, session_id, body
         )
         collector = TurnActivityCollector()
@@ -1273,6 +1284,7 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
             session_mem,
             user_text,
             body,
+            norm_images=norm_images,
             on_event=collector.record_event,
         )
         if isinstance(res, dict) and not res.get("activityTrace"):
@@ -1287,13 +1299,21 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
     ) -> StreamingResponse:
         store, _, orch, cfg = _components(request)
         owner_id, _, _ = _resolve_context(request, settings)
-        sess, history, session_mem, user_text = _prepare_chat_turn(
+        sess, history, session_mem, user_text, norm_images = _prepare_chat_turn(
             store, cfg, owner_id, session_id, body
         )
         return _build_sse_response(
             sid=sess["id"],
             run_turn=lambda push_ev: _run_chat_turn(
-                orch, owner_id, sess, history, session_mem, user_text, body, on_event=push_ev
+                orch,
+                owner_id,
+                sess,
+                history,
+                session_mem,
+                user_text,
+                body,
+                norm_images=norm_images,
+                on_event=push_ev,
             ),
             finalize=lambda res: _finalize_chat_turn(store, owner_id, sess, user_text, body, res),
         )
@@ -1738,10 +1758,11 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
         owner_id: str,
         session_id: str,
         body: SessionMessageRequest,
-    ) -> tuple[dict[str, Any], str, dict[str, Any] | None, list[dict[str, str]], dict[str, Any] | None, str, str]:
+    ) -> tuple[dict[str, Any], str, dict[str, Any] | None, list[dict[str, str]], dict[str, Any] | None, str, str, list[dict[str, Any]]]:
         if not body.forceLocal:
             _assert_model_subscription_allowed(store, cfg, owner_id, body.model)
         try:
+            norm_images = normalize_attachment_images(body.attachmentImages, body.attachments)
             req_proj_ctx = (
                 store.get_work_project(body.projectId, owner_id=owner_id, include_file_contents=True)
                 if body.projectId
@@ -1776,9 +1797,11 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
             existing = store.list_work_messages(sid, owner_id=owner_id)
             history, session_mem = _build_session_history_and_memory(existing)
             user_text = str(body.message or "").strip() or (
-                f"Проверь работу {body.attachmentFilename}" if body.attachmentFilename else ""
+                f"Проверь работу {body.attachmentFilename}"
+                if body.attachmentFilename
+                else (f"Проанализируй фото: {', '.join(x['name'] for x in norm_images)}" if norm_images else "")
             )
-            if not user_text and not body.attachmentText:
+            if not user_text and not body.attachmentText and not norm_images:
                 raise ValueError("Пустой запрос рабочей задачи.")
             store.add_work_message(
                 sid,
@@ -1786,12 +1809,12 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
                 role="user",
                 content=user_text or "Проверь приложенную работу.",
                 model_label=body.modelLabel,
-                meta={"attachments": _safe_att_list(body.attachments)},
+                meta={"attachments": _safe_att_list(body.attachments, normalized_images=norm_images)},
             )
         except (LookupError, PermissionError, ValueError) as exc:
             raise _translate_store_err(exc) from exc
         eff_model = str(body.model or sess.get("model") or "gigachat3").strip()
-        return sess, eff_perm, proj_ctx, history, session_mem, user_text, eff_model
+        return sess, eff_perm, proj_ctx, history, session_mem, user_text, eff_model, norm_images
 
     async def _run_work_turn(
         request: Request,
@@ -1806,10 +1829,11 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
         user_text: str,
         eff_model: str,
         body: SessionMessageRequest,
+        norm_images: list[dict[str, Any]] | None = None,
         on_event: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         sid = sess["id"]
-        if eff_model == "deepseek-harness" and not body.forceLocal:
+        if eff_model == "deepseek-harness" and not body.forceLocal and not norm_images:
             res = await _run_work_dsh_turn(
                 _dsh_worker(request, settings),
                 owner_id=owner_id,
@@ -1843,6 +1867,7 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
             selected_course=body.selectedCourse or sess.get("courseId"),
             attachment_text=body.attachmentText,
             attachment_filename=body.attachmentFilename,
+            attachment_images=norm_images or None,
             force_local=body.forceLocal,
             agent_mode="work",
             perm_mode=eff_perm,
@@ -1898,7 +1923,7 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
     ) -> dict[str, Any]:
         store, _, orch, cfg = _components(request)
         owner_id, _, _ = _resolve_context(request, settings)
-        sess, eff_perm, proj_ctx, history, session_mem, user_text, eff_model = _prepare_work_turn(
+        sess, eff_perm, proj_ctx, history, session_mem, user_text, eff_model, norm_images = _prepare_work_turn(
             store, cfg, owner_id, session_id, body
         )
         collector = TurnActivityCollector()
@@ -1915,6 +1940,7 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
             user_text,
             eff_model,
             body,
+            norm_images=norm_images,
             on_event=collector.record_event,
         )
         if isinstance(res, dict) and not res.get("activityTrace"):
@@ -1931,7 +1957,7 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
     ) -> StreamingResponse:
         store, _, orch, cfg = _components(request)
         owner_id, _, _ = _resolve_context(request, settings)
-        sess, eff_perm, proj_ctx, history, session_mem, user_text, eff_model = _prepare_work_turn(
+        sess, eff_perm, proj_ctx, history, session_mem, user_text, eff_model, norm_images = _prepare_work_turn(
             store, cfg, owner_id, session_id, body
         )
         worker = _dsh_worker(request, settings)
@@ -1950,6 +1976,7 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
                 user_text,
                 eff_model,
                 body,
+                norm_images=norm_images,
                 on_event=push_ev,
             ),
             finalize=lambda res: _finalize_work_turn(store, owner_id, sess, user_text, body, res, worker=worker),
