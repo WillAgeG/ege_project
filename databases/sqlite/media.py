@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-import json
 from typing import Any
 import uuid
 
+from backend import fast_json as json
 from .common import StorageError, _iso_utc_now
 
 

@@ -8,7 +8,7 @@
     $, addDays, byDue, dateDay, dateLong, dateShort, days, daysUntil, esc, initials, isObj,
     isoDate, minutesText, pad, parseISO, plural, range, readResizedPhotoFile, todayISO, validISO
   } = EGE.utils;
-  const { icon, GOOGLE_SVG, TELEGRAM_SVG } = EGE.ui;
+  const { icon, GOOGLE_SVG, GITHUB_SVG, TELEGRAM_SVG } = EGE.ui;
   const { hhSelectHTML } = EGE.hh || {};
 
   const CITY_TIMEZONES = [
@@ -418,6 +418,10 @@
     const googleLinked = Boolean(googleOAuthLinked || (prof.linkedGoogle && prof.linkedGoogle.connected));
     const googleEmail = String((lp.google && lp.google.email) || (prof.linkedGoogle && prof.linkedGoogle.email) || (store.user && store.user.email) || "").trim();
     const canUnlinkGoogle = googleLinked && !googleOAuthLinked;
+    const githubOAuthLinked = Boolean((store.user && store.user.authProvider === "github") || (lp.github && lp.github.connected));
+    const githubLinked = Boolean(githubOAuthLinked || (prof.linkedGithub && prof.linkedGithub.connected));
+    const githubUsername = String((lp.github && lp.github.username) || (prof.linkedGithub && prof.linkedGithub.username) || (lp.github && lp.github.email) || (store.user && store.user.authProvider === "github" && store.user.username) || "").trim();
+    const canUnlinkGithub = githubLinked && !githubOAuthLinked;
     const tgBot = store.telegramBinding && store.telegramBinding.chatId ? store.telegramBinding : null;
     const tgBotConnected = Boolean(tgBot);
     const tgOAuthLinked = Boolean((store.user && store.user.authProvider === "telegram") || (lp.telegram && lp.telegram.connected));
@@ -436,6 +440,7 @@
     const tgBotUsername = String(store.telegramBotUsername || "").trim().replace(/^@+/, "");
     const canLinkTgBot = Boolean(store.backend && store.user && tgBotUsername && EGE.api && EGE.api.telegram);
     const hasServerGoogle = Boolean(store.authProviders && store.authProviders.google);
+    const hasServerGithub = Boolean(store.authProviders && store.authProviders.github);
     const linkOpen = String(ui.pfLinkOpen || "");
     const avatarEl = curPhoto
       ? `<img class="stu-profile-avatar" src="${esc(curPhoto)}" alt="Фото профиля">`
@@ -606,6 +611,29 @@
                       ? `<a class="btn soft sm" href="/api/auth/google/start?${store.user ? "mode=link&" : ""}role=${encodeURIComponent(ui.role === "tutor" ? "tutor" : "student")}&next=${encodeURIComponent(((typeof location !== "undefined" && location.pathname) || "/") + "#profile")}">Привязать Google</a>`
                       : `<button type="button" class="btn soft sm" data-a="pf-link-google">Привязать Google</button>`)}</div>`}
           </div>
+          <div class="stu-link-row${githubLinked ? " is-linked" : ""}">
+            <div class="stu-link-brand">
+              <span class="stu-link-icon" aria-hidden="true">${GITHUB_SVG || icon("user")}</span>
+              <div class="stu-link-copy">
+                <div class="stu-link-title">
+                  <b>GitHub</b>
+                  ${githubLinked ? `<span class="chip good stu-link-badge">Привязан ✓</span>` : ""}
+                </div>
+                ${githubLinked ? `<span class="small muted">${esc(githubUsername ? (githubUsername.startsWith("@") ? githubUsername : "@" + githubUsername) : "Подключён")}</span>` : `<span class="small muted">Для входа и репозиториев ИИ</span>`}
+              </div>
+            </div>
+            ${githubLinked
+              ? (canUnlinkGithub ? `<div class="stu-link-act"><button type="button" class="btn ghost sm" data-a="pf-unlink-github">Отвязать</button></div>` : "")
+              : `<div class="stu-link-act">${linkOpen === "github"
+                  ? `<div class="stu-link-inline">
+                      <input class="input" id="pf-link-github-inp" type="text" data-d="pf.linkGithub" value="${esc(draft("pf.linkGithub", ""))}" placeholder="username или github.com/user">
+                      <button type="button" class="btn sm" data-a="pf-link-github-save">Привязать</button>
+                      <button type="button" class="btn ghost sm" data-a="pf-link-cancel">Отмена</button>
+                    </div>`
+                  : (hasServerGithub
+                      ? `<a class="btn soft sm" href="/api/auth/github/start?${store.user ? "mode=link&scope=repo&" : ""}role=${encodeURIComponent(ui.role === "tutor" ? "tutor" : "student")}&next=${encodeURIComponent(((typeof location !== "undefined" && location.pathname) || "/") + "#profile")}">Привязать GitHub</a>`
+                      : `<button type="button" class="btn soft sm" data-a="pf-link-github">Привязать GitHub</button>`)}</div>`}
+          </div>
           <div class="stu-link-row${tgLinked ? " is-linked" : ""}${tgBotConnected ? " is-bot" : ""}">
             <div class="stu-link-brand">
               <span class="stu-link-icon" aria-hidden="true">${TELEGRAM_SVG || icon("send")}</span>
@@ -675,7 +703,7 @@
         <button type="button" class="btn ghost sm" data-a="import">${icon("upload")}<span>Восстановить</span></button>
         <input type="file" id="import-file" accept=".json,application/json" hidden>
       </div>
-      ${ui.exportText ? `<div class="field"><label for="export-text">Скопируй текст и сохрани его в файл с расширением .json</label><textarea class="textarea" id="export-text" rows="6" readonly>${esc(ui.exportText)}</textarea><div><button type="button" class="btn soft sm" data-a="copy-export">Скопировать</button></div></div>` : ""}
+      ${ui.exportText ? `<div class="stack" style="gap:6px"><fieldset class="stu-notch-field is-textarea"><legend><label for="export-text">Скопируй текст и сохрани его в файл с расширением .json</label></legend><textarea class="stu-notch-textarea" id="export-text" rows="6" readonly>${esc(ui.exportText)}</textarea></fieldset><div><button type="button" class="btn soft sm" data-a="copy-export">Скопировать</button></div></div>` : ""}
       ${cf && cf.kind === "import" ? `<div class="confirm"><b>Заменить данные копией от ${esc(cf.date)}?</b><span class="small">Прогресс, план и записи заменятся данными из файла.</span><div class="row"><button type="button" class="btn danger sm" data-a="import-do">Заменить</button><button type="button" class="btn ghost sm" data-a="confirm-cancel">Отмена</button></div></div>` : ""}
       <div class="stu-data-reset-row">
         <span class="small muted stu-data-reset-lbl">${icon("trash")}<span>Сброс прогресса:</span></span>
@@ -866,6 +894,12 @@
       ui.focusNext = "pf-link-google-inp";
       scheduleRender();
     },
+    "pf-link-github": () => {
+      if (store.authProviders && store.authProviders.github) return;
+      ui.pfLinkOpen = "github";
+      ui.focusNext = "pf-link-github-inp";
+      scheduleRender();
+    },
     "pf-link-tg": () => {
       ui.pfLinkOpen = "tg";
       ui.focusNext = "pf-link-tg-inp";
@@ -887,6 +921,22 @@
       if (ui.drafts) delete ui.drafts["pf.linkGoogle"];
       scheduleRender();
     },
+    "pf-link-github-save": () => {
+      const inp = typeof document !== "undefined" && typeof document.getElementById === "function" ? document.getElementById("pf-link-github-inp") : null;
+      const raw = String((inp && inp.value != null ? inp.value : draft("pf.linkGithub", "")) || "").trim()
+        .replace(/^https?:\/\/(?:www\.)?github\.com\//i, "")
+        .replace(/^@+/, "")
+        .split(/[/?#]/)[0]
+        .slice(0, 39);
+      if (!/^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,38})$/.test(raw)) {
+        toast("Укажите корректный логин GitHub (буквы, цифры и дефис)");
+        return;
+      }
+      patchDoc("profile", { linkedGithub: { connected: true, username: raw } });
+      ui.pfLinkOpen = "";
+      if (ui.drafts) delete ui.drafts["pf.linkGithub"];
+      scheduleRender();
+    },
     "pf-link-tg-save": () => {
       const inp = typeof document !== "undefined" && typeof document.getElementById === "function" ? document.getElementById("pf-link-tg-inp") : null;
       const raw = String((inp && inp.value != null ? inp.value : draft("pf.linkTg", "")) || "").trim().replace(/^@+/, "");
@@ -902,6 +952,10 @@
     },
     "pf-unlink-google": () => {
       patchDoc("profile", { linkedGoogle: { connected: false, email: "" } });
+      scheduleRender();
+    },
+    "pf-unlink-github": () => {
+      patchDoc("profile", { linkedGithub: { connected: false, username: "" } });
       scheduleRender();
     },
     "pf-link-tg-bot": async () => {

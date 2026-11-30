@@ -15,6 +15,7 @@ from ..npd_fns import (
     parse_fns_receipt_url,
     validate_inn_12,
 )
+from ..pally import PallyClient, PallyError, normalize_pally_status, verify_pally_signature
 from ..payouts import (
     PayoutGatewayError,
     YooKassaPayoutsClient,
@@ -24,7 +25,8 @@ from ..payouts import (
 )
 from ..yookassa import is_yookassa_webhook_ip
 from .admin import _clamp_limit, _require_admin
-from .auth_docs import client_ip, require_tutor, require_user
+from .auth_docs import client_ip, require_tutor
+from .telegram import send_telegram_to_user
 
 
 class NpdCheckInnPayload(BaseModel):
@@ -53,9 +55,22 @@ class AdminCancelNpdPayload(BaseModel):
     reason: str = Field(default="Чек сформирован ошибочно", max_length=120)
 
 
-def _payout_gateway_from(request: Request, settings: Settings) -> YooKassaPayoutsClient:
+def _payout_gateway_from(request: Request, settings: Settings) -> Any:
+    if settings.payouts.active_provider == "pally":
+        gw = getattr(request.app.state, "payout_gateway", None)
+        if gw is not None and getattr(gw, "provider_name", "") == "pally":
+            return gw
+        pl = getattr(request.app.state, "pally", None)
+        if pl is None:
+            pl = PallyClient(
+                settings.payments,
+                payouts_cfg=settings.payouts,
+                http_getter=lambda: getattr(request.app.state, "http", None),
+            )
+            request.app.state.pally = pl
+        return pl
     gw = getattr(request.app.state, "payout_gateway", None)
-    if gw is None:
+    if gw is None or getattr(gw, "provider_name", "") != "yookassa":
         gw = YooKassaPayoutsClient(
             settings.payouts,
             http_getter=lambda: getattr(request.app.state, "http", None),
@@ -78,27 +93,15 @@ def _npd_client_from(request: Request, settings: Settings) -> FnsNpdClient:
 async def _notify_tutor_payout_tg(db: Any, telegram: Any | None, tutor_user_id: int | None, payout: dict[str, Any], *, succeeded: bool) -> None:
     if telegram is None or not tutor_user_id:
         return
-    try:
-        binding = db.get_telegram_binding(int(tutor_user_id), by_user=True)
-        chat_id = binding.get("chatId") if binding else None
-        if not chat_id or not binding.get("notificationsEnabled", True):
-            return
-        amt = int(payout.get("amountRub") or 0)
-        method_lbl = "СБП" if payout.get("method") == "sbp" else "Карта РФ (Мир)"
-        if succeeded:
-            npd_line = f"\nЧек НПД: {payout.get('npdReceiptUrl') or payout.get('npdReceipt')}" if (payout.get("npdReceiptUrl") or payout.get("npdReceipt")) else ""
-            await telegram._safe_send(
-                chat_id,
-                f"💸 <b>Выплата исполнена</b>\nСумма: <b>{amt} ₽</b> ({method_lbl} · {payout.get('bank') or '—'}){npd_line}",
-            )
-        else:
-            err = str(payout.get("errorMessage") or "отклонена провайдером")
-            await telegram._safe_send(
-                chat_id,
-                f"⚠️ <b>Выплата {amt} ₽ отклонена</b>\nПричина: {err}\nСредства возвращены в доступный баланс.",
-            )
-    except Exception:
-        pass
+    amt = int(payout.get("amountRub") or 0)
+    method_lbl = "СБП" if payout.get("method") == "sbp" else "Карта РФ (Мир)"
+    if succeeded:
+        npd_line = f"\nЧек НПД: {payout.get('npdReceiptUrl') or payout.get('npdReceipt')}" if (payout.get("npdReceiptUrl") or payout.get("npdReceipt")) else ""
+        tg_text = f"💸 <b>Выплата исполнена</b>\nСумма: <b>{amt} ₽</b> ({method_lbl} · {payout.get('bank') or '—'}){npd_line}"
+    else:
+        err = str(payout.get("errorMessage") or "отклонена провайдером")
+        tg_text = f"⚠️ <b>Выплата {amt} ₽ отклонена</b>\nПричина: {err}\nСредства возвращены в доступный баланс."
+    await send_telegram_to_user(db, telegram, int(tutor_user_id), tg_text)
 
 
 async def register_payout_npd_receipt(
@@ -250,9 +253,10 @@ async def dispatch_payout_to_provider(
         card_number=card_number,
         payout_token=eff_token,
     )
+    gw_provider = str(getattr(payout_gateway, "provider_name", "yookassa") or "yookassa")
     attached = db.attach_provider_payout(
         details["id"],
-        provider="yookassa",
+        provider=gw_provider,
         provider_payout_id=gw_res["providerPayoutId"],
         provider_status=gw_res["status"],
     )
@@ -461,7 +465,7 @@ async def execute_tutor_payout(
     antifraud_reason = ""
     tid_hint = summary_hint.get("tutorId")
     amt = int(raw_payload.get("amount") or raw_payload.get("amountRub") or 0)
-    if active_provider == "yookassa" and tid_hint:
+    if active_provider in ("yookassa", "pally") and tid_hint:
         lessons_cnt = db.count_tutor_captured_lessons(str(tid_hint))
         if lessons_cnt < int(settings.payouts.antifraud_min_lessons):
             antifraud_hold = True
@@ -487,7 +491,7 @@ async def execute_tutor_payout(
     p = res["payout"]
 
     should_dispatch = (
-        active_provider == "yookassa"
+        active_provider in ("yookassa", "pally")
         and settings.payouts.auto_dispatch
         and not antifraud_hold
         and ((method == "sbp" and bool(sbp_phone)) or bool(raw_card) or bool(payout_token))
@@ -512,10 +516,10 @@ async def execute_tutor_payout(
             res["summary"] = db.get_tutor_wallet_summary(user.id, tutor_id=p["tutorId"])
             if disp.get("npdReceipt"):
                 res["npdReceipt"] = disp["npdReceipt"]
-        except PayoutGatewayError as exc:
+        except (PayoutGatewayError, PallyError) as exc:
             db.attach_provider_payout(
                 p["id"],
-                provider="yookassa",
+                provider=active_provider,
                 provider_payout_id=None,
                 provider_status="dispatch_error",
                 error_message=exc.message,
@@ -635,6 +639,93 @@ def create_payouts_router(settings: Settings) -> APIRouter:
             "npdStatus": (res.get("payout") or {}).get("npdStatus"),
         }
 
+    @router.post("/api/payouts/pally/webhook")
+    async def pally_payout_webhook(request: Request) -> dict[str, Any]:
+        if not settings.payouts.pally_payouts_configured:
+            raise HTTPException(
+                status_code=503,
+                detail={"code": "payouts_not_configured", "message": "Шлюз выплат Pally не настроен."},
+            )
+        ct = str(request.headers.get("content-type") or "").lower()
+        body: dict[str, Any] = {}
+        if "application/json" in ct:
+            try:
+                raw_json = await request.json()
+                if isinstance(raw_json, dict):
+                    body = raw_json
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail={"code": "invalid_json", "message": "Invalid JSON"}) from exc
+        else:
+            try:
+                form = await request.form()
+                body = {str(k): v for k, v in form.items()}
+            except Exception:
+                body = {}
+
+        inv_id = str(body.get("InvId") or body.get("order_id") or "").strip()
+        trs_id = str(body.get("TrsId") or body.get("id") or body.get("payout_id") or "").strip()
+        out_sum = str(body.get("OutSum") or body.get("amount") or "").strip()
+        raw_status = str(body.get("Status") or body.get("status") or "").strip()
+        sig_val = str(body.get("SignatureValue") or body.get("signature_value") or "").strip()
+
+        if not verify_pally_signature(out_sum, inv_id, sig_val, settings.payouts.pally_api_token):
+            raise HTTPException(
+                status_code=403,
+                detail={"code": "invalid_signature", "message": "Некорректная подпись webhook выплаты Pally."},
+            )
+
+        db = request.app.state.db
+        payout = db.get_payout(inv_id) if inv_id else None
+        if payout is None and trs_id:
+            payout = db.get_payout_by_provider_id(trs_id)
+        if payout is None:
+            return {"ok": True, "ignored": True}
+
+        if trs_id and not payout.get("providerPayoutId"):
+            payout = db.attach_provider_payout(
+                payout["id"],
+                provider="pally",
+                provider_payout_id=trs_id,
+                provider_status=payout.get("providerStatus") or "pending",
+            ) or payout
+
+        details = db.get_payout_dispatch_details(payout["id"]) or payout
+        norm_status = normalize_pally_status(raw_status)
+        rt = getattr(request.app.state, "realtime", None)
+        tg = getattr(request.app.state, "telegram", None)
+        if norm_status == "succeeded":
+            fin = db.finalize_payout_succeeded(
+                payout["id"],
+                provider_payout_id=trs_id or str(payout.get("providerPayoutId") or inv_id),
+                provider_status="succeeded",
+            )
+            if details.get("npdRequested") and (fin["payout"] or {}).get("npdStatus") in ("none", "pending", "failed"):
+                try:
+                    await register_payout_npd_receipt(db, _npd_client_from(request, settings), payout["id"], realtime=rt)
+                except NpdError:
+                    pass
+            final_pout = db.get_payout(payout["id"]) or fin["payout"]
+            if fin.get("newlySucceeded"):
+                await _notify_tutor_payout_tg(db, tg, details.get("tutorUserId"), final_pout, succeeded=True)
+            return {
+                "ok": True,
+                "status": final_pout.get("status"),
+                "changed": bool(fin.get("newlySucceeded")),
+                "npdStatus": final_pout.get("npdStatus"),
+            }
+        if norm_status == "canceled":
+            reason = raw_status.lower() or "canceled"
+            fin = db.finalize_payout_canceled(payout["id"], reason=reason, provider_status="canceled")
+            if fin.get("newlyCanceled"):
+                await _notify_tutor_payout_tg(db, tg, details.get("tutorUserId"), fin["payout"], succeeded=False)
+            return {
+                "ok": True,
+                "status": (fin["payout"] or {}).get("status"),
+                "changed": bool(fin.get("newlyCanceled")),
+                "npdStatus": (fin["payout"] or {}).get("npdStatus"),
+            }
+        return {"ok": True, "status": payout.get("status"), "changed": False}
+
     @router.post("/api/admin/payouts/{payout_id}/dispatch")
     async def admin_dispatch_payout(
         payout_id: str,
@@ -660,10 +751,16 @@ def create_payouts_router(settings: Settings) -> APIRouter:
     @router.post("/api/admin/payouts/{payout_id}/sync")
     async def admin_sync_payout(payout_id: str, request: Request) -> dict[str, Any]:
         _require_admin(request, settings)
-        if not settings.payouts.yookassa_payouts_configured:
-            payout = request.app.state.db.get_payout(payout_id)
-            if not payout:
-                raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Выплата не найдена."})
+        payout = request.app.state.db.get_payout(payout_id)
+        if not payout:
+            raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Выплата не найдена."})
+        p_prov = str(payout.get("provider") or settings.payouts.active_provider)
+        is_configured = (
+            settings.payouts.pally_payouts_configured
+            if p_prov == "pally"
+            else settings.payouts.yookassa_payouts_configured
+        )
+        if not is_configured or not payout.get("providerPayoutId"):
             return {"ok": True, "payout": payout, "changed": False, "npdReceipt": None}
         res = await reconcile_payout_status(
             request.app.state.db,

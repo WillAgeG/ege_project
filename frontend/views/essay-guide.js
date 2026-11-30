@@ -300,8 +300,8 @@
     if (e.tab === "mine") return head + essayMineTab(mine);
     const w = wordCount(e.body), checked = E.checklist.filter((x, i) => e.checks[i]).length;
     const src = T.own
-      ? `<div class="field"><label for="essay-problem">Проблема из задания</label><input class="input" id="essay-problem" maxlength="300" placeholder="Например: «Что даёт человеку чтение?»" value="${esc(e.own.problem)}"></div>
-         <div class="field"><label for="essay-src">Исходный текст</label><textarea class="textarea" id="essay-src" rows="8" maxlength="12000" placeholder="Вставь текст из открытого банка ФИПИ или из варианта">${esc(e.own.text)}</textarea></div>`
+      ? `<fieldset class="stu-notch-field"><legend><label for="essay-problem">Проблема из задания</label></legend><input class="stu-notch-input" id="essay-problem" maxlength="300" placeholder="Например: «Что даёт человеку чтение?»" value="${esc(e.own.problem)}"></fieldset>
+         <fieldset class="stu-notch-field is-textarea"><legend><label for="essay-src">Исходный текст</label></legend><textarea class="stu-notch-textarea" id="essay-src" rows="8" maxlength="12000" placeholder="Вставь текст из открытого банка ФИПИ или из варианта">${esc(e.own.text)}</textarea></fieldset>`
       : `<div class="well"><span class="eyebrow">Проблема из задания</span><div class="h3">${esc(T.problem)}</div></div>
          <div class="passage"><div class="eyebrow">Текст · «${esc(T.title)}»</div>${paras(T.body)}</div>
          <div>${e.showPos ? `<div class="ai-box"><span class="eyebrow">Позиция автора</span><div>${esc(T.position)}</div></div>` : `<button type="button" class="link-btn" data-a="essay-pos">Сверить позицию автора (после того как сформулируешь свою)</button>`}</div>`;

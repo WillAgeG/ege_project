@@ -87,6 +87,8 @@ def resolve_sbp_bank_id(bank_name: str | None, explicit_bank_id: str | None = No
 class YooKassaPayoutsClient:
     """Асинхронный клиент ЮKassa Payouts API v3 поверх httpx.AsyncClient."""
 
+    provider_name = "yookassa"
+
     def __init__(
         self,
         cfg: PayoutsConfig,

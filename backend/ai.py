@@ -1,11 +1,11 @@
 """Прокси к ИИ-провайдерам (Gemini, OpenAI, Anthropic, OpenRouter) со стримингом и JSON-режимом."""
 
 from collections.abc import AsyncIterator
-import json
 from typing import Any
 
 import httpx
 
+from . import fast_json as json
 from .config import AIConfig
 
 

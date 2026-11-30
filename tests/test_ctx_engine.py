@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import redirect_stdout
+import io
 import json
 from pathlib import Path
 import subprocess
@@ -27,6 +29,14 @@ def _run_cli(*args: str, db_path: Path) -> str:
     return proc.stdout
 
 
+def _run_cli_inproc(*args: str, db_path: Path) -> str:
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        rc = ctx_engine.main(["--db", str(db_path), *args])
+    assert rc == 0, f"ctx_engine.main failed ({rc}) for args={args}"
+    return buf.getvalue()
+
+
 def test_context_sharding_and_budget_guards() -> None:
     gemini_path = ROOT_DIR / "GEMINI.md"
     assert gemini_path.is_file()
@@ -47,50 +57,50 @@ def test_context_sharding_and_budget_guards() -> None:
 def test_ctx_cli_routes_actions_symbols_outline_punctuation_and_bank_exclusion(tmp_path: Path) -> None:
     db_path = tmp_path / "ctx_test.db"
 
-    idx_out = _run_cli("index", db_path=db_path)
+    idx_out = _run_cli_inproc("index", db_path=db_path)
     assert "INDEX_OK" in idx_out
 
-    routes_out = _run_cli("routes", db_path=db_path)
+    routes_out = _run_cli_inproc("routes", db_path=db_path)
     for route in ("/api/admin/overview", "/api/realtime/stream", "/api/calendar/{feed_token}.ics"):
         assert route in routes_out, f"Missing route {route}"
 
-    act_book = _run_cli("actions", "book-submit", db_path=db_path)
+    act_book = _run_cli_inproc("actions", "book-submit", db_path=db_path)
     assert "frontend/core/market-bb-actions.js:" in act_book and "book-submit" in act_book
 
-    act_req = _run_cli("actions", "tc-req-accept", db_path=db_path)
+    act_req = _run_cli_inproc("actions", "tc-req-accept", db_path=db_path)
     assert "frontend/views/tutor-cabinet.js:" in act_req and "tc-req-accept" in act_req
 
-    sym_dw = _run_cli("symbol", "DualWriteDatabase", db_path=db_path)
+    sym_dw = _run_cli_inproc("symbol", "DualWriteDatabase", db_path=db_path)
     assert "databases/postgres/dual_write.py:" in sym_dw
 
-    sym_dt = _run_cli("symbol", "dataTableHTML", "--slice", "--max-lines", "25", db_path=db_path)
+    sym_dt = _run_cli_inproc("symbol", "dataTableHTML", "--slice", "--max-lines", "25", db_path=db_path)
     assert "ux-ui/components/tables.js:" in sym_dt
     assert "function dataTableHTML" in sym_dt
 
-    outline_out = _run_cli("outline", "frontend/app.js", db_path=db_path)
+    outline_out = _run_cli_inproc("outline", "frontend/app.js", db_path=db_path)
     outline_lines = [ln for ln in outline_out.splitlines() if ln.strip()]
     assert 40 < len(outline_lines) < 250, f"Expected compact outline (<250 lines), got {len(outline_lines)}"
 
     # Punctuation-heavy queries must not raise FTS5 syntax errors
-    p_route = _run_cli("search", "/api/admin/tutors", db_path=db_path)
+    p_route = _run_cli_inproc("search", "/api/admin/tutors", db_path=db_path)
     assert "backend/api/admin.py:" in p_route
 
-    p_css = _run_cli("search", ".bb-data-table", db_path=db_path)
+    p_css = _run_cli_inproc("search", ".bb-data-table", db_path=db_path)
     assert "ux-ui/styles/brandbook.css:" in p_css
 
     # Question-bank noise exclusion by default
-    no_bank = _run_cli("search", "митоз", "--limit", "15", db_path=db_path)
+    no_bank = _run_cli_inproc("search", "митоз", "--limit", "15", db_path=db_path)
     assert "frontend/subjects/" not in no_bank
 
-    with_bank = _run_cli("search", "митоз", "--include-bank", "--limit", "10", db_path=db_path)
+    with_bank = _run_cli_inproc("search", "митоз", "--include-bank", "--limit", "10", db_path=db_path)
     assert "frontend/subjects/" in with_bank
 
     # Doc shard section lookup
-    doc_sec = _run_cli("doc", "backend", "--section", "ENV-переменные", db_path=db_path)
+    doc_sec = _run_cli_inproc("doc", "backend", "--section", "ENV-переменные", db_path=db_path)
     assert "DATABASE_URL" in doc_sec
     assert "RealtimeBroker" not in doc_sec
 
-    # Stats sanity
+    # Stats sanity (keep 1 real CLI subprocess check end-to-end)
     stats_json = json.loads(_run_cli("stats", "--json", db_path=db_path))
     assert stats_json["geminiRuleSavingsPct"] >= 90.0
     assert stats_json["indexedFiles"] >= 60

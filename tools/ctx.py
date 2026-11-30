@@ -10,7 +10,6 @@ from pathlib import Path
 import re
 import signal
 import sqlite3
-import sys
 import time
 from typing import Any
 
@@ -80,7 +79,7 @@ class ExtractedSymbol:
 
 def _is_bank_path(rel_path: str) -> bool:
     norm = rel_path.replace("\\", "/").lstrip("/")
-    return norm.startswith("frontend/subjects/") or norm.startswith("bank/")
+    return norm.startswith(("frontend/subjects/", "bank/"))
 
 
 def _find_js_block_end(lines: list[str], start_idx: int, max_scan: int = 900) -> int:
@@ -298,7 +297,7 @@ def extract_js_symbols(text: str, rel_path: str) -> list[ExtractedSymbol]:
         m_tbl = _JS_ACT_BLOCK_START_RE.match(line)
         if m_tbl:
             tbl_name = m_tbl.group(1) or m_tbl.group(2)
-            end_tbl = _find_js_block_end(lines, idx, max_scan=2000)
+            end_tbl = _find_js_block_end(lines, idx, max_scan=max(4000, len(lines)))
             in_action_table_until = end_tbl
             key = ("class", tbl_name, ln)
             if key not in seen:
@@ -374,7 +373,7 @@ def extract_css_symbols(text: str) -> list[ExtractedSymbol]:
 
     for idx, line in enumerate(lines):
         stripped = line.strip()
-        if not stripped or stripped.startswith("/*") or stripped.startswith("*"):
+        if not stripped or stripped.startswith(("/*", "*")):
             continue
         m = _CSS_RULE_RE.match(stripped)
         if not m:

@@ -1,12 +1,11 @@
 """Синхронизация расписания (.ics / GCal) и журнал realtime-событий (SQLite)."""
 
-import json
 import secrets
 import sqlite3
-import time
 from typing import Any
 
-from .common import StorageError, _iso_utc_now, _normalize_dow, _normalize_tz
+from backend import fast_json as json
+from .common import _iso_utc_now, _normalize_dow, _normalize_tz
 
 
 class SqliteCalendarRealtimeMixin:

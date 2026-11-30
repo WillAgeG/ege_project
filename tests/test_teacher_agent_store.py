@@ -254,3 +254,392 @@ def test_claim_initial_seed_is_idempotent(tmp_path: Path) -> None:
         assert store.claim_initial_seed() is True
     finally:
         store.close()
+
+
+def test_multi_tenant_isolation_and_scoped_demo_reset(tmp_path: Path) -> None:
+    from backend.teacher_agent.pptx_export import build_presentation_pptx
+
+    store = TeacherAgentStore(tmp_path / "ta_mt.db")
+    pres_dir = tmp_path / "pres"
+    try:
+        seed_demo_stand(store, reset=True, presentations_dir=pres_dir)
+
+        c1 = store.create_course(
+            course_id="u1-ml",
+            code="ML-101",
+            title="Машинное обучение",
+            groups=["МЛ-1"],
+            owner_id="user-1",
+        )
+        c2 = store.create_course(
+            course_id="u2-os",
+            code="OS-101",
+            title="Операционные системы",
+            groups=["ОС-2"],
+            owner_id="user-2",
+        )
+        store.create_lesson(
+            course_id=c1["id"],
+            group_name="МЛ-1",
+            date_iso="2026-12-10",
+            start_time="10:00",
+            end_time="11:30",
+            topic="Линейная регрессия",
+            owner_id="user-1",
+        )
+        store.create_lesson(
+            course_id=c2["id"],
+            group_name="ОС-2",
+            date_iso="2026-12-10",
+            start_time="12:00",
+            end_time="13:30",
+            topic="Процессы и потоки",
+            owner_id="user-2",
+        )
+        mat1 = store.add_material(
+            course_id=c1["id"],
+            doc_id="u1-doc",
+            doc_title="Методичка ML",
+            section="Лаба 1",
+            title="Линейная регрессия",
+            content_md="Реализуйте MSE.",
+        )
+        d1 = store.create_draft(
+            kind="homework",
+            course_id=c1["id"],
+            group_name="МЛ-1",
+            title="ДЗ по ML",
+            content_md="Срок: 15.12.2026 18:00",
+            deadline="15.12.2026 18:00",
+            owner_id="user-1",
+        )
+        prev1 = store.prepare_preview(d1["id"], "user-1")
+        store.confirm_publish(d1["id"], owner_id="user-1", preview_token=prev1["previewToken"], expected_version=1)
+        pres1 = build_presentation_pptx(
+            store=store,
+            presentations_dir=pres_dir,
+            course=c1,
+            group_name="МЛ-1",
+            topic="Линейная регрессия",
+            materials=[mat1],
+        )
+        store.record_trace(
+            owner_id="user-1",
+            request_id="r-u1",
+            trace_id="t-u1",
+            tool_name="get_schedule",
+            status="ok",
+            duration_ms=5,
+        )
+
+        # Проверка изоляции user-1 / user-2 / demo-teacher
+        assert [c["id"] for c in store.list_courses(owner_id="user-1")] == ["u1-ml"]
+        assert [c["id"] for c in store.list_courses(owner_id="user-2")] == ["u2-os"]
+        assert len(store.list_schedule(owner_id="user-1")) == 1
+        assert len(store.list_schedule(owner_id="user-2")) == 1
+        assert len(store.list_materials(owner_id="user-1")) == 1
+        assert store.list_materials(owner_id="user-2") == []
+        assert len(store.list_publications(owner_id="user-1")) == 1
+        assert store.list_publications(owner_id="user-2") == []
+        assert len(store.list_presentations(owner_id="user-1")) == 1
+        assert store.list_presentations(owner_id="user-2") == []
+        assert len(store.list_traces(owner_id="user-1")) == 1
+        assert store.list_traces(owner_id="user-2") == []
+
+        # Сброс демо-стенда НЕ удаляет данные и PPTX-файлы реальных пользователей
+        seed_demo_stand(store, reset=True, presentations_dir=pres_dir)
+        assert store.list_publications(owner_id="demo-teacher") == []
+        assert [c["id"] for c in store.list_courses(owner_id="user-1")] == ["u1-ml"]
+        assert [c["id"] for c in store.list_courses(owner_id="user-2")] == ["u2-os"]
+        assert len(store.list_publications(owner_id="user-1")) == 1
+        assert Path(pres1["filePath"]).is_file()
+    finally:
+        store.close()
+
+
+def test_course_builder_crud_invite_code_and_cascade_delete(tmp_path: Path) -> None:
+    store = TeacherAgentStore(tmp_path / "ta_builder.db")
+    try:
+        c = store.create_course(
+            course_id="cb-sql",
+            code="SQL-202",
+            title="Проектирование БД",
+            subject="Информатика",
+            category_path="Педагогический институт / Бакалавриат / 44.03.04 / 4 курс",
+            description="Курс по нормализации и SQL",
+            groups=["ИС-31"],
+            owner_id="user-10",
+            is_published=False,
+        )
+        assert c["subject"] == "Информатика"
+        assert c["categoryPath"] == "Педагогический институт / Бакалавриат / 44.03.04 / 4 курс"
+        assert c["isPublished"] is False
+        old_inv = c["inviteCode"]
+        assert old_inv.startswith("VK-") and len(old_inv) == 9
+        assert c["code"] == old_inv
+        assert old_inv in store._code_registry
+        assert store.get_course_by_invite_code(old_inv.lower())["id"] == "cb-sql"
+
+        upd = store.update_course(
+            "cb-sql",
+            "user-10",
+            title="Базы данных PRO",
+            subject="Прикладная информатика",
+            category_path="Институт математики и информатики / Бакалавриат / 09.03.04 Программная инженерия / 4 курс",
+            groups=["ИС-31", "ИС-32"],
+            is_published=True,
+        )
+        assert upd["title"] == "Базы данных PRO" and upd["isPublished"] is True
+        assert upd["categoryPath"] == "Институт математики и информатики / Бакалавриат / 09.03.04 Программная инженерия / 4 курс"
+        assert upd["groups"] == ["ИС-31", "ИС-32"]
+        assert upd["code"] == old_inv and upd["inviteCode"] == old_inv
+
+        reg = store.regenerate_invite_code("cb-sql", "user-10")
+        assert reg["inviteCode"].startswith("VK-") and reg["inviteCode"] != old_inv
+        assert reg["code"] == reg["inviteCode"]
+        assert old_inv not in store._code_registry
+        assert reg["inviteCode"] in store._code_registry
+        assert store.get_course_by_invite_code(old_inv) is None
+
+        with pytest.raises(PermissionError):
+            store.update_course("cb-sql", "user-99", title="Чужой")
+
+        store.add_material(
+            course_id="cb-sql",
+            doc_id="cb-doc",
+            doc_title="Учебник",
+            section="Глава 1",
+            title="Нормализация",
+            content_md="1НФ–3НФ",
+        )
+        store.create_lesson(
+            course_id="cb-sql",
+            group_name="ИС-31",
+            date_iso="2026-12-12",
+            start_time="09:00",
+            end_time="10:30",
+            topic="Нормализация",
+            owner_id="user-10",
+        )
+        store.delete_course("cb-sql", "user-10")
+        assert store.get_course("cb-sql") is None
+        assert store.list_materials(course_id="cb-sql") == []
+        assert store.list_schedule(course_id="cb-sql") == []
+    finally:
+        store.close()
+
+
+def test_teacher_agent_store_indexes_invite_lookup_and_foreign_keys(tmp_path: Path) -> None:
+    import sqlite3 as _sqlite3
+
+    store = TeacherAgentStore(tmp_path / "ta_hardened.db")
+    try:
+        idx_names = {
+            r[0]
+            for r in store._conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
+        }
+        assert {
+            "idx_ta_courses_owner",
+            "idx_ta_courses_invite_unique",
+            "idx_ta_schedule_course",
+            "idx_ta_drafts_owner",
+            "idx_ta_publications_owner",
+            "idx_ta_presentations_course",
+        } <= idx_names
+
+        c = store.create_course(
+            course_id="fk-test",
+            code="FK-1",
+            title="Тест целостности",
+            groups=["Гр-1"],
+            owner_id="user-fk",
+        )
+        inv = c["inviteCode"]
+        assert store.get_course_by_invite_code(f"  {inv.lower()}  ")["id"] == "fk-test"
+
+        plan = store._conn.execute(
+            "EXPLAIN QUERY PLAN SELECT * FROM ta_courses WHERE invite_code = ? AND invite_code != ''",
+            (inv,),
+        ).fetchall()
+        plan_text = " ".join(str(tuple(r)) for r in plan)
+        assert "idx_ta_courses_invite_unique" in plan_text
+
+        with pytest.raises(_sqlite3.IntegrityError):
+            store._conn.execute(
+                """
+                INSERT INTO ta_schedule (
+                    id, course_id, group_name, date_iso, start_time, end_time,
+                    duration_min, kind, topic, room, status, status_note, created_at, updated_at
+                ) VALUES ('bad-les', 'missing-course', 'Гр-1', '2026-12-10', '10:00', '11:30', 90, 'лекция', 'T', '', 'scheduled', '', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')
+                """
+            )
+    finally:
+        store.close()
+
+
+def test_course_code_hash_set_uniqueness_and_migration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlite3 as _sqlite3
+
+    db_path = tmp_path / "ta_codes.db"
+    store = TeacherAgentStore(db_path)
+    try:
+        assert isinstance(store._code_registry, set)
+        codes: set[str] = set()
+        for idx in range(30):
+            c = store.create_course(
+                course_id=f"c-{idx}",
+                title=f"Курс {idx}",
+                owner_id="user-uniq",
+            )
+            assert c["code"] == c["inviteCode"]
+            assert c["code"].startswith("VK-") and len(c["code"]) == 9
+            assert all(ch in TeacherAgentStore._COURSE_CODE_ALPHABET for ch in c["code"][3:])
+            codes.add(c["code"])
+        assert len(codes) == 30
+        assert codes <= store._code_registry
+
+        existing_code = next(iter(codes))
+        orig_hash = TeacherAgentStore._hash_course_code
+        seq = {"n": 0}
+
+        def fake_hash(seed: str, nonce: bytes, length: int = 6) -> str:
+            seq["n"] += 1
+            if seq["n"] == 1:
+                return existing_code
+            return orig_hash(seed, nonce, length)
+
+        monkeypatch.setattr(TeacherAgentStore, "_hash_course_code", staticmethod(fake_hash))
+        c_col = store.create_course(
+            course_id="c-collision",
+            title="Курс с коллизией",
+            owner_id="user-uniq",
+        )
+        assert seq["n"] >= 2
+        assert c_col["code"] == c_col["inviteCode"]
+        assert c_col["code"] not in codes
+        assert c_col["code"] in store._code_registry
+    finally:
+        store.close()
+
+    # Миграция устаревших записей: code синхронизируется с invite_code и попадает в set
+    raw_conn = _sqlite3.connect(str(db_path))
+    raw_conn.execute(
+        """
+        INSERT INTO ta_courses (
+            id, code, title, description, subject, invite_code, is_published,
+            groups_json, owner_id, template_steps_json, created_at, updated_at
+        ) VALUES ('legacy-row', 'OLD-123', 'Legacy', '', '', 'VK-LEG999', 1, '[]', 'user-uniq', '[]', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')
+        """
+    )
+    raw_conn.commit()
+    raw_conn.close()
+
+    migrated = TeacherAgentStore(db_path)
+    try:
+        leg = migrated.get_course("legacy-row")
+        assert leg is not None
+        assert leg["code"] == "VK-LEG999" and leg["inviteCode"] == "VK-LEG999"
+        assert "VK-LEG999" in migrated._code_registry
+    finally:
+        migrated.close()
+
+
+def test_teacher_agent_store_separate_chat_and_work_entities(tmp_path: Path) -> None:
+    store = TeacherAgentStore(tmp_path / "ta_entities.db")
+    try:
+        chat_s = store.create_chat_session(owner_id="t-1", model="gigachat3", course_id="db")
+        assert chat_s["id"].startswith("chat-") and chat_s["title"] == "Новый чат"
+        store.add_chat_message(chat_s["id"], owner_id="t-1", role="user", content="Объясни разницу INNER JOIN и LEFT JOIN")
+        store.add_chat_message(chat_s["id"], owner_id="t-1", role="assistant", content="LEFT JOIN сохраняет все строки левой таблицы.", model_label="GigaChat 3")
+
+        chat_loaded = store.get_chat_session(chat_s["id"], owner_id="t-1")
+        assert chat_loaded is not None
+        assert chat_loaded["title"].startswith("Объясни разницу INNER JOIN")
+        assert chat_loaded["messageCount"] == 2
+        assert len(store.list_chat_messages(chat_s["id"], owner_id="t-1")) == 2
+
+        work_s = store.create_work_session(owner_id="t-1", perm_mode="auto", model="gemini4-neon", course_id="db")
+        assert work_s["id"].startswith("work-") and work_s["status"] == "active"
+        store.add_work_message(work_s["id"], owner_id="t-1", role="user", content="Подготовь практику по JOIN")
+        store.add_work_message(
+            work_s["id"],
+            owner_id="t-1",
+            role="assistant",
+            content="Черновик готов",
+            tools_called=["get_schedule", "save_draft"],
+            sources=[{"docTitle": "Методичка", "section": "Практика 4"}],
+            active_draft_id="drf-123",
+            status="awaiting_approval",
+        )
+        work_loaded = store.get_work_session(work_s["id"], owner_id="t-1")
+        assert work_loaded is not None
+        assert work_loaded["status"] == "awaiting_approval"
+        assert work_loaded["activeDraftId"] == "drf-123"
+        assert work_loaded["messageCount"] == 2
+        w_msgs = store.list_work_messages(work_s["id"], owner_id="t-1")
+        assert w_msgs[1]["toolsCalled"] == ["get_schedule", "save_draft"]
+
+        # Изоляция владельцев и отсутствие пересечения сущностей
+        with pytest.raises(PermissionError):
+            store.get_chat_session(chat_s["id"], owner_id="t-other")
+        with pytest.raises(PermissionError):
+            store.list_work_messages(work_s["id"], owner_id="t-other")
+        assert len(store.list_chat_sessions(owner_id="t-1")) == 1
+        assert len(store.list_work_sessions(owner_id="t-1")) == 1
+
+        # Каскадное удаление только своей сущности
+        store.delete_chat_session(chat_s["id"], owner_id="t-1")
+        assert store.list_chat_sessions(owner_id="t-1") == []
+        assert len(store.list_work_sessions(owner_id="t-1")) == 1
+        store.delete_work_session(work_s["id"], owner_id="t-1")
+        assert store.list_work_sessions(owner_id="t-1") == []
+    finally:
+        store.close()
+
+
+def test_teacher_agent_store_chat_pins_and_work_projects(tmp_path: Path) -> None:
+    store = TeacherAgentStore(tmp_path / "ta_proj_pins.db")
+    try:
+        store.create_course(course_id="db", code="DB", title="Базы данных", owner_id="t-1")
+        c1 = store.create_chat_session(owner_id="t-1", model="gigachat3", title="Первый чат")
+        c2 = store.create_chat_session(owner_id="t-1", model="gigachat3", title="Второй чат")
+        upd_c1 = store.update_chat_session(c1["id"], owner_id="t-1", title="Переименованный", is_pinned=True)
+        assert upd_c1["title"] == "Переименованный" and upd_c1["isPinned"] is True
+        chats = store.list_chat_sessions(owner_id="t-1")
+        assert [c["id"] for c in chats] == [c1["id"], c2["id"]]
+
+        p1 = store.create_work_project(
+            owner_id="t-1",
+            title="Практикум SQL",
+            description="Проверка SQL работ",
+            instructions="Отвечай в строгом стиле ревью",
+            course_id="db",
+            color="purple",
+        )
+        p2 = store.create_work_project(owner_id="t-1", title="Второй проект", color="green", is_pinned=True)
+        assert p1["color"] == "purple" and p1["courseId"] == "db"
+        projs = store.list_work_projects(owner_id="t-1")
+        assert [p["id"] for p in projs] == [p2["id"], p1["id"]]
+
+        with pytest.raises(PermissionError):
+            store.update_work_project(p1["id"], owner_id="t-other", title="Hack")
+
+        upd_p2 = store.update_work_project(p2["id"], owner_id="t-1", clear_course=True, course_id="ignored")
+        assert upd_p2["courseId"] is None
+
+        w1 = store.create_work_session(owner_id="t-1", project_id=p1["id"], title="Задача в p1")
+        w2 = store.create_work_session(owner_id="t-1", title="Задача без проекта")
+        assert w1["projectId"] == p1["id"] and w1["courseId"] == "db"
+        assert [s["id"] for s in store.list_work_sessions(owner_id="t-1", project_id=p1["id"])] == [w1["id"]]
+
+        store.update_work_session(w1["id"], owner_id="t-1", is_pinned=True)
+        all_work = store.list_work_sessions(owner_id="t-1")
+        assert [s["id"] for s in all_work] == [w1["id"], w2["id"]]
+
+        store.delete_work_project(p1["id"], owner_id="t-1")
+        w1_after = store.get_work_session(w1["id"], owner_id="t-1")
+        assert w1_after is not None and w1_after["projectId"] is None
+    finally:
+        store.close()

@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
 import io
 from pathlib import Path
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from fastapi.testclient import TestClient
 import httpx
@@ -16,11 +17,12 @@ from admin_streamlit.api_client import AdminApiClient
 from backend.api import create_api_app
 from backend.config import Settings, load_media_config
 from backend.media_storage import (
+    STORAGE_ENGINE_NAME,
+    MediaStorageError,
     MediaValidationError,
     build_s3_presigned_url,
     create_media_storage,
     detect_and_validate_media,
-    sign_s3_headers,
 )
 
 # Минимальные валидные заголовки изображений и PDF для проверки magic bytes
@@ -315,24 +317,7 @@ def test_diploma_verification_privacy_and_admin_review(tmp_path: Path, monkeypat
         assert "vektor.tutors.raw.v1" in outbox_topics
 
 
-def test_s3_sigv4_signing_presign_and_storage_roundtrip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    now = datetime(2026, 11, 23, 12, 0, 0, tzinfo=timezone.utc)
-    url, headers = sign_s3_headers(
-        method="PUT",
-        endpoint_url="https://s3.ru-1.storage.selcloud.ru",
-        region="ru-1",
-        access_key="ak123",
-        secret_key="sk456",
-        bucket="avatars-public",
-        key="tut/1/ava.png",
-        payload=PNG_SAMPLE,
-        content_type="image/png",
-        now_utc=now,
-    )
-    assert url == "https://s3.ru-1.storage.selcloud.ru/avatars-public/tut/1/ava.png"
-    assert headers["x-amz-date"] == "20261123T120000Z"
-    assert headers["Authorization"].startswith("AWS4-HMAC-SHA256 Credential=ak123/20261123/ru-1/s3/aws4_request")
-
+def test_opendal_s3_and_local_storage_roundtrip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     presigned = build_s3_presigned_url(
         endpoint_url="https://storage.yandexcloud.net",
         region="ru-central1",
@@ -341,7 +326,6 @@ def test_s3_sigv4_signing_presign_and_storage_roundtrip(tmp_path: Path, monkeypa
         bucket="diplomas-private",
         key="verif/d1.pdf",
         expires_sec=900,
-        now_utc=now,
     )
     assert "X-Amz-Algorithm=AWS4-HMAC-SHA256" in presigned
     assert "X-Amz-Expires=900" in presigned
@@ -350,47 +334,133 @@ def test_s3_sigv4_signing_presign_and_storage_roundtrip(tmp_path: Path, monkeypa
     objects: dict[str, tuple[bytes, str]] = {}
     calls: list[tuple[str, str, str]] = []
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        calls.append((request.method, str(request.url), request.headers.get("authorization", "")))
-        path = request.url.path
-        if request.method == "PUT":
-            objects[path] = (request.content, request.headers.get("content-type", "application/octet-stream"))
-            return httpx.Response(200, headers={"ETag": '"abc"'})
-        if request.method == "GET":
-            item = objects.get(path)
+    class _LoopbackS3Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args: object) -> None:
+            return
+
+        def _read_body(self) -> bytes:
+            te = (self.headers.get("Transfer-Encoding") or "").lower()
+            if "chunked" in te:
+                buf = bytearray()
+                while True:
+                    line = self.rfile.readline().strip()
+                    size = int(line.split(b";")[0], 16)
+                    if size == 0:
+                        while self.rfile.readline().strip():
+                            pass
+                        break
+                    buf.extend(self.rfile.read(size))
+                    self.rfile.read(2)
+                return bytes(buf)
+            clen = int(self.headers.get("Content-Length") or "0")
+            return self.rfile.read(clen) if clen else b""
+
+        def do_PUT(self) -> None:
+            body = self._read_body()
+            ctype = self.headers.get("Content-Type", "application/octet-stream")
+            calls.append(("PUT", self.path, self.headers.get("Authorization", "")))
+            objects[self.path] = (body, ctype)
+            self.send_response(200)
+            self.send_header("ETag", '"abc"')
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            calls.append(("GET", self.path, self.headers.get("Authorization", "")))
+            item = objects.get(self.path)
             if not item:
-                return httpx.Response(404)
-            return httpx.Response(200, content=item[0], headers={"Content-Type": item[1]})
-        if request.method == "DELETE":
-            objects.pop(path, None)
-            return httpx.Response(204)
-        return httpx.Response(405)
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", item[1])
+            self.send_header("Content-Length", str(len(item[0])))
+            self.end_headers()
+            self.wfile.write(item[0])
 
-    real_async_client = httpx.AsyncClient
-    mock_transport = httpx.MockTransport(handler)
-    monkeypatch.setattr(httpx, "AsyncClient", lambda *a, **kw: real_async_client(*a, **{**kw, "transport": mock_transport}))
-    monkeypatch.setenv("MEDIA_STORAGE", "s3")
-    monkeypatch.setenv("S3_ENDPOINT_URL", "https://s3.timeweb.cloud")
-    monkeypatch.setenv("S3_REGION", "ru-1")
-    monkeypatch.setenv("S3_ACCESS_KEY_ID", "ak_tw")
-    monkeypatch.setenv("S3_SECRET_ACCESS_KEY", "sk_tw")
-    monkeypatch.setenv("S3_BUCKET_AVATARS", "avatars-public")
-    monkeypatch.setenv("S3_BUCKET_DIPLOMAS", "diplomas-private")
+        def do_HEAD(self) -> None:
+            calls.append(("HEAD", self.path, self.headers.get("Authorization", "")))
+            item = objects.get(self.path)
+            if not item:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", item[1])
+            self.send_header("Content-Length", str(len(item[0])))
+            self.end_headers()
 
-    storage = create_media_storage(Settings(db_path=tmp_path / "s3.db", media=load_media_config()))
-    assert storage.status()["driver"] == "s3"
-    assert storage.status()["s3Configured"] is True
+        def do_DELETE(self) -> None:
+            calls.append(("DELETE", self.path, self.headers.get("Authorization", "")))
+            objects.pop(self.path, None)
+            self.send_response(204)
+            self.end_headers()
 
-    async def _roundtrip() -> None:
-        await storage.put_object("avatars-public", "u1/test.png", PNG_SAMPLE, "image/png")
-        data = await storage.get_object("avatars-public", "u1/test.png")
-        assert data == PNG_SAMPLE
-        await storage.delete_object("avatars-public", "u1/test.png")
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _LoopbackS3Handler)
+    port = srv.server_address[1]
+    srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    srv_thread.start()
 
-    asyncio.run(_roundtrip())
-    assert [m for m, _, _ in calls] == ["PUT", "GET", "DELETE"]
-    assert all(auth.startswith("AWS4-HMAC-SHA256 ") for _, _, auth in calls)
-    assert storage.public_url_for("med-1", "avatars-public", "u1/test.png") == "/api/media/public/med-1"
+    try:
+        monkeypatch.setenv("MEDIA_STORAGE", "s3")
+        monkeypatch.setenv("S3_ENDPOINT_URL", f"http://127.0.0.1:{port}")
+        monkeypatch.setenv("S3_REGION", "ru-1")
+        monkeypatch.setenv("S3_ACCESS_KEY_ID", "ak_tw")
+        monkeypatch.setenv("S3_SECRET_ACCESS_KEY", "sk_tw")
+        monkeypatch.setenv("S3_BUCKET_AVATARS", "avatars-public")
+        monkeypatch.setenv("S3_BUCKET_DIPLOMAS", "diplomas-private")
+
+        storage = create_media_storage(Settings(db_path=tmp_path / "s3.db", media=load_media_config()))
+        assert storage.status()["driver"] == "s3"
+        assert storage.status()["engine"] == STORAGE_ENGINE_NAME
+        assert storage.status()["s3Configured"] is True
+
+        async def _roundtrip() -> None:
+            put_res = await storage.put_object("avatars-public", "u1/test.png", PNG_SAMPLE, "image/png")
+            assert put_res["engine"] == STORAGE_ENGINE_NAME
+            assert await storage.get_object("avatars-public", "u1/test.png") == PNG_SAMPLE
+            streamed_read = b"".join([c async for c in storage.iter_object("avatars-public", "u1/test.png", chunk_size=16)])
+            assert streamed_read == PNG_SAMPLE
+            assert "X-Amz-Signature=" in (await storage.presign_get_url_async("avatars-public", "u1/test.png") or "")
+            await storage.delete_object("avatars-public", "u1/test.png")
+            with pytest.raises(MediaStorageError) as exc_nf:
+                await storage.get_object("avatars-public", "u1/test.png")
+            assert exc_nf.value.status == 404
+
+            stream_put = await storage.put_stream(
+                "avatars-public",
+                "u1/stream.bin",
+                iter([b"chunk1-", b"chunk2-", b"chunk3"]),
+                "application/octet-stream",
+            )
+            assert stream_put["sizeBytes"] == len(b"chunk1-chunk2-chunk3")
+            assert await storage.get_object("avatars-public", "u1/stream.bin") == b"chunk1-chunk2-chunk3"
+
+        asyncio.run(_roundtrip())
+        assert [m for m, _, _ in calls[:4]] == ["PUT", "GET", "GET", "DELETE"]
+        assert all(auth.startswith("AWS4-HMAC-SHA256 ") for _, _, auth in calls)
+        assert storage.public_url_for("med-1", "avatars-public", "u1/test.png") == "/api/media/public/med-1"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # Локальный драйвер OpenDAL fs + потоковый цикл + защита от ../escape
+    monkeypatch.setenv("MEDIA_STORAGE", "local")
+    monkeypatch.setenv("MEDIA_LOCAL_DIR", str(tmp_path / "local_opendal"))
+    local_storage = create_media_storage(Settings(db_path=tmp_path / "loc.db", media=load_media_config()))
+    assert local_storage.status()["driver"] == "local"
+    assert local_storage.status()["engine"] == STORAGE_ENGINE_NAME
+
+    async def _local_check() -> None:
+        with pytest.raises(MediaStorageError) as exc_trav:
+            await local_storage.put_object("avatars-public", "../escape.txt", b"x", "text/plain")
+        assert exc_trav.value.status == 400
+        await local_storage.put_stream("avatars-public", "u2/local.bin", iter([b"hello-", b"opendal"]), "application/octet-stream")
+        out = b"".join([c async for c in local_storage.iter_object("avatars-public", "u2/local.bin", chunk_size=4)])
+        assert out == b"hello-opendal"
+
+    asyncio.run(_local_check())
 
 
 def test_admin_api_client_verifications_workflow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

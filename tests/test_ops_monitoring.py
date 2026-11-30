@@ -56,12 +56,13 @@ def test_alembic_upgrade_downgrade_and_status(tmp_path: Path) -> None:
     st_head = get_migration_status(settings)
     assert st_head["configured"] is True
     assert st_head["dialect"] == "sqlite"
-    assert st_head["headRevision"] == "20261126_0015"
-    assert st_head["currentRevision"] == "20261126_0015"
+    assert st_head["headRevision"] == "20261128_0016"
+    assert st_head["currentRevision"] == "20261128_0016"
     assert st_head["upToDate"] is True
-    assert st_head["revisionsCount"] >= 15
+    assert st_head["revisionsCount"] >= 16
 
     conn = sqlite3.connect(str(db_file))
+    fresh_parity_db = Database(tmp_path / "fresh_parity.db", seed_demo=False)
     try:
         idx_names = {
             r[0]
@@ -87,10 +88,40 @@ def test_alembic_upgrade_downgrade_and_status(tmp_path: Path) -> None:
         assert "idx_payment_refunds_status_created" in idx_names
         assert "idx_chat_messages_thread_created" in idx_names
         assert "idx_chat_msg_attachments_message" in idx_names
+        assert "idx_chat_unanswered_notif_sent" in idx_names
         oauth_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(oauth_states)").fetchall()}
         assert {"role", "next_url", "link_user_id"} <= oauth_cols
         tutor_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(admin_tutors)").fetchall()}
-        assert "slots_json" in tutor_cols
+        assert {"slots_json", "is_published", "custom_badges_json", "min_fair_rub"} <= tutor_cols
+
+        # Проверка полной идентичности схемы Alembic HEAD vs Database(fresh)
+        alembic_tables = {
+            r[0]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
+        } - {"alembic_version"}
+        fresh_tables = {
+            r[0]
+            for r in fresh_parity_db._conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+            )
+        }
+        assert alembic_tables == fresh_tables
+        for tbl in sorted(alembic_tables):
+            a_cols = {r[1]: r[2] for r in conn.execute(f'PRAGMA table_info("{tbl}")')}
+            f_cols = {r[1]: r[2] for r in fresh_parity_db._conn.execute(f'PRAGMA table_info("{tbl}")')}
+            assert a_cols == f_cols, f"Column mismatch in {tbl}: {a_cols} vs {f_cols}"
+        a_idxs = {
+            r[0]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index' AND name NOT LIKE 'sqlite_%'")
+        }
+        f_idxs = {
+            r[0]
+            for r in fresh_parity_db._conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' AND name NOT LIKE 'sqlite_%'"
+            )
+        }
+        assert a_idxs == f_idxs
+
         # Проверяем, что channel='sms' разрешён после миграции 20261123_0009
         conn.execute(
             """
@@ -101,7 +132,31 @@ def test_alembic_upgrade_downgrade_and_status(tmp_path: Path) -> None:
         )
         conn.commit()
     finally:
+        fresh_parity_db.close()
         conn.close()
+
+    r_down_16 = subprocess.run(
+        [*alembic_cmd, "-x", f"url={db_url}", "downgrade", "-1"],
+        cwd=ROOT_DIR,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_down_16.returncode == 0, r_down_16.stderr
+    assert get_migration_status(settings)["currentRevision"] == "20261126_0015"
+    conn_down_16 = sqlite3.connect(str(db_file))
+    try:
+        tbls_down_16 = {
+            r[0]
+            for r in conn_down_16.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        assert "chat_unanswered_notifications" not in tbls_down_16
+        tutor_cols_down_16 = {
+            str(r[1]) for r in conn_down_16.execute("PRAGMA table_info(admin_tutors)").fetchall()
+        }
+        assert not ({"is_published", "custom_badges_json", "min_fair_rub"} & tutor_cols_down_16)
+    finally:
+        conn_down_16.close()
 
     r_down = subprocess.run(
         [*alembic_cmd, "-x", f"url={db_url}", "downgrade", "-1"],
@@ -225,7 +280,19 @@ def test_backup_manager_sqlite_gzip_sha256_retention_and_api(tmp_path: Path) -> 
         b_json = r_run.json()
         assert b_json["ok"] is True
         assert b_json["backup"]["ok"] is True
-        assert len(b_json["backup"]["created"]) == 1
+        created_items = b_json["backup"]["created"]
+        assert len(created_items) == 2
+        assert {it["engine"] for it in created_items} == {"sqlite", "teacher_agent_sqlite"}
+        ta_item = next(it for it in created_items if it["engine"] == "teacher_agent_sqlite")
+        ta_restored = tmp_path / "restored_ta.db"
+        with gzip.open(ta_item["path"], "rb") as f_in:
+            ta_restored.write_bytes(f_in.read())
+        ta_conn = sqlite3.connect(str(ta_restored))
+        try:
+            cnt = ta_conn.execute("SELECT COUNT(*) FROM ta_courses").fetchone()[0]
+            assert cnt >= 2
+        finally:
+            ta_conn.close()
 
 
 def test_5xx_monitoring_tg_sentry_scrubbing_and_cooldown(tmp_path: Path) -> None:
@@ -380,7 +447,10 @@ def test_compose_pg_backup_sidecar_and_loop_script() -> None:
 
 
 def test_p2_encrypted_backup_s3_upload_and_decrypt_roundtrip(tmp_path: Path) -> None:
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from backend.backups import decrypt_file_aes256
+    from backend.media_storage import STORAGE_ENGINE_NAME
 
     db_file = tmp_path / "enc_src.db"
     backup_dir = tmp_path / "enc_backups"
@@ -390,95 +460,133 @@ def test_p2_encrypted_backup_s3_upload_and_decrypt_roundtrip(tmp_path: Path) -> 
 
     s3_puts: dict[str, tuple[bytes, dict[str, str]]] = {}
 
-    def _s3_handler(request: httpx.Request) -> httpx.Response:
-        if request.method == "PUT":
-            s3_puts[request.url.path] = (bytes(request.content), dict(request.headers))
-            return httpx.Response(200)
-        return httpx.Response(404)
+    class _BackupS3Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args: object) -> None:
+            return
 
-    transport = httpx.MockTransport(_s3_handler)
+        def do_PUT(self) -> None:
+            te = (self.headers.get("Transfer-Encoding") or "").lower()
+            if "chunked" in te:
+                buf = bytearray()
+                while True:
+                    line = self.rfile.readline().strip()
+                    sz = int(line.split(b";")[0], 16)
+                    if sz == 0:
+                        while self.rfile.readline().strip():
+                            pass
+                        break
+                    buf.extend(self.rfile.read(sz))
+                    self.rfile.read(2)
+                body = bytes(buf)
+            else:
+                clen = int(self.headers.get("Content-Length") or "0")
+                body = self.rfile.read(clen) if clen else b""
+            hdrs = {k.lower(): v for k, v in self.headers.items()}
+            s3_puts[self.path] = (body, hdrs)
+            self.send_response(200)
+            self.send_header("ETag", '"bak1"')
+            self.send_header("Content-Length", "0")
+            self.end_headers()
 
-    # 1) s3_require_encryption=True без BACKUP_ENCRYPTION_KEY блокирует незашифрованную выгрузку в S3
-    settings_no_key = Settings(
-        db_path=db_file,
-        db_mode="sqlite",
-        backup=BackupConfig(
-            enabled=True,
-            backup_dir=backup_dir / "plain",
-            s3_bucket="vektor-backups",
-            s3_prefix="db-prod",
-            s3_endpoint_url="https://s3.ru-1.storage.selcloud.ru",
-            s3_region="ru-1",
-            s3_access_key_id="ak_bak",
-            s3_secret_access_key="sk_bak",
-            s3_require_encryption=True,
-        ),
-    )
-    mgr_no_key = BackupManager(settings_no_key, s3_transport=transport)
-    res_fail = mgr_no_key.run_backup()
-    assert res_fail["ok"] is False
-    assert res_fail["s3UploadedCount"] == 0
-    assert any("backup_encryption_key_required" in err for err in res_fail["errors"])
-    assert not s3_puts
+        def do_HEAD(self) -> None:
+            self.send_response(404)
+            self.end_headers()
 
-    # 2) С ключом шифрования создаётся .db.gz.enc + .sha256 и оба файла загружаются в S3 с SigV4
-    secret_key = "test-backup-secret-2026-strong"
-    settings_enc = Settings(
-        db_path=db_file,
-        db_mode="sqlite",
-        backup=BackupConfig(
-            enabled=True,
-            backup_dir=backup_dir / "enc",
-            encryption_key=secret_key,
-            s3_bucket="vektor-backups",
-            s3_prefix="db-prod",
-            s3_endpoint_url="https://s3.ru-1.storage.selcloud.ru",
-            s3_region="ru-1",
-            s3_access_key_id="ak_bak",
-            s3_secret_access_key="sk_bak",
-            s3_require_encryption=True,
-        ),
-    )
-    mgr_enc = BackupManager(settings_enc, s3_transport=transport)
-    res_ok = mgr_enc.run_backup()
-    assert res_ok["ok"] is True, res_ok
-    assert res_ok["s3UploadedCount"] == 1
-    item = res_ok["created"][0]
-    assert item["encrypted"] is True
-    assert item["file"].endswith(".db.gz.enc")
-    assert item["s3Uploaded"] is True
-    assert item["s3Bucket"] == "vektor-backups"
-    assert item["s3Key"].startswith("db-prod/vektor_sqlite_") and item["s3Key"].endswith(".db.gz.enc")
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _BackupS3Handler)
+    port = srv.server_address[1]
+    srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    srv_thread.start()
 
-    enc_path = Path(item["path"])
-    assert enc_path.is_file()
-    enc_bytes = enc_path.read_bytes()
-    assert enc_bytes.startswith(b"Salted__")
-    assert b"SQLite format 3" not in enc_bytes
-
-    s3_art_path = f"/vektor-backups/{item['s3Key']}"
-    s3_sha_path = f"/vektor-backups/{item['s3ShaKey']}"
-    assert s3_art_path in s3_puts and s3_sha_path in s3_puts
-    assert s3_puts[s3_art_path][0] == enc_bytes
-    assert "AWS4-HMAC-SHA256" in s3_puts[s3_art_path][1].get("authorization", "")
-
-    # Проверяем полный round-trip: decrypt -> gunzip -> SELECT из SQLite
-    dec_gz = tmp_path / "decrypted.db.gz"
-    restored_db = tmp_path / "decrypted.db"
-    decrypt_file_aes256(enc_path, dec_gz, secret_key)
-    with gzip.open(dec_gz, "rb") as f_in:
-        restored_db.write_bytes(f_in.read())
-    rconn = sqlite3.connect(str(restored_db))
     try:
-        row = rconn.execute("SELECT username FROM users WHERE id = ?", (user.id,)).fetchone()
-        assert row is not None and row[0] == "enc_student"
-    finally:
-        rconn.close()
+        endpoint = f"http://127.0.0.1:{port}"
+        # 1) s3_require_encryption=True без BACKUP_ENCRYPTION_KEY блокирует незашифрованную выгрузку в S3
+        settings_no_key = Settings(
+            db_path=db_file,
+            db_mode="sqlite",
+            backup=BackupConfig(
+                enabled=True,
+                backup_dir=backup_dir / "plain",
+                s3_bucket="vektor-backups",
+                s3_prefix="db-prod",
+                s3_endpoint_url=endpoint,
+                s3_region="ru-1",
+                s3_access_key_id="ak_bak",
+                s3_secret_access_key="sk_bak",
+                s3_require_encryption=True,
+                engine="legacy",
+            ),
+        )
+        mgr_no_key = BackupManager(settings_no_key)
+        res_fail = mgr_no_key.run_backup()
+        assert res_fail["ok"] is False
+        assert res_fail["s3UploadedCount"] == 0
+        assert any("backup_encryption_key_required" in err for err in res_fail["errors"])
+        assert not s3_puts
 
-    st = mgr_enc.status()
-    assert st["encryptionEnabled"] is True
-    assert st["s3Configured"] is True
-    assert st["s3UploadsTotal"] == 1
+        # 2) С ключом шифрования создаётся .db.gz.enc + .sha256 и оба файла загружаются в S3 через OpenDAL
+        secret_key = "test-backup-secret-2026-strong"
+        settings_enc = Settings(
+            db_path=db_file,
+            db_mode="sqlite",
+            backup=BackupConfig(
+                enabled=True,
+                backup_dir=backup_dir / "enc",
+                encryption_key=secret_key,
+                s3_bucket="vektor-backups",
+                s3_prefix="db-prod",
+                s3_endpoint_url=endpoint,
+                s3_region="ru-1",
+                s3_access_key_id="ak_bak",
+                s3_secret_access_key="sk_bak",
+                s3_require_encryption=True,
+                engine="legacy",
+            ),
+        )
+        mgr_enc = BackupManager(settings_enc)
+        res_ok = mgr_enc.run_backup()
+        assert res_ok["ok"] is True, res_ok
+        assert res_ok["s3UploadedCount"] == 1
+        item = res_ok["created"][0]
+        assert item["encrypted"] is True
+        assert item["file"].endswith(".db.gz.enc")
+        assert item["s3Uploaded"] is True
+        assert item["s3Engine"] == STORAGE_ENGINE_NAME
+        assert item["s3Bucket"] == "vektor-backups"
+        assert item["s3Key"].startswith("db-prod/vektor_sqlite_") and item["s3Key"].endswith(".db.gz.enc")
+
+        enc_path = Path(item["path"])
+        assert enc_path.is_file()
+        enc_bytes = enc_path.read_bytes()
+        assert enc_bytes.startswith(b"Salted__")
+        assert b"SQLite format 3" not in enc_bytes
+
+        s3_art_path = f"/vektor-backups/{item['s3Key']}"
+        s3_sha_path = f"/vektor-backups/{item['s3ShaKey']}"
+        assert s3_art_path in s3_puts and s3_sha_path in s3_puts
+        assert s3_puts[s3_art_path][0] == enc_bytes
+        assert "AWS4-HMAC-SHA256" in s3_puts[s3_art_path][1].get("authorization", "")
+
+        # Проверяем полный round-trip: decrypt -> gunzip -> SELECT из SQLite
+        dec_gz = tmp_path / "decrypted.db.gz"
+        restored_db = tmp_path / "decrypted.db"
+        decrypt_file_aes256(enc_path, dec_gz, secret_key)
+        with gzip.open(dec_gz, "rb") as f_in:
+            restored_db.write_bytes(f_in.read())
+        rconn = sqlite3.connect(str(restored_db))
+        try:
+            row = rconn.execute("SELECT username FROM users WHERE id = ?", (user.id,)).fetchone()
+            assert row is not None and row[0] == "enc_student"
+        finally:
+            rconn.close()
+
+        st = mgr_enc.status()
+        assert st["encryptionEnabled"] is True
+        assert st["s3Configured"] is True
+        assert st["s3Engine"] == STORAGE_ENGINE_NAME
+        assert st["s3UploadsTotal"] == 1
+    finally:
+        srv.shutdown()
+        srv.server_close()
 
 
 def test_p2_request_id_json_logs_and_prometheus_metrics(
@@ -727,3 +835,277 @@ def test_p2_realtime_pg_listen_notify_cross_worker_fanout() -> None:
     asyncio.run(_run_fanout())
     assert worker_a.status()["pgNotificationsSent"] == 2
     assert worker_b.status()["pgNotificationsReceived"] == 2
+
+
+def test_rustic_incremental_dedup_encrypted_snapshots_local_and_s3(tmp_path: Path) -> None:
+    import random
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import parse_qs, urlsplit
+    from xml.sax.saxutils import escape as xml_escape
+
+    from backend.backups import RUSTIC_ENGINE_NAME, resolve_rustic_binary
+
+    if not resolve_rustic_binary():
+        pytest.skip("rustic CLI не установлен")
+
+    # Создаём ~2 МБ SQLite БД со случайными строками, чтобы CDC-чанки делились и дедуплицировались
+    db_file = tmp_path / "rustic_app.db"
+    db = Database(db_file)
+    user1 = db.create_user("rustic_base", "StrongPass123", display_name="Базовый")
+    rng = random.Random(2026)
+    with sqlite3.connect(str(db_file)) as con:
+        con.execute("CREATE TABLE IF NOT EXISTS _pad (id INTEGER PRIMARY KEY, blob TEXT)")
+        con.executemany(
+            "INSERT INTO _pad (blob) VALUES (?)",
+            [(f"{i:05d}-" + rng.randbytes(400).hex(),) for i in range(2400)],
+        )
+        con.commit()
+    db.close()
+
+    # Часть A: локальный шифрованный дедуплицированный репозиторий rustic (engine=auto + encryption_key)
+    local_bak_dir = tmp_path / "rustic_local_bak"
+    s_local = Settings(
+        db_path=db_file,
+        db_mode="sqlite",
+        backup=BackupConfig(
+            enabled=True,
+            backup_dir=local_bak_dir,
+            encryption_key="rustic-local-secret-2026",
+            retention_days=14,
+            engine="auto",
+        ),
+    )
+    mgr_local = BackupManager(s_local)
+    assert mgr_local._use_rustic() is True
+
+    snap1 = mgr_local.run_backup()
+    assert snap1["ok"] is True, snap1
+    assert snap1["backupEngine"] == RUSTIC_ENGINE_NAME
+    assert snap1["encrypted"] is True and snap1["deduplicated"] is True
+    assert snap1["totalBytes"] > 1_500_000
+
+    # В файлах репозитория rustic нет открытых SQLite-байтов
+    repo_files = [p for p in (local_bak_dir / "rustic-repo").rglob("*") if p.is_file()]
+    assert repo_files
+    assert not any(b"SQLite format 3" in p.read_bytes() for p in repo_files)
+
+    # Добавляем 1 пользователя и делаем 2-й инкрементальный снапшот
+    db2 = Database(db_file)
+    user2 = db2.create_user("rustic_inc_user", "StrongPass123", display_name="Инкремент")
+    db2.close()
+
+    snap2 = mgr_local.run_backup()
+    assert snap2["ok"] is True, snap2
+    assert snap2["parentSnapshotId"] == snap1["snapshotId"]
+    assert snap2["dataAddedBytes"] < snap1["totalBytes"]
+
+    snaps = mgr_local.list_snapshots()
+    assert len(snaps) == 2
+
+    restore_local = tmp_path / "restore_local"
+    r_local = mgr_local.restore_snapshot("latest", restore_local)
+    assert r_local["ok"] is True
+    restored_db_path = next(restore_local.rglob("app.db"))
+    with sqlite3.connect(str(restored_db_path)) as rcon:
+        rows = {r[0] for r in rcon.execute("SELECT username FROM users").fetchall()}
+        assert user1.username in rows and user2.username in rows
+
+    st_local = mgr_local.status()
+    assert st_local["backupEngine"] == RUSTIC_ENGINE_NAME
+    assert st_local["snapshotsCount"] == 2
+
+    # Admin API: /api/admin/backups/snapshots возвращает оба снапшота
+    app = create_api_app(s_local)
+    with TestClient(app) as client:
+        client.app.state.backups = mgr_local
+        r_api = client.get("/api/admin/backups/snapshots")
+        assert r_api.status_code == 200
+        d_api = r_api.json()
+        assert d_api["backupEngine"] == RUSTIC_ENGINE_NAME
+        assert len(d_api["snapshots"]) == 2
+
+    # Часть B: прямые инкрементальные шифрованные снапшоты Rustic в S3 (opendal:s3)
+    s3_objects: dict[str, bytes] = {}
+    s3_auth_headers: list[str] = []
+
+    class _RusticS3Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args: object) -> None:
+            return
+
+        def _read_body(self) -> bytes:
+            te = (self.headers.get("Transfer-Encoding") or "").lower()
+            if "chunked" in te:
+                buf = bytearray()
+                while True:
+                    line = self.rfile.readline().strip()
+                    sz = int(line.split(b";")[0], 16)
+                    if sz == 0:
+                        while self.rfile.readline().strip():
+                            pass
+                        break
+                    buf.extend(self.rfile.read(sz))
+                    self.rfile.read(2)
+                return bytes(buf)
+            clen = int(self.headers.get("Content-Length") or "0")
+            return self.rfile.read(clen) if clen else b""
+
+        def do_PUT(self) -> None:
+            sp = urlsplit(self.path)
+            body = self._read_body()
+            auth = self.headers.get("Authorization", "")
+            if auth:
+                s3_auth_headers.append(auth)
+            s3_objects[sp.path] = body
+            self.send_response(200)
+            self.send_header("ETag", '"rs1"')
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_HEAD(self) -> None:
+            sp = urlsplit(self.path)
+            if sp.path not in s3_objects:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(s3_objects[sp.path])))
+            self.end_headers()
+
+        def do_DELETE(self) -> None:
+            sp = urlsplit(self.path)
+            s3_objects.pop(sp.path, None)
+            self.send_response(204)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            sp = urlsplit(self.path)
+            qs = parse_qs(sp.query)
+            if sp.path in ("/vektor-rustic-bak", "/vektor-rustic-bak/"):
+                prefix = (qs.get("prefix") or [""])[0]
+                bpref = "/vektor-rustic-bak/"
+                keys = sorted(
+                    k[len(bpref) :]
+                    for k in s3_objects
+                    if k.startswith(bpref) and k[len(bpref) :].startswith(prefix)
+                )
+                contents = "".join(
+                    f"<Contents><Key>{xml_escape(k)}</Key><Size>{len(s3_objects[bpref + k])}</Size>"
+                    "<LastModified>2026-11-28T13:30:00Z</LastModified><ETag>\"rs1\"</ETag></Contents>"
+                    for k in keys
+                )
+                xml = (
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+                    f"<Name>vektor-rustic-bak</Name><Prefix>{xml_escape(prefix)}</Prefix>"
+                    f"<KeyCount>{len(keys)}</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>"
+                    f"{contents}</ListBucketResult>"
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/xml")
+                self.send_header("Content-Length", str(len(xml)))
+                self.end_headers()
+                self.wfile.write(xml)
+                return
+
+            if sp.path not in s3_objects:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            data = s3_objects[sp.path]
+            rng = self.headers.get("Range")
+            if rng and rng.startswith("bytes="):
+                spec = rng[6:].split(",")[0].strip()
+                s_s, e_s = spec.split("-", 1)
+                start = int(s_s) if s_s else 0
+                end = int(e_s) if e_s else len(data) - 1
+                sub = data[start : end + 1]
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start}-{end}/{len(data)}")
+                self.send_header("Content-Length", str(len(sub)))
+                self.end_headers()
+                self.wfile.write(sub)
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _RusticS3Handler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        endpoint = f"http://127.0.0.1:{port}"
+        # Без BACKUP_ENCRYPTION_KEY в режиме rustic возвращается понятная ошибка
+        mgr_nokey = BackupManager(
+            Settings(
+                db_path=db_file,
+                db_mode="sqlite",
+                backup=BackupConfig(
+                    enabled=True,
+                    backup_dir=tmp_path / "s3_nokey",
+                    engine="rustic",
+                    s3_bucket="vektor-rustic-bak",
+                    s3_prefix="db-prod",
+                    s3_endpoint_url=endpoint,
+                    s3_region="ru-1",
+                    s3_access_key_id="ak_rs",
+                    s3_secret_access_key="sk_rs",
+                ),
+            )
+        )
+        fail_res = mgr_nokey.run_backup()
+        assert fail_res["ok"] is False
+        assert any("backup_encryption_key_required" in e for e in fail_res["errors"])
+
+        mgr_s3 = BackupManager(
+            Settings(
+                db_path=db_file,
+                db_mode="sqlite",
+                backup=BackupConfig(
+                    enabled=True,
+                    backup_dir=tmp_path / "s3_bak",
+                    encryption_key="rustic-s3-secret-2026",
+                    engine="rustic",
+                    s3_bucket="vektor-rustic-bak",
+                    s3_prefix="db-prod",
+                    s3_endpoint_url=endpoint,
+                    s3_region="ru-1",
+                    s3_access_key_id="ak_rs",
+                    s3_secret_access_key="sk_rs",
+                    retention_days=14,
+                ),
+            )
+        )
+        s3_r1 = mgr_s3.run_backup()
+        assert s3_r1["ok"] is True, s3_r1
+        assert s3_r1["s3UploadedCount"] == 1
+
+        db3 = Database(db_file)
+        user3 = db3.create_user("s3_rustic_user", "StrongPass123", display_name="S3 Инкремент")
+        db3.close()
+
+        s3_r2 = mgr_s3.run_backup()
+        assert s3_r2["ok"] is True, s3_r2
+        assert s3_r2["parentSnapshotId"] == s3_r1["snapshotId"]
+        assert s3_r2["dataAddedBytes"] < s3_r1["totalBytes"]
+        assert mgr_s3.status()["s3UploadsTotal"] == 2
+
+        assert s3_auth_headers and all(a.startswith("AWS4-HMAC-SHA256 ") for a in s3_auth_headers)
+        assert not any(b"SQLite format 3" in blob for blob in s3_objects.values())
+        assert len(mgr_s3.list_snapshots()) == 2
+
+        restore_s3 = tmp_path / "restore_s3"
+        mgr_s3.restore_snapshot("latest", restore_s3)
+        restored_s3_db = next(restore_s3.rglob("app.db"))
+        with sqlite3.connect(str(restored_s3_db)) as rcon:
+            rows = {r[0] for r in rcon.execute("SELECT username FROM users").fetchall()}
+            assert user3.username in rows
+    finally:
+        srv.shutdown()
+        srv.server_close()

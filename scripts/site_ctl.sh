@@ -40,7 +40,7 @@ cmd_start() {
   py="$(pick_python)"
   (
     cd "$ROOT_DIR"
-    nohup "$py" -m uvicorn backend.main:app --host "$HOST" --port "$PORT" --workers 1 \
+    nohup "$py" -m granian --interface asgi --host "$HOST" --port "$PORT" --workers 1 --http auto --ws backend.main:app \
       >"$LOG_FILE" 2>&1 </dev/null &
     echo $! > "$PID_FILE"
   )

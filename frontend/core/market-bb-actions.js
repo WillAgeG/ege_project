@@ -312,7 +312,7 @@
       const st = mkt();
       const trialRub = (TDATA && TDATA.TRIAL_PRICE != null) ? Number(TDATA.TRIAL_PRICE) : 490;
       const targetBal = Math.max(390, Number(plan.balance) || trialRub);
-      if (isBackendAuthed() && store.payments && store.payments.yookassaEnabled && typeof startServerTopup === "function") {
+      if (isBackendAuthed() && store.payments && (store.payments.enabled || store.payments.pallyEnabled || store.payments.yookassaEnabled) && typeof startServerTopup === "function") {
         startServerTopup({
           amount: targetBal,
           method: "sbp",
@@ -393,7 +393,8 @@
     "bal-chip": (el) => {
       if (!ui.balanceModal) return;
       const trialRub = (TDATA && TDATA.TRIAL_PRICE != null) ? Number(TDATA.TRIAL_PRICE) : 490;
-      const minAmt = mkt().initialPaid ? 100 : trialRub;
+      const isTutorDep = ui.balanceModal.mode === "tutor";
+      const minAmt = isTutorDep ? 100 : (mkt().initialPaid ? 100 : trialRub);
       ui.balanceModal.customAmount = Math.max(minAmt, Math.min(200000, Number(el.dataset.v) || minAmt));
       ui.balanceModal.error = "";
       renderModal();
@@ -475,7 +476,7 @@
       const presetPlan = el.dataset.plan || "";
       const minAmt = presetPlan === "ai390" ? 390 : (st.initialPaid ? 100 : trialRub);
       const amt = Math.max(minAmt, Math.min(200000, Math.round(Number(el.dataset.amount) || trialRub)));
-      if (isBackendAuthed() && store.payments && store.payments.yookassaEnabled && typeof startServerTopup === "function") {
+      if (isBackendAuthed() && store.payments && (store.payments.enabled || store.payments.pallyEnabled || store.payments.yookassaEnabled) && typeof startServerTopup === "function") {
         startServerTopup({
           amount: amt,
           method: "sbp",
@@ -515,6 +516,29 @@
       renderModal();
       notifySide("Баланс пополнен по СБП", `+${amt.toLocaleString("ru-RU")} ₽ · на счёте ${st.balance.toLocaleString("ru-RU")} ₽`, { inbox: true });
       scheduleRender();
+    },
+    "tc-fees-open": () => {
+      go("fees");
+    },
+    "tc-deposit-open": () => {
+      const tcMod = EGE.views.tutorCabinet;
+      const summary = tcMod && typeof tcMod.getWalletSummary === "function" ? tcMod.getWalletSummary() : null;
+      if (isBackendAuthed() && tcMod && typeof tcMod.hydrateFromBackend === "function" && (!summary || !summary.fromServer)) {
+        tcMod.hydrateFromBackend();
+      }
+      const st = mkt();
+      const cards = Array.isArray(st.savedCards) ? st.savedCards : (st.savedCard && st.savedCard.last4 ? [st.savedCard] : []);
+      ui.cardBindModal = null;
+      ui.balanceModal = {
+        mode: "tutor",
+        method: "sbp",
+        selectedCardId: (cards[0] && cards[0].id) || "",
+        customAmount: 1000,
+        error: "",
+        reason: "",
+        pendingBooking: null
+      };
+      renderModal();
     },
     "tc-payout-open": () => {
       const tcMod = EGE.views.tutorCabinet;
@@ -690,7 +714,15 @@
     "study-week": (el) => {
       const w = Number(el.dataset && el.dataset.w);
       ui.studyWeekOffset = Number.isFinite(w) ? Math.max(-12, Math.min(12, Math.trunc(w))) : 0;
-      ui.studySelectedIso = "";
+      if (el.dataset && el.dataset.today === "1") {
+        const cs = EGE.views.marketplace && typeof EGE.views.marketplace.sCalState === "function" ? EGE.views.marketplace.sCalState() : null;
+        const tz = String((cs && cs.timezone) || "UTC+3");
+        const off = (EGE._tutorCab && typeof EGE._tutorCab.parseUtcOffsetMin === "function") ? EGE._tutorCab.parseUtcOffsetMin(tz) : 180;
+        const now = new Date(Date.now() + off * 60000);
+        ui.studySelectedIso = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, "0")}-${String(now.getUTCDate()).padStart(2, "0")}`;
+      } else {
+        ui.studySelectedIso = "";
+      }
       scheduleRender();
     },
     "study-week-step": (el) => {
@@ -700,6 +732,22 @@
       ui.studySelectedIso = "";
       scheduleRender();
     },
+    "study-gcal-aside-toggle": (el) => EGE.views.marketplace && EGE.views.marketplace.handleAction("study-gcal-aside-toggle", el),
+    "study-gcal-view": (el) => EGE.views.marketplace && EGE.views.marketplace.handleAction("study-gcal-view", el),
+    "study-gcal-filter": (el) => EGE.views.marketplace && EGE.views.marketplace.handleAction("study-gcal-filter", el),
+    "study-gcal-day": (el) => EGE.views.marketplace && EGE.views.marketplace.handleAction("study-gcal-day", el),
+    "study-gcal-select": (el) => EGE.views.marketplace && EGE.views.marketplace.handleAction("study-gcal-select", el),
+    "study-gcal-inspector-close": (el) => EGE.views.marketplace && EGE.views.marketplace.handleAction("study-gcal-inspector-close", el),
+    "study-cal-jump-iso": (el) => EGE.views.marketplace && EGE.views.marketplace.handleAction("study-cal-jump-iso", el),
+    "study-cal-open-add": (el) => EGE.views.marketplace && EGE.views.marketplace.handleAction("study-cal-open-add", el),
+    "study-cal-close-add": (el) => EGE.views.marketplace && EGE.views.marketplace.handleAction("study-cal-close-add", el),
+    "study-cal-add-type": (el) => EGE.views.marketplace && EGE.views.marketplace.handleAction("study-cal-add-type", el),
+    "study-cal-add-repeat": (el) => EGE.views.marketplace && EGE.views.marketplace.handleAction("study-cal-add-repeat", el),
+    "study-cal-add-telemost": (el) => EGE.views.marketplace && EGE.views.marketplace.handleAction("study-cal-add-telemost", el),
+    "study-cal-add-loc-pick": (el) => EGE.views.marketplace && EGE.views.marketplace.handleAction("study-cal-add-loc-pick", el),
+    "study-cal-add-color": (el) => EGE.views.marketplace && EGE.views.marketplace.handleAction("study-cal-add-color", el),
+    "study-cal-ev-toggle": (el) => EGE.views.marketplace && EGE.views.marketplace.handleAction("study-cal-ev-toggle", el),
+    "study-cal-ev-del": (el) => EGE.views.marketplace && EGE.views.marketplace.handleAction("study-cal-ev-del", el),
     "study-subj": (el) => { ui.studySubj = el.dataset.v || "all"; scheduleRender(); },
     "tests-guide-chip": (el) => { ui.guideSid = "all"; ui.guideQ = el.dataset.q || ""; go("tutor"); },
     "mkt-fav": (el) => {

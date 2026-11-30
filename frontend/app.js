@@ -40,7 +40,7 @@
     newId, range, shuffle, sleep, clampInt, norm, normTight, parseNum, byDue,
     initials, scrollToEl
   } = EGE.utils;
-  const { ICONS, icon, BRAND_MARK_HTML, BRAND_WORDMARK_HTML, brandLockupHTML, GOOGLE_SVG, TELEGRAM_SVG, WHATSAPP_SVG, triggerIconTileAnim } = EGE.ui;
+  const { ICONS, icon, BRAND_MARK_HTML, BRAND_WORDMARK_HTML, brandLockupHTML, GOOGLE_SVG, GITHUB_SVG, TELEGRAM_SVG, WHATSAPP_SVG, triggerIconTileAnim } = EGE.ui;
   const { isValidHHMM, feeSplitHTML, bidBtnLabelHTML, priceHeadlineHTML, priceDiffTagsHTML, sliderTicksHTML, BB_DAYS, bbDayObj } = EGE.hh;
   const hash = EGE.hash;
   // ---------- содержание ----------
@@ -71,11 +71,11 @@
     demoMode: !(typeof window !== "undefined" && window.EGE_HOST && window.EGE_HOST.demoMode === false),
     tutorsLoaded: false,
     user: null,
-    authProviders: { local: true, phone: true, google: false, telegram: false },
+    authProviders: { local: true, phone: true, google: false, github: false, telegram: false },
     telegramBotUsername: null,
     telegramBotId: null,
     telegramBinding: null,
-    payments: { provider: "demo", yookassaEnabled: false, receiptEnabled: true },
+    payments: { provider: "demo", enabled: false, pallyEnabled: false, yookassaEnabled: false, receiptEnabled: true },
     backendAi: { enabled: false, provider: null },
     inviteRequired: false,
     ready: false,
@@ -675,11 +675,29 @@
     }
   }
   function isYookassaActive() {
-    return Boolean(store.backend && store.user && store.payments && store.payments.yookassaEnabled && EGE.api && EGE.api.payments);
+    const p = store && store.payments;
+    return Boolean(store.backend && store.user && p && (p.enabled || p.pallyEnabled || p.yookassaEnabled) && EGE.api && EGE.api.payments);
+  }
+  function paymentProviderLabel() {
+    const prov = String((store && store.payments && store.payments.provider) || "").toLowerCase();
+    return prov === "pally" ? "Pally" : "ЮKassa";
+  }
+  function readSavedPaymentIntent() {
+    try {
+      return typeof sessionStorage !== "undefined" ? String(sessionStorage.getItem("vektor:last_payment_intent") || "").trim() : "";
+    } catch (e) { return ""; }
+  }
+  function writeSavedPaymentIntent(id) {
+    try {
+      if (typeof sessionStorage === "undefined") return;
+      if (id) sessionStorage.setItem("vektor:last_payment_intent", String(id));
+      else sessionStorage.removeItem("vektor:last_payment_intent");
+    } catch (e) { /* игнор */ }
   }
   function startServerTopup(opts) {
     opts = opts || {};
     if (!isYookassaActive()) return false;
+    const payLbl = paymentProviderLabel();
     const pathNow = (typeof location !== "undefined" && location.pathname) || "/";
     const retPath = pathNow + (ui.view === "market" && pathNow !== "/market" ? "#market" : "");
     if (ui.balanceModal) {
@@ -697,11 +715,19 @@
     }).then((res) => {
       if (res && res.mode === "redirect" && res.confirmationUrl) {
         savePendingBookingReturn(opts.pendingBooking || null);
+        if (res.intent && res.intent.id) writeSavedPaymentIntent(res.intent.id);
         ui.balanceModal = null;
         if (typeof location !== "undefined") location.href = res.confirmationUrl;
         return;
       }
-      if (res && res.wallet && Number.isFinite(Number(res.wallet.balanceRub))) {
+      if (opts.mode === "tutor" || opts.planId === "tutor_deposit") {
+        const tcMod = EGE.views && EGE.views.tutorCabinet;
+        if (res && res.tutorSummary && tcMod && typeof tcMod.applyServerSummary === "function") {
+          tcMod.applyServerSummary(res.tutorSummary);
+        } else if (tcMod && typeof tcMod.hydrateFromBackend === "function") {
+          tcMod.hydrateFromBackend({ force: true });
+        }
+      } else if (res && res.wallet && Number.isFinite(Number(res.wallet.balanceRub))) {
         const st = mkt();
         st.balance = Number(res.wallet.balanceRub);
         st.initialPaid = !!res.wallet.initialPaid;
@@ -715,7 +741,7 @@
       }
       scheduleRender();
     }).catch((err) => {
-      const msg = (err && err.message) || "Не удалось создать платёж в ЮKassa.";
+      const msg = (err && err.message) || `Не удалось создать платёж в ${payLbl}.`;
       if (ui.balanceModal) {
         ui.balanceModal.busy = false;
         ui.balanceModal.error = msg;
@@ -729,34 +755,68 @@
   async function checkPaymentReturn(retryCount) {
     if (!store.backend || !store.user || !EGE.api || !EGE.api.payments) return;
     try {
+      const payLbl = paymentProviderLabel();
       let intentId = "";
+      let payStatus = "";
       if (typeof URLSearchParams === "function" && typeof location !== "undefined" && location.search) {
         const sp = new URLSearchParams(location.search);
-        intentId = String(sp.get("payment_intent") || "").trim();
-        if (!intentId) return;
-        sp.delete("payment_intent");
-        const q = sp.toString();
-        try {
-          history.replaceState(null, "", (location.pathname || "/") + (q ? "?" + q : "") + (location.hash || ""));
-        } catch (e) { /* игнор */ }
+        intentId = String(sp.get("payment_intent") || sp.get("InvId") || "").trim();
+        payStatus = String(sp.get("pay_status") || "").trim().toLowerCase();
+        if (intentId || payStatus) {
+          sp.delete("payment_intent");
+          sp.delete("InvId");
+          sp.delete("pay_status");
+          const q = sp.toString();
+          try {
+            history.replaceState(null, "", (location.pathname || "/") + (q ? "?" + q : "") + (location.hash || ""));
+          } catch (e) { /* игнор */ }
+        }
       } else if (typeof retryCount === "string") {
         intentId = retryCount;
         retryCount = 1;
       } else if (typeof location !== "undefined" && location.search) {
-        const pm = /(?:^\?|&)payment_intent=([^&#]+)/.exec(String(location.search));
-        if (!pm) return;
-        intentId = decodeURIComponent(pm[1]);
-        try {
-          history.replaceState(null, "", (location.pathname || "/") + (location.hash || ""));
-        } catch (e) { /* игнор */ }
-      } else {
+        const pm = /(?:^\?|&)(?:payment_intent|InvId)=([^&#]+)/.exec(String(location.search));
+        const sm = /(?:^\?|&)pay_status=([^&#]+)/.exec(String(location.search));
+        if (pm) intentId = decodeURIComponent(pm[1]);
+        if (sm) payStatus = decodeURIComponent(sm[1]).toLowerCase();
+        if (pm || sm) {
+          try {
+            history.replaceState(null, "", (location.pathname || "/") + (location.hash || ""));
+          } catch (e) { /* игнор */ }
+        }
+      }
+      if (!intentId && payStatus) {
+        intentId = readSavedPaymentIntent();
+      }
+      if (!intentId) {
+        if (payStatus === "fail") {
+          popPendingBookingReturn();
+          notifySide("Платёж отменён", "Списание не выполнено. Вы можете повторить попытку пополнения.", { inbox: true });
+        }
         return;
       }
-      if (!intentId) return;
       const attempt = Number(retryCount) || 0;
       const res = await EGE.api.payments.getIntent(intentId);
       const intent = res && res.intent;
       if (intent && intent.status === "succeeded") {
+        writeSavedPaymentIntent("");
+        if (intent.planId === "tutor_deposit") {
+          const tcMod = EGE.views && EGE.views.tutorCabinet;
+          let tutorAvail = 0;
+          if (res.tutorSummary && tcMod && typeof tcMod.applyServerSummary === "function") {
+            const w = tcMod.applyServerSummary(res.tutorSummary);
+            tutorAvail = Number(w && w.availableRub) || 0;
+          } else if (tcMod && typeof tcMod.hydrateFromBackend === "function") {
+            tcMod.hydrateFromBackend({ force: true });
+          }
+          notifySide(
+            `Счёт пополнен через ${payLbl}`,
+            `+${Number(intent.amountRub || 0).toLocaleString("ru-RU")} ₽ зачислено · на счёте ${tutorAvail.toLocaleString("ru-RU")} ₽`,
+            { inbox: true }
+          );
+          scheduleRender();
+          return;
+        }
         const st = mkt();
         if (res.wallet && Number.isFinite(Number(res.wallet.balanceRub))) {
           st.balance = Number(res.wallet.balanceRub);
@@ -771,14 +831,15 @@
           renderModal();
         }
         notifySide(
-          "Оплата через ЮKassa прошла",
+          `Оплата через ${payLbl} прошла`,
           `+${Number(intent.amountRub || 0).toLocaleString("ru-RU")} ₽ зачислено · баланс ${Number(st.balance || 0).toLocaleString("ru-RU")} ₽`,
           { inbox: true }
         );
         scheduleRender();
         return;
       }
-      if (intent && intent.status === "canceled") {
+      if ((intent && intent.status === "canceled") || payStatus === "fail") {
+        writeSavedPaymentIntent("");
         popPendingBookingReturn();
         notifySide("Платёж отменён", "Списание не выполнено. Вы можете повторить попытку пополнения.", { inbox: true });
         return;
@@ -788,14 +849,28 @@
           if (!store.backend || !store.user || !EGE.api || !EGE.api.payments) return;
           EGE.api.payments.getIntent(intentId).then((r2) => {
             const i2 = r2 && r2.intent;
-            if (i2 && i2.status === "succeeded" && r2.wallet) {
-              const st2 = mkt();
-              st2.balance = Number(r2.wallet.balanceRub);
-              st2.initialPaid = !!r2.wallet.initialPaid;
-              if (r2.wallet.planId) st2.planId = String(r2.wallet.planId);
-              saveMkt();
-              notifySide("Оплата через ЮKassa прошла", `+${Number(i2.amountRub || 0).toLocaleString("ru-RU")} ₽ зачислено`, { inbox: true });
-              scheduleRender();
+            if (i2 && i2.status === "succeeded") {
+              writeSavedPaymentIntent("");
+              if (i2.planId === "tutor_deposit") {
+                const tcMod = EGE.views && EGE.views.tutorCabinet;
+                if (r2.tutorSummary && tcMod && typeof tcMod.applyServerSummary === "function") {
+                  tcMod.applyServerSummary(r2.tutorSummary);
+                } else if (tcMod && typeof tcMod.hydrateFromBackend === "function") {
+                  tcMod.hydrateFromBackend({ force: true });
+                }
+                notifySide(`Счёт пополнен через ${payLbl}`, `+${Number(i2.amountRub || 0).toLocaleString("ru-RU")} ₽ зачислено`, { inbox: true });
+                scheduleRender();
+                return;
+              }
+              if (r2.wallet) {
+                const st2 = mkt();
+                st2.balance = Number(r2.wallet.balanceRub);
+                st2.initialPaid = !!r2.wallet.initialPaid;
+                if (r2.wallet.planId) st2.planId = String(r2.wallet.planId);
+                saveMkt();
+                notifySide(`Оплата через ${payLbl} прошла`, `+${Number(i2.amountRub || 0).toLocaleString("ru-RU")} ₽ зачислено`, { inbox: true });
+                scheduleRender();
+              }
             }
           }).catch(() => {});
         }, 1500);
@@ -806,12 +881,12 @@
     try {
       const me = await backendReq("/api/me");
       store.backendAi = (me && me.ai) || { enabled: false, provider: null };
-      store.authProviders = (me && me.providers) || { local: true, phone: true, google: false, telegram: false };
+      store.authProviders = (me && me.providers) || { local: true, phone: true, google: false, github: false, telegram: false };
       store.telegramBotUsername = (me && me.telegramBotUsername) || null;
       store.telegramBotId = (me && me.telegramBotId) ? String(me.telegramBotId) : null;
       store.payments = (me && me.payments && typeof me.payments === "object")
-        ? Object.assign({ provider: "demo", yookassaEnabled: false, receiptEnabled: true }, me.payments)
-        : { provider: "demo", yookassaEnabled: false, receiptEnabled: true };
+        ? Object.assign({ provider: "demo", enabled: false, pallyEnabled: false, yookassaEnabled: false, receiptEnabled: true }, me.payments)
+        : { provider: "demo", enabled: false, pallyEnabled: false, yookassaEnabled: false, receiptEnabled: true };
       store.inviteRequired = !!(me && me.inviteRequired);
       if (me && typeof me.demoMode === "boolean") store.demoMode = me.demoMode;
       if (TDATA && typeof TDATA.setDemoMode === "function") TDATA.setDemoMode(isDevDemoMode());
@@ -827,11 +902,11 @@
             (store.docs && store.docs.profile && store.docs.profile.contactVerified) ||
             (mkt() && mkt().verifiedContact && mkt().verifiedContact.value)
           );
-          if (me.user.authProvider === "google" && !hasVerifiedContact) {
+          if ((me.user.authProvider === "google" || me.user.authProvider === "github") && !hasVerifiedContact) {
             openContactVerifyModal({ required: true });
           }
           if (pendingLinkSuccess) {
-            const linkedLabel = pendingLinkSuccess === "google" ? "Google" : (pendingLinkSuccess === "telegram" ? "Telegram" : pendingLinkSuccess);
+            const linkedLabel = pendingLinkSuccess === "google" ? "Google" : (pendingLinkSuccess === "github" ? "GitHub" : (pendingLinkSuccess === "telegram" ? "Telegram" : (pendingLinkSuccess === "gdrive" ? "Google Drive" : pendingLinkSuccess)));
             pendingLinkSuccess = "";
             toast("Аккаунт " + linkedLabel + " привязан ✓");
           }
@@ -1231,9 +1306,168 @@
       : (IS_MARKET_ENTRY
         ? "market"
         : (HOST_SITE === "tutor" ? "cabinet" : (HOST_SITE === "brandbook" ? "brandbook" : "home"))));
+  const DEMO_GUEST_SS = "vektor_demo_guest_v1";
+  function readDemoGuest() {
+    try { return typeof sessionStorage !== "undefined" && sessionStorage.getItem(DEMO_GUEST_SS) === "1"; }
+    catch (e) { return false; }
+  }
+  function writeDemoGuest(on) {
+    try {
+      if (typeof sessionStorage === "undefined") return;
+      if (on) sessionStorage.setItem(DEMO_GUEST_SS, "1");
+      else sessionStorage.removeItem(DEMO_GUEST_SS);
+    } catch (e) { /* игнор */ }
+  }
+  const SIDE_COLLAPSED_LS = "vektor-ege:side-collapsed";
+  function readSideCollapsed() {
+    try { return typeof localStorage !== "undefined" && localStorage.getItem(SIDE_COLLAPSED_LS) === "1"; }
+    catch (e) { return false; }
+  }
+  function applySideCollapsed(flag) {
+    const collapsed = !!flag;
+    try {
+      if (typeof document !== "undefined" && document.body && document.body.classList) {
+        document.body.classList.toggle("is-side-collapsed", collapsed);
+      }
+      if (typeof document !== "undefined" && typeof document.getElementById === "function") {
+        const cBtn = document.getElementById("side-collapse-btn");
+        const eBtn = document.getElementById("side-expand-btn");
+        if (cBtn && typeof cBtn.setAttribute === "function") cBtn.setAttribute("aria-expanded", collapsed ? "false" : "true");
+        if (eBtn && typeof eBtn.setAttribute === "function") eBtn.setAttribute("aria-expanded", collapsed ? "true" : "false");
+      }
+      if (typeof localStorage !== "undefined") {
+        if (collapsed) localStorage.setItem(SIDE_COLLAPSED_LS, "1");
+        else localStorage.removeItem(SIDE_COLLAPSED_LS);
+      }
+    } catch (e) { /* игнор */ }
+  }
+  const SIDE_WIDTH_LS = "vektor-ege:side-width";
+  const SIDE_WIDTH_DEFAULT = 256;
+  const SIDE_WIDTH_MIN = 204;
+  const SIDE_WIDTH_MAX = 380;
+  const SIDE_COMPACT_THRESHOLD = 242;
+  const SIDE_COLLAPSE_THRESHOLD = 115;
+  function clampSideWidth(raw) {
+    const num = Math.round(Number(raw) || SIDE_WIDTH_DEFAULT);
+    const vpMax = (typeof window !== "undefined" && window.innerWidth)
+      ? Math.min(SIDE_WIDTH_MAX, Math.max(SIDE_WIDTH_MIN, Math.floor(window.innerWidth * 0.36)))
+      : SIDE_WIDTH_MAX;
+    return Math.max(SIDE_WIDTH_MIN, Math.min(vpMax, num));
+  }
+  function readSideWidth() {
+    try {
+      if (typeof localStorage === "undefined") return SIDE_WIDTH_DEFAULT;
+      const raw = localStorage.getItem(SIDE_WIDTH_LS);
+      const n = raw ? Number(raw) : NaN;
+      return Number.isFinite(n) ? clampSideWidth(n) : SIDE_WIDTH_DEFAULT;
+    } catch (e) { return SIDE_WIDTH_DEFAULT; }
+  }
+  function applySideWidth(px, persist) {
+    const w = clampSideWidth(px);
+    if (typeof ui !== "undefined" && ui) ui.sideWidth = w;
+    try {
+      if (typeof document !== "undefined" && document.documentElement && document.documentElement.style && typeof document.documentElement.style.setProperty === "function") {
+        document.documentElement.style.setProperty("--side", `${w}px`);
+      }
+      if (typeof document !== "undefined" && document.body && document.body.classList && typeof document.body.classList.toggle === "function") {
+        document.body.classList.toggle("is-side-compact", w < SIDE_COMPACT_THRESHOLD);
+      }
+      if (typeof document !== "undefined" && typeof document.getElementById === "function") {
+        const resizer = document.getElementById("side-resizer");
+        if (resizer && typeof resizer.setAttribute === "function") resizer.setAttribute("aria-valuenow", String(w));
+      }
+      if (persist && typeof localStorage !== "undefined") {
+        if (w === SIDE_WIDTH_DEFAULT) localStorage.removeItem(SIDE_WIDTH_LS);
+        else localStorage.setItem(SIDE_WIDTH_LS, String(w));
+      }
+    } catch (e) { /* игнор */ }
+    return w;
+  }
+  let _sideDrag = null;
+  let _sideResizerBound = false;
+  function bindSideResizer() {
+    if (_sideResizerBound || typeof document === "undefined" || typeof document.addEventListener !== "function") return;
+    _sideResizerBound = true;
+    function endSideDrag(commit) {
+      if (!_sideDrag) return;
+      const drag = _sideDrag;
+      _sideDrag = null;
+      try {
+        if (document.body && document.body.classList) {
+          document.body.classList.remove("is-side-resizing", "is-side-will-collapse");
+        }
+        if (drag.el && drag.el.classList) drag.el.classList.remove("is-dragging");
+      } catch (e) { /* игнор */ }
+      if (!commit) return;
+      if (drag.willCollapse) {
+        ui.sideCollapsed = true;
+        applySideCollapsed(true);
+      } else {
+        applySideWidth(drag.lastW, true);
+      }
+    }
+    document.addEventListener("pointerdown", (e) => {
+      if (!e || (e.pointerType === "mouse" && e.button !== 0)) return;
+      if (typeof window !== "undefined" && window.innerWidth && window.innerWidth < 900) return;
+      if (ui.sideCollapsed) return;
+      const target = e.target && typeof e.target.closest === "function" ? e.target : null;
+      const resizer = target && target.closest("#side-resizer");
+      if (!resizer) return;
+      e.preventDefault();
+      _sideDrag = { pointerId: e.pointerId, el: resizer, lastW: ui.sideWidth || SIDE_WIDTH_DEFAULT, willCollapse: false };
+      try {
+        if (document.body && document.body.classList) document.body.classList.add("is-side-resizing");
+        if (resizer.classList) resizer.classList.add("is-dragging");
+      } catch (err) { /* игнор */ }
+    }, { passive: false });
+    document.addEventListener("pointermove", (e) => {
+      if (!_sideDrag) return;
+      if (_sideDrag.pointerId != null && e.pointerId != null && e.pointerId !== _sideDrag.pointerId) return;
+      e.preventDefault();
+      const x = Number(e.clientX) || 0;
+      if (x < SIDE_COLLAPSE_THRESHOLD) {
+        _sideDrag.willCollapse = true;
+        if (document.body && document.body.classList) document.body.classList.add("is-side-will-collapse");
+        return;
+      }
+      _sideDrag.willCollapse = false;
+      if (document.body && document.body.classList) document.body.classList.remove("is-side-will-collapse");
+      _sideDrag.lastW = applySideWidth(x, false);
+    }, { passive: false });
+    document.addEventListener("pointerup", (e) => {
+      if (_sideDrag && (_sideDrag.pointerId == null || e.pointerId == null || e.pointerId === _sideDrag.pointerId)) {
+        endSideDrag(true);
+      }
+    });
+    document.addEventListener("pointercancel", () => {
+      endSideDrag(false);
+    });
+    document.addEventListener("dblclick", (e) => {
+      const target = e && e.target && typeof e.target.closest === "function" ? e.target : null;
+      if (target && target.closest("#side-resizer")) {
+        applySideWidth(SIDE_WIDTH_DEFAULT, true);
+      }
+    });
+    document.addEventListener("keydown", (e) => {
+      const target = e && e.target;
+      if (!target || target.id !== "side-resizer" || ui.sideCollapsed) return;
+      if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        applySideWidth((ui.sideWidth || SIDE_WIDTH_DEFAULT) - 16, true);
+      } else if (e.key === "ArrowRight") {
+        e.preventDefault();
+        applySideWidth((ui.sideWidth || SIDE_WIDTH_DEFAULT) + 16, true);
+      } else if (e.key === "Home" || e.key === "Enter") {
+        e.preventDefault();
+        applySideWidth(SIDE_WIDTH_DEFAULT, true);
+      }
+    });
+  }
   const ui = {
     view: INITIAL_VIEW,
     role: INITIAL_ROLE,
+    sideCollapsed: readSideCollapsed(),
+    sideWidth: readSideWidth(),
     sid: firstSubject.id,
     topicId: null,
     quiz: null,
@@ -1254,7 +1488,7 @@
     disputeModal: null,
     cookieModal: null,
     cookieConsent: null,
-    guest: !!(typeof window !== "undefined" && ((window.EGE_HOST && window.EGE_HOST.guest) || (typeof location !== "undefined" && /(?:^\?|&)guest=1(?:&|$)/.test(location.search || "")))),
+    guest: !!(typeof window !== "undefined" && ((window.EGE_HOST && window.EGE_HOST.guest) || (typeof location !== "undefined" && /(?:^\?|&)guest=1(?:&|$)/.test(location.search || "")) || (isDevDemoMode() && readDemoGuest()))),
     essay: null,
     subjQ: "",
     subjFilter: "all",
@@ -1359,6 +1593,7 @@
     "tutor-requests": "requests",
     "tutor-calendar": "students",
     "tutor-students": "students",
+    "tutor-students-list": "students",
     "tutor-comm": "comm",
     "tutor-chat": "comm",
     "tutor-leads": "leads",
@@ -1368,7 +1603,11 @@
   function go(v, opts) {
     opts = opts || {};
     if (TUTOR_TAB_VIEWS[v]) {
-      if (EGE.views.tutorCabinet && typeof EGE.views.tutorCabinet.setTab === "function") EGE.views.tutorCabinet.setTab(TUTOR_TAB_VIEWS[v]);
+      if (EGE.views.tutorCabinet) {
+        if (typeof EGE.views.tutorCabinet.setTab === "function") EGE.views.tutorCabinet.setTab(TUTOR_TAB_VIEWS[v]);
+        if (v === "tutor-calendar" && typeof EGE.views.tutorCabinet.setStudentsSubView === "function") EGE.views.tutorCabinet.setStudentsSubView("calendar");
+        else if (v === "tutor-students-list" && typeof EGE.views.tutorCabinet.setStudentsSubView === "function") EGE.views.tutorCabinet.setStudentsSubView("list");
+      }
       v = "cabinet";
     } else if (v === "cabinet" && opts.fromNav) {
       if (EGE.views.tutorCabinet && typeof EGE.views.tutorCabinet.setTab === "function") EGE.views.tutorCabinet.setTab("requests");
@@ -1420,7 +1659,11 @@
       if (h === "essay" && EGE.essay && SUBJ.rus) { ui.view = "essay"; ui.sid = "rus"; return; }
       if (TUTOR_TAB_VIEWS[h]) {
         if (HOST_SITE !== "student") ui.role = "tutor";
-        if (EGE.views.tutorCabinet && typeof EGE.views.tutorCabinet.setTab === "function") EGE.views.tutorCabinet.setTab(TUTOR_TAB_VIEWS[h]);
+        if (EGE.views.tutorCabinet) {
+          if (typeof EGE.views.tutorCabinet.setTab === "function") EGE.views.tutorCabinet.setTab(TUTOR_TAB_VIEWS[h]);
+          if (h === "tutor-calendar" && typeof EGE.views.tutorCabinet.setStudentsSubView === "function") EGE.views.tutorCabinet.setStudentsSubView("calendar");
+          else if (h === "tutor-students-list" && typeof EGE.views.tutorCabinet.setStudentsSubView === "function") EGE.views.tutorCabinet.setStudentsSubView("list");
+        }
         ui.view = "cabinet";
         return;
       }
@@ -1428,7 +1671,7 @@
       if (h === "bids" || h === "responses") { ui.view = "home"; ui.commTab = "bids"; return; }
       if (h === "learn") { ui.view = "tests"; return; }
       if (h === "calendar") { ui.view = "study"; return; }
-      if (["home", "tests", "study", "plan", "stats", "tutor", "cabinet", "teacher-agent", "market", "landing", "brandbook", "fees", "profile"].includes(h)) { ui.view = h; return; }
+      if (["home", "tests", "study", "plan", "stats", "tutor", "cabinet", "teacher-agent", "tutor-courses", "tutor-homework", "market", "landing", "brandbook", "fees", "profile"].includes(h)) { ui.view = h; return; }
     }
     try {
       if (!h && typeof location !== "undefined") {
@@ -1459,7 +1702,7 @@
       ui.role = HOST_SITE;
     }
     if (ui.role === "tutor") {
-      if (forceDefault || !["cabinet", "fees", "tutor", "teacher-agent"].includes(ui.view)) ui.view = "cabinet";
+      if (forceDefault || !["cabinet", "fees", "tutor", "teacher-agent", "tutor-courses", "tutor-homework"].includes(ui.view)) ui.view = "cabinet";
       writeHash();
       return;
     }
@@ -1469,8 +1712,9 @@
   function writeHash() {
     if (HOST_SITE === "brandbook" && ui.view === "brandbook") return;
     const tcTab = ui.view === "cabinet" && EGE.views.tutorCabinet && typeof EGE.views.tutorCabinet.getTab === "function" ? EGE.views.tutorCabinet.getTab() : "";
+    const tcSub = tcTab === "students" && EGE.views.tutorCabinet && typeof EGE.views.tutorCabinet.getStudentsSubView === "function" ? EGE.views.tutorCabinet.getStudentsSubView() : "";
     const tok = ui.view === "cabinet"
-      ? ("tutor-" + (tcTab || "requests"))
+      ? (tcTab === "students" ? (tcSub === "list" ? "tutor-students-list" : "tutor-calendar") : ("tutor-" + (tcTab || "requests")))
       : (ui.view === "topic" ? ui.topicId : ui.view === "subject" ? ui.sid : ui.view === "quiz" ? null : ui.view);
     if (!tok) return;
     try { history.replaceState(null, "", "#" + tok); } catch (e) { /* адрес не меняется в просмотрщике */ }
@@ -1478,13 +1722,101 @@
 
   // ---------- рендер ----------
   let renderQueued = false, scrollTopPending = false, lastRenderedView = "";
+  const _chatScrollMem = new Map();
+  let _restoringChatScroll = false;
+  function _chatMemKey(el, isDock) {
+    if (!el) return "";
+    if (el.id === "ta-chat-log") return "ta:" + ((el.dataset && el.dataset.chatKey) || "default");
+    const prefix = isDock ? "mc-dock:" : "mc:";
+    return prefix + ((el.dataset && el.dataset.mcKey) || el.id || "default");
+  }
+  function _readChatScrollSnap(el) {
+    if (!el) return { top: 0, atBottom: false, count: 0, sh: 0, ch: 0 };
+    const sh = Number(el.scrollHeight) || 0;
+    const ch = Number(el.clientHeight) || 0;
+    const top = Number(el.scrollTop) || 0;
+    const count = Number(el.dataset && el.dataset.msgCount) || 0;
+    const atBottom = ch > 0 ? ((sh - ch - top) <= 84) : false;
+    return { top, atBottom, count, sh, ch };
+  }
+  function _applyChatContainerScroll(nextEl, memPrefix, prevRawKey, prevSnap, nextRawKey, sameViewFlag, forceBottom) {
+    if (!nextEl) return;
+    const nextMemKey = memPrefix + (nextRawKey || "default");
+    const prevMemKey = memPrefix + (prevRawKey || "default");
+    const prevModePrefix = (memPrefix === "ta:" && prevRawKey && prevRawKey.includes(":"))
+      ? prevRawKey.split(":")[0] + ":"
+      : "";
+    const sameChat = Boolean(
+      sameViewFlag && prevSnap && (
+        !prevRawKey || !nextRawKey || prevRawKey === nextRawKey ||
+        (prevRawKey.endsWith(":new") && prevModePrefix && nextRawKey.startsWith(prevModePrefix))
+      )
+    );
+    const mem = _chatScrollMem.get(sameChat ? prevMemKey : nextMemKey) || _chatScrollMem.get(nextMemKey) || null;
+    let effTop = prevSnap ? prevSnap.top : 0;
+    let effAtBottom = prevSnap ? prevSnap.atBottom : false;
+    if (mem && prevSnap && prevSnap.top === 0 && !prevSnap.atBottom && prevSnap.sh > prevSnap.ch + 12) {
+      if (mem.atBottom || mem.top > 0) {
+        effTop = mem.top;
+        effAtBottom = mem.atBottom;
+      }
+    } else if (!prevSnap && mem) {
+      effTop = mem.top;
+      effAtBottom = mem.atBottom;
+    }
+    const nextCount = Number(nextEl.dataset && nextEl.dataset.msgCount) || 0;
+    const shouldPinBottom = Boolean(
+      forceBottom ||
+      (!sameChat && nextCount > 0) ||
+      (sameChat && effAtBottom)
+    );
+    if (shouldPinBottom) {
+      const pinToBottom = (done) => {
+        _restoringChatScroll = true;
+        nextEl.scrollTop = Number(nextEl.scrollHeight) || 0;
+        _chatScrollMem.set(nextMemKey, { top: Number(nextEl.scrollTop) || 0, atBottom: true, count: nextCount });
+        if (done) {
+          if (typeof setTimeout === "function") setTimeout(() => { _restoringChatScroll = false; }, 0);
+          else _restoringChatScroll = false;
+        }
+      };
+      pinToBottom(typeof requestAnimationFrame !== "function");
+      if (typeof requestAnimationFrame === "function") requestAnimationFrame(() => pinToBottom(true));
+    } else if (sameChat && effTop > 0) {
+      const restoreTop = (done) => {
+        _restoringChatScroll = true;
+        nextEl.scrollTop = effTop;
+        _chatScrollMem.set(nextMemKey, { top: Number(nextEl.scrollTop) || effTop, atBottom: false, count: nextCount });
+        if (done) {
+          if (typeof setTimeout === "function") setTimeout(() => { _restoringChatScroll = false; }, 0);
+          else _restoringChatScroll = false;
+        }
+      };
+      restoreTop(typeof requestAnimationFrame !== "function");
+      if (typeof requestAnimationFrame === "function") requestAnimationFrame(() => restoreTop(true));
+    }
+  }
+  if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    document.addEventListener("scroll", (e) => {
+      if (_restoringChatScroll) return;
+      const tgt = e && e.target;
+      if (!tgt || tgt === document || tgt === document.documentElement) return;
+      const isTa = tgt.id === "ta-chat-log";
+      const isMc = Boolean(tgt.classList && tgt.classList.contains("mc-messages"));
+      if (!isTa && !isMc) return;
+      const isDock = Boolean(!isTa && typeof tgt.closest === "function" && tgt.closest("#mini-chat-dock"));
+      const k = _chatMemKey(tgt, isDock);
+      const snap = _readChatScrollSnap(tgt);
+      _chatScrollMem.set(k, { top: snap.top, atBottom: snap.atBottom, count: snap.count });
+    }, { capture: true, passive: true });
+  }
   function scheduleRender(scrollTop) {
     if (scrollTop) scrollTopPending = true;
     if (renderQueued) return;
     renderQueued = true;
     Promise.resolve().then(() => { renderQueued = false; render(); });
   }
-  const VIEWS = { home: viewHome, tests: viewTests, study: viewStudy, subject: viewSubject, topic: viewTopic, quiz: viewQuiz, essay: viewEssay, plan: viewPlan, stats: viewStats, tutor: viewTutor, cabinet: viewCabinet, "teacher-agent": () => viewTeacherAgent({ inside: true }), market: () => viewMarket({ inside: true }), landing: viewLanding, brandbook: () => viewBrandbook({ inside: true }), fees: () => viewFees({ inside: true }), profile: viewProfile };
+  const VIEWS = { home: viewHome, tests: viewTests, study: viewStudy, subject: viewSubject, topic: viewTopic, quiz: viewQuiz, essay: viewEssay, plan: viewPlan, stats: viewStats, tutor: viewTutor, cabinet: viewCabinet, "teacher-agent": () => viewTeacherAgent({ inside: true }), "tutor-courses": () => (EGE.views.teacherAgent && typeof EGE.views.teacherAgent.viewCourseBuilder === "function" ? EGE.views.teacherAgent.viewCourseBuilder() : viewCabinet()), "tutor-homework": () => (EGE.views.homeworkReview && typeof EGE.views.homeworkReview.viewHomeworkReview === "function" ? EGE.views.homeworkReview.viewHomeworkReview() : viewCabinet()), market: () => viewMarket({ inside: true }), landing: viewLanding, brandbook: () => viewBrandbook({ inside: true }), fees: () => viewFees({ inside: true }), profile: viewProfile };
   function setAuthLayout(on) {
     try {
       if (document.body && document.body.dataset) {
@@ -1536,13 +1868,35 @@
     if (!authGate) renderChrome();
     const main = $("#main");
     const savedScrollLefts = [];
+    const savedScrollTops = [];
     if (main && typeof main.querySelectorAll === "function") {
       [".cal-days", ".bb-days-rail", ".chip-rail.swipe"].forEach((sel) => {
         main.querySelectorAll(sel).forEach((rail, idx) => {
           if (rail && rail.scrollLeft) savedScrollLefts.push([sel, idx, rail.scrollLeft]);
         });
       });
+      [".ta-rail-scroll", ".ta-work-drawer", ".ta-work-drawer .ta-chat-log", ".ta-stand-bar", ".ta-prop-courses"].forEach((sel) => {
+        main.querySelectorAll(sel).forEach((box, idx) => {
+          if (box && box.scrollTop) savedScrollTops.push([sel, idx, box.scrollTop]);
+        });
+      });
     }
+    const prevChatLog = (main && typeof main.querySelector === "function") ? main.querySelector("#ta-chat-log") : null;
+    const savedChatLogKey = (prevChatLog && prevChatLog.dataset && prevChatLog.dataset.chatKey) || "";
+    const prevChatLogSnap = prevChatLog ? _readChatScrollSnap(prevChatLog) : null;
+    const prevMcSnaps = (main && typeof main.querySelectorAll === "function")
+      ? Array.from(main.querySelectorAll(".mc-messages")).map((el) => ({
+          key: (el.dataset && el.dataset.mcKey) || el.id || "default",
+          snap: _readChatScrollSnap(el)
+        }))
+      : [];
+    const prevMainBack = (main && typeof main.querySelector === "function") ? main.querySelector(".modal-back") : null;
+    const prevMainCard = (main && typeof main.querySelector === "function") ? main.querySelector(".modal-card") : null;
+    const prevMainBody = (main && typeof main.querySelector === "function") ? main.querySelector(".sheet-body") : null;
+    const prevMainKind = (prevMainCard && prevMainCard.dataset && prevMainCard.dataset.sheetKind) || "";
+    const savedMainBackTop = prevMainBack ? prevMainBack.scrollTop : 0;
+    const savedMainCardTop = prevMainCard ? prevMainCard.scrollTop : 0;
+    const savedMainBodyTop = prevMainBody ? prevMainBody.scrollTop : 0;
     const active = document.activeElement;
     const aid = active && active !== document.body && active.id;
     let selS = null, selE = null;
@@ -1569,7 +1923,9 @@
     } else {
       try { html = (VIEWS[ui.view] || viewTests)(); }
       catch (e) { console.error(e); html = `<div class="notice"><b>Что-то пошло не так при показе раздела.</b><span>Открой тесты и попробуй снова.</span></div>`; }
-      const resumeBar = (ui.quiz && !ui.quiz.done && ui.view !== "quiz")
+      const hideQuizResume = HOST_SITE === "tutor" || ui.role === "tutor" ||
+        ["quiz", "cabinet", "teacher-agent", "tutor-courses", "tutor-homework", "landing", "brandbook"].includes(ui.view);
+      const resumeBar = (ui.quiz && !ui.quiz.done && !hideQuizResume)
         ? `<div class="quiz-resume" role="region" aria-label="Активный тест">
             <div class="quiz-resume-info"><span class="eyebrow">Тест на паузе</span><b>${esc(ui.quiz.title)} · вопрос ${ui.quiz.i + 1} из ${ui.quiz.items.length}</b></div>
             <div class="row" style="gap:8px">
@@ -1605,6 +1961,52 @@
         if (rails && rails[idx]) rails[idx].scrollLeft = val;
       });
     }
+    if (sameView && savedScrollTops.length && main && typeof main.querySelectorAll === "function") {
+      savedScrollTops.forEach(([sel, idx, val]) => {
+        const boxes = main.querySelectorAll(sel);
+        if (boxes && boxes[idx]) boxes[idx].scrollTop = val;
+      });
+    }
+    const nextChatLog = (main && typeof main.querySelector === "function") ? main.querySelector("#ta-chat-log") : null;
+    if (nextChatLog) {
+      const taSt = (EGE.views && EGE.views.teacherAgent && EGE.views.teacherAgent._state) || null;
+      const forceBottom = Boolean(taSt && taSt.pendingChatScroll === "bottom");
+      if (taSt && taSt.pendingChatScroll) taSt.pendingChatScroll = "";
+      const nextKey = (nextChatLog.dataset && nextChatLog.dataset.chatKey) || "";
+      _applyChatContainerScroll(nextChatLog, "ta:", savedChatLogKey, prevChatLogSnap, nextKey, sameView, forceBottom);
+      if (EGE.views && EGE.views.teacherAgent && typeof EGE.views.teacherAgent.syncChatInputHeight === "function") {
+        EGE.views.teacherAgent.syncChatInputHeight();
+      }
+    }
+    if (main && typeof main.querySelectorAll === "function") {
+      const nextMcList = main.querySelectorAll(".mc-messages");
+      if (nextMcList && nextMcList.length) {
+        nextMcList.forEach((nextMc, idx) => {
+          const prevItem = prevMcSnaps[idx] || null;
+          const nextKey = (nextMc.dataset && nextMc.dataset.mcKey) || nextMc.id || "default";
+          _applyChatContainerScroll(
+            nextMc,
+            "mc:",
+            prevItem ? prevItem.key : "",
+            prevItem ? prevItem.snap : null,
+            nextKey,
+            sameView,
+            false
+          );
+        });
+      }
+    }
+    if (sameView && prevMainCard && (savedMainBackTop || savedMainCardTop || savedMainBodyTop) && main && typeof main.querySelector === "function") {
+      const nextMainBack = main.querySelector(".modal-back");
+      const nextMainCard = main.querySelector(".modal-card");
+      const nextMainKind = (nextMainCard && nextMainCard.dataset && nextMainCard.dataset.sheetKind) || "";
+      if (nextMainCard && (!prevMainKind || !nextMainKind || prevMainKind === nextMainKind)) {
+        const nextMainBody = main.querySelector(".sheet-body");
+        if (nextMainBack && savedMainBackTop) nextMainBack.scrollTop = savedMainBackTop;
+        if (nextMainCard && savedMainCardTop) nextMainCard.scrollTop = savedMainCardTop;
+        if (nextMainBody && savedMainBodyTop) nextMainBody.scrollTop = savedMainBodyTop;
+      }
+    }
     if (scrollTopPending) { scrollTopPending = false; window.scrollTo(0, 0); }
     else if (savedScrollY !== null && typeof window !== "undefined" && typeof window.scrollTo === "function" && window.scrollY !== savedScrollY) {
       window.scrollTo(0, savedScrollY);
@@ -1617,7 +2019,7 @@
   const FEEDBACK_MAX_BYTES = 20 * 1024 * 1024;
   const FEEDBACK_MAX_FILES = 5;
   const FEEDBACK_ALLOWED_MIME = new Set(["image/jpeg", "image/png", "image/webp", "image/gif", "application/pdf"]);
-  const VIEW_LABELS = { home: "Общение", tests: "Учёба", study: "Календарь", subject: "Предмет", topic: "Тема", quiz: "Тест", plan: "План поступления", stats: "Показатели", tutor: "Справочник", cabinet: "Кабинет преподавателя", essay: "Сочинение", market: "Поиск", landing: "О сервисе и тарифы", brandbook: "Брендбук и UI Kit", fees: "Оплата и сервисный сбор", profile: "Профиль" };
+  const VIEW_LABELS = { home: "Общение", tests: "Учёба", study: "Календарь", subject: "Предмет", topic: "Тема", quiz: "Тест", plan: "План поступления", stats: "Показатели", tutor: "Справочник", cabinet: "Кабинет преподавателя", "tutor-courses": "Курсы", "tutor-homework": "Проверка", essay: "Сочинение", market: "Поиск", landing: "О сервисе и тарифы", brandbook: "Брендбук и UI Kit", fees: "Оплата и сервисный сбор", profile: "Профиль" };
   function bugMailtoHref(bug) {
     return `mailto:${BUG_EMAIL}?subject=${encodeURIComponent(bug.subject)}&body=${encodeURIComponent(bug.body)}`;
   }
@@ -1821,17 +2223,17 @@
           <button type="button" class="icon-btn sm sheet-close-btn" data-a="tutor-apply-close" aria-label="Закрыть анкету">${icon("x")}</button>
         </div>
         <div class="sheet-body">
-          <form class="stack" style="gap:12px" data-f="tutor-apply">
-            <div class="field">
-              <label for="ta-name">Имя и фамилия</label>
-              <input class="input" id="ta-name" type="text" placeholder="Например, Анна Соколова" value="${esc(ta.name || "")}">
-            </div>
-            <div class="field">
-              <label for="ta-subj">Предмет или направление</label>
-              <select class="select" id="ta-subj">
+          <form class="stack" style="gap:10px" data-f="tutor-apply">
+            <fieldset class="stu-notch-field">
+              <legend><label for="ta-name">Имя и фамилия</label></legend>
+              <input class="stu-notch-input" id="ta-name" type="text" placeholder="Например, Анна Соколова" value="${esc(ta.name || "")}">
+            </fieldset>
+            <fieldset class="stu-notch-field">
+              <legend><label for="ta-subj">Предмет или направление</label></legend>
+              <select class="stu-notch-select" id="ta-subj">
                 ${subjects.map((s) => `<option value="${esc(s.id)}"${s.id === ta.subject ? " selected" : ""}>${esc(s.name)}</option>`).join("")}
               </select>
-            </div>
+            </fieldset>
             <div class="field">
               <span class="label">Желаемая ставка за урок (₽/ч)</span>
               <div class="hh-price-stepper compact">
@@ -1841,10 +2243,10 @@
               </div>
               <span class="hint">${isPro ? `<span class="diff-tag pro">Выше рынка · Профи</span> Анкета получит фиолетовый бейдж высокой квалификации.` : "Базовая ставка каталога · шаг для торга можно ограничить позже."}</span>
             </div>
-            <div class="field">
-              <label for="ta-contact">Ссылка на анкету (Ykt / Telegram / MAX) или телефон</label>
-              <input class="input" id="ta-contact" type="text" placeholder="t.me/username или +7 9..." value="${esc(ta.contact || "")}">
-            </div>
+            <fieldset class="stu-notch-field">
+              <legend><label for="ta-contact">Ссылка на анкету (Ykt / Telegram / MAX) или телефон</label></legend>
+              <input class="stu-notch-input" id="ta-contact" type="text" placeholder="t.me/username или +7 9..." value="${esc(ta.contact || "")}">
+            </fieldset>
             ${ta.error ? `<div class="small" style="color:var(--bad);font-weight:600">${esc(ta.error)}</div>` : ""}
             <div class="row" style="gap:8px;flex-wrap:wrap">
               <button type="submit" class="btn"${ta.busy ? " disabled" : ""}>${ta.busy ? "Отправляем..." : "Отправить анкету"}</button>
@@ -1874,19 +2276,19 @@
         </div>
         <div class="sheet-body">
           <p class="small ink2" style="margin:0;line-height:1.5">Работаем со школами, методическими центрами и преподавателями ЕГЭ/ОГЭ. Оставьте предложение — оно сразу попадёт команде в админку и Telegram.</p>
-          <form class="stack" style="gap:12px" data-f="coop-submit">
-            <div class="field">
-              <label for="coop-name">Имя или организация</label>
-              <input class="input" id="coop-name" type="text" placeholder="Например, Онлайн-школа «Меридиан»" value="${esc(co.name || "")}">
-            </div>
-            <div class="field">
-              <label for="coop-contact">Контакт для связи (Telegram, телефон или email)</label>
-              <input class="input" id="coop-contact" type="text" placeholder="@username, +7 9... или email" value="${esc(co.contact || "")}">
-            </div>
-            <div class="field">
-              <label for="coop-body">Предложение или комментарий</label>
-              <textarea class="input" id="coop-body" rows="4" placeholder="Расскажите о формате сотрудничества, материалах или предложении...">${esc(co.body || "")}</textarea>
-            </div>
+          <form class="stack" style="gap:10px" data-f="coop-submit">
+            <fieldset class="stu-notch-field">
+              <legend><label for="coop-name">Имя или организация</label></legend>
+              <input class="stu-notch-input" id="coop-name" type="text" placeholder="Например, Онлайн-школа «Меридиан»" value="${esc(co.name || "")}">
+            </fieldset>
+            <fieldset class="stu-notch-field">
+              <legend><label for="coop-contact">Контакт для связи (Telegram, телефон или email)</label></legend>
+              <input class="stu-notch-input" id="coop-contact" type="text" placeholder="@username, +7 9... или email" value="${esc(co.contact || "")}">
+            </fieldset>
+            <fieldset class="stu-notch-field is-textarea">
+              <legend><label for="coop-body">Предложение или комментарий</label></legend>
+              <textarea class="stu-notch-textarea" id="coop-body" rows="4" placeholder="Расскажите о формате сотрудничества, материалах или предложении...">${esc(co.body || "")}</textarea>
+            </fieldset>
             ${feedbackAttachHTML("coop", co.files)}
             ${co.error ? `<div class="small" style="color:var(--bad);font-weight:600">${esc(co.error)}</div>` : ""}
             <div class="row" style="gap:8px;flex-wrap:wrap">
@@ -2067,8 +2469,16 @@
         selE = active.selectionEnd;
       }
     } catch (e) { /* игнор */ }
+    const prevDockMc = (typeof dock.querySelector === "function") ? dock.querySelector(".mc-messages") : null;
+    const prevDockKey = (prevDockMc && prevDockMc.dataset && prevDockMc.dataset.mcKey) || "";
+    const prevDockSnap = prevDockMc ? _readChatScrollSnap(prevDockMc) : null;
     dock.hidden = false;
     dock.innerHTML = EGE.views.messenger.renderFloatingDockHTML();
+    const nextDockMc = (typeof dock.querySelector === "function") ? dock.querySelector(".mc-messages") : null;
+    if (nextDockMc) {
+      const nextDockKey = (nextDockMc.dataset && nextDockMc.dataset.mcKey) || "";
+      _applyChatContainerScroll(nextDockMc, "mc-dock:", prevDockKey, prevDockSnap, nextDockKey, Boolean(prevDockMc), false);
+    }
     if (aid && (aid === "mc-search" || aid === "mc-input") && typeof document.getElementById === "function") {
       const nextEl = document.getElementById(aid);
       if (nextEl && !nextEl.disabled) {
@@ -2239,10 +2649,10 @@
           </div>
           <div class="sheet-body">
             <p class="small ink2">Единый каркас шторки (<code>.modal-back.is-sheet-back</code> + <code>.sheet-modal</code> + <code>.sheet-grabber</code>): свайп вниз за ручку или клик по подложке.</p>
-            <div class="field">
-              <label for="bb-modal-inp">Пример поля ввода внутри модалки</label>
-              <input class="input" id="bb-modal-inp" type="text" value="Биология · Суббота 14:00">
-            </div>
+            <fieldset class="stu-notch-field">
+              <legend><label for="bb-modal-inp">Пример поля ввода внутри модалки</label></legend>
+              <input class="stu-notch-input" id="bb-modal-inp" type="text" value="Биология · Суббота 14:00">
+            </fieldset>
             <div class="row" style="gap:8px;flex-wrap:wrap">
               <button type="button" class="btn" data-a="bb-modal-close">Подтвердить</button>
             </div>
@@ -2263,15 +2673,15 @@
         </div>
         <div class="sheet-body">
           <div class="small muted">Обращение сразу попадёт команде Вектор · Тема: ${esc(ui.bug.subject)}</div>
-          <form class="stack" style="gap:12px" data-f="bug-submit">
-            <div class="field">
-              <label for="bug-body">Описание ошибки или шаблон отчёта</label>
-              <textarea class="input" id="bug-body" rows="7">${esc(ui.bug.body)}</textarea>
-            </div>
-            <div class="field">
-              <label for="bug-contact">Контакт для ответа (Telegram, телефон или email, необязательно)</label>
-              <input class="input" id="bug-contact" type="text" placeholder="@username, +7 9... или email" value="${esc(ui.bug.contact || "")}">
-            </div>
+          <form class="stack" style="gap:10px" data-f="bug-submit">
+            <fieldset class="stu-notch-field is-textarea">
+              <legend><label for="bug-body">Описание ошибки или шаблон отчёта</label></legend>
+              <textarea class="stu-notch-textarea" id="bug-body" rows="7">${esc(ui.bug.body)}</textarea>
+            </fieldset>
+            <fieldset class="stu-notch-field">
+              <legend><label for="bug-contact">Контакт для ответа (Telegram, телефон или email, необязательно)</label></legend>
+              <input class="stu-notch-input" id="bug-contact" type="text" placeholder="@username, +7 9... или email" value="${esc(ui.bug.contact || "")}">
+            </fieldset>
             ${feedbackAttachHTML("bug", ui.bug.files)}
             ${ui.bug.error ? `<div class="small" style="color:var(--bad);font-weight:600">${esc(ui.bug.error)}</div>` : ""}
             <div class="bug-modal-actions">
@@ -2339,21 +2749,32 @@
       ? Math.max(0, Number(EGE.views.messenger.totalUnreadCount()) || 0)
       : 0;
     const tutorChatBadge = tutorUnreadChats > 0 ? (tutorUnreadChats > 99 ? "99+" : tutorUnreadChats) : 0;
+    const tcSubView = isTutor && EGE.views.tutorCabinet && typeof EGE.views.tutorCabinet.getStudentsSubView === "function"
+      ? EGE.views.tutorCabinet.getStudentsSubView()
+      : "calendar";
+    const inTutorCalTab = ui.view === "cabinet" && (tcTab === "students" || tcTab === "calendar");
+    if (isTutor && EGE.views.homeworkReview && typeof EGE.views.homeworkReview.ensureLoaded === "function") {
+      EGE.views.homeworkReview.ensureLoaded();
+    }
+    const hwPending = isTutor && EGE.views.homeworkReview && typeof EGE.views.homeworkReview.pendingCount === "function"
+      ? Math.max(0, Number(EGE.views.homeworkReview.pendingCount()) || 0)
+      : 0;
+    const hwBadge = hwPending > 0 ? (hwPending > 99 ? "99+" : hwPending) : 0;
     const sideNav = isTutor
       ? [
           ["tutor-requests", "Заявки", "list", ui.view === "cabinet" && tcTab === "requests", tcPending, "tc-jump-pending"],
-          ["tutor-students", "Ученики", "users", ui.view === "cabinet" && (tcTab === "students" || tcTab === "calendar"), 0, ""],
+          ["tutor-calendar", "Календарь", "cal", inTutorCalTab && tcSubView !== "list", 0, ""],
+          ["tutor-students-list", "Ученики", "users", inTutorCalTab && tcSubView === "list", 0, ""],
           ["tutor-comm", "Общение", "chat", ui.view === "cabinet" && tcTab === "comm", tutorChatBadge, ""],
-          ["teacher-agent", "ИИ-помощник", "spark", ui.view === "teacher-agent", 0, ""],
-          ["fees", "Выплаты", "wallet", ui.view === "fees", 0, ""],
-          ["tutor-profile", "Профиль", "sliders", ui.view === "cabinet" && tcTab === "profile", 0, ""]
+          ["teacher-agent", "ИИ", "spark", ui.view === "teacher-agent", 0, ""],
+          ["tutor-courses", "Курсы", "book", ui.view === "tutor-courses", 0, ""],
+          ["tutor-homework", "Проверка", "shield", ui.view === "tutor-homework", hwBadge, ""]
         ]
       : [
           ["tests", "Учёба", "book", inLearn, 0, ""],
           ["home", "Общение", "chat", inComm, commBadge, ""],
           ["market", "Поиск", "search", inMarket, 0, ""],
-          ["study", "Календарь", "cal", inCalendar, acceptedBadge, ""],
-          ["profile", "Профиль", "user", inProfile, prepBadge, ""]
+          ["study", "Календарь", "cal", inCalendar, acceptedBadge, ""]
         ];
     const learnInGuide = ui.view === "tutor" || (ui.view === "tests" && ui.learnTab === "guide");
     const learnInCourses = ui.view === "tests" && ui.learnTab === "courses";
@@ -2385,11 +2806,13 @@
         ? `<button type="button" class="subj-btn" data-a="go" data-v="subject" data-sid="${s.id}"${cur ? ' aria-current="page"' : ""}><i class="dot" style="background:${dotColor}"></i><span>${esc(s.name)}</span><span class="small muted num">${right}</span></button>`
         : `<button type="button" class="subj-btn" data-a="learn-find-tutor" data-sid="${s.id}"><i class="dot" style="background:${dotColor}"></i><span>${esc(s.name)}</span><span class="small muted num">${right}</span></button>`;
     }).join("");
-    const nm = (store.user ? (prof.name || store.user.displayName || store.user.username) : "") || prof.name || (me && me.name) || (store.mode === "local" ? (store.backend ? "Гость" : "Этот браузер") : "");
-    const avUrl = prof.photo || (store.user && store.user.avatarUrl) || (me && me.avatarUrl) || "";
+    const tcMod = EGE.views.tutorCabinet;
+    const tcProf = (isTutor && tcMod && typeof tcMod.tState === "function") ? tcMod.tState().profile : null;
+    const nm = (store.user ? (prof.name || store.user.displayName || store.user.username) : "")
+      || (isTutor ? ((tcProf && tcProf.name) || prof.name || (me && me.name) || "Преподаватель") : (prof.name || (me && me.name) || (store.mode === "local" ? (store.backend ? "Гость" : "Этот браузер") : "")));
+    const avUrl = prof.photo || (isTutor && tcProf && tcProf.photo) || (store.user && store.user.avatarUrl) || (me && me.avatarUrl) || "";
     const dark = effectiveDark();
     const themeLabel = dark ? "Светлая тема" : "Тёмная тема";
-    const tcMod = EGE.views.tutorCabinet;
     const hasHostSite = !!(HOST_SITE && ["student", "tutor", "brandbook"].includes(HOST_SITE));
     const sideBalHTML = isTutor
       ? ((tcMod && typeof tcMod.sideBalanceWidgetHTML === "function")
@@ -2398,25 +2821,20 @@
               ? EGE.kit.sideTutorBalanceHTML({ availableRub: 0, escrowRub: 0, action: "tc-payout-open" })
               : ""))
       : balanceTopWidgetHTML(true);
-    const roleSwitcherHTML = hasHostSite
-      ? `<div class="side-site-links small muted" style="display:flex;gap:8px;flex-wrap:wrap;padding:4px 2px"><a href="/student" class="link-btn small"${!isTutor ? ' aria-current="page" style="font-weight:700;color:var(--ink)"' : ""}>Ученик</a><span>·</span><a href="/tutor" class="link-btn small"${isTutor ? ' aria-current="page" style="font-weight:700;color:var(--ink)"' : ""}>Преподаватель</a></div>`
-      : `<div class="hh-seg side-role-seg" role="group" aria-label="Роль на платформе" style="margin-bottom:2px">
-        <button type="button" data-a="role-set" data-role="student" aria-pressed="${!isTutor}">Ученик</button>
-        <button type="button" data-a="role-set" data-role="tutor" aria-pressed="${isTutor}">Преподаватель</button>
-      </div>`;
     const notifCnt = Array.isArray(ui.notifications) ? ui.notifications.length : 0;
+    const profileTarget = isTutor ? "tutor-profile" : "profile";
+    const inUserProfile = isTutor ? (ui.view === "cabinet" && tcTab === "profile") : inProfile;
     $("#side-foot").innerHTML = `<div id="side-balance-slot" class="side-bal-slot">${sideBalHTML}</div>
-      ${roleSwitcherHTML}
       <div class="side-user">
-        <div class="me">${avatarHTML(avUrl, nm, false)}<div style="min-width:0"><div class="me-name">${esc(nm)}</div><span class="sync" hidden><i></i><span></span></span></div></div>
+        <button type="button" class="me side-profile-btn" id="side-profile-btn" data-a="go" data-v="${profileTarget}"${inUserProfile ? ' aria-current="page"' : ""} title="Профиль — ${esc(nm)}" aria-label="Профиль — ${esc(nm)}">${avatarHTML(avUrl, nm, false)}<span class="me-info"><span class="me-name">${esc(nm)}</span><span class="sync" hidden><i></i><span></span></span></span>${!isTutor && prepBadge ? `<span class="chip notif num side-profile-badge">${prepBadge}</span>` : ""}</button>
         <div class="row" style="gap:6px">
           <button type="button" class="icon-btn sm top-notif-btn${notifCnt > 0 ? " has-unread" : ""}" data-a="notif-open" id="side-notifs" aria-label="Уведомления" title="Уведомления">${icon("bell")}<span class="top-notif-badge num" id="side-notifs-cnt"${notifCnt > 0 ? "" : " hidden"}>${notifCnt > 99 ? "99+" : notifCnt}</span></button>
           <button type="button" class="icon-btn sm" data-a="bug-site" aria-label="Сообщить о баге" title="Сообщить о баге на willagegg@gmail.com">${icon("bug")}</button>
-          <button type="button" class="icon-btn sm" data-a="go" data-v="profile"${ui.view === "profile" ? ' aria-current="page"' : ""} aria-label="Настройки" title="Настройки">${icon("gear")}</button>
+          <button type="button" class="icon-btn sm" data-a="go" data-v="${profileTarget}"${inUserProfile ? ' aria-current="page"' : ""} aria-label="Настройки" title="Настройки">${icon("gear")}</button>
         </div>
       </div>
       <div class="side-tools">
-        <button type="button" class="theme-pill" data-a="theme-toggle">${icon(dark ? "sun" : "moon")}<span>${dark ? "Светлая" : "Тёмная"}</span></button>
+        <button type="button" class="theme-pill" data-a="theme-toggle" aria-label="${esc(themeLabel)}" title="${esc(themeLabel)}">${icon(dark ? "sun" : "moon")}<span>${dark ? "Светлая" : "Тёмная"}</span></button>
         ${store.backend && isUserAuthenticated()
           ? `<button type="button" class="side-logout danger" data-a="auth-logout">${icon("logout")}<span>Выйти</span></button>`
           : store.backend && !isUserAuthenticated()
@@ -2432,7 +2850,7 @@
     const sideBrand = $("#side-brand");
     const roleLogoTag = isTutor ? "tutor" : ("student:" + pickedSide.length);
     if (sideBrand && sideBrand.dataset && sideBrand.dataset.logoReady !== roleLogoTag) {
-      sideBrand.innerHTML = brandLockupHTML({ sub: isTutor ? "Кабинет преподавателя" : ("ЕГЭ 2027 · " + pickedSide.length + " " + plural(pickedSide.length, "предмет", "предмета", "предметов")) });
+      sideBrand.innerHTML = brandLockupHTML({ sub: isTutor ? "" : ("ЕГЭ 2027 · " + pickedSide.length + " " + plural(pickedSide.length, "предмет", "предмета", "предметов")) });
       sideBrand.dataset.logoReady = roleLogoTag;
     }
     const topLockup = $("#top-brand-lockup");
@@ -2445,6 +2863,18 @@
     }
     const topLogout = $("#top-logout");
     if (topLogout) topLogout.hidden = !(store.backend && store.user);
+    const topProfile = $("#top-profile");
+    if (topProfile) {
+      if (topProfile.dataset) topProfile.dataset.v = profileTarget;
+      if (typeof topProfile.setAttribute === "function") {
+        topProfile.setAttribute("data-v", profileTarget);
+        topProfile.setAttribute("aria-label", `Профиль — ${nm}`);
+        topProfile.setAttribute("title", `Профиль — ${nm}`);
+        if (inUserProfile) topProfile.setAttribute("aria-current", "page");
+        else if (typeof topProfile.removeAttribute === "function") topProfile.removeAttribute("aria-current");
+      }
+      topProfile.innerHTML = `${avatarHTML(avUrl, nm, false)}${!isTutor && prepBadge ? `<span class="top-notif-badge num">${prepBadge}</span>` : ""}`;
+    }
     syncNotifBell(false);
     const topBalSlot = $("#top-balance-slot");
     if (topBalSlot) {
@@ -2467,10 +2897,11 @@
     const mobileNav = isTutor
       ? [
           ["tutor-requests", "Заявки", "list", ui.view === "cabinet" && tcTab === "requests", tcPending],
-          ["tutor-students", "Ученики", "users", ui.view === "cabinet" && (tcTab === "students" || tcTab === "calendar"), 0],
+          ["tutor-students", "Календарь", "cal", ui.view === "cabinet" && (tcTab === "students" || tcTab === "calendar"), 0],
           ["tutor-comm", "Общение", "chat", ui.view === "cabinet" && tcTab === "comm", tutorChatBadge],
-          ["fees", "Выплаты", "wallet", ui.view === "fees", 0],
-          ["tutor-profile", "Профиль", "sliders", ui.view === "cabinet" && tcTab === "profile", 0]
+          ["teacher-agent", "ИИ", "spark", ui.view === "teacher-agent", 0],
+          ["tutor-courses", "Курсы", "book", ui.view === "tutor-courses", 0],
+          ["tutor-homework", "Проверка", "shield", ui.view === "tutor-homework", hwBadge]
         ]
       : sideNav;
     if (!isTutor && inLearn) {
@@ -2587,6 +3018,12 @@
     const next = nextOverride || currentAuthReturnUrl(role);
     return "/api/auth/google/start?role=" + encodeURIComponent(role) + "&next=" + encodeURIComponent(next);
   }
+
+  function buildGithubStartUrl(roleOverride, nextOverride) {
+    const role = (roleOverride || (ui.role === "tutor" ? "tutor" : "student")) === "tutor" ? "tutor" : "student";
+    const next = nextOverride || currentAuthReturnUrl(role);
+    return "/api/auth/github/start?role=" + encodeURIComponent(role) + "&next=" + encodeURIComponent(next);
+  }
   function hasTelegramLoginWidget() {
     return Boolean(store.backend && store.authProviders && store.authProviders.telegram && store.telegramBotUsername);
   }
@@ -2610,6 +3047,7 @@
       }
       clearQueues();
       ui.guest = false;
+      writeDemoGuest(false);
       if (res && res.binding) store.telegramBinding = res.binding;
       await loadBackendSession(res.user);
       clearDrafts("auth."); clearDrafts("pf."); clearDrafts("ob.");
@@ -2701,6 +3139,7 @@
     const chName = otpChName(ch);
     const isTutor = ui.role === "tutor";
     const hasGoogle = !!(store.authProviders && store.authProviders.google);
+    const hasGithub = !!(store.authProviders && store.authProviders.github);
     const hasTgWidget = hasTelegramLoginWidget();
     const tgWidgetRole = isTutor ? "tutor" : "student";
     const tgSvg = TELEGRAM_SVG || "";
@@ -2710,9 +3149,9 @@
       : 'Кем войти <span class="muted">(по умолчанию — ученик)</span>';
     const leadCopy = reg
       ? (isTutor
-        ? "Создайте аккаунт преподавателя: разместите анкету бесплатно и получайте 94% на руки с площадки (98% со своих учеников). Подтверждение по телефону (WhatsApp / Telegram / SMS), Google или Telegram."
-        : "Создайте аккаунт ученика: предлагайте свою ставку преподавателям, бронируйте слоты с защитой эскроу и занимайтесь на тренажёре ЕГЭ. Подтверждение по телефону (WhatsApp / Telegram / SMS), Google или Telegram.")
-      : "Войди через Google, Telegram или по номеру телефона — код подтверждения придёт в WhatsApp, Telegram или по SMS.";
+        ? "Создайте аккаунт преподавателя: разместите анкету бесплатно и получайте 94% на руки с площадки (98% со своих учеников). Подтверждение по телефону (WhatsApp / Telegram / SMS), Google, GitHub или Telegram."
+        : "Создайте аккаунт ученика: предлагайте свою ставку преподавателям, бронируйте слоты с защитой эскроу и занимайтесь на тренажёре ЕГЭ. Подтверждение по телефону (WhatsApp / Telegram / SMS), Google, GitHub или Telegram.")
+      : "Войди через Google, GitHub, Telegram или по номеру телефона — код подтверждения придёт в WhatsApp, Telegram или по SMS.";
     return `<form class="card pad-lg form${opts.standalone ? " auth-card" : ""}${opts.modal ? " is-modal" : ""}" data-f="auth">
       <div class="row between auth-modal-head" style="flex-wrap:nowrap;align-items:flex-start;gap:12px">
         <div style="min-width:0">
@@ -2738,6 +3177,9 @@
         ${hasGoogle
           ? `<a class="btn ghost google-btn" href="${esc(buildGoogleStartUrl())}">${GOOGLE_SVG}<span>Продолжить через Google</span></a>`
           : `<button type="button" class="btn ghost google-btn" data-a="auth-google-start">${GOOGLE_SVG}<span>Продолжить через Google</span></button>`}
+        ${hasGithub
+          ? `<a class="btn ghost github-btn" href="${esc(buildGithubStartUrl())}">${GITHUB_SVG}<span>Продолжить через GitHub</span></a>`
+          : `<button type="button" class="btn ghost github-btn" data-a="auth-github-start">${GITHUB_SVG}<span>Продолжить через GitHub</span></button>`}
         ${hasTgWidget
           ? `<div class="auth-tg-widget-wrap" id="auth-tg-widget-wrap">
               <div class="auth-tg-widget-slot" id="auth-tg-widget-slot" data-tg-bot="${esc(store.telegramBotUsername)}" data-tg-role="${tgWidgetRole}"></div>
@@ -2760,7 +3202,7 @@
         : (ch === "sms"
           ? "Код подтверждения (4 цифры) придёт в обычном SMS на этот номер — работает без мессенджеров."
           : "Код подтверждения (4 цифры) придёт в ваш WhatsApp (или по SMS, если WhatsApp недоступен) — без логина и пароля.")}</p>
-      ${reg && store.inviteRequired ? `<div class="field"><label for="auth-invite">Код приглашения</label><input class="input" id="auth-invite" name="invite" type="text" autocomplete="off" maxlength="64" required data-d="auth.invite" value="${esc(draft("auth.invite", ""))}"></div>` : ""}
+      ${reg && store.inviteRequired ? `<fieldset class="stu-notch-field"><legend><label for="auth-invite">Код приглашения</label></legend><input class="stu-notch-input" id="auth-invite" name="invite" type="text" autocomplete="off" maxlength="64" required data-d="auth.invite" value="${esc(draft("auth.invite", ""))}"></fieldset>` : ""}
       ${reg && hasLocalProgress() ? `<label class="auth-migrate-row"><input type="checkbox" class="check" id="auth-migrate" name="migrate" checked><span class="small">Перенести текущий прогресс из этого браузера в новый аккаунт</span></label>` : ""}
       ${a.error ? `<div class="notice">${esc(a.error)}</div>` : ""}
       <div class="auth-actions-row">
@@ -2782,7 +3224,7 @@
   });
   if (EGE.views.tutorCabinet && typeof EGE.views.tutorCabinet.configure === "function") {
     EGE.views.tutorCabinet.configure({
-      ui, mkt, saveMkt, TDATA, store, profile, toast, notifySide, scheduleRender, go, copyText: copyTextSafe, isDevDemoMode
+      ui, mkt, saveMkt, TDATA, store, profile, patchDoc, toast, notifySide, scheduleRender, go, copyText: copyTextSafe, isDevDemoMode
     });
   }
 
@@ -3342,6 +3784,10 @@
   const ACTIONS = {
     "theme-toggle": () => setTheme(effectiveDark() ? "light" : "dark"),
     "theme-set": (el) => setTheme(el.dataset.theme),
+    "side-collapse-toggle": () => {
+      ui.sideCollapsed = !ui.sideCollapsed;
+      applySideCollapsed(ui.sideCollapsed);
+    },
     "bug-site": () => { ui.bug = buildBugReport({}); ui.focusNext = "bug-body"; renderModal(); },
     "bug-q": (el) => { ui.bug = buildBugReport({ qid: el.dataset.qid, qnum: el.dataset.qnum }); ui.focusNext = "bug-body"; renderModal(); },
     "bug-copy": () => { if (ui.bug) copyText(ui.bug.body, "#bug-body"); },
@@ -3606,6 +4052,17 @@
         required: true
       });
     },
+    "auth-github-start": () => {
+      ui.authModal = false;
+      ui.auth.error = "";
+      openContactVerifyModal({
+        fromGithubDemo: true,
+        fromSocialDemo: true,
+        authProvider: "github",
+        channel: normalizeOtpCh(ui.auth.channel),
+        required: true
+      });
+    },
     "auth-telegram-start": () => {
       const role = ui.role === "tutor" ? "tutor" : "student";
       if (hasTelegramLoginWidget()) {
@@ -3648,6 +4105,7 @@
     "auth-guest": () => {
       ui.demoAuthed = true;
       ui.guest = true;
+      writeDemoGuest(true);
       ui.authModal = false;
       ui.auth.error = "";
       if (resumePendingAfterAuth()) return;
@@ -3656,6 +4114,7 @@
     },
     "auth-screen": () => {
       ui.guest = false;
+      writeDemoGuest(false);
       ui.auth.error = "";
       scheduleRender(true);
     },
@@ -3666,11 +4125,14 @@
       ui.demoAuthed = false; ui.pendingBookingAfterAuth = null; ui.authPrompt = ""; ui.tgLinkDeepUrl = "";
       cloud.db = null; ai.fn = null; ai.state = "off";
       if (_pp().stopCvResendTimer) _pp().stopCvResendTimer();
-      ui.guest = false; ui.authModal = false; ui.contactVerifyModal = null; ui.cardBindModal = null; ui.filterModal = false; ui.quiz = null;
+      ui.guest = false; writeDemoGuest(false); ui.authModal = false; ui.contactVerifyModal = null; ui.cardBindModal = null; ui.filterModal = false; ui.quiz = null;
       clearActiveQuiz();
       clearQueues();
       if (EGE.views.tutorCabinet && typeof EGE.views.tutorCabinet.resetSession === "function") {
         EGE.views.tutorCabinet.resetSession();
+      }
+      if (EGE.views.teacherAgent && typeof EGE.views.teacherAgent.resetClientState === "function") {
+        EGE.views.teacherAgent.resetClientState("");
       }
       ui.confirm = null; ui.auth.error = "";
       clearDrafts("auth."); clearDrafts("pf."); clearDrafts("ob.");
@@ -3752,11 +4214,14 @@
       ui.market = null; ui.notifications = [];
       cloud.db = null; ai.fn = null; ai.state = "off";
       if (_pp().stopCvResendTimer) _pp().stopCvResendTimer();
-      ui.guest = false; ui.authModal = false; ui.contactVerifyModal = null; ui.cardBindModal = null; ui.filterModal = false; ui.quiz = null;
+      ui.guest = false; writeDemoGuest(false); ui.authModal = false; ui.contactVerifyModal = null; ui.cardBindModal = null; ui.filterModal = false; ui.quiz = null;
       clearActiveQuiz();
       clearQueues();
       if (EGE.views.tutorCabinet && typeof EGE.views.tutorCabinet.resetSession === "function") {
         EGE.views.tutorCabinet.resetSession();
+      }
+      if (EGE.views.teacherAgent && typeof EGE.views.teacherAgent.resetClientState === "function") {
+        EGE.views.teacherAgent.resetClientState("");
       }
       ui.confirm = null; ui.exportText = ""; ui.auth.error = "";
       clearDrafts("auth."); clearDrafts("pf."); clearDrafts("ob.");
@@ -4441,7 +4906,7 @@
       };
       const ch = normalizeOtpCh(cv.deliveredChannel || cv.channel);
       const chName = otpChName(ch);
-      const prov = cv.authProvider || (cv.fromTelegramDemo ? "telegram" : (cv.fromGoogleDemo ? "google" : "phone"));
+      const prov = cv.authProvider || (cv.fromTelegramDemo ? "telegram" : (cv.fromGithubDemo ? "github" : (cv.fromGoogleDemo ? "google" : "phone")));
       const code = [0, 1, 2, 3].map(readDigit).join("");
       if (code.length < 4) {
         cv.error = `Введите 4 цифры кода из ${chName}.`;
@@ -4471,6 +4936,7 @@
           }
           clearQueues();
           ui.guest = false;
+          writeDemoGuest(false);
           const hadPending = !!ui.pendingBookingAfterAuth;
           if (!hadPending && ui.view !== "market") applyPostAuthView();
           await loadBackendSession(verifyRes.user);
@@ -4522,13 +4988,13 @@
         renderModal();
         return;
       }
-      if ((cv.fromSocialDemo || cv.fromPhoneAuth || cv.fromGoogleDemo) && !store.user) {
+      if ((cv.fromSocialDemo || cv.fromPhoneAuth || cv.fromGoogleDemo || cv.fromGithubDemo) && !store.user) {
         const cleanDigits = String(cv.contact || "").replace(/\D+/g, "");
         const suf = cleanDigits.slice(-4) || "user";
         store.user = {
           id: `${prov}-local-${cleanDigits || suf}`,
-          username: prov === "google" ? "google_user" : prov === "telegram" ? "tg_user" : ("u_" + suf),
-          displayName: prov === "google" ? "Аккаунт Google" : prov === "telegram" ? "Аккаунт Telegram" : cv.contact,
+          username: prov === "google" ? "google_user" : prov === "github" ? "github_user" : prov === "telegram" ? "tg_user" : ("u_" + suf),
+          displayName: prov === "google" ? "Аккаунт Google" : prov === "github" ? "Аккаунт GitHub" : prov === "telegram" ? "Аккаунт Telegram" : cv.contact,
           authProvider: prov
         };
         ui.demoAuthed = true;
@@ -4569,16 +5035,17 @@
     "bal-custom": (form) => {
       const st = mkt();
       const trialRub = (TDATA && TDATA.TRIAL_PRICE != null) ? Number(TDATA.TRIAL_PRICE) : 490;
-      const minAmt = st.initialPaid ? 100 : trialRub;
       const cards = savedCardsForMarket(st);
       const bm = ui.balanceModal || (ui.balanceModal = {
         method: "sbp",
         selectedCardId: (cards[0] && cards[0].id) || "",
-        customAmount: minAmt,
+        customAmount: st.initialPaid ? 100 : trialRub,
         error: "",
         reason: "",
         pendingBooking: null
       });
+      const isTutorDep = bm.mode === "tutor";
+      const minAmt = isTutorDep ? 100 : (st.initialPaid ? 100 : trialRub);
       const rawEl = (form && form.elements && form.elements.amount) || $("#bal-custom-amount");
       const rawStr = rawEl ? String(rawEl.value || "").replace(/\D+/g, "") : String(bm.customAmount == null ? "" : bm.customAmount).replace(/\D+/g, "");
       const raw = rawStr === "" ? NaN : Number(rawStr);
@@ -4586,9 +5053,11 @@
       const emailEl = (form && form.elements && form.elements.receiptEmail) || $("#bal-receipt-email");
       if (emailEl && emailEl.value != null) bm.receiptEmail = String(emailEl.value).trim();
       if (!Number.isFinite(raw) || raw < minAmt) {
-        bm.error = !st.initialPaid
-          ? `Первое пополнение на занятия — минимум ${trialRub} ₽. Далее можно от 100 ₽.`
-          : "Введите сумму пополнения от 100 ₽.";
+        bm.error = isTutorDep
+          ? "Введите сумму внесения от 100 ₽."
+          : (!st.initialPaid
+            ? `Первое пополнение на занятия — минимум ${trialRub} ₽. Далее можно от 100 ₽.`
+            : "Введите сумму пополнения от 100 ₽.");
         renderModal();
         return;
       }
@@ -4599,9 +5068,10 @@
           amount: amt,
           method,
           cardId: null,
-          planId: st.planId || "trial5k",
+          planId: isTutorDep ? "tutor_deposit" : (st.planId || "trial5k"),
           receiptEmail: bm.receiptEmail || "",
-          pendingBooking: bm.pendingBooking || null
+          pendingBooking: isTutorDep ? null : (bm.pendingBooking || null),
+          mode: isTutorDep ? "tutor" : "student"
         });
         return;
       }
@@ -4615,6 +5085,51 @@
         : null;
       const fee = method === "card" ? Math.round(amt * 0.03) : 0;
       const totalCharged = amt + fee;
+      if (isTutorDep) {
+        EGEPayments.createTopupIntent({ amount: amt, fee, totalCharged, method, planId: "tutor_deposit" });
+        const tcMod = EGE.views && EGE.views.tutorCabinet;
+        const cardDescShort = activeCard ? `${activeCard.brand || "Карта"} •• ${activeCard.last4}` : "";
+        const nextWallet = (tcMod && typeof tcMod.recordDeposit === "function")
+          ? tcMod.recordDeposit({ amount: amt, method, fee, cardLabel: cardDescShort })
+          : null;
+        if (store.backend && store.user && EGE.api && EGE.api.wallet) {
+          EGE.api.wallet.topup({
+            amount: amt,
+            method,
+            cardId: activeCard ? activeCard.id : null,
+            planId: "tutor_deposit"
+          }).then((res) => {
+            if (res && res.tutorSummary && tcMod && typeof tcMod.applyServerSummary === "function") {
+              tcMod.applyServerSummary(res.tutorSummary);
+              scheduleRender();
+            }
+          }).catch((err) => {
+            const status = Number(err && err.status) || 0;
+            const isMock404 = status === 404 && String((err && err.code) || "") === "http_404" && String((err && err.message) || "") === "not found";
+            if (!isMock404 && (!isDevDemoMode() || status >= 400)) {
+              if (tcMod && typeof tcMod.rollbackDeposit === "function") {
+                tcMod.rollbackDeposit(nextWallet && nextWallet.depositId, amt);
+              }
+              if (tcMod && typeof tcMod.hydrateFromBackend === "function") {
+                tcMod.hydrateFromBackend({ force: true });
+              }
+              toast((err && err.message) || "Не удалось пополнить счёт на сервере.");
+              scheduleRender();
+            }
+          });
+        }
+        const nextAvail = nextWallet ? Number(nextWallet.availableRub) || 0 : amt;
+        ui.balanceModal = null;
+        renderModal();
+        if (method === "card") {
+          const cardDesc = cardDescShort ? ` · ${cardDescShort}` : "";
+          notifySide("Баланс пополнен картой", `+${amt.toLocaleString("ru-RU")} ₽ (списано ${totalCharged.toLocaleString("ru-RU")} ₽, +3%${cardDesc}) · на счёте ${nextAvail.toLocaleString("ru-RU")} ₽`, { inbox: true });
+        } else {
+          notifySide("Счёт пополнен по СБП", `+${amt.toLocaleString("ru-RU")} ₽ · на счёте ${nextAvail.toLocaleString("ru-RU")} ₽`, { inbox: true });
+        }
+        scheduleRender();
+        return;
+      }
       EGEPayments.createTopupIntent({ amount: amt, fee, totalCharged, method, planId: st.planId || "trial5k" });
       st.balance = (Number(st.balance) || 0) + amt;
       if (st.balance >= trialRub) st.initialPaid = true;
@@ -4783,6 +5298,9 @@
     }
     if (EGE.views.tutorCabinet && typeof EGE.views.tutorCabinet.closeMenus === "function") {
       if (EGE.views.tutorCabinet.closeMenus(target)) changed = true;
+    }
+    if (EGE.views.teacherAgent && typeof EGE.views.teacherAgent.closeMenus === "function") {
+      if (EGE.views.teacherAgent.closeMenus(target)) changed = true;
     }
     if (ui.landMatch && ui.landMatch.menuOpen && (!target || typeof target.closest !== "function" || !target.closest("#land-match-select"))) {
       ui.landMatch.menuOpen = false;
@@ -5056,6 +5574,13 @@
     }
     if (el && el.dataset && (el.dataset.tc || el.dataset.tcStudent) && EGE.views.tutorCabinet && typeof EGE.views.tutorCabinet.handleInput === "function") {
       if (EGE.views.tutorCabinet.handleInput(el)) return;
+    }
+    if (el && el.dataset && el.dataset.taInput && EGE.views.teacherAgent) {
+      EGE.views.teacherAgent.onInput(el.value, el.id, el.dataset);
+      return;
+    }
+    if (el && el.dataset && el.dataset.hwInput && EGE.views.homeworkReview && typeof EGE.views.homeworkReview.handleInput === "function") {
+      if (EGE.views.homeworkReview.handleInput(el)) return;
     }
     if (el && el.dataset && el.dataset.tcPayout && ui.payoutModal) {
       const k = el.dataset.tcPayout;
@@ -5346,8 +5871,21 @@
     if (el && el.dataset && (el.dataset.tcPhoto || el.dataset.tcIcsFile || el.dataset.tcDiplomaFile) && EGE.views.tutorCabinet && typeof EGE.views.tutorCabinet.handleFileInput === "function") {
       if (EGE.views.tutorCabinet.handleFileInput(el)) return;
     }
+    if (el && el.dataset && el.dataset.crsHwUpload === "1" && EGE.views.courses && typeof EGE.views.courses.handleFileInput === "function") {
+      if (EGE.views.courses.handleFileInput(el)) return;
+    }
+    if (el && el.dataset && el.dataset.hwUpload === "1" && EGE.views.homeworkReview && typeof EGE.views.homeworkReview.handleFileInput === "function") {
+      if (EGE.views.homeworkReview.handleFileInput(el)) return;
+    }
     if (el && el.dataset && (el.dataset.tc || el.dataset.tcStudent) && EGE.views.tutorCabinet && typeof EGE.views.tutorCabinet.handleInput === "function") {
       if (EGE.views.tutorCabinet.handleInput(el)) return;
+    }
+    if (el && el.dataset && el.dataset.taInput && EGE.views.teacherAgent) {
+      EGE.views.teacherAgent.onInput(el.value, el.id, el.dataset);
+      return;
+    }
+    if (el && el.dataset && el.dataset.hwInput && EGE.views.homeworkReview && typeof EGE.views.homeworkReview.handleInput === "function") {
+      if (EGE.views.homeworkReview.handleInput(el)) return;
     }
     if (el && el.dataset && el.dataset.tcPayout && ui.payoutModal) {
       const k = el.dataset.tcPayout;
@@ -5474,14 +6012,32 @@
       el.value = "";
       return;
     }
-    if (el.id === "ta-sql-file" && el.files && el.files[0]) {
-      if (EGE.views.teacherAgent && typeof EGE.views.teacherAgent.onFileChange === "function") {
-        EGE.views.teacherAgent.onFileChange(el.files[0]);
+    if (el.id === "ta-sql-file" && el.files && el.files.length) {
+      if (EGE.views.teacherAgent) {
+        if (typeof EGE.views.teacherAgent.onFilesChange === "function") EGE.views.teacherAgent.onFilesChange(el.files);
+        else if (typeof EGE.views.teacherAgent.onFileChange === "function") EGE.views.teacherAgent.onFileChange(el.files[0]);
+      }
+      el.value = "";
+      return;
+    }
+    if (el.id === "ta-proj-files-inp" && el.files && el.files.length) {
+      if (EGE.views.teacherAgent && typeof EGE.views.teacherAgent.onProjectFilesChange === "function") {
+        EGE.views.teacherAgent.onProjectFilesChange(el.files);
       }
       el.value = "";
       return;
     }
     if (el.id === "import-file" && el.files && el.files[0]) { readImport(el.files[0]); el.value = ""; }
+  });
+  document.addEventListener("paste", (e) => {
+    const t = e && e.target;
+    if (!t || t.id !== "ta-chat-input") return;
+    const cd = e.clipboardData;
+    const files = cd && cd.files && cd.files.length ? cd.files : null;
+    if (!files || !EGE.views.teacherAgent || typeof EGE.views.teacherAgent.onFilesChange !== "function") return;
+    const hasImg = Array.from(files).some((f) => f && ((f.type && f.type.indexOf("image/") === 0) || /\.(png|jpe?g|webp|gif)$/i.test(f.name || "")));
+    EGE.views.teacherAgent.onFilesChange(files);
+    if (hasImg) e.preventDefault();
   });
   document.addEventListener("keydown", (e) => {
     if (e.target && e.target.dataset && e.target.dataset.otpIdx != null && e.key === "Backspace") {
@@ -5529,6 +6085,7 @@
       return;
     }
     if (ui.bug || ui.notifModal || ui.booking || ui.authModal || ui.contactVerifyModal || ui.cardBindModal || ui.filterModal || ui.bbModal || ui.tutorApplyModal || ui.coopModal || ui.balanceModal || ui.payoutModal || ui.tutorContactModal) return;
+    if (e.target && e.target.id === "ta-chat-input" && EGE.views.teacherAgent && typeof EGE.views.teacherAgent.onKeyDown === "function" && EGE.views.teacherAgent.onKeyDown(e)) return;
     if (e.target && e.target.id === "chat-input" && e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendChat(ui.chat.draft); return; }
     if (ui.view !== "quiz" || !ui.quiz || ui.quiz.done || e.ctrlKey || e.metaKey || e.altKey) return;
     if (e.target && e.target.id === "self-text") return; // в поле развёрнутого ответа Enter — перенос строки
@@ -5565,14 +6122,16 @@
       if (code) {
         const map = {
           google_denied: "Вход через Google отменён.",
-          oauth_state: "Сессия входа через Google устарела. Попробуй ещё раз.",
-          oauth_exchange: "Не удалось завершить вход через Google. Попробуй ещё раз.",
-          oauth_profile: "Google не передал данные профиля.",
+          github_denied: "Вход через GitHub отменён.",
+          oauth_state: "Сессия входа устарела. Попробуй ещё раз.",
+          oauth_exchange: "Не удалось завершить вход через OAuth. Попробуй ещё раз.",
+          oauth_profile: "Провайдер не передал данные профиля.",
           user_limit: "Достигнут лимит аккаунтов на этом сервере.",
-          invalid_email: "У аккаунта Google указан некорректный email.",
-          oauth_failed: "Ошибка при входе через Google. Попробуй ещё раз.",
+          invalid_email: "У аккаунта указан некорректный email.",
+          oauth_failed: "Ошибка при входе через OAuth. Попробуй ещё раз.",
           oauth_link_auth: "Чтобы привязать аккаунт, сначала войдите в профиль.",
           google_already_linked: "Этот аккаунт Google уже привязан к другому пользователю.",
+          github_already_linked: "Этот аккаунт GitHub уже привязан к другому пользователю.",
           telegram_already_linked: "Этот аккаунт Telegram уже привязан к другому пользователю.",
           telegram_not_configured: "Вход через Telegram Login Widget не настроен на сервере.",
           telegram_expired: "Срок авторизации через Telegram истёк. Попробуй ещё раз.",
@@ -5591,7 +6150,7 @@
         sp.delete("auth_error");
         changed = true;
       }
-      if (linkedProv === "google" || linkedProv === "telegram") {
+      if (linkedProv === "google" || linkedProv === "github" || linkedProv === "telegram" || linkedProv === "gdrive") {
         pendingLinkSuccess = linkedProv;
         sp.delete("linked");
         changed = true;
@@ -5698,6 +6257,10 @@
     EGE.views.teacherAgent.registerActions(ACTIONS);
     EGE.views.teacherAgent.registerForms(FORMS);
   }
+  if (EGE.views.homeworkReview) {
+    EGE.views.homeworkReview.configure(appCtx);
+    EGE.views.homeworkReview.registerActions(ACTIONS);
+  }
   if (EGE.realtime && typeof EGE.realtime.onEvent === "function") {
     EGE.realtime.onEvent((evt) => {
       if (evt && (evt.eventType === "chat.message" || evt.eventType === "chat.read" || evt.eventType === "market.telemost.updated") && EGE.views.messenger && typeof EGE.views.messenger.onRealtimeEvent === "function") {
@@ -5734,6 +6297,9 @@
   readQueryError();
   readAuthQuery();
   readCookieConsent();
+  applySideCollapsed(ui.sideCollapsed);
+  applySideWidth(ui.sideWidth, false);
+  bindSideResizer();
   render();
   initData();
   initCaps();

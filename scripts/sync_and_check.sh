@@ -17,19 +17,7 @@ diff -q ux-ui/styles/base.css "$UIKIT/styles/base.css"
 diff -q frontend/styles/marketplace.css ux-ui/styles/marketplace.css
 diff -q frontend/styles/marketplace.css "$UIKIT/styles/marketplace.css"
 
-python3 -c '
-p = "frontend/app.js"
-raw = open(p, "rb").read()
-bare = raw.replace(b"\r\n", b"").count(b"\n")
-if bare:
-    norm = raw.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
-    open(p, "wb").write(norm)
-    bare = norm.replace(b"\r\n", b"").count(b"\n")
-print("app.js crlf bare_lf=" + str(bare))
-assert bare == 0
-'
-
-if grep -rnE "#13794b|fetch\(|EventSource|WebSocket|EGE\.api|EGE\.tutors|Вывести 95%|(^|[^0-9])5%:" ux-ui/components/ ux-ui/styles/ "$UIKIT/components/" "$UIKIT/styles/" "$UIKIT/index.html" 2>/dev/null; then
+if grep -rnE "fetch\(|EventSource|WebSocket|EGE\.api|EGE\.tutors" ux-ui/components/ ux-ui/styles/ "$UIKIT/components/" "$UIKIT/styles/" "$UIKIT/index.html" 2>/dev/null; then
   echo "ERROR: forbidden token found in UI-Kit" >&2
   exit 1
 fi

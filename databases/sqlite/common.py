@@ -5,14 +5,12 @@ from datetime import datetime, timezone
 import hashlib
 import hmac
 import ipaddress
-import json
-from pathlib import Path
 import re
 import secrets
 import sqlite3
-import threading
 import time
 from typing import Any
+
 from urllib.parse import urlsplit
 
 DOC_NAME_RE = re.compile(
@@ -68,12 +66,15 @@ class StorageError(Exception):
         self.status = status
 
 
+SCRYPT_N: int = 16384
+
+
 def hash_password(password: str) -> str:
     salt = secrets.token_bytes(16)
     dk = hashlib.scrypt(
         password.encode("utf-8"),
         salt=salt,
-        n=16384,
+        n=SCRYPT_N,
         r=8,
         p=1,
         maxmem=32 * 1024 * 1024,
@@ -94,7 +95,7 @@ def verify_password(password: str, stored: str) -> bool:
     actual = hashlib.scrypt(
         password.encode("utf-8"),
         salt=salt,
-        n=16384,
+        n=SCRYPT_N,
         r=8,
         p=1,
         maxmem=32 * 1024 * 1024,

@@ -42,6 +42,19 @@
 		reverse_proxy app:8000
 	}
 
+	# Потоковая загрузка крупных файлов до 5 ГБ (pwrite-parallel и опциональный Rustus TUS 1.0.0)
+	handle /api/teacher-agent/uploads* {
+		reverse_proxy app:8000 {
+			flush_interval -1
+		}
+	}
+
+	handle /tus* {
+		reverse_proxy rustus:1081 {
+			flush_interval -1
+		}
+	}
+
 	handle {
 		encode zstd gzip
 		reverse_proxy app:8000

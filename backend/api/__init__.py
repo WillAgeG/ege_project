@@ -3,30 +3,33 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
-import json
 from typing import Iterable
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
 import httpx
 
+from .. import fast_json as json
 from ..ai import AIError
 from ..backups import BackupManager
 from ..config import Settings, load_settings
+from ..fast_json import FastORJSONResponse
 from ..media_storage import MediaStorageError, MediaValidationError, create_media_storage
 from ..monitoring import ErrorMonitor, ErrorMonitoringMiddleware
 from ..npd_fns import FnsNpdClient, NpdError
 from ..observability import MetricsRegistry, RequestObservabilityMiddleware, configure_logging
 from ..otp_delivery import OtpDeliveryService
+from ..pally import PallyClient, PallyError
 from ..payouts import PayoutGatewayError, YooKassaPayoutsClient
 from ..realtime import RealtimeBroker
 from ..scheduler import BackgroundScheduler
 from ..teacher_agent import (
+    DshSandboxWorker,
     TeacherAgentOrchestrator,
     TeacherAgentStore,
     TeacherAgentTools,
+    load_dsh_worker_config,
     load_teacher_agent_config,
     seed_demo_stand,
 )
@@ -37,7 +40,7 @@ from databases.sqlite.store import StorageError
 from .admin import create_admin_router
 from .auth_docs import PhoneOtpStore, RateLimiter, create_auth_docs_router, is_trusted_proxy_peer
 from .chat import create_chat_router
-from .courses import create_courses_router
+from .courses import close_python_sandbox_pool, create_courses_router
 from .feedback import create_feedback_router
 from .marketplace import create_marketplace_router
 from .media import create_media_router
@@ -57,7 +60,9 @@ DEFAULT_CORS_ORIGINS = [
 _CSRF_SAFE_METHODS = {"GET", "HEAD", "OPTIONS", "TRACE"}
 _CSRF_EXEMPT_PATHS = {
     "/api/payments/yookassa/webhook",
+    "/api/payments/pally/webhook",
     "/api/payouts/yookassa/webhook",
+    "/api/payouts/pally/webhook",
     "/api/telegram/webhook",
 }
 
@@ -111,7 +116,7 @@ class CsrfOriginMiddleware:
         raw_host = hdrs.get(b"host", b"").decode("latin-1", errors="ignore").strip().lower()
         if raw_host:
             hosts.append(raw_host)
-        if is_trusted_proxy_peer(peer_host, self.settings):
+        if scope.get("_vektor_trusted_proxy") or is_trusted_proxy_peer(peer_host, self.settings):
             fwd_host = hdrs.get(b"x-forwarded-host", b"").decode("latin-1", errors="ignore").split(",")[0].strip().lower()
             if fwd_host:
                 hosts.append(fwd_host)
@@ -218,6 +223,7 @@ def _build_csp_policy(settings: Settings | None) -> str:
         f"style-src {' '.join(style_src)}; "
         f"font-src {' '.join(font_src)}; "
         f"img-src {' '.join(img_src)}; "
+        "media-src 'self' blob: data:; "
         f"connect-src {' '.join(connect_src)}; "
         f"frame-src {' '.join(frame_src)}; "
         "frame-ancestors 'self'; "
@@ -298,20 +304,24 @@ def _resolve_cors_origins(settings: Settings, explicit: Iterable[str] | None) ->
     return base
 
 
+def _include_api_routers(target: APIRouter | FastAPI, settings: Settings) -> None:
+    target.include_router(create_auth_docs_router(settings))
+    target.include_router(create_realtime_calendar_router(settings))
+    target.include_router(create_marketplace_router(settings))
+    target.include_router(create_media_router(settings))
+    target.include_router(create_payments_router(settings))
+    target.include_router(create_payouts_router(settings))
+    target.include_router(create_admin_router(settings))
+    target.include_router(create_feedback_router(settings))
+    target.include_router(create_telegram_router(settings))
+    target.include_router(create_chat_router(settings))
+    target.include_router(create_courses_router(settings))
+    target.include_router(create_teacher_agent_router(settings))
+
+
 def create_api_router(settings: Settings) -> APIRouter:
     router = APIRouter()
-    router.include_router(create_auth_docs_router(settings))
-    router.include_router(create_realtime_calendar_router(settings))
-    router.include_router(create_marketplace_router(settings))
-    router.include_router(create_media_router(settings))
-    router.include_router(create_payments_router(settings))
-    router.include_router(create_payouts_router(settings))
-    router.include_router(create_admin_router(settings))
-    router.include_router(create_feedback_router(settings))
-    router.include_router(create_telegram_router(settings))
-    router.include_router(create_chat_router(settings))
-    router.include_router(create_courses_router(settings))
-    router.include_router(create_teacher_agent_router(settings))
+    _include_api_routers(router, settings)
     return router
 
 
@@ -360,9 +370,18 @@ def create_api_app(
             settings.payments,
             http_getter=lambda: app.state.http,
         )
-        app.state.payout_gateway = YooKassaPayoutsClient(
-            settings.payouts,
+        app.state.pally = PallyClient(
+            settings.payments,
+            payouts_cfg=settings.payouts,
             http_getter=lambda: app.state.http,
+        )
+        app.state.payout_gateway = (
+            app.state.pally
+            if settings.payouts.active_provider == "pally"
+            else YooKassaPayoutsClient(
+                settings.payouts,
+                http_getter=lambda: app.state.http,
+            )
         )
         app.state.npd_client = FnsNpdClient(
             settings.payouts,
@@ -382,6 +401,7 @@ def create_api_app(
             backups=app.state.backups,
             monitor=app.state.monitor,
             yookassa=app.state.yookassa,
+            pally=app.state.pally,
             payout_gateway=app.state.payout_gateway,
             npd_client=app.state.npd_client,
         )
@@ -395,16 +415,22 @@ def create_api_app(
                 presentations_dir=ta_cfg.presentations_dir,
             )
         ta_tools = TeacherAgentTools(ta_store, ta_cfg)
+        dsh_worker = DshSandboxWorker(load_dsh_worker_config(ta_cfg, settings))
+        ta_orch = TeacherAgentOrchestrator(ta_tools, ta_cfg, dsh_worker=dsh_worker)
+        dsh_worker.attach_vektor_mcp(ta_tools, ta_orch)
         app.state.teacher_agent_config = ta_cfg
         app.state.teacher_agent_store = ta_store
         app.state.teacher_agent_tools = ta_tools
-        app.state.teacher_agent = TeacherAgentOrchestrator(ta_tools, ta_cfg)
+        app.state.teacher_agent = ta_orch
+        app.state.dsh_worker = dsh_worker
         app.state.scheduler.start()
         try:
             yield
         finally:
             await app.state.scheduler.stop()
             app.state.realtime.stop_pg_listener()
+            close_python_sandbox_pool()
+            dsh_worker.close()
             await app.state.http.aclose()
             ta_store.close()
             app.state.db.close()
@@ -416,6 +442,7 @@ def create_api_app(
         docs_url="/docs" if expose_docs else None,
         redoc_url="/redoc" if expose_docs else None,
         openapi_url="/openapi.json" if expose_docs else None,
+        default_response_class=FastORJSONResponse,
         lifespan=lifespan,
     )
     app.state.settings = settings
@@ -453,34 +480,38 @@ def create_api_app(
     app.add_middleware(RequestObservabilityMiddleware)
 
     @app.exception_handler(StorageError)
-    async def handle_storage_error(_: Request, exc: StorageError) -> JSONResponse:
-        return JSONResponse(status_code=exc.status, content={"code": exc.code, "message": exc.message})
+    async def handle_storage_error(_: Request, exc: StorageError) -> FastORJSONResponse:
+        return FastORJSONResponse(status_code=exc.status, content={"code": exc.code, "message": exc.message})
 
     @app.exception_handler(AIError)
-    async def handle_ai_error(_: Request, exc: AIError) -> JSONResponse:
-        return JSONResponse(status_code=exc.status, content={"code": exc.code, "message": exc.message})
+    async def handle_ai_error(_: Request, exc: AIError) -> FastORJSONResponse:
+        return FastORJSONResponse(status_code=exc.status, content={"code": exc.code, "message": exc.message})
 
     @app.exception_handler(MediaValidationError)
-    async def handle_media_validation_error(_: Request, exc: MediaValidationError) -> JSONResponse:
-        return JSONResponse(status_code=exc.status, content={"code": exc.code, "message": exc.message})
+    async def handle_media_validation_error(_: Request, exc: MediaValidationError) -> FastORJSONResponse:
+        return FastORJSONResponse(status_code=exc.status, content={"code": exc.code, "message": exc.message})
 
     @app.exception_handler(MediaStorageError)
-    async def handle_media_storage_error(_: Request, exc: MediaStorageError) -> JSONResponse:
-        return JSONResponse(status_code=exc.status, content={"code": exc.code, "message": exc.message})
+    async def handle_media_storage_error(_: Request, exc: MediaStorageError) -> FastORJSONResponse:
+        return FastORJSONResponse(status_code=exc.status, content={"code": exc.code, "message": exc.message})
 
     @app.exception_handler(YooKassaError)
-    async def handle_yookassa_error(_: Request, exc: YooKassaError) -> JSONResponse:
-        return JSONResponse(status_code=exc.status, content={"code": exc.code, "message": exc.message})
+    async def handle_yookassa_error(_: Request, exc: YooKassaError) -> FastORJSONResponse:
+        return FastORJSONResponse(status_code=exc.status, content={"code": exc.code, "message": exc.message})
+
+    @app.exception_handler(PallyError)
+    async def handle_pally_error(_: Request, exc: PallyError) -> FastORJSONResponse:
+        return FastORJSONResponse(status_code=exc.status, content={"code": exc.code, "message": exc.message})
 
     @app.exception_handler(PayoutGatewayError)
-    async def handle_payout_gateway_error(_: Request, exc: PayoutGatewayError) -> JSONResponse:
-        return JSONResponse(status_code=exc.status, content={"code": exc.code, "message": exc.message})
+    async def handle_payout_gateway_error(_: Request, exc: PayoutGatewayError) -> FastORJSONResponse:
+        return FastORJSONResponse(status_code=exc.status, content={"code": exc.code, "message": exc.message})
 
     @app.exception_handler(NpdError)
-    async def handle_npd_error(_: Request, exc: NpdError) -> JSONResponse:
-        return JSONResponse(status_code=exc.status, content={"code": exc.code, "message": exc.message})
+    async def handle_npd_error(_: Request, exc: NpdError) -> FastORJSONResponse:
+        return FastORJSONResponse(status_code=exc.status, content={"code": exc.code, "message": exc.message})
 
-    app.include_router(create_api_router(settings))
+    _include_api_routers(app, settings)
     return app
 
 

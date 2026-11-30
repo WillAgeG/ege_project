@@ -12,6 +12,402 @@
   const { icon, brandLockupHTML } = EGE.ui;
   const { isValidHHMM, bidBtnLabelHTML, sakhaBidInnerHTML, priceHeadlineHTML, priceDiffTagsHTML, hhSelectHTML, hhMultiSelectHTML, tutorAvatarHTML } = EGE.hh;
   const MIN_ACTION_BALANCE = 490;
+  const STU_CAL_LS_KEY = "vektor-ege:student-cal";
+  const GCAL_MINI_WD_FALLBACK = ["П", "В", "С", "Ч", "П", "С", "В"];
+  const TZ_FALLBACK = [
+    { id: "UTC+3", label: "Москва (UTC+3)" },
+    { id: "UTC+5", label: "Екатеринбург (UTC+5)" },
+    { id: "UTC+7", label: "Новосибирск (UTC+7)" },
+    { id: "UTC+9", label: "Якутск (UTC+9)" }
+  ];
+
+  function getGcalMod() {
+    return (EGE.gcal && typeof EGE.gcal === "object") ? EGE.gcal : {};
+  }
+
+  function getTcCal() {
+    return (EGE._tutorCab && typeof EGE._tutorCab === "object") ? EGE._tutorCab : {};
+  }
+
+  function studyTodayIso(csObj) {
+    const stuTz = String((csObj && csObj.timezone) || "UTC+3");
+    const g = getGcalMod();
+    if (g && typeof g.todayIsoInTz === "function") return g.todayIsoInTz(stuTz);
+    const tc = getTcCal();
+    const tzOffsetMin = typeof tc.parseUtcOffsetMin === "function" ? tc.parseUtcOffsetMin(stuTz) : 180;
+    const nowInTz = new Date(Date.now() + tzOffsetMin * 60000);
+    return `${nowInTz.getUTCFullYear()}-${String(nowInTz.getUTCMonth() + 1).padStart(2, "0")}-${String(nowInTz.getUTCDate()).padStart(2, "0")}`;
+  }
+
+  function parseMinSafe(raw, fallbackMin) {
+    const g = getGcalMod();
+    if (typeof g.parseTimeToMinutes === "function") return g.parseTimeToMinutes(raw, fallbackMin);
+    const tc = getTcCal();
+    if (typeof tc.parseTimeToMinutes === "function") return tc.parseTimeToMinutes(raw, fallbackMin);
+    const m = String(raw || "").trim().match(/^(\d{1,2}):(\d{2})$/);
+    if (!m) return fallbackMin;
+    const hh = Number(m[1]);
+    const mm = Number(m[2]);
+    return (Number.isFinite(hh) && Number.isFinite(mm)) ? Math.max(0, Math.min(1440, hh * 60 + mm)) : fallbackMin;
+  }
+
+  function fmtMinSafe(mins) {
+    const g = getGcalMod();
+    if (typeof g.formatMinutesToHHMM === "function") return g.formatMinutesToHHMM(mins);
+    const tc = getTcCal();
+    if (typeof tc.formatMinutesToHHMM === "function") return tc.formatMinutesToHHMM(mins);
+    const clamped = Math.max(0, Math.min(1440, Math.round(mins)));
+    return `${String(Math.floor(clamped / 60)).padStart(2, "0")}:${String(clamped % 60).padStart(2, "0")}`;
+  }
+
+  function snapQuarterSafe(mins, maxMin) {
+    const g = getGcalMod();
+    if (maxMin > 1440 && typeof g.snapToQuarterRange === "function") return g.snapToQuarterRange(mins, maxMin);
+    if (typeof g.snapToQuarter === "function" && (!maxMin || maxMin <= 1440)) return g.snapToQuarter(mins);
+    const tc = getTcCal();
+    if (typeof tc.snapToQuarter === "function" && (!maxMin || maxMin <= 1440)) return tc.snapToQuarter(mins);
+    const cap = maxMin > 0 ? maxMin : 1440;
+    return Math.max(0, Math.min(cap, Math.round((Number(mins) || 0) / 15) * 15));
+  }
+
+  function parseEndSafe(raw, startMin, fallbackMin, explicitNextDay) {
+    const g = getGcalMod();
+    if (typeof g.parseEndTimeToMinutes === "function") return g.parseEndTimeToMinutes(raw, startMin, fallbackMin, explicitNextDay);
+    const base = parseMinSafe(String(raw || "").replace(/\+1$/, ""), fallbackMin);
+    return (/\+1$/.test(String(raw || "")) || explicitNextDay) ? Math.max(1440, 1440 + base) : base;
+  }
+
+  function fmtEndValSafe(endMin) {
+    const g = getGcalMod();
+    if (typeof g.formatEndValue === "function") return g.formatEndValue(endMin);
+    return endMin > 1440 ? `${fmtMinSafe(endMin - 1440)}+1` : fmtMinSafe(endMin);
+  }
+
+  function fmtRangeSafe(startMin, endMin) {
+    const g = getGcalMod();
+    if (typeof g.formatRangeLabel === "function") return g.formatRangeLabel(startMin, endMin);
+    return `${fmtMinSafe(startMin)}–${endMin > 1440 ? `${fmtMinSafe(endMin - 1440)} (+1 д.)` : fmtMinSafe(endMin)}`;
+  }
+
+  function defaultStudentCalState() {
+    let defaultTz = "UTC+3";
+    try {
+      const p = typeof _ctx.profile === "function" ? _ctx.profile() : null;
+      if (p && p.tz && /^UTC[+-]\d{1,2}$/i.test(String(p.tz).trim())) defaultTz = String(p.tz).trim();
+    } catch (_) {}
+    return {
+      timezone: defaultTz,
+      desktopMode: "week",
+      asideCollapsed: false,
+      inspectorOpen: false,
+      selectedEvKey: "",
+      filters: { lessons: true, custom: true },
+      customEvents: []
+    };
+  }
+
+  let _stuCalCache = null;
+
+  function sCalState() {
+    if (_stuCalCache) return _stuCalCache;
+    const def = defaultStudentCalState();
+    let saved = null;
+    try {
+      if (typeof localStorage !== "undefined") {
+        const raw = localStorage.getItem(STU_CAL_LS_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === "object") saved = parsed;
+        }
+      }
+    } catch (_) {}
+    _stuCalCache = Object.assign({}, def, saved || {}, {
+      filters: Object.assign({}, def.filters, (saved && saved.filters) || {}),
+      customEvents: (saved && Array.isArray(saved.customEvents)) ? saved.customEvents.filter((x) => x && typeof x === "object") : []
+    });
+    return _stuCalCache;
+  }
+
+  function saveStudentCal() {
+    try {
+      if (typeof localStorage === "undefined") return;
+      const cs = sCalState();
+      localStorage.setItem(STU_CAL_LS_KEY, JSON.stringify({
+        timezone: cs.timezone,
+        desktopMode: cs.desktopMode,
+        asideCollapsed: Boolean(cs.asideCollapsed),
+        inspectorOpen: Boolean(cs.inspectorOpen),
+        selectedEvKey: String(cs.selectedEvKey || ""),
+        filters: cs.filters || { lessons: true, custom: true },
+        customEvents: Array.isArray(cs.customEvents) ? cs.customEvents : []
+      }));
+    } catch (_) {}
+  }
+
+  function stuDraftState() {
+    const ui = getUi();
+    if (!ui.stuCal || typeof ui.stuCal !== "object") {
+      ui.stuCal = {
+        calAddOpen: false,
+        calAddDayIso: "",
+        calAddDow: "",
+        calAddHour: "14:00",
+        calAddEndHour: "15:00",
+        calAddDraft: null
+      };
+    }
+    return ui.stuCal;
+  }
+
+  function openStudyCalAddDraft(opts) {
+    opts = opts || {};
+    const ui = getUi();
+    const sd = stuDraftState();
+    if (opts.dayIso) ui.studySelectedIso = String(opts.dayIso);
+    if (opts.dow != null && opts.dow !== "") sd.calAddDow = String(opts.dow);
+    sd.calAddDayIso = String(opts.dayIso || ui.studySelectedIso || "");
+    const rawStart = opts.startMin != null ? Number(opts.startMin) : parseMinSafe(opts.hour || "14:00", 14 * 60);
+    const startMin = Math.max(0, Math.min(23 * 60 + 45, snapQuarterSafe(rawStart)));
+    const fallbackEnd = Math.min(2880, startMin + 60);
+    const rawEnd = opts.endMin != null ? Number(opts.endMin) : parseEndSafe(opts.endHour, startMin, fallbackEnd, Boolean(opts.endNextDay));
+    const maxEnd = Math.min(2880, startMin + 24 * 60);
+    const endMin = Math.min(maxEnd, Math.max(startMin + 15, snapQuarterSafe(rawEnd, maxEnd)));
+    sd.calAddHour = fmtMinSafe(startMin);
+    sd.calAddEndHour = fmtEndValSafe(endMin);
+    sd.calAddOpen = true;
+    const prev = (opts.keepDraft && sd.calAddDraft && typeof sd.calAddDraft === "object") ? sd.calAddDraft : null;
+    sd.calAddDraft = Object.assign({
+      type: (opts.type && ["event", "task"].includes(opts.type)) ? opts.type : "event",
+      title: "",
+      videoUrl: "",
+      location: "",
+      note: "",
+      weekly: false,
+      color: "blue",
+      colIdx: Number.isInteger(Number(opts.colIdx)) ? Number(opts.colIdx) : -1
+    }, prev || {});
+    if (opts.type && ["event", "task"].includes(opts.type)) sd.calAddDraft.type = opts.type;
+    const tc = getTcCal();
+    if (typeof document !== "undefined" && typeof tc.setSavedGcalScrollTop === "function") {
+      const sc = document.querySelector("#study-week-strip .tc-gcal-scroll");
+      if (sc) {
+        const curTop = sc.scrollTop;
+        const viewH = sc.clientHeight || 520;
+        const evTop = Math.max(0, startMin - 45);
+        tc.setSavedGcalScrollTop((evTop < curTop || evTop > curTop + viewH - 120) ? evTop : curTop);
+      }
+    }
+    if (typeof _ctx.scheduleRender === "function") _ctx.scheduleRender();
+    if (typeof setTimeout === "function" && typeof document !== "undefined" && typeof document.getElementById === "function") {
+      setTimeout(() => {
+        if (typeof tc.positionGcalPopover === "function") tc.positionGcalPopover();
+        const inp = document.getElementById("tc-add-name");
+        if (inp && typeof inp.focus === "function") inp.focus();
+      }, 20);
+    }
+  }
+
+  function getStudyCalDraftTimes() {
+    const sd = stuDraftState();
+    const startMin = parseMinSafe(sd.calAddHour || "14:00", 14 * 60);
+    const maxEnd = Math.min(2880, startMin + 24 * 60);
+    const endMin = Math.min(maxEnd, Math.max(startMin + 15, parseEndSafe(sd.calAddEndHour, startMin, Math.min(maxEnd, startMin + 60), false)));
+    return { startMin, endMin };
+  }
+
+  function setStudyCalDraftEnd(endHHMM) {
+    const sd = stuDraftState();
+    sd.calAddEndHour = String(endHHMM || "15:00");
+    if (typeof _ctx.scheduleRender === "function") _ctx.scheduleRender();
+  }
+
+  function closeStudyCalPopovers() {
+    const sd = stuDraftState();
+    if (!sd.calAddOpen) return;
+    sd.calAddOpen = false;
+    sd.calAddDraft = null;
+    if (typeof _ctx.scheduleRender === "function") _ctx.scheduleRender();
+  }
+
+  function updateStudyCalEventSchedule(opts) {
+    opts = opts || {};
+    const evKey = String(opts.evKey || "");
+    if (!evKey) return false;
+    const rawS = Number(opts.startMin);
+    const rawE = Number(opts.endMin);
+    if (!Number.isFinite(rawS) || !Number.isFinite(rawE)) return false;
+    const sMin = Math.max(0, Math.min(23 * 60 + 45, snapQuarterSafe(rawS)));
+    const maxEnd = Math.min(2880, sMin + 24 * 60);
+    const eMin = Math.min(maxEnd, Math.max(sMin + 15, snapQuarterSafe(rawE, maxEnd)));
+    const endNextDay = eMin > 1440;
+    const startTime = fmtMinSafe(sMin);
+    const endTime = fmtMinSafe(endNextDay ? eMin - 1440 : eMin);
+    const rangeTxt = fmtRangeSafe(sMin, eMin);
+    const durationMin = Math.max(15, eMin - sMin);
+    const ui = getUi();
+    const cs = sCalState();
+    const TDATA = getTDATA();
+    const isMove = opts.mode === "move";
+    const targetIso = String(opts.dayIso || opts.fromIso || ui.studySelectedIso || "").trim();
+    let targetDow = (opts.dow !== undefined && opts.dow !== null && String(opts.dow) !== "")
+      ? String(opts.dow)
+      : String(opts.fromDow != null ? opts.fromDow : "");
+    if (!targetDow && targetIso) {
+      const m = targetIso.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+      if (m) {
+        const dt = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+        targetDow = String(dt.getUTCDay());
+      }
+    }
+    let dayShortLabel = "";
+    if (TDATA && typeof TDATA.buildWeekDays === "function") {
+      const rawWeek = Number(ui.studyWeekOffset);
+      const weekOff = Number.isFinite(rawWeek) ? Math.max(-12, Math.min(12, Math.trunc(rawWeek))) : 0;
+      const wDays = TDATA.buildWeekDays(weekOff, studyTodayIso(cs)) || [];
+      const foundD = wDays.find((wd) => (targetIso && wd.iso === targetIso) || (targetDow && String(wd.dow) === targetDow));
+      if (foundD && foundD.shortLabel) dayShortLabel = String(foundD.shortLabel);
+    }
+
+    let updated = false;
+    if (evKey.indexOf("ev:") === 0) {
+      const eid = evKey.slice(3);
+      const ev = (Array.isArray(cs.customEvents) ? cs.customEvents : []).find((x) => x && String(x.id) === eid);
+      if (ev) {
+        ev.startTime = startTime;
+        ev.endTime = endTime;
+        ev.endNextDay = endNextDay;
+        if (isMove) {
+          if (targetDow) ev.dow = targetDow;
+          if (targetIso) ev.dayIso = targetIso;
+        }
+        updated = true;
+      }
+    } else if (evKey.indexOf("bk:") === 0) {
+      const bid = evKey.slice(3);
+      const st = getMkt();
+      const bk = (Array.isArray(st.bookings) ? st.bookings : []).find((b) => b && String(b.id) === bid);
+      if (bk) {
+        bk.hour = startTime;
+        bk.endHour = endTime;
+        bk.endNextDay = endNextDay;
+        bk.durationMin = durationMin;
+        if (bk.schedulePlan && typeof bk.schedulePlan === "object") {
+          bk.schedulePlan.hour = startTime;
+          if (isMove && Array.isArray(bk.schedulePlan.dows) && bk.schedulePlan.dows.length) {
+            const fromNum = Number(opts.fromDow);
+            const toNum = Number(targetDow);
+            if (Number.isFinite(fromNum) && Number.isFinite(toNum) && fromNum !== toNum) {
+              const nextDows = bk.schedulePlan.dows.map((dVal) => (Number(dVal) === fromNum ? toNum : Number(dVal)));
+              bk.schedulePlan.dows = Array.from(new Set(nextDows.filter((n) => Number.isFinite(n))));
+            }
+          }
+        }
+        if (isMove) {
+          if (targetDow !== "") bk.dow = Number(targetDow);
+          if (targetIso) bk.dayIso = targetIso;
+          if (dayShortLabel) bk.dayLabel = dayShortLabel;
+        }
+        if (typeof _ctx.saveMkt === "function") _ctx.saveMkt();
+        updated = true;
+      }
+    }
+
+    if (!updated) return false;
+    if (targetIso) ui.studySelectedIso = targetIso;
+    cs.selectedEvKey = evKey;
+    const tc = getTcCal();
+    if (typeof document !== "undefined" && typeof tc.setSavedGcalScrollTop === "function") {
+      const sc = document.querySelector("#study-week-strip .tc-gcal-scroll");
+      if (sc) tc.setSavedGcalScrollTop(sc.scrollTop);
+    }
+    saveStudentCal();
+    if (typeof _ctx.toast === "function") {
+      _ctx.toast(isMove
+        ? `Перенесено: ${dayShortLabel ? dayShortLabel + ", " : ""}${rangeTxt}`
+        : `Длительность: ${rangeTxt} (${durationMin} мин)`);
+    }
+    if (typeof _ctx.scheduleRender === "function") _ctx.scheduleRender();
+    return true;
+  }
+
+  function submitStudyCalAdd(form) {
+    if (!form) return false;
+    const ui = getUi();
+    const cs = sCalState();
+    const sd = stuDraftState();
+    const draft = (sd.calAddDraft && typeof sd.calAddDraft === "object") ? sd.calAddDraft : {};
+    const fd = typeof FormData === "function" ? new FormData(form) : null;
+    const pick = (name, defVal) => {
+      if (fd && typeof fd.get === "function") {
+        const v = fd.get(name);
+        if (v !== null && v !== undefined) return String(v).trim();
+      }
+      if (form.elements && form.elements[name] && form.elements[name].value !== undefined) {
+        return String(form.elements[name].value || "").trim();
+      }
+      return defVal || "";
+    };
+    const evType = draft.type === "task" ? "task" : "event";
+    const startTime = pick("hour", sd.calAddHour || "14:00") || "14:00";
+    const sMin = snapQuarterSafe(parseMinSafe(startTime, 14 * 60));
+    const maxEnd = Math.min(2880, sMin + 24 * 60);
+    const rawEnd = pick("endHour", sd.calAddEndHour || fmtEndValSafe(Math.min(maxEnd, sMin + 60)));
+    const eMin = Math.min(maxEnd, Math.max(sMin + 15, snapQuarterSafe(parseEndSafe(rawEnd, sMin, Math.min(maxEnd, sMin + 60), false), maxEnd)));
+    const endNextDay = eMin > 1440;
+    const endTime = fmtMinSafe(endNextDay ? eMin - 1440 : eMin);
+    const title = pick("title", draft.title || "") || (evType === "task" ? "Новая задача" : "Личное событие");
+    const location = pick("location", draft.location || "");
+    const note = pick("note", draft.note || "");
+    const rawVideo = pick("videoUrl", draft.videoUrl || "");
+    let videoUrl = "";
+    if (rawVideo) {
+      const norm = normalizeTelemostUrl(rawVideo);
+      if (!norm.ok) {
+        if (typeof _ctx.toast === "function") _ctx.toast(norm.error || "Укажите корректную https-ссылку");
+        return true;
+      }
+      videoUrl = norm.url;
+    }
+    const dayIso = String(sd.calAddDayIso || ui.studySelectedIso || "");
+    let dow = sd.calAddDow !== "" ? String(sd.calAddDow) : "";
+    if (!dow && dayIso) {
+      const m = dayIso.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+      if (m) {
+        const dt = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+        dow = String(dt.getUTCDay());
+      }
+    }
+    if (!dow) dow = String(new Date().getDay());
+    const evId = "stu-ev-" + Date.now() + "-" + Math.random().toString(36).slice(2, 6);
+    cs.customEvents = Array.isArray(cs.customEvents) ? cs.customEvents : [];
+    cs.customEvents.push({
+      id: evId,
+      eventType: evType,
+      title: title.slice(0, 80),
+      dow,
+      dayIso,
+      startTime,
+      endTime,
+      endNextDay,
+      weekly: Boolean(draft.weekly),
+      color: ["blue", "amber", "green", "purple", "rose"].includes(draft.color) ? draft.color : "blue",
+      videoUrl,
+      location: location.slice(0, 80),
+      note: note.slice(0, 140),
+      done: false
+    });
+    if (dayIso) ui.studySelectedIso = dayIso;
+    cs.inspectorOpen = true;
+    cs.selectedEvKey = "ev:" + evId;
+    sd.calAddOpen = false;
+    sd.calAddDraft = null;
+    saveStudentCal();
+    if (typeof _ctx.toast === "function") {
+      _ctx.toast(evType === "task" ? "Задача добавлена в календарь" : "Событие добавлено в календарь");
+    }
+    if (typeof _ctx.scheduleRender === "function") _ctx.scheduleRender();
+    return true;
+  }
 
   function hasMinBalance(st) {
     return (Number(st && st.balance) || 0) >= MIN_ACTION_BALANCE;
@@ -767,8 +1163,10 @@
   function telemostBlockHTML(bk, telemostUrl, isEditingTm, ui, joinLabel) {
     if (isEditingTm) {
       return `<form class="bid-telemost-form" data-f="bid-telemost" data-id="${esc(bk.id)}">
-        <label class="small muted" for="tm-inp-${esc(bk.id)}">Ссылка на видеозвонок (Телемост, Zoom, Google Meet, VK или другая https-ссылка)</label>
-        <input class="input bid-telemost-inp" id="tm-inp-${esc(bk.id)}" name="url" type="url" placeholder="https://telemost.yandex.ru/j/... или https://zoom.us/j/..." value="${esc(telemostUrl)}">
+        <fieldset class="stu-notch-field">
+          <legend><label for="tm-inp-${esc(bk.id)}">Ссылка на видеозвонок (Телемост, Zoom, Meet, VK…)</label></legend>
+          <input class="stu-notch-input bid-telemost-inp" id="tm-inp-${esc(bk.id)}" name="url" type="url" placeholder="https://telemost.yandex.ru/j/... или https://zoom.us/j/..." value="${esc(telemostUrl)}">
+        </fieldset>
         <span class="small muted">Передаётся преподавателю сама через WhatsApp или Telegram-бот.</span>
         ${ui.telemostError ? `<div class="small" style="color:var(--bad);font-weight:600">${esc(ui.telemostError)}</div>` : ""}
         <div class="bid-telemost-form-actions">
@@ -968,7 +1366,7 @@
                 : `<a class="btn confirm sm" href="${esc(waHref)}" target="_blank" rel="noopener">${icon("msg")}<span>WhatsApp</span></a>`) : ""}
               ${bookingTrustActionsHTML(bk, tutor, st)}
               <div class="home-bid-actions">
-                <button type="button" class="btn soft sm" data-a="mc-open-thread" data-booking-id="${esc(bk.id)}" data-tutor-id="${esc(tutor.id)}">${icon("chat")}<span>Написать в чат</span></button>
+                <button type="button" class="btn soft sm" data-a="mc-open-thread" data-mc-mode="page" data-booking-id="${esc(bk.id)}" data-tutor-id="${esc(tutor.id)}">${icon("chat")}<span>Написать в чат</span></button>
                 ${accepted
                   ? `<button type="button" class="btn soft sm" data-a="go" data-v="study">Открыть «Календарь»</button><button type="button" class="btn ghost sm" data-a="mkt-cancel-book" data-id="${esc(bk.id)}">Отменить</button>`
                   : `${isDevDemoMode() ? `<button type="button" class="btn confirm sm" data-a="mkt-sim-accept" data-id="${esc(bk.id)}">${icon("check")}<span>Подтвердить</span></button>` : ""}<button type="button" class="btn ghost sm" data-a="mkt-cancel-book" data-id="${esc(bk.id)}">Отменить</button>`}
@@ -1063,10 +1461,10 @@
             <div id="bid-signal" class="small"><span class="chip ${sig.tone}">${esc(sig.label)}</span></div>
           </div>
 
-          <div class="field">
-            <label for="bid-note">Твоя цель и почему хочешь заниматься у этого преподавателя</label>
-            <textarea class="input" id="bid-note" rows="3" maxlength="240" placeholder="Например: цель 85+ баллов, нужно подтянуть сложные темы и разбирать варианты раз в неделю">${esc(b.note || "")}</textarea>
-          </div>
+          <fieldset class="stu-notch-field is-textarea">
+            <legend><label for="bid-note">Твоя цель и почему хочешь заниматься у этого преподавателя</label></legend>
+            <textarea class="stu-notch-textarea" id="bid-note" rows="3" maxlength="240" placeholder="Например: цель 85+ баллов, нужно подтянуть сложные темы и разбирать варианты раз в неделю">${esc(b.note || "")}</textarea>
+          </fieldset>
         </div>
 
         <div class="sheet-foot is-centered is-stacked">
@@ -1366,6 +1764,7 @@
     const visibleSubjects = typeof TDATA.subjectsForExam === "function" ? TDATA.subjectsForExam(st.exam) : TDATA.SUBJECTS;
 
     const activeChips = [];
+    if (st.exam && st.exam !== "all") activeChips.push(`<button type="button" class="chip-btn on" data-a="mkt-reset-chip" data-k="exam">${esc(st.exam)} ×</button>`);
     if (st.subject !== "all") {
       const sb = TDATA.SUBJECTS.find((x) => x.id === st.subject);
       if (sb) activeChips.push(`<button type="button" class="chip-btn on" data-a="mkt-reset-chip" data-k="subject">${esc(sb.short)} ×</button>`);
@@ -1448,25 +1847,19 @@
           <h2 class="h2">Ищи репетиторов ниже рынка для любой задачи</h2>
         </div>
       </div>` : ""}
-      <div class="hh-seg" role="group" aria-label="Цель подготовки">
-        ${[["all", "Все"], ["ЕГЭ", "ЕГЭ"], ["ОГЭ", "ОГЭ"]].map(([v, l]) => `<button type="button" data-a="mkt-exam" data-v="${v}" aria-pressed="${st.exam === v}">${l}</button>`).join("")}
-      </div>
-
       <div class="hh-search-box">
         <span class="hh-search-ico">${icon("search")}</span>
         <input class="hh-search-input" id="mkt-q" type="search" autocomplete="off" spellcheck="false" value="${esc(st.q || "")}" placeholder="ЕГЭ, Python, UX/UI, вокал, дзюдо, физика или имя репетитора">
         ${st.q ? `<button type="button" class="search-clear" data-a="mkt-clear-q" aria-label="Очистить">${icon("x")}</button>` : ""}
       </div>
 
-      <div class="chip-rail swipe" role="group" aria-label="Быстрые фильтры">
-        <button type="button" class="chip-btn${fCount ? " on" : ""}" data-a="filter-open">${icon("sliders")}<span>${fCount ? fCount : "Фильтры"}</span></button>
+      <div class="chip-rail swipe is-single-row" id="mkt-quick-rail" role="group" aria-label="Быстрые фильтры">
+        <button type="button" class="chip-btn mkt-filter-trigger${fCount ? " on" : ""}" data-a="filter-open">${icon("sliders")}<span>Фильтры</span>${fCount ? `<span class="mkt-flt-badge num">${fCount}</span>` : ""}</button>
         ${activeChips.join("")}
-        ${(!st.city || st.city === "all") ? (((TDATA && TDATA.CITIES) || ["Якутск", "Москва"]).map((c) => `<button type="button" class="chip-btn" data-a="mkt-city" data-v="${esc(c)}">+ ${esc(c)}</button>`).join("")) : ""}
-        ${!st.onlyBumped ? `<button type="button" class="chip-btn" data-a="mkt-bumped">+ Подняты за неделю</button>` : ""}
-        ${!(Number(st.maxPrice) > 0 || Number(st.minPrice) > 0) ? `<button type="button" class="chip-btn" data-a="mkt-price" data-v="1200">+ До 1 200 ₽</button>` : ""}
-        <button type="button" class="chip-btn" data-a="mkt-preset">+ Английский ЕГЭ</button>
-        ${(st.exam === "all" ? filterSubjPreviewSubjects(visibleSubjects, st, TDATA).slice(0, 10) : visibleSubjects).filter((sb) => sb.id !== st.subject).map((sb) => renderDirectionChipHTML(sb, false, { plus: true })).join("")}
-        ${(st.exam === "all" && visibleSubjects.length > 10) ? `<button type="button" class="chip-btn mkt-subj-more-btn" data-a="mkt-subj-open-more">+ Ещё направления</button>` : ""}
+        ${activeChips.length >= 2 ? `<button type="button" class="chip-btn mkt-reset-inline" data-a="mkt-reset">Сбросить</button>` : ""}
+        ${st.format !== "Онлайн" ? `<button type="button" class="chip-btn" data-a="mkt-format" data-v="Онлайн">Онлайн</button>` : ""}
+        ${!(Number(st.maxPrice) > 0 || Number(st.minPrice) > 0) ? `<button type="button" class="chip-btn" data-a="mkt-price" data-v="1200">До 1 200 ₽</button>` : ""}
+        ${!st.onlyBumped ? `<button type="button" class="chip-btn" data-a="mkt-bumped" title="Подняты за последнюю неделю">За неделю</button>` : ""}
       </div>
 
       <div class="hh-sort-row">
@@ -1606,9 +1999,9 @@
         </div>
         <span class="chip accent">Попасть в каталог для преподавателей</span>
       </div>
-      <form class="stack" style="gap:12px" data-f="student-lead">
-        <div class="field">
-          <span class="label">Предметы (можно выбрать несколько)</span>
+      <form class="stack" style="gap:10px" data-f="student-lead">
+        <fieldset class="stu-notch-field is-select">
+          <legend>Предметы (можно выбрать несколько)</legend>
           ${typeof hhMultiSelectHTML === "function"
             ? hhMultiSelectHTML({
                 id: "lead-subjects",
@@ -1621,7 +2014,7 @@
                 ariaLabel: "Предметы поиска преподавателя"
               })
             : ""}
-        </div>
+        </fieldset>
         <div class="fields">
           <div class="field">
             <span class="label">Экзамен</span>
@@ -1637,23 +2030,23 @@
           </div>
         </div>
         <div class="fields">
-          <div class="field">
-            <label for="lead-price">Желаемая ставка (₽/ч)</label>
-            <input class="input num" id="lead-price" name="targetPrice" type="number" min="0" max="99999" step="50" value="${Number(ld.targetPrice) || 1000}">
-          </div>
+          <fieldset class="stu-notch-field">
+            <legend><label for="lead-price">Желаемая ставка (₽/ч)</label></legend>
+            <input class="stu-notch-input num" id="lead-price" name="targetPrice" type="number" min="0" max="99999" step="50" value="${Number(ld.targetPrice) || 1000}">
+          </fieldset>
           ${(EGE.phoneField && typeof EGE.phoneField.phoneFieldHTML === "function")
             ? EGE.phoneField.phoneFieldHTML({ scope: "lead-wa", id: "lead-wa", name: "whatsapp", label: "Телефон (WhatsApp / MAX)", value: ld.whatsapp || "", country: ld.whatsappCountry || "RU", compact: true })
-            : `<div class="field">
-                <label for="lead-wa">Телефон (WhatsApp / MAX)</label>
-                <input class="input num" id="lead-wa" name="whatsapp" type="text" maxlength="22" placeholder="+7 (914) 000-00-00" value="${esc(ld.whatsapp && typeof TDATA.formatPhoneMask === "function" ? TDATA.formatPhoneMask(ld.whatsapp) : (ld.whatsapp || "+7 "))}">
-              </div>`}
+            : `<fieldset class="stu-notch-field">
+                <legend><label for="lead-wa">Телефон (WhatsApp / MAX)</label></legend>
+                <input class="stu-notch-input num" id="lead-wa" name="whatsapp" type="text" maxlength="22" placeholder="+7 (914) 000-00-00" value="${esc(ld.whatsapp && typeof TDATA.formatPhoneMask === "function" ? TDATA.formatPhoneMask(ld.whatsapp) : (ld.whatsapp || "+7 "))}">
+              </fieldset>`}
         </div>
-        <div class="field">
-          <label for="lead-comment">Что важно в подготовке (время, цель баллов, тема)</label>
-          <input class="input" id="lead-comment" name="comment" maxlength="160" placeholder="Например: ищу преподавателя по химии и биологии, цель 85+, удобно Пн/Ср в 17:00" value="${esc(ld.comment || "")}">
-        </div>
+        <fieldset class="stu-notch-field">
+          <legend><label for="lead-comment">Что важно в подготовке (время, цель баллов, тема)</label></legend>
+          <input class="stu-notch-input" id="lead-comment" name="comment" maxlength="160" placeholder="Например: ищу преподавателя по химии и биологии, цель 85+, удобно Пн/Ср в 17:00" value="${esc(ld.comment || "")}">
+        </fieldset>
         <div class="row" style="gap:8px;flex-wrap:wrap">
-          <button type="submit" class="btn">${icon("spark")}<span>Опубликовать заявку для преподавателей</span></button>
+          <button type="submit" class="btn lead-submit-btn">${icon("spark")}<span>Опубликовать заявку для преподавателей</span></button>
         </div>
       </form>
       ${myLeadsHTML}
@@ -1801,7 +2194,8 @@
     const rawWeek = Number(ui.studyWeekOffset);
     const weekOffset = Number.isFinite(rawWeek) ? Math.max(-12, Math.min(12, Math.trunc(rawWeek))) : 0;
     const isPastWeek = weekOffset < 0;
-    const weekDays = TDATA.buildWeekDays(weekOffset);
+    const cs = sCalState();
+    const weekDays = TDATA.buildWeekDays(weekOffset, studyTodayIso(cs));
     const subjFilter = ui.studySubj || "all";
 
     const bookedList = [];
@@ -1955,182 +2349,552 @@
     }
 
     const weekRange = `${weekDays[0].num} ${weekDays[0].month} — ${weekDays[6].num} ${weekDays[6].month}`;
-    const todayIso = (() => {
-      const now = new Date();
-      return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
-    })();
+    const sd = stuDraftState();
+    const tc = getTcCal();
+    const stuTz = String(cs.timezone || "UTC+3");
+    const tzOffsetMin = typeof tc.parseUtcOffsetMin === "function" ? tc.parseUtcOffsetMin(stuTz) : 180;
+    const nowInTz = new Date(Date.now() + tzOffsetMin * 60000);
+    const todayIso = `${nowInTz.getUTCFullYear()}-${String(nowInTz.getUTCMonth() + 1).padStart(2, "0")}-${String(nowInTz.getUTCDate()).padStart(2, "0")}`;
 
     const activeStudyBookings = (st.bookings || []).filter((bk) => {
       if (!bk) return false;
       const stLower = String(bk.status || "").toLowerCase();
       return stLower !== "cancelled" && stLower !== "declined" && stLower !== "refunded";
     });
-    const enrolledSection = !activeStudyBookings.length
-      ? `<div class="empty">
-          <b>Вы пока не записаны ни к одному преподавателю</b>
-          <span>Откройте «Поиск», выберите пробный (490 ₽ или бесплатно) либо предложите свою ставку за урок.</span>
-          <button type="button" class="btn sm" data-a="go" data-v="market">Выбрать преподавателя</button>
-        </div>`
-      : (() => {
-          const allBookings = activeStudyBookings;
-          const weekTitle = weekOffset === 0
-            ? "Эта неделя"
-            : (weekOffset === 1
-              ? "Следующая неделя"
-              : (weekOffset === -1
-                ? "Прошлая неделя"
-                : (weekOffset < -1 ? `${Math.abs(weekOffset)} нед. назад` : `Через ${weekOffset} нед.`)));
-          const weekPicker = `<div class="tc-week-nav${isPastWeek ? " is-past-week" : ""}" role="group" aria-label="Выбор недели">
-            <button type="button" class="tc-week-arrow" data-a="study-week-step" data-delta="-1" aria-label="Предыдущая неделя" title="Прошлая неделя">‹</button>
-            <button type="button" class="tc-week-title-btn" data-a="study-week" data-w="0" title="Вернуться на эту неделю"><b>${esc(weekTitle)}</b><span class="small muted">${esc(weekRange)}</span></button>
-            <button type="button" class="tc-week-arrow" data-a="study-week-step" data-delta="1" aria-label="Следующая неделя" title="Следующая неделя">›</button>
-          </div>`;
-          const dayGroups = [];
-          const weekRows = [];
-          weekDays.forEach((d) => {
-            const dayBookings = allBookings.filter((bk) => {
-              const sp = bk.schedulePlan;
-              if (sp && (sp.status === "confirmed" || sp.status === "sent_to_tutor") && Array.isArray(sp.dows) && sp.dows.length) {
-                return sp.dows.map(Number).includes(Number(d.dow));
-              }
-              return bk.dayIso === d.iso || (bk.dow != null && Number(bk.dow) === d.dow);
-            });
-            const dayLessons = dayBookings.map((bk) => {
-              const rawTutor = TDATA.LIST.find((x) => x.id === bk.tutorId) || { id: bk.tutorId, name: bk.tutorName, subjectName: bk.subjectName, whatsapp: "79142100101", verified: true };
-              const tutor = resolveTutorWithContacts(rawTutor);
-              const isTrial = !!bk.isTrial;
-              const sp = bk.schedulePlan;
-              const usePlanHour = sp && (sp.status === "confirmed" || sp.status === "sent_to_tutor") && sp.hour;
-              const lessonHour = usePlanHour ? sp.hour : (bk.hour || "14:00");
-              return {
-                id: `${bk.id}-${d.iso}`,
-                dayLabel: d.fullLabel,
-                dayShort: d.shortLabel,
-                hour: lessonHour,
-                format: bk.format || "Онлайн",
-                tutorName: bk.tutorName,
-                subjectName: bk.subjectName,
-                offerPrice: bk.offerPrice != null && Number.isFinite(Number(bk.offerPrice)) ? Number(bk.offerPrice) : (isTrial ? 490 : 0),
-                isTrial,
-                status: bk.status || "pending",
-                tutor,
-                booking: bk
-              };
-            }).sort((a, b) => String(a.hour || "").localeCompare(String(b.hour || "")));
-            weekRows.push(...dayLessons);
-            dayGroups.push({ day: d, lessons: dayLessons });
+    const customEventsAll = Array.isArray(cs.customEvents) ? cs.customEvents : [];
+
+    const weekTitle = weekOffset === 0
+      ? "Эта неделя"
+      : (weekOffset === 1
+        ? "Следующая неделя"
+        : (weekOffset === -1
+          ? "Прошлая неделя"
+          : (weekOffset < -1 ? `${Math.abs(weekOffset)} нед. назад` : `Через ${weekOffset} нед.`)));
+
+    const gcalMod = getGcalMod();
+    const neighborDayFn = typeof gcalMod.buildNeighborDay === "function"
+      ? gcalMod.buildNeighborDay
+      : ((dayObj, delta) => {
+          const dow = ((Number(dayObj && dayObj.dow) || 0) + delta + 7) % 7;
+          let iso = "";
+          const m = String((dayObj && dayObj.iso) || "").match(/^(\d{4})-(\d{2})-(\d{2})$/);
+          if (m) {
+            const dt = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + delta));
+            iso = `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, "0")}-${String(dt.getUTCDate()).padStart(2, "0")}`;
+          }
+          return { dow, iso };
+        });
+    const matchesBkDay = (bk, dObj) => {
+      if (!bk || !dObj) return false;
+      const sp = bk.schedulePlan;
+      if (sp && (sp.status === "confirmed" || sp.status === "sent_to_tutor") && Array.isArray(sp.dows) && sp.dows.length) {
+        return sp.dows.map(Number).includes(Number(dObj.dow));
+      }
+      return bk.dayIso === dObj.iso || (bk.dow != null && Number(bk.dow) === dObj.dow);
+    };
+    const matchesCustomDay = (ev, dObj) => {
+      if (!ev || !dObj) return false;
+      if (ev.weekly) return String(ev.dow) === String(dObj.dow);
+      if (ev.dayIso && dObj.iso) return String(ev.dayIso) === String(dObj.iso);
+      return String(ev.dow) === String(dObj.dow);
+    };
+    const buildLessonRow = (bk, dObj) => {
+      const rawTutor = TDATA.LIST.find((x) => x.id === bk.tutorId) || { id: bk.tutorId, name: bk.tutorName, subjectName: bk.subjectName, whatsapp: "79142100101", verified: true };
+      const tutor = resolveTutorWithContacts(rawTutor);
+      const isTrial = !!bk.isTrial;
+      const sp = bk.schedulePlan;
+      const usePlanHour = sp && (sp.status === "confirmed" || sp.status === "sent_to_tutor") && sp.hour;
+      const lessonHour = usePlanHour ? sp.hour : (bk.hour || "14:00");
+      const sMin = parseMinSafe(lessonHour, 14 * 60);
+      const maxEnd = Math.min(2880, sMin + 24 * 60);
+      const eMin = bk.endHour
+        ? Math.min(maxEnd, Math.max(sMin + 15, parseEndSafe(bk.endHour, sMin, sMin + 60, Boolean(bk.endNextDay))))
+        : Math.min(maxEnd, sMin + (Number(bk.durationMin) >= 15 ? Number(bk.durationMin) : 60));
+      return {
+        id: `${bk.id}-${dObj.iso}`,
+        dayLabel: dObj.fullLabel,
+        dayShort: dObj.shortLabel,
+        origDow: String(dObj.dow),
+        origIso: String(dObj.iso || ""),
+        hour: lessonHour,
+        startMin: sMin,
+        endMin: Math.min(1440, eMin),
+        fullStartMin: sMin,
+        fullEndMin: eMin,
+        spansNext: eMin > 1440,
+        overflowEndMin: eMin > 1440 ? eMin - 1440 : 0,
+        timeLabel: fmtRangeSafe(sMin, eMin),
+        format: bk.format || "Онлайн",
+        tutorName: bk.tutorName,
+        subjectName: bk.subjectName,
+        offerPrice: bk.offerPrice != null && Number.isFinite(Number(bk.offerPrice)) ? Number(bk.offerPrice) : (isTrial ? 490 : 0),
+        isTrial,
+        status: bk.status || "pending",
+        tutor,
+        booking: bk
+      };
+    };
+    const buildCustomRow = (ev, dObj) => {
+      const sMin = parseMinSafe(ev.startTime, 14 * 60);
+      const maxEnd = Math.min(2880, sMin + 24 * 60);
+      const eMin = Math.min(maxEnd, Math.max(sMin + 15, parseEndSafe(ev.endTime, sMin, sMin + 60, Boolean(ev.endNextDay))));
+      return {
+        ev,
+        origDow: String(dObj.dow),
+        origIso: String(dObj.iso || ""),
+        startMin: sMin,
+        endMin: Math.min(1440, eMin),
+        fullStartMin: sMin,
+        fullEndMin: eMin,
+        spansNext: eMin > 1440,
+        overflowEndMin: eMin > 1440 ? eMin - 1440 : 0,
+        startTime: fmtMinSafe(sMin),
+        endTime: fmtMinSafe(eMin > 1440 ? eMin - 1440 : eMin),
+        timeLabel: fmtRangeSafe(sMin, eMin)
+      };
+    };
+
+    const dayGroups = [];
+    const weekRows = [];
+    weekDays.forEach((d) => {
+      const prevD = neighborDayFn(d, -1);
+      const dayLessons = activeStudyBookings.filter((bk) => matchesBkDay(bk, d)).map((bk) => buildLessonRow(bk, d)).sort((a, b) => a.startMin - b.startMin);
+      const dayCustom = customEventsAll.filter((ev) => matchesCustomDay(ev, d)).map((ev) => buildCustomRow(ev, d)).sort((a, b) => a.startMin - b.startMin);
+      const contLessons = prevD
+        ? activeStudyBookings.filter((bk) => matchesBkDay(bk, prevD)).map((bk) => buildLessonRow(bk, prevD)).filter((row) => row.spansNext && row.overflowEndMin > 0)
+            .map((row) => Object.assign({}, row, { startMin: 0, endMin: row.overflowEndMin, spansNext: false, fromPrev: true, timeLabel: `00:00–${fmtMinSafe(row.overflowEndMin)}` }))
+        : [];
+      const contCustom = prevD
+        ? customEventsAll.filter((ev) => matchesCustomDay(ev, prevD)).map((ev) => buildCustomRow(ev, prevD)).filter((row) => row.spansNext && row.overflowEndMin > 0)
+            .map((row) => Object.assign({}, row, { startMin: 0, endMin: row.overflowEndMin, spansNext: false, fromPrev: true, startTime: "00:00", timeLabel: `00:00–${fmtMinSafe(row.overflowEndMin)}` }))
+        : [];
+
+      weekRows.push(...dayLessons);
+      dayGroups.push({ day: d, lessons: dayLessons, custom: dayCustom, contLessons, contCustom });
+    });
+
+    const selectedGroup =
+      (ui.studySelectedIso && dayGroups.find((g) => g.day.iso === ui.studySelectedIso)) ||
+      dayGroups.find((g) => g.day.iso === todayIso && (g.lessons.length + g.custom.length) > 0) ||
+      dayGroups.find((g) => g.day.iso >= todayIso && (g.lessons.length + g.custom.length) > 0) ||
+      dayGroups.find((g) => (g.lessons.length + g.custom.length) > 0) ||
+      dayGroups.find((g) => g.day.iso === todayIso) ||
+      dayGroups[0];
+    const activeDay = selectedGroup ? selectedGroup.day : weekDays[0];
+    const selectedIso = activeDay ? activeDay.iso : "";
+    const activeDowStr = activeDay ? String(activeDay.dow) : String(new Date().getDay());
+    const activeLessons = selectedGroup ? selectedGroup.lessons : [];
+    const activeCustom = selectedGroup ? selectedGroup.custom : [];
+    const totalDayCount = activeLessons.length + activeCustom.length;
+    const isActivePast = isPastWeek || Boolean(selectedIso && selectedIso < todayIso);
+
+    const desktopMode = cs.desktopMode === "list" ? "list" : "week";
+    const asideCollapsed = Boolean(cs.asideCollapsed);
+    const inspectorOpen = Boolean(cs.inspectorOpen);
+    const selectedEvKey = String(cs.selectedEvKey || "");
+    const srcRaw = (cs.filters && typeof cs.filters === "object") ? cs.filters : {};
+    const srcFilters = { lessons: srcRaw.lessons !== false, custom: srcRaw.custom !== false };
+
+    const layoutFn = typeof tc.layoutOverlapEvents === "function"
+      ? tc.layoutOverlapEvents
+      : ((evs) => evs.map((ev) => Object.assign({}, ev, { leftPct: 0, widthPct: 100, zIndex: 3, isOverlapFront: false })));
+
+    const busyIsoSet = new Set();
+    let weekTotalCnt = 0;
+    const gcalCols = dayGroups.map((g) => {
+      const d = g.day;
+      const dDowStr = String(d.dow);
+      const dIsPast = isPastWeek || Boolean(d.iso && d.iso < todayIso);
+      const dIsToday = Boolean(d.iso && d.iso === todayIso);
+      const dIsSelected = Boolean(selectedIso && d.iso === selectedIso);
+      const dayCnt = g.lessons.length + g.custom.length;
+      weekTotalCnt += dayCnt;
+      if (dayCnt > 0 && d.iso) busyIsoSet.add(String(d.iso));
+
+      const rawEvents = [];
+      if (srcFilters.lessons) {
+        g.lessons.concat(g.contLessons || []).forEach((row) => {
+          const bk = row.booking;
+          const accepted = bk.status === "accepted";
+          rawEvents.push({
+            kind: "student",
+            key: `bk:${bk.id}`,
+            color: accepted ? "blue" : "amber",
+            startMin: row.startMin,
+            endMin: row.endMin,
+            fullStartMin: row.fullStartMin,
+            fullEndMin: row.fullEndMin,
+            spansNext: Boolean(row.spansNext),
+            fromPrev: Boolean(row.fromPrev),
+            origDow: row.origDow,
+            origIso: row.origIso,
+            timeLabel: row.timeLabel,
+            title: row.tutorName || "Репетитор",
+            meta: [row.subjectName || "", row.format || "Онлайн"].filter(Boolean).join(" · "),
+            isPast: dIsPast || bk.status === "completed",
+            isCancelled: false,
+            hasConflict: false
           });
+        });
+      }
+      if (srcFilters.custom) {
+        g.custom.concat(g.contCustom || []).forEach((row) => {
+          const ev = row.ev;
+          rawEvents.push({
+            kind: "custom",
+            key: `ev:${ev.id}`,
+            color: ev.color || "blue",
+            isTask: ev.eventType === "task",
+            isDone: Boolean(ev.done),
+            startMin: row.startMin,
+            endMin: row.endMin,
+            fullStartMin: row.fullStartMin,
+            fullEndMin: row.fullEndMin,
+            spansNext: Boolean(row.spansNext),
+            fromPrev: Boolean(row.fromPrev),
+            origDow: row.origDow,
+            origIso: row.origIso,
+            timeLabel: row.timeLabel,
+            title: ev.title || "(Без названия)",
+            meta: [ev.location || "", ev.note || ""].filter(Boolean).join(" · "),
+            isPast: dIsPast,
+            isCancelled: false,
+            hasConflict: false
+          });
+        });
+      }
+      return {
+        day: d,
+        dowStr: dDowStr,
+        totalCnt: dayCnt,
+        isPast: dIsPast,
+        isToday: dIsToday,
+        isSelected: dIsSelected,
+        events: layoutFn(rawEvents)
+      };
+    });
 
-          const selectedGroup =
-            (ui.studySelectedIso && dayGroups.find((g) => g.day.iso === ui.studySelectedIso)) ||
-            dayGroups.find((g) => g.day.iso === todayIso && g.lessons.length > 0) ||
-            dayGroups.find((g) => g.day.iso >= todayIso && g.lessons.length > 0) ||
-            dayGroups.find((g) => g.lessons.length > 0) ||
-            dayGroups.find((g) => g.day.iso === todayIso) ||
-            dayGroups[0];
-          const selectedIso = selectedGroup ? selectedGroup.day.iso : (weekDays[0] && weekDays[0].iso) || "";
-          const activeLessons = selectedGroup ? selectedGroup.lessons : [];
+    const weekPicker = gcalMod.renderWeekNavHTML({
+      isPastWeek,
+      ariaLabel: "Выбор недели",
+      stepAction: "study-week-step",
+      resetAction: "study-week",
+      resetExtraAttrs: 'data-today="1"',
+      weekTitle,
+      weekRange
+    });
 
-          const daysStripHTML = `<div class="study-week-days${isPastWeek ? " is-past-week" : ""}" data-week-swipe="study" role="group" aria-label="Дни недели и количество уроков">
-            ${dayGroups.map((g) => {
-              const cnt = g.lessons.length;
-              const isOn = g.day.iso === selectedIso;
-              const isPastDay = isPastWeek || Boolean(g.day.iso && g.day.iso < todayIso);
-              return `<button type="button" class="study-week-day-btn${isOn ? " on" : ""}${cnt > 0 ? " has-lessons" : ""}${isPastDay ? " is-past" : ""}" data-a="study-day-pick" data-iso="${esc(g.day.iso)}" aria-pressed="${isOn}">
-                <span class="swd-wd">${esc(g.day.wd)}</span>
-                <span class="swd-num num">${g.day.num}</span>
-                ${cnt > 0 ? `<span class="swd-cnt num">${cnt}</span>` : `<span class="swd-dot" aria-hidden="true"></span>`}
-              </button>`;
-            }).join("")}
-          </div>`;
+    const daysStripHTML = gcalMod.renderDaysStripHTML({
+      isPastWeek,
+      swipeKey: "study",
+      ariaLabel: "Дни недели и количество уроков",
+      days: dayGroups.map((g) => ({
+        wd: g.day.wd,
+        num: g.day.num,
+        count: g.lessons.length + g.custom.length,
+        isOn: g.day.iso === selectedIso,
+        isToday: Boolean(g.day.iso && g.day.iso === todayIso),
+        isPastDay: isPastWeek || Boolean(g.day.iso && g.day.iso < todayIso),
+        action: "study-day-pick",
+        dataAttrs: `data-iso="${esc(g.day.iso)}"`
+      }))
+    });
 
-          const dayLessonsHTML = isPastWeek
-            ? (activeLessons.length
-              ? `<div class="study-day-cards">${activeLessons.map((row) => {
-                  const bk = row.booking;
-                  const isWeekly = bk.schedulePlan && bk.schedulePlan.weekly !== false;
-                  return `<article class="study-lesson-card is-past" data-booking-id="${esc(bk.id)}">
-                    <div class="study-lesson-time-row">
-                      <b class="num" style="font-size:15px">Урок в ${esc(row.hour)}</b>
-                      <span class="small muted">${esc(row.dayShort)} · ${esc(row.format)}</span>
-                    </div>
-                    <div class="study-lesson-pills">
-                      <span class="chip tc-past-chip">✓ Проведён</span>
-                      ${isWeekly ? `<span class="chip tc-past-chip">Каждую неделю</span>` : ""}
-                    </div>
-                    <div class="tutor-name-line">
-                      ${tutorAvatarHTML(row.tutor)}
-                      <div class="tutor-person-meta">
-                        <div class="tutor-title-inline">
-                          <button type="button" class="tutor-profile-jump-btn" data-a="mc-open-bid-profile" data-booking-id="${esc(bk.id)}" data-tutor-id="${esc(bk.tutorId || "")}" title="Открыть в «Откликах»"><b class="tutor-person-name">${esc(row.tutorName)}</b></button>
-                        </div>
-                        <span class="small muted">${esc(bk.exam || "ЕГЭ")} · ${esc(row.subjectName)} · ${row.isTrial ? `Пробный ${row.offerPrice.toLocaleString("ru-RU")} ₽` : `${row.offerPrice.toLocaleString("ru-RU")} ₽/ч`}</span>
-                      </div>
-                    </div>
-                  </article>`;
-                }).join("")}</div>`
-              : `<div class="empty is-past"><b>На ${esc(selectedGroup ? selectedGroup.day.fullLabel : "этот день")} прошедших занятий нет</b><span>Листайте дни или недели влево и вправо, чтобы посмотреть историю.</span></div>`)
-            : (activeLessons.length
-            ? `<div class="study-day-cards">${activeLessons.map((row) => {
-                const bk = row.booking;
-                const accepted = bk.status === "accepted";
-                const ch = tutorChannels(row.tutor);
-                const telemostUrl = String(bk.telemostUrl || ensureUnifiedTelemostUrl(st) || "").trim();
-                const isEditingTm = ui.telemostEditId === bk.id;
-                const tmBlock = telemostBlockHTML(bk, telemostUrl, isEditingTm, ui, "Зайти в Яндекс Телемост");
-                const msgTxt = `Здравствуйте, ${row.tutorName}! Пишу по уроку ${row.dayShort} в ${row.hour} (${row.subjectName}).${telemostUrl ? " Ссылка на Яндекс Телемост: " + telemostUrl : ""}`;
-                const waHref = TDATA.whatsappUrl(row.tutor, msgTxt);
-                const msgBar = (EGE.kit && typeof EGE.kit.messengerLinksHTML === "function")
-                  ? EGE.kit.messengerLinksHTML({ entity: row.tutor, available: ch, allowHoldAdd: true, message: msgTxt, primaryLabel: "WhatsApp", compact: true })
-                  : `<a class="btn confirm sm" href="${esc(waHref)}" target="_blank" rel="noopener">${icon("msg")}<span>WhatsApp</span></a>`;
-                const isWeekly = bk.schedulePlan && bk.schedulePlan.weekly !== false;
-                return `<article class="study-lesson-card" data-booking-id="${esc(bk.id)}">
-                  <div class="study-lesson-time-row">
-                    <b class="num" style="font-size:15px">Урок в ${esc(row.hour)}</b>
-                    <span class="small muted">${esc(row.dayShort)} · ${esc(row.format)}</span>
-                  </div>
-                  <div class="study-lesson-pills">
-                    ${isWeekly ? `<span class="chip accent">Каждую неделю</span>` : ""}
-                    <span class="bb-tbl-st ${accepted ? "is-confirmed" : "is-pending"}">${accepted ? "Подтверждён" : "На рассмотрении"}</span>
-                  </div>
-                  <div class="tutor-name-line">
-                    ${tutorAvatarHTML(row.tutor)}
-                    <div class="tutor-person-meta">
-                      <div class="tutor-title-inline">
-                        <button type="button" class="tutor-profile-jump-btn" data-a="mc-open-bid-profile" data-booking-id="${esc(bk.id)}" data-tutor-id="${esc(bk.tutorId || "")}" title="Открыть в «Откликах»"><b class="tutor-person-name">${esc(row.tutorName)}</b></button>
-                        ${row.tutor.verified !== false ? `<span class="verified-badge">${icon("check")}</span>` : ""}
-                      </div>
-                      <span class="small muted">${esc(bk.exam || "ЕГЭ")} · ${esc(row.subjectName)} · ${row.isTrial ? `Пробный ${row.offerPrice.toLocaleString("ru-RU")} ₽` : `${row.offerPrice.toLocaleString("ru-RU")} ₽/ч`}${row.tutor && row.tutor.id ? ` · ${ratingBtnHTML(row.tutor)}` : ""}</span>
-                    </div>
-                  </div>
-                  <div class="bid-telemost-box">${tmBlock}</div>
-                  ${msgBar}
-                  <span class="study-hold-hint">Удерживайте WhatsApp, Telegram или MAX, чтобы указать или изменить контакт</span>
-                  ${bookingTrustActionsHTML(bk, row.tutor, st)}
-                  <button type="button" class="btn ghost sm study-cancel-btn" data-a="mkt-cancel-book" data-id="${esc(bk.id)}">Отменить занятие</button>
-                </article>`;
-              }).join("")}</div>`
-            : `<div class="empty"><b>На ${esc(selectedGroup ? selectedGroup.day.fullLabel : "этот день")} занятий нет</b><span>Выберите другой день с цифрой выше или подберите преподавателя в «Поиске».</span></div>`);
+    const lessonCardsHTML = activeLessons.map((row) => {
+      const bk = row.booking;
+      const isEvFocused = selectedEvKey === ("bk:" + bk.id);
+      const isWeekly = bk.schedulePlan && bk.schedulePlan.weekly !== false;
+      if (isPastWeek) {
+        return `<article class="study-lesson-card is-past${isEvFocused ? " is-focused" : ""}" data-booking-id="${esc(bk.id)}">
+          <div class="study-lesson-time-row">
+            <b class="num" style="font-size:15px">Урок в ${esc(row.hour)}${(row.endMin - row.startMin) !== 60 ? ` · ${row.endMin - row.startMin} мин` : ""}</b>
+            <span class="small muted">${esc(row.dayShort)} · ${esc(row.format)}</span>
+          </div>
+          <div class="study-lesson-pills">
+            <span class="chip tc-past-chip">✓ Проведён</span>
+            ${isWeekly ? `<span class="chip tc-past-chip">Каждую неделю</span>` : ""}
+          </div>
+          <div class="tutor-name-line">
+            ${tutorAvatarHTML(row.tutor)}
+            <div class="tutor-person-meta">
+              <div class="tutor-title-inline">
+                <button type="button" class="tutor-profile-jump-btn" data-a="mc-open-bid-profile" data-booking-id="${esc(bk.id)}" data-tutor-id="${esc(bk.tutorId || "")}" title="Открыть в «Откликах»"><b class="tutor-person-name">${esc(row.tutorName)}</b></button>
+              </div>
+              <span class="small muted">${esc(bk.exam || "ЕГЭ")} · ${esc(row.subjectName)} · ${row.isTrial ? `Пробный ${row.offerPrice.toLocaleString("ru-RU")} ₽` : `${row.offerPrice.toLocaleString("ru-RU")} ₽/ч`}</span>
+            </div>
+          </div>
+        </article>`;
+      }
+      const accepted = bk.status === "accepted";
+      const ch = tutorChannels(row.tutor);
+      const telemostUrl = String(bk.telemostUrl || ensureUnifiedTelemostUrl(st) || "").trim();
+      const isEditingTm = ui.telemostEditId === bk.id;
+      const tmBlock = telemostBlockHTML(bk, telemostUrl, isEditingTm, ui, "Зайти в Яндекс Телемост");
+      const msgTxt = `Здравствуйте, ${row.tutorName}! Пишу по уроку ${row.dayShort} в ${row.hour} (${row.subjectName}).${telemostUrl ? " Ссылка на Яндекс Телемост: " + telemostUrl : ""}`;
+      const waHref = TDATA.whatsappUrl(row.tutor, msgTxt);
+      const msgBar = (EGE.kit && typeof EGE.kit.messengerLinksHTML === "function")
+        ? EGE.kit.messengerLinksHTML({ entity: row.tutor, available: ch, allowHoldAdd: true, message: msgTxt, primaryLabel: "WhatsApp", compact: true })
+        : `<a class="btn confirm sm" href="${esc(waHref)}" target="_blank" rel="noopener">${icon("msg")}<span>WhatsApp</span></a>`;
+      return `<article class="study-lesson-card${isEvFocused ? " is-focused" : ""}" data-booking-id="${esc(bk.id)}">
+        <div class="study-lesson-time-row">
+          <b class="num" style="font-size:15px">Урок в ${esc(row.hour)}${(row.endMin - row.startMin) !== 60 ? ` · ${row.endMin - row.startMin} мин` : ""}</b>
+          <span class="small muted">${esc(row.dayShort)} · ${esc(row.format)}</span>
+        </div>
+        <div class="study-lesson-pills">
+          ${isWeekly ? `<span class="chip accent">Каждую неделю</span>` : ""}
+          <span class="bb-tbl-st ${accepted ? "is-confirmed" : "is-pending"}">${accepted ? "Подтверждён" : "На рассмотрении"}</span>
+        </div>
+        <div class="tutor-name-line">
+          ${tutorAvatarHTML(row.tutor)}
+          <div class="tutor-person-meta">
+            <div class="tutor-title-inline">
+              <button type="button" class="tutor-profile-jump-btn" data-a="mc-open-bid-profile" data-booking-id="${esc(bk.id)}" data-tutor-id="${esc(bk.tutorId || "")}" title="Открыть в «Откликах»"><b class="tutor-person-name">${esc(row.tutorName)}</b></button>
+              ${row.tutor.verified !== false ? `<span class="verified-badge">${icon("check")}</span>` : ""}
+            </div>
+            <span class="small muted">${esc(bk.exam || "ЕГЭ")} · ${esc(row.subjectName)} · ${row.isTrial ? `Пробный ${row.offerPrice.toLocaleString("ru-RU")} ₽` : `${row.offerPrice.toLocaleString("ru-RU")} ₽/ч`}${row.tutor && row.tutor.id ? ` · ${ratingBtnHTML(row.tutor)}` : ""}</span>
+          </div>
+        </div>
+        <div class="bid-telemost-box">${tmBlock}</div>
+        ${msgBar}
+        <span class="study-hold-hint">Удерживайте WhatsApp, Telegram или MAX, чтобы указать или изменить контакт</span>
+        ${bookingTrustActionsHTML(bk, row.tutor, st)}
+        <button type="button" class="btn ghost sm study-cancel-btn" data-a="mkt-cancel-book" data-id="${esc(bk.id)}">Отменить занятие</button>
+      </article>`;
+    }).join("");
 
-          const billing = computeStudyWeekBilling(st, weekRows, weekOffset);
-          const billingBannerHTML = isPastWeek ? "" : studyBillingNoticeHTML(billing, ui, weekOffset);
+    const customDayCardsHTML = activeCustom.map((cus) => {
+      const ev = cus.ev;
+      const isEvFocused = selectedEvKey === ("ev:" + ev.id);
+      const isTask = ev.eventType === "task";
+      const isDone = Boolean(ev.done);
+      const isCardPast = isDone || isActivePast;
+      return `<article class="study-lesson-card${isCardPast ? " is-past" : ""}${isEvFocused ? " is-focused" : ""}" data-cal-ev="${esc(ev.id)}">
+        <div class="study-lesson-time-row">
+          <b class="num" style="font-size:15px">${esc(cus.startTime || "14:00")}–${esc(cus.endTime || "15:00")}</b>
+          <span class="small muted">${esc(activeDay ? activeDay.shortLabel : "")}${ev.location ? ` · ${esc(ev.location)}` : ""}</span>
+        </div>
+        <div class="study-lesson-pills">
+          <span class="chip ${isTask ? "gold" : "accent"}">${isTask ? (isDone ? "✓ Задача выполнена" : "Задача") : "Событие"}</span>
+          ${ev.weekly ? `<span class="chip">Каждую неделю</span>` : ""}
+        </div>
+        <div class="stack" style="gap:2px">
+          <b${isDone ? ' style="text-decoration:line-through;opacity:.7"' : ""}>${esc(ev.title || "(Без названия)")}</b>
+          ${ev.note ? `<span class="small muted">${esc(ev.note)}</span>` : ""}
+        </div>
+        ${ev.videoUrl ? `<a class="btn soft sm bid-telemost-join tc-connect-btn" href="${esc(ev.videoUrl)}" target="_blank" rel="noopener noreferrer" title="Подключиться по видеосвязи">${icon("video")}<span>Подключиться</span></a>` : ""}
+        <div class="row" style="gap:6px;flex-wrap:wrap">
+          ${isTask ? `<button type="button" class="btn ${isDone ? "ghost" : "confirm"} sm" data-a="study-cal-ev-toggle" data-id="${esc(ev.id)}">${isDone ? "Вернуть в работу" : "✓ Выполнено"}</button>` : ""}
+          <button type="button" class="btn ghost sm study-cancel-btn" data-a="study-cal-ev-del" data-id="${esc(ev.id)}">Удалить</button>
+        </div>
+      </article>`;
+    }).join("");
 
-          return `${billingBannerHTML}
-          <section class="stack study-cal-card" id="study-week-strip">
-            ${weekPicker}
-            ${daysStripHTML}
-            <div class="study-day-panel${isPastWeek ? " is-past-week" : ""}">
+    const dayLessonsHTML = (lessonCardsHTML || customDayCardsHTML)
+      ? `<div class="study-day-cards">${lessonCardsHTML}${customDayCardsHTML}</div>`
+      : (isActivePast
+        ? `<div class="empty is-past"><b>На ${esc(activeDay ? activeDay.fullLabel : "этот день")} прошедших занятий нет</b><span>Листайте дни или недели влево и вправо, чтобы посмотреть историю.</span></div>`
+        : `<div class="empty"><b>${!bookedList.length ? "Вы пока не записаны ни к одному преподавателю" : `На ${esc(activeDay ? activeDay.fullLabel : "этот день")} событий нет`}</b><span>Нажмите «+ Добавить», чтобы запланировать задачу, или найдите преподавателя в «Поиске».</span></div>`);
+
+    const capFn = typeof gcalMod.capFirstStr === "function" ? gcalMod.capFirstStr : ((s) => String(s || ""));
+    const monthHeading = typeof gcalMod.formatWeekMonthHeading === "function" ? gcalMod.formatWeekMonthHeading(weekDays) : weekRange;
+    const miniAnchorIso = String((weekDays[3] && weekDays[3].iso) || (weekDays[0] && weekDays[0].iso) || todayIso);
+    const miniModel = typeof gcalMod.buildMiniMonthModel === "function"
+      ? gcalMod.buildMiniMonthModel(miniAnchorIso, weekDays, todayIso, String(selectedIso || ""), busyIsoSet)
+      : { monthLabel: monthHeading, cells: [] };
+    const miniWdLabels = Array.isArray(gcalMod.GCAL_MINI_WD) ? gcalMod.GCAL_MINI_WD : GCAL_MINI_WD_FALLBACK;
+    const tzOptions = Array.isArray(tc.TZ_OPTIONS) ? tc.TZ_OPTIONS : TZ_FALLBACK;
+
+    const draftState = (sd.calAddDraft && typeof sd.calAddDraft === "object") ? sd.calAddDraft : {};
+    const draftType = draftState.type === "task" ? "task" : "event";
+    const draftColor = ["blue", "amber", "green", "purple", "rose"].includes(draftState.color) ? draftState.color : "blue";
+    const draftStartMin = snapQuarterSafe(parseMinSafe(sd.calAddHour || "14:00", 14 * 60));
+    const draftMaxEnd = Math.min(2880, draftStartMin + 24 * 60);
+    const draftEndRaw = parseEndSafe(sd.calAddEndHour, draftStartMin, Math.min(draftMaxEnd, draftStartMin + 60), false);
+    const draftEndMin = Math.min(draftMaxEnd, Math.max(draftStartMin + 15, snapQuarterSafe(draftEndRaw, draftMaxEnd)));
+    const draftStartStr = fmtMinSafe(draftStartMin);
+    const draftEndStr = fmtEndValSafe(draftEndMin);
+    const HOUR_H = 60;
+    const draftOverflowMin = Math.max(0, draftEndMin - 1440);
+    const draftDay1EndMin = Math.min(1440, draftEndMin);
+    const draftTopPx = Math.max(0, Math.round((draftStartMin / 60) * HOUR_H));
+    const draftHeightPx = Math.max(15, Math.round(((draftDay1EndMin - draftStartMin) / 60) * HOUR_H) - 1);
+    const draftNextHeightPx = draftOverflowMin > 0 ? Math.max(15, Math.round((draftOverflowMin / 60) * HOUR_H) - 1) : 0;
+    const draftAnchorIso = String(sd.calAddDayIso || (activeDay && activeDay.iso) || "");
+    const draftAnchorDow = Number(activeDowStr);
+    const draftNextDay = neighborDayFn({ dow: draftAnchorDow, iso: draftAnchorIso }, 1);
+    const draftNextDowStr = draftNextDay ? String(draftNextDay.dow) : "";
+    const draftNextIso = draftNextDay ? String(draftNextDay.iso || "") : "";
+    const gridHours = Array.from({ length: 24 }, (_, hh) => `${String(hh).padStart(2, "0")}:00`);
+    const gridTotalH = gridHours.length * HOUR_H;
+    const nowMin = nowInTz.getUTCHours() * 60 + nowInTz.getUTCMinutes();
+    const nowTopPx = Math.round((nowMin / 60) * HOUR_H);
+    const activeColIdx = Math.max(0, weekDays.findIndex((wd) => String(wd.iso) === String(selectedIso)));
+    const gcalTotalVisible = gcalCols.reduce((sum, col) => sum + col.events.length, 0);
+
+    const gcalTopbarHTML = `<div class="tc-gcal-topbar" role="toolbar" aria-label="Управление календарём недели">
+      <div class="tc-gcal-tb-left">
+        <button type="button" class="icon-btn sm tc-gcal-aside-btn" data-a="study-gcal-aside-toggle" aria-pressed="${!asideCollapsed}" title="${asideCollapsed ? "Показать боковую панель календаря" : "Скрыть боковую панель календаря"}">${icon("cal")}</button>
+        <button type="button" class="btn ghost sm tc-gcal-today-btn" data-a="study-week" data-w="0" data-today="1">Сегодня</button>
+        <div class="tc-gcal-nav-pair">
+          <button type="button" class="icon-btn sm" data-a="study-week-step" data-delta="-1" aria-label="Предыдущая неделя" title="Прошлая неделя">‹</button>
+          <button type="button" class="icon-btn sm" data-a="study-week-step" data-delta="1" aria-label="Следующая неделя" title="Следующая неделя">›</button>
+        </div>
+        <h2 class="tc-gcal-month-title">${esc(monthHeading)}</h2>
+        <span class="chip tc-gcal-week-chip">${esc(weekTitle)} · ${weekTotalCnt}</span>
+      </div>
+      <div class="tc-gcal-tb-right">
+        <button type="button" class="btn soft sm" data-a="study-cal-open-add" data-hour="14:00">+ Добавить</button>
+        <div class="hh-seg tc-gcal-view-seg" role="group" aria-label="Вид календаря">
+          <button type="button" data-a="study-gcal-view" data-v="week" aria-pressed="${desktopMode === "week"}">Неделя</button>
+          <button type="button" data-a="study-gcal-view" data-v="list" aria-pressed="${desktopMode === "list"}">Список</button>
+        </div>
+      </div>
+    </div>`;
+
+    const miniMonthHTML = gcalMod.renderMiniMonthHTML({
+      miniModel,
+      wdLabels: miniWdLabels,
+      stepAction: "study-week-step",
+      jumpAction: "study-cal-jump-iso"
+    });
+
+    const calFiltersHTML = `<div class="tc-gcal-sources" aria-label="Мои календари">
+      <div class="tc-gcal-sources-title">Мои календари</div>
+      <button type="button" class="tc-gcal-src-btn is-student${srcFilters.lessons ? " is-on" : ""}" data-a="study-gcal-filter" data-src="lessons" aria-pressed="${srcFilters.lessons}">
+        <span class="tc-gcal-src-box" aria-hidden="true">${srcFilters.lessons ? "✓" : ""}</span>
+        <span>Мои уроки</span>
+      </button>
+      <button type="button" class="tc-gcal-src-btn is-custom${srcFilters.custom ? " is-on" : ""}" data-a="study-gcal-filter" data-src="custom" aria-pressed="${srcFilters.custom}">
+        <span class="tc-gcal-src-box" aria-hidden="true">${srcFilters.custom ? "✓" : ""}</span>
+        <span>События и задачи</span>
+      </button>
+    </div>`;
+
+    const calAddPopoverHTML = sd.calAddOpen ? (() => {
+      const popSide = activeColIdx >= 3 ? "left" : "right";
+      let calOwnerName = "Мой календарь";
+      try {
+        const pf = typeof _ctx.profile === "function" ? _ctx.profile() : null;
+        if (pf && pf.name) calOwnerName = String(pf.name);
+      } catch (_) {}
+      return gcalMod.renderGcalAddPopoverHTML({
+        popSide,
+        closeAction: "study-cal-close-add",
+        formAction: "study-cal-add",
+        inputDataAttr: "data-study-cal",
+        titleName: "title",
+        titleValue: draftState.title || "",
+        titleRequired: false,
+        titleMaxLen: 80,
+        titlePlaceholder: draftType === "task" ? "Добавьте задачу или ДЗ" : "Добавьте название",
+        activeTab: draftType,
+        tabs: [
+          { id: "event", label: "Событие", action: "study-cal-add-type" },
+          { id: "task", label: "Задача", action: "study-cal-add-type" }
+        ],
+        dateHTML: esc(capFn(activeDay ? (activeDay.fullLabel || activeDay.shortLabel) : "")),
+        startStr: draftStartStr,
+        endStr: draftEndStr,
+        tzLabel: stuTz,
+        weekly: Boolean(draftState.weekly),
+        repeatAction: "study-cal-add-repeat",
+        videoValue: draftState.videoUrl || "",
+        telemostAction: "study-cal-add-telemost",
+        locationValue: draftState.location || "",
+        locationPlaceholder: "Добавить место (Онлайн / Школа / Дом)",
+        locationChoices: ["Онлайн", "Школа", "Дом"],
+        locationPickAction: "study-cal-add-loc-pick",
+        noteValue: draftState.note || "",
+        notePlaceholder: "Добавить заметку или тему",
+        ownerName: calOwnerName,
+        color: draftColor,
+        colorAction: "study-cal-add-color"
+      });
+    })() : "";
+
+    const gcalDesktopHTML = gcalMod.renderGcalWeekGridHTML({
+      id: "study-gcal-week",
+      asideHTML: `${miniMonthHTML}\n        ${calFiltersHTML}`,
+      cols: gcalCols,
+      gridHours,
+      gridTotalH,
+      hourH: HOUR_H,
+      startHour: 0,
+      endHour: 24,
+      tzOptions,
+      activeTz: stuTz,
+      tzDataAttr: "data-study-cal",
+      dayHeaderAction: "study-gcal-day",
+      dayHeaderAttrsFn: (col) => `data-iso="${esc((col.day && col.day.iso) || "")}" data-dow="${esc(col.dowStr)}" data-inspect="1"`,
+      cellAction: "study-cal-open-add",
+      showNowLine: true,
+      nowTopPx,
+      draft: sd.calAddOpen ? {
+        title: String(draftState.title || "").trim(),
+        startStr: draftStartStr,
+        endStr: draftEndStr,
+        timeLabel: `${draftStartStr} – ${typeof gcalMod.formatEndLabel === "function" ? gcalMod.formatEndLabel(draftEndMin) : (draftEndMin > 1440 ? `${fmtMinSafe(draftEndMin - 1440)} (+1 д.)` : draftEndStr)}`,
+        topPx: draftTopPx,
+        heightPx: draftHeightPx,
+        overflowEndMin: draftOverflowMin,
+        nextHeightPx: draftNextHeightPx,
+        nextEndStr: fmtMinSafe(draftOverflowMin),
+        color: draftColor
+      } : null,
+      isDraftColFn: (col) => Boolean((sd.calAddDayIso && col.day && col.day.iso && String(sd.calAddDayIso) === String(col.day.iso)) || (!sd.calAddDayIso && col.dowStr === activeDowStr)),
+      isDraftNextColFn: (col) => Boolean(draftOverflowMin > 0 && draftNextDay && ((draftNextIso && col.day && col.day.iso && String(draftNextIso) === String(col.day.iso)) || (!draftNextIso && col.dowStr === draftNextDowStr))),
+      selectedEvKey,
+      eventAction: "study-gcal-select",
+      eventAttrsFn: (col, ev) => `data-iso="${esc(ev.origIso || (col.day && col.day.iso) || "")}" data-dow="${esc(ev.origDow || col.dowStr)}" data-ev-key="${esc(ev.key)}" data-ev-kind="${esc(ev.kind)}" data-start-min="${ev.fullStartMin != null ? ev.fullStartMin : ev.startMin}" data-end-min="${ev.fullEndMin != null ? ev.fullEndMin : ev.endMin}" data-ev-part="${ev.fromPrev ? "cont" : (ev.spansNext ? "start" : "single")}" data-ev-iso="${esc(ev.origIso || (col.day && col.day.iso) || "")}"`,
+      emptyHTML: gcalTotalVisible === 0 && !sd.calAddOpen ? `<div class="tc-gcal-empty-float">
+            <span>${!bookedList.length ? "Вы пока не записаны ни к одному преподавателю" : "На этой неделе событий нет"}</span>
+            <button type="button" class="btn soft sm" data-a="study-cal-open-add" data-hour="14:00">+ Добавить</button>
+            ${!bookedList.length ? `<button type="button" class="btn ghost sm" data-a="go" data-v="market">Найти репетитора</button>` : ""}
+          </div>` : ""
+    });
+
+    if (desktopMode === "week" && typeof tc.scheduleRestoreGcalScroll === "function") {
+      tc.scheduleRestoreGcalScroll(sd.calAddOpen);
+    }
+
+    const billing = computeStudyWeekBilling(st, weekRows, weekOffset);
+    const billingBannerHTML = (!activeStudyBookings.length || isPastWeek) ? "" : studyBillingNoticeHTML(billing, ui, weekOffset);
+
+    const enrolledSection = `${billingBannerHTML}
+      <section class="stack study-cal-card tc-cal-mode-${desktopMode}" id="study-week-strip">
+        ${gcalTopbarHTML}
+        <div class="tc-cal-mobile-head">
+          <div class="tc-cal-toolbar">
+            <button type="button" class="btn soft sm" data-a="study-cal-open-add" data-hour="14:00">+ Добавить</button>
+          </div>
+          ${weekPicker}
+          ${daysStripHTML}
+        </div>
+        ${calAddPopoverHTML}
+        ${(() => {
+          const gcalApi = EGE.gcal;
+          if (gcalApi && typeof gcalApi.bindGcalInspectorResizer === "function") gcalApi.bindGcalInspectorResizer();
+          const inspectorW = (gcalApi && typeof gcalApi.readInspectorWidth === "function") ? gcalApi.readInspectorWidth() : 340;
+          const resizerHTML = (gcalApi && typeof gcalApi.renderGcalResizerHTML === "function") ? gcalApi.renderGcalResizerHTML("study-gcal-inspector-close") : "";
+          return `<div class="tc-gcal-shell is-mode-${desktopMode}${inspectorOpen ? " has-inspector" : ""}${asideCollapsed ? " is-aside-collapsed" : ""}" style="--gcal-inspector-w:${inspectorW}px">
+          ${gcalDesktopHTML}
+          ${resizerHTML}
+          <div class="tc-gcal-inspector-wrap">`;
+        })()}
+            <div class="study-day-panel${isActivePast ? " is-past-week" : ""}">
               <div class="row between" style="gap:8px;flex-wrap:wrap;align-items:center">
-                <b>${esc(selectedGroup ? selectedGroup.day.fullLabel : "")}</b>
+                <b>${esc(activeDay ? activeDay.fullLabel : "")}</b>
                 <div class="row" style="gap:6px;align-items:center">
-                  ${isPastWeek ? `<span class="chip tc-past-chip">Прошедшая неделя</span>` : ""}
-                  <span class="chip num">${activeLessons.length} ${plural(activeLessons.length, "урок", "урока", "уроков")}</span>
+                  ${isActivePast ? `<span class="chip tc-past-chip">${isPastWeek ? "Прошедшая неделя" : "Прошедший день"}</span>` : ""}
+                  <span class="chip num">${totalDayCount} ${plural(totalDayCount, "урок", "урока", "уроков")}</span>
+                  <button type="button" class="icon-btn sm tc-gcal-inspector-close" data-a="study-gcal-inspector-close" aria-label="Закрыть панель дня">${icon("x")}</button>
                 </div>
               </div>
               ${dayLessonsHTML}
             </div>
-          </section>`;
-        })();
+          </div>
+        </div>
+      </section>`;
 
     return `${header}
       ${enrolledSection}
@@ -2427,6 +3191,157 @@
       if (typeof _ctx.scheduleRender === "function") _ctx.scheduleRender();
       return true;
     }
+    if (act === "study-gcal-aside-toggle") {
+      const cs = sCalState();
+      cs.asideCollapsed = !cs.asideCollapsed;
+      saveStudentCal();
+      if (typeof _ctx.scheduleRender === "function") _ctx.scheduleRender();
+      return true;
+    }
+    if (act === "study-gcal-view") {
+      const cs = sCalState();
+      cs.desktopMode = d.v === "list" ? "list" : "week";
+      saveStudentCal();
+      if (typeof _ctx.scheduleRender === "function") _ctx.scheduleRender();
+      return true;
+    }
+    if (act === "study-gcal-filter") {
+      const cs = sCalState();
+      const src = String(d.src || "");
+      if (src === "lessons" || src === "custom") {
+        cs.filters = cs.filters || { lessons: true, custom: true };
+        cs.filters[src] = cs.filters[src] === false;
+        saveStudentCal();
+        if (typeof _ctx.scheduleRender === "function") _ctx.scheduleRender();
+      }
+      return true;
+    }
+    if (act === "study-gcal-day") {
+      const cs = sCalState();
+      if (d.iso) ui.studySelectedIso = String(d.iso);
+      cs.selectedEvKey = "";
+      if (d.inspect === "1") cs.inspectorOpen = true;
+      saveStudentCal();
+      if (typeof _ctx.scheduleRender === "function") _ctx.scheduleRender();
+      return true;
+    }
+    if (act === "study-gcal-select") {
+      const cs = sCalState();
+      if (d.iso) ui.studySelectedIso = String(d.iso);
+      cs.selectedEvKey = String(d.evKey || "");
+      cs.inspectorOpen = true;
+      saveStudentCal();
+      if (typeof _ctx.scheduleRender === "function") _ctx.scheduleRender();
+      return true;
+    }
+    if (act === "study-gcal-inspector-close") {
+      const cs = sCalState();
+      cs.inspectorOpen = false;
+      cs.selectedEvKey = "";
+      saveStudentCal();
+      if (typeof _ctx.scheduleRender === "function") _ctx.scheduleRender();
+      return true;
+    }
+    if (act === "study-cal-jump-iso") {
+      const targetIso = String(d.iso || "");
+      const m = targetIso.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+      const TDATA = getTDATA();
+      if (m && TDATA && typeof TDATA.buildWeekDays === "function") {
+        const curWeekDays = TDATA.buildWeekDays(0, studyTodayIso(sCalState()));
+        const curMon = curWeekDays[0] && curWeekDays[0].iso ? curWeekDays[0].iso.match(/^(\d{4})-(\d{2})-(\d{2})$/) : null;
+        if (curMon) {
+          const tMs = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+          const cMs = Date.UTC(Number(curMon[1]), Number(curMon[2]) - 1, Number(curMon[3]));
+          const diffDays = Math.round((tMs - cMs) / 86400000);
+          ui.studyWeekOffset = Math.max(-12, Math.min(12, Math.floor(diffDays / 7)));
+        }
+        ui.studySelectedIso = targetIso;
+        sCalState().selectedEvKey = "";
+        saveStudentCal();
+        if (typeof _ctx.scheduleRender === "function") _ctx.scheduleRender();
+      }
+      return true;
+    }
+    if (act === "study-cal-open-add") {
+      openStudyCalAddDraft({
+        dayIso: d.iso || ui.studySelectedIso || "",
+        dow: d.dow || "",
+        colIdx: d.colIdx != null ? Number(d.colIdx) : -1,
+        hour: d.hour || "14:00"
+      });
+      return true;
+    }
+    if (act === "study-cal-close-add") {
+      closeStudyCalPopovers();
+      return true;
+    }
+    if (act === "study-cal-add-type") {
+      const sd = stuDraftState();
+      if (sd.calAddDraft) {
+        sd.calAddDraft.type = d.type === "task" ? "task" : "event";
+        if (typeof _ctx.scheduleRender === "function") _ctx.scheduleRender();
+      }
+      return true;
+    }
+    if (act === "study-cal-add-repeat") {
+      const sd = stuDraftState();
+      if (sd.calAddDraft) {
+        sd.calAddDraft.weekly = !sd.calAddDraft.weekly;
+        if (typeof _ctx.scheduleRender === "function") _ctx.scheduleRender();
+      }
+      return true;
+    }
+    if (act === "study-cal-add-telemost") {
+      const sd = stuDraftState();
+      if (sd.calAddDraft) {
+        sd.calAddDraft.videoUrl = generateTelemostUrl();
+        if (typeof _ctx.scheduleRender === "function") _ctx.scheduleRender();
+      }
+      return true;
+    }
+    if (act === "study-cal-add-loc-pick") {
+      const sd = stuDraftState();
+      if (sd.calAddDraft) {
+        const val = String(d.val || "");
+        sd.calAddDraft.location = sd.calAddDraft.location === val ? "" : val;
+        if (typeof _ctx.scheduleRender === "function") _ctx.scheduleRender();
+      }
+      return true;
+    }
+    if (act === "study-cal-add-color") {
+      const sd = stuDraftState();
+      if (sd.calAddDraft && ["blue", "amber", "green", "purple", "rose"].includes(String(d.color || ""))) {
+        sd.calAddDraft.color = String(d.color);
+        if (typeof _ctx.scheduleRender === "function") _ctx.scheduleRender();
+      }
+      return true;
+    }
+    if (act === "study-cal-ev-toggle") {
+      const cs = sCalState();
+      const id = String(d.id || "");
+      const ev = (cs.customEvents || []).find((x) => x && x.id === id);
+      if (ev) {
+        ev.done = !ev.done;
+        saveStudentCal();
+        if (typeof _ctx.scheduleRender === "function") _ctx.scheduleRender();
+      }
+      return true;
+    }
+    if (act === "study-cal-ev-del") {
+      const cs = sCalState();
+      const id = String(d.id || "");
+      cs.customEvents = (cs.customEvents || []).filter((x) => !x || x.id !== id);
+      if (cs.selectedEvKey === ("ev:" + id)) cs.selectedEvKey = "";
+      saveStudentCal();
+      if (typeof _ctx.scheduleRender === "function") _ctx.scheduleRender();
+      return true;
+    }
+    return false;
+  }
+
+  function handleSubmit(form) {
+    const fname = form && form.dataset && form.dataset.f;
+    if (fname === "study-cal-add") return submitStudyCalAdd(form);
     return false;
   }
 
@@ -2434,6 +3349,49 @@
     if (!el || !el.dataset) return false;
     const ui = getUi();
     const act = el.dataset.a || el.id || "";
+    const scKey = el.dataset.studyCal || "";
+    if (scKey) {
+      if (scKey === "timezone") {
+        const cs = sCalState();
+        cs.timezone = String(el.value || "UTC+3");
+        saveStudentCal();
+        if (typeof _ctx.scheduleRender === "function") _ctx.scheduleRender();
+        return true;
+      }
+      const sd = stuDraftState();
+      if (scKey === "calAddStart") {
+        sd.calAddHour = String(el.value || "14:00");
+        const sMin = snapQuarterSafe(parseMinSafe(sd.calAddHour, 14 * 60));
+        const maxEnd = Math.min(2880, sMin + 24 * 60);
+        const eMin = parseEndSafe(sd.calAddEndHour, sMin, Math.min(maxEnd, sMin + 60), false);
+        if (eMin <= sMin) sd.calAddEndHour = fmtEndValSafe(Math.min(maxEnd, sMin + 60));
+        else sd.calAddEndHour = fmtEndValSafe(Math.min(maxEnd, eMin));
+        if (typeof _ctx.scheduleRender === "function") _ctx.scheduleRender();
+        return true;
+      }
+      if (scKey === "calAddEnd") {
+        const sMin = snapQuarterSafe(parseMinSafe(sd.calAddHour || "14:00", 14 * 60));
+        const maxEnd = Math.min(2880, sMin + 24 * 60);
+        const eMin = Math.min(maxEnd, Math.max(sMin + 15, parseEndSafe(el.value || "15:00", sMin, sMin + 60, false)));
+        sd.calAddEndHour = fmtEndValSafe(eMin);
+        if (typeof _ctx.scheduleRender === "function") _ctx.scheduleRender();
+        return true;
+      }
+      if (sd.calAddDraft) {
+        if (scKey === "calAddTitle") {
+          sd.calAddDraft.title = String(el.value || "");
+          if (typeof document !== "undefined" && typeof document.querySelectorAll === "function") {
+            document.querySelectorAll("#tc-gcal-draft-ev .tc-gcal-ev-title, #tc-gcal-draft-ev-next .tc-gcal-ev-title").forEach((n) => {
+              n.textContent = String(el.value || "").trim() || "(Без названия)";
+            });
+          }
+        }
+        else if (scKey === "calAddVideo") sd.calAddDraft.videoUrl = String(el.value || "");
+        else if (scKey === "calAddLocation") sd.calAddDraft.location = String(el.value || "");
+        else if (scKey === "calAddNote") sd.calAddDraft.note = String(el.value || "");
+        return true;
+      }
+    }
     if (act === "mkt-bk-q") {
       ui.mktBkQuery = String(el.value || "");
       if (typeof _ctx.scheduleRender === "function") _ctx.scheduleRender();
@@ -2461,9 +3419,21 @@
       const el = e && e.target;
       const d = el && el.dataset;
       const act = (d && d.a) || (el && el.id) || "";
-      if (act === "mkt-bk-q" || act === "study-chats-q") {
+      if (act === "mkt-bk-q" || act === "study-chats-q" || (d && d.studyCal)) {
         handleInput(el);
       }
+    });
+    document.addEventListener("change", (e) => {
+      const el = e && e.target;
+      if (el && el.dataset && el.dataset.studyCal) {
+        handleInput(el);
+      }
+    });
+    document.addEventListener("submit", (e) => {
+      const f = e && e.target && typeof e.target.closest === "function" ? e.target.closest("form[data-f]") : null;
+      if (!f || !f.dataset || f.dataset.f !== "study-cal-add") return;
+      if (typeof e.preventDefault === "function") e.preventDefault();
+      handleSubmit(f);
     });
   }
 
@@ -2620,10 +3590,10 @@
             </div>
           </div>
 
-          <div class="field">
-            <label for="review-comment">Отзыв о преподавателе</label>
-            <textarea class="input" id="review-comment" rows="3" maxlength="600" placeholder="Расскажите, как прошёл урок, насколько понятна подача и помог ли разбор…">${esc(rm.comment || "")}</textarea>
-          </div>
+          <fieldset class="stu-notch-field is-textarea">
+            <legend><label for="review-comment">Отзыв о преподавателе</label></legend>
+            <textarea class="stu-notch-textarea" id="review-comment" rows="3" maxlength="600" placeholder="Расскажите, как прошёл урок, насколько понятна подача и помог ли разбор…">${esc(rm.comment || "")}</textarea>
+          </fieldset>
           ${rm.error ? `<div class="auth-err" role="alert">${esc(rm.error)}</div>` : ""}
         </div>
         <div class="sheet-foot is-centered" style="gap:8px;flex-wrap:wrap">
@@ -2683,10 +3653,10 @@
             </div>
           </div>
 
-          <div class="field">
-            <label for="dispute-comment">Подробности для модератора</label>
-            <textarea class="input" id="dispute-comment" rows="3" maxlength="600" placeholder="Опишите ситуацию: например, репетитор не подключился или методика не подошла (минимум 4 символа)…">${esc(dm.comment || "")}</textarea>
-          </div>
+          <fieldset class="stu-notch-field is-textarea">
+            <legend><label for="dispute-comment">Подробности для модератора</label></legend>
+            <textarea class="stu-notch-textarea" id="dispute-comment" rows="3" maxlength="600" placeholder="Опишите ситуацию: например, репетитор не подключился или методика не подошла (минимум 4 символа)…">${esc(dm.comment || "")}</textarea>
+          </fieldset>
           ${dm.error ? `<div class="auth-err" role="alert">${esc(dm.error)}</div>` : ""}
         </div>
         <div class="sheet-foot is-centered" style="gap:8px;flex-wrap:wrap">
@@ -2735,7 +3705,14 @@
     viewStudy,
     updateBookingModalLive,
     publishStudentBid,
+    sCalState,
+    openStudyCalAddDraft,
+    getStudyCalDraftTimes,
+    setStudyCalDraftEnd,
+    closeStudyCalPopovers,
+    updateStudyCalEventSchedule,
     handleAction,
+    handleSubmit,
     handleInput
   };
 })();

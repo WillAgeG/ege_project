@@ -14,13 +14,13 @@ from pydantic import BaseModel, Field
 
 from ..config import Settings
 from ..media_storage import (
-    MediaValidationError,
     create_media_storage,
     detect_and_validate_media,
     normalize_avatar_image,
 )
 from .admin import _clamp_limit, _extract_admin_token, _require_admin
 from .auth_docs import current_user, require_tutor, require_user
+from .telegram import send_telegram_to_user
 
 
 class AdminVerificationReviewPayload(BaseModel):
@@ -45,11 +45,11 @@ def _sanitize_filename(raw: str | None, fallback_ext: str) -> str:
     return clean or f"upload.{fallback_ext}"
 
 
-def _resolve_public_redirect_url(storage: Any, asset_id: str, asset: dict[str, Any]) -> str | None:
+async def _resolve_public_redirect_url(storage: Any, asset_id: str, asset: dict[str, Any]) -> str | None:
     pub = storage.public_url_for(asset_id, asset["bucket"], asset["objectKey"])
     if isinstance(pub, str) and pub.startswith(("http://", "https://")):
         return pub
-    presigned = storage.presign_get_url(asset["bucket"], asset["objectKey"])
+    presigned = await storage.presign_get_url_async(asset["bucket"], asset["objectKey"])
     if isinstance(presigned, str) and presigned.startswith(("http://", "https://")):
         return presigned
     return None
@@ -133,7 +133,7 @@ def create_media_router(settings: Settings) -> APIRouter:
         storage = _storage_from(request, settings)
         want_redirect = settings.media.public_redirect if redirect is None else bool(redirect)
         if want_redirect:
-            target_url = _resolve_public_redirect_url(storage, asset_id, asset)
+            target_url = await _resolve_public_redirect_url(storage, asset_id, asset)
             if target_url:
                 return RedirectResponse(
                     url=target_url,
@@ -269,7 +269,7 @@ def create_media_router(settings: Settings) -> APIRouter:
         storage = _storage_from(request, settings)
         want_redirect = settings.media.private_presign_redirect if redirect is None else bool(redirect)
         if want_redirect:
-            presigned = storage.presign_get_url(asset["bucket"], asset["objectKey"])
+            presigned = await storage.presign_get_url_async(asset["bucket"], asset["objectKey"])
             if isinstance(presigned, str) and presigned.startswith(("http://", "https://")):
                 return RedirectResponse(
                     url=presigned,
@@ -305,7 +305,7 @@ def create_media_router(settings: Settings) -> APIRouter:
         )
         for item in items:
             item["fileUrl"] = f"/api/admin/verifications/{item['id']}/file"
-            presigned = storage.presign_get_url(item["bucket"], item["objectKey"]) if item.get("objectKey") else None
+            presigned = await storage.presign_get_url_async(item["bucket"], item["objectKey"]) if item.get("objectKey") else None
             if presigned:
                 item["presignedUrl"] = presigned
         return {"ok": True, "verifications": items}
@@ -326,7 +326,7 @@ def create_media_router(settings: Settings) -> APIRouter:
         storage = _storage_from(request, settings)
         want_redirect = settings.media.private_presign_redirect if redirect is None else bool(redirect)
         if want_redirect:
-            presigned = storage.presign_get_url(ver["bucket"], ver["objectKey"])
+            presigned = await storage.presign_get_url_async(ver["bucket"], ver["objectKey"])
             if isinstance(presigned, str) and presigned.startswith(("http://", "https://")):
                 return RedirectResponse(
                     url=presigned,
@@ -387,25 +387,19 @@ def create_media_router(settings: Settings) -> APIRouter:
         tg = getattr(request.app.state, "telegram", None)
         uid = ver.get("userId")
         if tg is not None and uid is not None:
-            try:
-                binding = request.app.state.db.get_telegram_binding(int(uid), by_user=True)
-                chat_id = binding.get("chatId") if binding else None
-                if chat_id and binding.get("notificationsEnabled", True):
-                    if ver.get("status") == "approved":
-                        txt = (
-                            f"✅ <b>Верификация пройдена</b>\n"
-                            f"Документ «{tg._esc(ver.get('title') or ver.get('docType'))}» одобрен. "
-                            f"Вашей анкете присвоена синяя галочка «Проверен»."
-                        )
-                    else:
-                        reason = f"\nПричина: {tg._esc(ver.get('reviewNote'))}" if ver.get("reviewNote") else ""
-                        txt = (
-                            f"❌ <b>Документ верификации отклонён</b>\n"
-                            f"Документ «{tg._esc(ver.get('title') or ver.get('docType'))}» не прошёл проверку.{reason}"
-                        )
-                    await tg._safe_send(chat_id, txt)
-            except Exception:
-                pass
+            if ver.get("status") == "approved":
+                txt = (
+                    f"✅ <b>Верификация пройдена</b>\n"
+                    f"Документ «{tg._esc(ver.get('title') or ver.get('docType'))}» одобрен. "
+                    f"Вашей анкете присвоена синяя галочка «Проверен»."
+                )
+            else:
+                reason = f"\nПричина: {tg._esc(ver.get('reviewNote'))}" if ver.get("reviewNote") else ""
+                txt = (
+                    f"❌ <b>Документ верификации отклонён</b>\n"
+                    f"Документ «{tg._esc(ver.get('title') or ver.get('docType'))}» не прошёл проверку.{reason}"
+                )
+            await send_telegram_to_user(request.app.state.db, tg, int(uid), txt)
 
         return {"ok": True, **res}
 

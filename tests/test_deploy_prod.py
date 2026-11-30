@@ -86,6 +86,15 @@ def test_compose_topology_and_152fz_isolation() -> None:
     assert caddy_svc["networks"] == ["edge"]
     assert any("Caddyfile" in v for v in caddy_svc["volumes"])
 
+    # Опциональный сервис Rustus TUS (приём 5 ГБ файлов мимо Python-воркеров)
+    rustus_svc = services["rustus"]
+    assert "rustus" in rustus_svc["profiles"]
+    assert "ghcr.io/s3rius/rustus:" in rustus_svc["image"]
+    assert "ports" not in rustus_svc
+    assert set(rustus_svc["networks"]) == {"edge", "backend_internal"}
+    assert str(rustus_svc["environment"]["RUSTUS_MAX_FILE_SIZE"]) == "5368709120"
+    assert "/api/teacher-agent/uploads/rustus-hook" in str(rustus_svc["environment"]["RUSTUS_HOOKS_HTTP_URLS"])
+
     # Опциональный профиль Telegram bot polling
     bot_svc = services["bot"]
     assert "bot-polling" in bot_svc["profiles"]
@@ -146,6 +155,9 @@ def test_caddy_nginx_and_dockerfile_hardening() -> None:
         "-Server",
         "admin:8501",
         "/openapi.json",
+        "/api/teacher-agent/uploads*",
+        "/tus*",
+        "rustus:1081",
     ):
         assert token in caddyfile
 
@@ -166,6 +178,9 @@ def test_caddy_nginx_and_dockerfile_hardening() -> None:
         "/_stcore/stream",
         "http://app:8000",
         "http://admin:8501",
+        "/api/teacher-agent/uploads/",
+        "/tus/",
+        "proxy_request_buffering off",
     ):
         assert token in nginx_conf
 
@@ -174,8 +189,10 @@ def test_caddy_nginx_and_dockerfile_hardening() -> None:
     assert "HEALTHCHECK" in app_df
     assert "openssl" in app_df
     assert "postgresql-client" in app_df
+    assert "granian" in app_df
+    assert "--interface asgi" in app_df
     assert "--workers ${WEB_CONCURRENCY:-2}" in app_df
-    assert "--proxy-headers" in app_df
+    assert "--http auto" in app_df
 
     adm_df = (ROOT_DIR / "admin_streamlit/Dockerfile").read_text(encoding="utf-8")
     assert "USER vektor" in adm_df
@@ -370,3 +387,74 @@ def test_deploy_scripts_syntax_and_preflight_validation(tmp_path: Path) -> None:
         ).returncode
         == 0
     )
+
+
+def test_orjson_fast_json_and_trusted_proxy_middleware(tmp_path: Path) -> None:
+    import asyncio
+    import json as std_json
+    from backend import fast_json
+    from backend.fast_json import FastORJSONResponse
+    from backend.main import TrustedProxyHeadersMiddleware, create_app
+
+    sample = {"title": "Математический анализ", 42: "int-key", "arr": [1, 2, 3]}
+    raw_bytes = fast_json.dumps_bytes(sample)
+    assert isinstance(raw_bytes, bytes)
+    assert '"Математический анализ"' in raw_bytes.decode("utf-8")
+    assert '"42":"int-key"' in raw_bytes.decode("utf-8")
+    import orjson
+
+    assert fast_json.loads(raw_bytes)["title"] == "Математический анализ"
+    assert issubclass(orjson.JSONDecodeError, std_json.JSONDecodeError)
+    assert issubclass(fast_json.JSONDecodeError, Exception)
+    with pytest.raises(std_json.JSONDecodeError):
+        fast_json.loads("{bad json")
+
+    settings = Settings(db_path=tmp_path / "proxy_mw.db", env="development", dev_demo_mode=True)
+    app = create_app(settings)
+    assert app.router.default_response_class is FastORJSONResponse
+
+    # Проверка TrustedProxyHeadersMiddleware напрямую для доверенного и недоверенного IP
+    captured_scopes: list[dict] = []
+
+    async def dummy_app(scope, receive, send):
+        captured_scopes.append(scope)
+
+    mw = TrustedProxyHeadersMiddleware(dummy_app, settings=settings)
+
+    async def run_cases() -> None:
+        # 1. От доверенного 127.0.0.1 проксируем https + реальный IP клиента
+        await mw(
+            {
+                "type": "http",
+                "scheme": "http",
+                "client": ("127.0.0.1", 55000),
+                "headers": [
+                    (b"x-forwarded-proto", b"https"),
+                    (b"x-forwarded-for", b"203.0.113.10, 127.0.0.1"),
+                ],
+            },
+            None,
+            None,
+        )
+        # 2. От недоверенного публичного IP 8.8.8.8 заголовки X-Forwarded-* игнорируются
+        await mw(
+            {
+                "type": "http",
+                "scheme": "http",
+                "client": ("8.8.8.8", 55000),
+                "headers": [
+                    (b"x-forwarded-proto", b"https"),
+                    (b"x-forwarded-for", b"1.2.3.4"),
+                ],
+            },
+            None,
+            None,
+        )
+
+    asyncio.run(run_cases())
+    assert captured_scopes[0]["scheme"] == "https"
+    assert captured_scopes[0]["client"] == ("203.0.113.10", 55000)
+    assert captured_scopes[0]["_vektor_trusted_proxy"] is True
+    assert captured_scopes[1]["scheme"] == "http"
+    assert captured_scopes[1]["client"] == ("8.8.8.8", 55000)
+    assert "_vektor_trusted_proxy" not in captured_scopes[1]

@@ -908,7 +908,7 @@
       <div class="bb-nav-arch">
         <div class="stack" style="gap:10px">
           <aside class="bb-side-mock" aria-label="Архитектура боковой панели кабинета (.side)">
-            ${brandLockupHTML({ sub: tutorSide ? "Кабинет преподавателя" : "ЕГЭ 2027 · 3 предмета" })}
+            ${brandLockupHTML({ sub: tutorSide ? "" : "ЕГЭ 2027 · 3 предмета" })}
             ${sideItems.map((it) => `<div class="bb-side-item${it.active ? " on" : ""}"><span>${icon(it.ico)} ${it.label}</span>${it.badge ? `<button type="button" class="chip notif num side-badge-jump" data-a="bb-demo-toast" style="position:static;transform:none" title="Клик ведёт к ожидающим заявкам">${it.badge}</button>` : `<span class="chip">${tutorSide ? "7-item" : "·"}</span>`}</div>`).join("")}
             <div class="small muted" style="padding-top:6px;border-top:1px solid var(--line)">${tutorSide ? "У преподавателя скрыты «Предметы» и нет «Каталога»; клик по «2» сразу открывает ожидающие заявки." : "На ≤ 899 px сайдбар сворачивается в 5-вкладочный <code>.tabbar</code> — баланс перемещается в верхний правый угол."}</div>
           </aside>
@@ -1690,7 +1690,7 @@
             <div class="bb-pay-dock-card">
               <span class="small muted">Desktop · Справа снизу (#tutor-balance-dock)</span>
               ${tutorBalanceDockHTML
-                ? tutorBalanceDockHTML({ availableRub: 11400, escrowRub: 1140, action: "bb-demo-toast", inlinePreview: true })
+                ? tutorBalanceDockHTML({ availableRub: 11400, escrowRub: 1140, action: "bb-demo-toast", depositAction: "bb-demo-toast", inlinePreview: true })
                 : ""}
               <span class="small muted">Чек НПД · ${payMethod === "card" ? "Карта Мир ••4812" : "СБП +7 (914) 210-05-11"}</span>
             </div>
@@ -1698,9 +1698,9 @@
             <div class="bb-pay-dock-card">
               <span class="small muted">Mobile · Справа в топбаре (#top-balance-slot)</span>
               ${topBalanceWidgetHTML
-                ? topBalanceWidgetHTML({ role: "tutor", amountRub: 11400, pillAction: "bb-demo-toast", btnAction: "bb-demo-toast" })
+                ? topBalanceWidgetHTML({ role: "tutor", amountRub: 11400, pillAction: "bb-demo-toast", depositAction: "bb-demo-toast", btnAction: "bb-demo-toast" })
                 : ""}
-              <span class="small muted">Единый компонент <code>EGE.kit.topBalanceWidgetHTML</code> · кнопка «Вывести»</span>
+              <span class="small muted">Единый компонент <code>EGE.kit.topBalanceWidgetHTML</code> · кнопки «Внести» и «Вывести»</span>
             </div>
           </div>
 
@@ -1721,6 +1721,7 @@
           role,
           amountRub: isTutor ? 11280 : 5000,
           pillAction: "bb-demo-toast",
+          depositAction: "bb-demo-toast",
           btnAction: "bb-demo-toast"
         })
       : "";
@@ -1729,6 +1730,7 @@
           availableRub: 11280,
           escrowRub: 1128,
           action: "bb-demo-toast",
+          depositAction: "bb-demo-toast",
           inlinePreview: true
         })
       : "";

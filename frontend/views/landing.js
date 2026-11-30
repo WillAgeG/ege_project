@@ -938,8 +938,8 @@
       </div>
       <div class="land-match-grid">
         <div class="card pad stack" style="gap:12px">
-          <div class="field">
-            <span class="label">1. Какой предмет или навык нужен?</span>
+          <fieldset class="stu-notch-field is-select">
+            <legend>1. Какой предмет или навык нужен?</legend>
             ${hhSelectHTML({
               id: "land-match-select",
               options: subjOpts,
@@ -949,7 +949,7 @@
               pickAction: "match-subj-pick",
               ariaLabel: "Выбор предмета для быстрого подбора"
             })}
-          </div>
+          </fieldset>
           <div class="field">
             <span class="label">2. Целевая ставка за урок</span>
             <div class="chip-rail">

@@ -10,7 +10,6 @@ from typing import Any
 
 from fastapi.testclient import TestClient
 import httpx
-import pytest
 
 from backend.api import create_api_app
 from backend.config import AIConfig, GoogleOAuthConfig, SchedulerConfig, Settings, TelegramAuthConfig

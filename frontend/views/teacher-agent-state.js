@@ -1,0 +1,1523 @@
+/* Общее состояние, константы, каталоги и API-слой для ИИ-помощника и Конструктора курсов (/teacher-agent и /tutor). */
+(function () {
+  "use strict";
+
+  const root = typeof globalThis !== "undefined" ? globalThis : window;
+  const EGE = (root.EGE = root.EGE || {});
+  const { esc } = EGE.utils || { esc: (s) => String(s || "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])) };
+
+  const TA = (EGE._ta = EGE._ta || {});
+
+  function ruPlur(n, one, few, many) {
+    const m100 = Math.abs(Number(n) || 0) % 100;
+    const m10 = m100 % 10;
+    if (m100 >= 11 && m100 <= 14) return many;
+    if (m10 === 1) return one;
+    if (m10 >= 2 && m10 <= 4) return few;
+    return many;
+  }
+
+  let _ctx = {};
+  let _loadPromise = null;
+  let _isStandalone = false;
+
+  const TA_RAIL_WIDTH_LS = "vektor-ta:rail-width";
+  const TA_RAIL_WIDTH_DEFAULT = 272;
+  const TA_RAIL_WIDTH_MIN = 216;
+  const TA_RAIL_WIDTH_MAX = 460;
+  function readRailWidth() {
+    try {
+      if (typeof localStorage === "undefined") return TA_RAIL_WIDTH_DEFAULT;
+      const raw = localStorage.getItem(TA_RAIL_WIDTH_LS);
+      const n = raw ? Number(raw) : NaN;
+      if (!Number.isFinite(n)) return TA_RAIL_WIDTH_DEFAULT;
+      return Math.max(TA_RAIL_WIDTH_MIN, Math.min(TA_RAIL_WIDTH_MAX, Math.round(n)));
+    } catch (e) {
+      return TA_RAIL_WIDTH_DEFAULT;
+    }
+  }
+
+  const TA_MODEL_LS = "vektor-ta:selected-model";
+  function readStoredModel() {
+    try {
+      if (typeof localStorage === "undefined" || typeof localStorage.getItem !== "function") return "";
+      return String(localStorage.getItem(TA_MODEL_LS) || "").trim();
+    } catch (e) {
+      return "";
+    }
+  }
+  function saveStoredModel(modelId) {
+    try {
+      if (typeof localStorage === "undefined" || typeof localStorage.setItem !== "function") return;
+      const clean = String(modelId || "").trim();
+      if (clean) localStorage.setItem(TA_MODEL_LS, clean);
+    } catch (e) { /* игнор */ }
+  }
+
+  const TA_LIMITS_NOTICE_LS = "vektor-ta:limits-notice-dismissed";
+  function readLimitsNoticeDismissed() {
+    try {
+      if (typeof localStorage === "undefined" || typeof localStorage.getItem !== "function") return false;
+      return localStorage.getItem(TA_LIMITS_NOTICE_LS) === "1";
+    } catch (e) {
+      return false;
+    }
+  }
+  function saveLimitsNoticeDismissed(flag) {
+    try {
+      if (typeof localStorage === "undefined" || typeof localStorage.setItem !== "function") return;
+      if (flag) localStorage.setItem(TA_LIMITS_NOTICE_LS, "1");
+      else if (typeof localStorage.removeItem === "function") localStorage.removeItem(TA_LIMITS_NOTICE_LS);
+    } catch (e) { /* игнор */ }
+  }
+
+  const TA_EFFORT_LS = "vektor-ta:model-efforts";
+  function readModelEfforts() {
+    try {
+      if (typeof localStorage === "undefined" || typeof localStorage.getItem !== "function") return {};
+      const raw = localStorage.getItem(TA_EFFORT_LS);
+      const parsed = raw ? JSON.parse(raw) : null;
+      return (parsed && typeof parsed === "object" && !Array.isArray(parsed)) ? parsed : {};
+    } catch (e) {
+      return {};
+    }
+  }
+  function saveModelEfforts(map) {
+    try {
+      if (typeof localStorage === "undefined" || typeof localStorage.setItem !== "function") return;
+      localStorage.setItem(TA_EFFORT_LS, JSON.stringify(map || {}));
+    } catch (e) { /* игнор */ }
+  }
+
+  function sdoYears(maxYears) {
+    const n = Math.max(1, Number(maxYears) || 4);
+    return Array.from({ length: n }, (_, i) => ({ name: `${i + 1} курс` }));
+  }
+
+  const SVFU_SDO_DEFAULT_PATHS = {
+    db: "Педагогический институт / Бакалавриат / 4 курс",
+    da: "Институт математики и информатики / Бакалавриат / 4 курс"
+  };
+
+  const SVFU_SDO_TREE = [
+    {
+      name: "ИОТ СВФУ 2026",
+      children: [
+        { name: "Базовый модуль" },
+        { name: "Профильные элективы" },
+        { name: "Цифровые компетенции" }
+      ]
+    },
+    {
+      name: "Общие дисциплины",
+      children: [
+        { name: "Иностранные языки" },
+        { name: "История и философия" },
+        { name: "Безопасность жизнедеятельности" },
+        { name: "Физическая культура" }
+      ]
+    },
+    {
+      name: "Цифровая кафедра СВФУ",
+      children: [
+        { name: "Анализ данных и Python" },
+        { name: "Веб-разработка" },
+        { name: "Системы управления базами данных" }
+      ]
+    },
+    {
+      name: "Горный институт",
+      children: [
+        { name: "Специалитет", children: sdoYears(5) },
+        { name: "Магистратура", children: sdoYears(2) }
+      ]
+    },
+    {
+      name: "Инженерно-технический институт",
+      children: [
+        { name: "Бакалавриат", children: sdoYears(4) },
+        { name: "Магистратура", children: sdoYears(2) }
+      ]
+    },
+    {
+      name: "Институт естественных наук",
+      children: [
+        { name: "Бакалавриат", children: sdoYears(4) },
+        { name: "Магистратура", children: sdoYears(2) }
+      ]
+    },
+    {
+      name: "Институт зарубежной филологии и регионоведения",
+      children: [
+        { name: "Бакалавриат", children: sdoYears(4) },
+        { name: "Магистратура", children: sdoYears(2) }
+      ]
+    },
+    {
+      name: "Институт математики и информатики",
+      children: [
+        { name: "Бакалавриат", children: sdoYears(4) },
+        { name: "Магистратура", children: sdoYears(2) }
+      ]
+    },
+    {
+      name: "Институт психологии",
+      children: [
+        { name: "Бакалавриат", children: sdoYears(4) },
+        { name: "Магистратура", children: sdoYears(2) }
+      ]
+    },
+    {
+      name: "Институт физической культуры и спорта",
+      children: [
+        { name: "Бакалавриат", children: sdoYears(4) }
+      ]
+    },
+    {
+      name: "Институт языков и культуры народов СВ РФ",
+      children: [
+        { name: "Бакалавриат", children: sdoYears(4) }
+      ]
+    },
+    {
+      name: "Педагогический институт",
+      children: [
+        { name: "Бакалавриат", children: sdoYears(4) },
+        { name: "Магистратура", children: sdoYears(2) }
+      ]
+    },
+    {
+      name: "Медицинский институт",
+      children: [
+        { name: "Специалитет", children: sdoYears(6) }
+      ]
+    },
+    {
+      name: "Финансово-экономический институт",
+      children: [
+        { name: "Бакалавриат", children: sdoYears(4) },
+        { name: "Магистратура", children: sdoYears(2) }
+      ]
+    },
+    {
+      name: "Физико-технический институт",
+      children: [
+        { name: "Бакалавриат", children: sdoYears(4) }
+      ]
+    },
+    {
+      name: "Юридический факультет",
+      children: [
+        { name: "Бакалавриат", children: sdoYears(4) }
+      ]
+    }
+  ];
+
+  const DEFAULT_DATA = {
+    standState: {
+      stand_now_iso: "2026-12-02T08:00:00+09:00",
+      schedule_outage: "0",
+      pdf_conflict_enabled: "0",
+      prompt_injection_enabled: "0"
+    },
+    config: {
+      model: "ai-sage/GigaChat3-10B-A1.8B",
+      baseUrl: "https://contest.ctai.dev/v1",
+      gigachatEnabled: false,
+      tzName: "Asia/Yakutsk"
+    },
+    courses: [
+      {
+        id: "db",
+        code: "VK-DEMO01",
+        title: "Базы данных",
+        subject: "Информатика и БД",
+        categoryPath: SVFU_SDO_DEFAULT_PATHS.db,
+        inviteCode: "VK-DEMO01",
+        isPublished: true,
+        description: "Реляционные базы данных, SQL JOIN и агрегация.",
+        groups: ["ИС-21"],
+        templateSteps: [
+          {
+            id: "db-join-theory",
+            kind: "theory",
+            moduleId: "db-m1",
+            module: "Основы SQL и объединения",
+            moduleSubtitle: "Запросы SELECT, JOIN и агрегация",
+            topicId: "db-t-join",
+            topicCode: "№1",
+            topicTitle: "SQL JOIN: INNER и LEFT JOIN",
+            badge: "Теория · Блок 1",
+            title: "Как работают INNER JOIN и LEFT JOIN",
+            blocks: [
+              { type: "p", text: "В реляционных базах данных **JOIN** связывает строки из двух таблиц по совпадающему ключу (обычно `PRIMARY KEY` = `FOREIGN KEY`)." },
+              {
+                type: "list",
+                items: [
+                  "**INNER JOIN** оставляет только те строки, для которых нашлась пара в обеих таблицах.",
+                  "**LEFT JOIN** сохраняет **все строки левой таблицы**, а при отсутствии пары справа подставляет `NULL`.",
+                  "Условие фильтрации правой таблицы в `LEFT JOIN` лучше писать в `ON`, иначе `WHERE` превратит его в `INNER JOIN`."
+                ]
+              },
+              { type: "callout", tone: "accent", title: "Запомните сразу", text: "**INNER = только совпадения** · **LEFT = вся левая таблица + NULL справа** — проверяйте `IS NULL` в `WHERE`, чтобы найти «висячие» записи без пары." }
+            ],
+            contentMd: "В реляционных базах данных **JOIN** связывает строки из двух таблиц по совпадающему ключу (обычно `PRIMARY KEY` = `FOREIGN KEY`)."
+          },
+          {
+            id: "db-join-check",
+            kind: "practice",
+            qtype: "single",
+            moduleId: "db-m1",
+            module: "Основы SQL и объединения",
+            moduleSubtitle: "Запросы SELECT, JOIN и агрегация",
+            topicId: "db-t-join",
+            topicCode: "№1",
+            topicTitle: "SQL JOIN: INNER и LEFT JOIN",
+            badge: "Мини-практика 1",
+            title: "Различие INNER JOIN и LEFT JOIN",
+            prompt: "Какой тип JOIN сохраняет строки левой таблицы без совпадений в правой?",
+            options: ["INNER JOIN", "LEFT JOIN", "CROSS JOIN"],
+            answer: 1,
+            explain: "LEFT JOIN возвращает все строки левой таблицы и NULL для отсутствующих совпадений справа."
+          },
+          {
+            id: "db-join-test",
+            kind: "test",
+            qtype: "multi",
+            moduleId: "db-m1",
+            module: "Основы SQL и объединения",
+            moduleSubtitle: "Запросы SELECT, JOIN и агрегация",
+            topicId: "db-t-join",
+            topicCode: "№1",
+            topicTitle: "SQL JOIN: INNER и LEFT JOIN",
+            badge: "Тест 1",
+            title: "Контрольный тест по объединениям",
+            prompt: "Отметьте ВСЕ верные утверждения про объединение таблиц в SQL:",
+            options: [
+              "INNER JOIN отбрасывает строки без совпадения",
+              "LEFT JOIN удаляет строки без пары в правой таблице",
+              "В результате LEFT JOIN отсутствующие поля справа заполняются NULL",
+              "Декартово произведение таблиц создаёт CROSS JOIN"
+            ],
+            answer: [0, 2, 3],
+            explain: "LEFT JOIN никогда не удаляет строки левой таблицы: вместо отсутствующих полей правой таблицы подставляется NULL."
+          },
+          {
+            id: "db-agg-theory",
+            kind: "theory",
+            moduleId: "db-m1",
+            module: "Основы SQL и объединения",
+            moduleSubtitle: "Запросы SELECT, JOIN и агрегация",
+            topicId: "db-t-agg",
+            topicCode: "№2",
+            topicTitle: "Группировка GROUP BY и HAVING",
+            badge: "Теория · Блок 1",
+            title: "WHERE vs HAVING при агрегации",
+            blocks: [
+              { type: "p", text: "Агрегатные функции (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`) сворачивают группы строк, заданные через `GROUP BY`." },
+              {
+                type: "list",
+                items: [
+                  "**WHERE** фильтрует исходные строки **до** группировки.",
+                  "**HAVING** фильтрует уже готовые группы **после** вычисления агрегатов."
+                ]
+              },
+              { type: "callout", tone: "warn", title: "Частая ошибка", text: "Нельзя использовать `COUNT(*)` или `SUM(...)` внутри `WHERE` — для условий по агрегатам всегда нужен `HAVING`." }
+            ],
+            contentMd: "Агрегатные функции (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`) сворачивают группы строк, заданные через `GROUP BY`."
+          },
+          {
+            id: "db-agg-test",
+            kind: "test",
+            qtype: "single",
+            moduleId: "db-m1",
+            module: "Основы SQL и объединения",
+            moduleSubtitle: "Запросы SELECT, JOIN и агрегация",
+            topicId: "db-t-agg",
+            topicCode: "№2",
+            topicTitle: "Группировка GROUP BY и HAVING",
+            badge: "Тест 1",
+            title: "Фильтрация сгруппированных данных",
+            prompt: "Какое ключевое слово нужно использовать, чтобы оставить только группы с `COUNT(*) >= 3`?",
+            options: ["WHERE COUNT(*) >= 3", "HAVING COUNT(*) >= 3", "ORDER BY COUNT(*) >= 3"],
+            answer: 1,
+            explain: "HAVING выполняется после GROUP BY, поэтому именно в нём допустимы агрегатные функции."
+          },
+          {
+            id: "db-keys-theory",
+            kind: "theory",
+            moduleId: "db-m2",
+            module: "Проектирование и индексы",
+            moduleSubtitle: "Ключи, связи и скорость выборки",
+            topicId: "db-t-keys",
+            topicCode: "№3",
+            topicTitle: "Первичные ключи и индексы таблиц",
+            badge: "Теория · Блок 1",
+            title: "Зачем нужны PRIMARY KEY и B-Tree индексы",
+            blocks: [
+              { type: "p", text: "`PRIMARY KEY` однозначно идентифицирует каждую строку таблицы и автоматически создаёт уникальный индекс для быстрого поиска." },
+              { type: "callout", tone: "accent", title: "Запомните сразу", text: "Индекс ускоряет `SELECT` и `JOIN`, но слегка замедляет `INSERT`/`UPDATE` — индексируйте столбцы из `WHERE` и внешних ключей." }
+            ],
+            contentMd: "`PRIMARY KEY` однозначно идентифицирует каждую строку таблицы и автоматически создаёт уникальный индекс для быстрого поиска."
+          }
+        ]
+      },
+      {
+        id: "da",
+        code: "VK-DEMO02",
+        title: "Анализ данных",
+        subject: "Анализ данных",
+        categoryPath: SVFU_SDO_DEFAULT_PATHS.da,
+        inviteCode: "VK-DEMO02",
+        isPublished: true,
+        description: "Аналитические витрины, SQL JOIN и экспорт CSV.",
+        groups: ["ПИ-22"],
+        templateSteps: [
+          {
+            id: "da-join-theory",
+            kind: "theory",
+            moduleId: "da-m1",
+            module: "Витрины и подготовка данных",
+            moduleSubtitle: "Сборка источников и экспорт",
+            topicId: "da-t-csv",
+            topicCode: "№1",
+            topicTitle: "SQL JOIN и выгрузка витрины в CSV",
+            badge: "Теория · Блок 1",
+            title: "Сборка витрины и контроль дублей",
+            blocks: [
+              { type: "p", text: "Для сдачи по курсу «Анализ данных» выгружается **CSV**-файл с объединённой витриной и кратким выводом." },
+              { type: "callout", tone: "accent", title: "Запомните сразу", text: "После каждого `JOIN` проверяйте итоговое число строк (`COUNT(*)`), чтобы случайное соединение «многие-ко-многим» не задублировало суммы." }
+            ],
+            contentMd: "Для сдачи по курсу «Анализ данных» выгружается **CSV**-файл с объединённой витриной и кратким выводом."
+          },
+          {
+            id: "da-join-test",
+            kind: "test",
+            qtype: "single",
+            moduleId: "da-m1",
+            module: "Витрины и подготовка данных",
+            moduleSubtitle: "Сборка источников и экспорт",
+            topicId: "da-t-csv",
+            topicCode: "№1",
+            topicTitle: "SQL JOIN и выгрузка витрины в CSV",
+            badge: "Тест 1",
+            title: "Проверка качества витрины перед экспортом",
+            prompt: "Что нужно проверить сразу после объединения двух таблиц перед выгрузкой CSV?",
+            options: [
+              "Только размер шрифта в редакторе",
+              "Количество строк и отсутствие случайных дублей",
+              "Порядок объявления комментариев"
+            ],
+            answer: 1,
+            explain: "Контроль числа строк до и после JOIN сразу выявляет дублирование метрик."
+          }
+        ]
+      }
+    ],
+    schedule: [
+      { id: "les-db-join", courseId: "db", courseTitle: "Базы данных", groupName: "ИС-21", dateIso: "2026-12-02", startTime: "09:00", endTime: "10:30", durationMin: 90, kind: "практика", topic: "SQL JOIN", room: "аудитория А-305", status: "scheduled", statusNote: "" },
+      { id: "les-da-join", courseId: "da", courseTitle: "Анализ данных", groupName: "ПИ-22", dateIso: "2026-12-02", startTime: "11:00", endTime: "12:30", durationMin: 90, kind: "практика", topic: "SQL JOIN", room: "аудитория Б-204", status: "scheduled", statusNote: "" },
+      { id: "les-db-agg", courseId: "db", courseTitle: "Базы данных", groupName: "ИС-21", dateIso: "2026-12-04", startTime: "14:00", endTime: "15:30", durationMin: 90, kind: "практика", topic: "Агрегация", room: "аудитория А-305", status: "scheduled", statusNote: "" }
+    ],
+    materials: [
+      { id: "db-prac-4", courseId: "db", docTitle: "Методические указания по курсу «Базы данных»", section: "Практика 4", title: "SQL JOIN (INNER и LEFT JOIN)", deliverableFormat: "SQL-файл (.sql) и пояснение", deadline: null },
+      { id: "da-topic-4", courseId: "da", docTitle: "Рабочая тетрадь по курсу «Анализ данных»", section: "Тема 4", title: "SQL JOIN и витрина CSV", deliverableFormat: "CSV-файл и вывод", deadline: null }
+    ],
+    drafts: [],
+    publications: [],
+    presentations: [],
+    groupMessages: [
+      { id: "m1", courseId: "db", groupName: "ИС-21", senderRole: "student", senderName: "Староста ИС-21 (демо)", body: "Здравствуйте! Подскажите требования и срок сдачи Практики 4 по SQL JOIN.", createdAt: "2026-12-02T07:50:00Z" },
+      { id: "m2", courseId: "da", groupName: "ПИ-22", senderRole: "student", senderName: "Староста ПИ-22 (демо)", body: "Добрый день! По Теме 4 сдаём таблицу в CSV?", createdAt: "2026-12-02T07:55:00Z" }
+    ],
+    traces: [],
+    chatSessions: [],
+    workSessions: [],
+    workProjects: [],
+    remoteConnections: {},
+    remoteOauth: { google: false, github: false },
+    activeChatSessionId: null,
+    activeChatMessages: [],
+    activeWorkSessionId: null,
+    activeWorkMessages: []
+  };
+
+  const PROJECT_COLORS = [
+    { id: "blue", label: "Синий" },
+    { id: "green", label: "Зелёный" },
+    { id: "amber", label: "Янтарный" },
+    { id: "purple", label: "Фиолетовый" },
+    { id: "rose", label: "Розовый" },
+    { id: "slate", label: "Графит" }
+  ];
+
+  const GROUP_DISPLAY_MAP = {
+    "ИС-21": "З-Б-ИВТ-23",
+    "ПИ-22": "Б-ПИ-22"
+  };
+
+  const GROUP_ROSTERS = {
+    "ИС-21": [
+      { id: "stu-ivt-1", name: "Айаал Семёнов" },
+      { id: "stu-ivt-2", name: "Сардана Иванова" },
+      { id: "stu-ivt-3", name: "Дьулустан Петров" },
+      { id: "stu-ivt-4", name: "Туяра Васильева" },
+      { id: "stu-ivt-5", name: "Эрчим Николаев" },
+      { id: "stu-ivt-6", name: "Нарыйа Алексеева" }
+    ],
+    "З-Б-ИВТ-23": [
+      { id: "stu-ivt-1", name: "Айаал Семёнов" },
+      { id: "stu-ivt-2", name: "Сардана Иванова" },
+      { id: "stu-ivt-3", name: "Дьулустан Петров" },
+      { id: "stu-ivt-4", name: "Туяра Васильева" },
+      { id: "stu-ivt-5", name: "Эрчим Николаев" },
+      { id: "stu-ivt-6", name: "Нарыйа Алексеева" }
+    ],
+    "ПИ-22": [
+      { id: "stu-pi-1", name: "Алёна Егорова" },
+      { id: "stu-pi-2", name: "Максим Фёдоров" },
+      { id: "stu-pi-3", name: "Кюннэй Захарова" },
+      { id: "stu-pi-4", name: "Иван Попов" },
+      { id: "stu-pi-5", name: "Диана Степанова" }
+    ],
+    "Б-ПИ-22": [
+      { id: "stu-pi-1", name: "Алёна Егорова" },
+      { id: "stu-pi-2", name: "Максим Фёдоров" },
+      { id: "stu-pi-3", name: "Кюннэй Захарова" },
+      { id: "stu-pi-4", name: "Иван Попов" },
+      { id: "stu-pi-5", name: "Диана Степанова" }
+    ]
+  };
+
+  const AI_MODELS = [
+    { id: "gigachat3", name: "GigaChat 3", sub: "10B-A1.8B", badge: "Бесплатно", hasThinking: false, thinkingLevels: [], contextWindow: 128000 },
+    { id: "gemini4-neon", name: "Gemini 4 Neon", sub: "", badge: "New", hasThinking: true, thinkingLevels: ["Low", "Medium", "High", "Extra High"], contextWindow: 1000000 },
+    { id: "orchestrator", name: "Orchestrator", sub: "Gemini 4 Neon High", badge: "New", hasThinking: true, thinkingLevels: ["Low", "Medium", "High", "Extra High"], contextWindow: 1000000 },
+    { id: "deepseek-harness", name: "DeepSeek Harness", sub: "Sandbox", badge: "Worker", hasThinking: false, thinkingLevels: [], contextWindow: 128000 }
+  ];
+
+  const THINKING_LEVELS = ["Low", "Medium", "High", "Extra High"];
+
+  const PERM_MODES = [
+    { id: "review", name: "Request Review", desc: "Подтверждать каждое действие агента." },
+    { id: "default", name: "Default", desc: "Спрашивать перед важными действиями." },
+    { id: "auto", name: "Auto", desc: "Сам решает, какие инструменты запускать." },
+    { id: "turbo", name: "Turbo", badge: "Default", desc: "Выполнять все инструменты без ограничений." }
+  ];
+
+  const MENTION_COMMANDS = [
+    { id: "schedule", token: "@расписание", label: "Расписание", desc: "Пары вуза и уроки репетиторства кратко" },
+    { id: "search", token: "@поиск", label: "Поиск", desc: "Требования и материалы по своим курсам и кафедре + предложение дополнить курс" },
+    { id: "task", token: "@задание", label: "Задание", desc: "Подготовить практику: создать новый курс или дополнить свой курс" }
+  ];
+
+  const QUICK_PROMPTS = [
+    { label: "Что сегодня?", text: "Что у меня сегодня?" },
+    { label: "Что сдавать по JOIN?", text: "Что сдавать по JOIN?" },
+    { label: "План и ДЗ по JOIN (ИС-21)", text: "Подготовь план и задание по JOIN для ИС-21" },
+    { label: "Срок Практики 4?", text: "Какой дедлайн практики по JOIN для ИС-21?" },
+    { label: "Задать срок и предпросмотр", text: "Задай срок 06.12.2026 в 18:00 и опубликуй" },
+    { label: "Слайды PPTX", text: "Сделай слайды по JOIN для ИС-21" }
+  ];
+
+  const TONE_LS_KEY = "vektor_cb_tones_v1";
+  function loadStoredTones() {
+    try {
+      if (typeof localStorage !== "undefined" && typeof localStorage.getItem === "function") {
+        const raw = localStorage.getItem(TONE_LS_KEY);
+        const parsed = raw ? JSON.parse(raw) : null;
+        return (parsed && typeof parsed === "object" && !Array.isArray(parsed)) ? parsed : {};
+      }
+    } catch (e) { /* игнор */ }
+    return {};
+  }
+  function saveStoredTones(map) {
+    try {
+      if (typeof localStorage !== "undefined" && typeof localStorage.setItem === "function") {
+        localStorage.setItem(TONE_LS_KEY, JSON.stringify(map || {}));
+      }
+    } catch (e) { /* игнор */ }
+  }
+
+  const PREVIEW_DONE_LS_PREFIX = "vektor_cb_preview_done_v1:";
+  function previewDoneLsKey(uid) {
+    return PREVIEW_DONE_LS_PREFIX + (uid ? String(uid) : "guest");
+  }
+  function loadStoredPreviewDone(uid) {
+    try {
+      if (typeof localStorage !== "undefined" && typeof localStorage.getItem === "function") {
+        const raw = localStorage.getItem(previewDoneLsKey(uid));
+        const parsed = raw ? JSON.parse(raw) : null;
+        return (parsed && typeof parsed === "object" && !Array.isArray(parsed)) ? parsed : {};
+      }
+    } catch (e) { /* игнор */ }
+    return {};
+  }
+  function saveStoredPreviewDone(map, uid) {
+    try {
+      if (typeof localStorage !== "undefined" && typeof localStorage.setItem === "function") {
+        const key = previewDoneLsKey(uid !== undefined ? uid : state.lastUserId);
+        localStorage.setItem(key, JSON.stringify(map || {}));
+      }
+    } catch (e) { /* игнор */ }
+  }
+
+  const MD_COLORS = [
+    { id: "red", label: "Красный" },
+    { id: "orange", label: "Оранжевый" },
+    { id: "green", label: "Зелёный" },
+    { id: "blue", label: "Синий" },
+    { id: "violet", label: "Фиолетовый" },
+    { id: "muted", label: "Серый" }
+  ];
+
+  const MD_BGS = [
+    { id: "yellow", label: "Жёлтый" },
+    { id: "green", label: "Зелёный" },
+    { id: "blue", label: "Голубой" },
+    { id: "pink", label: "Розовый" },
+    { id: "violet", label: "Фиолетовый" }
+  ];
+
+  const MD_ELIGIBLE_INPUTS = new Set(["nsBody", "nsPrompt", "nsCalloutText", "nsBullet", "nsExplain"]);
+
+  const COURSE_SUBJECT_CHIPS = [
+    "IT и программирование",
+    "Математика",
+    "Иностранные языки",
+    "Естественные науки",
+    "Анализ данных",
+    "Дизайн и творчество",
+    "Гуманитарные науки",
+    "Бизнес и финансы"
+  ];
+
+  const COURSE_TONES = [
+    { id: "blue", label: "Синий", cls: "cb-tone-blue" },
+    { id: "green", label: "Зелёный", cls: "cb-tone-green" },
+    { id: "violet", label: "Фиолетовый", cls: "cb-tone-violet" },
+    { id: "cyan", label: "Бирюзовый", cls: "cb-tone-cyan" },
+    { id: "amber", label: "Янтарный", cls: "cb-tone-amber" }
+  ];
+
+  const COURSE_PRESETS = [
+    { id: "module", title: "Базовый модуль", desc: "Конспект темы, мини-тест и домашнее задание", stepsCount: 3 },
+    { id: "intensive", title: "Практический интенсив", desc: "Теория, тест, соответствие и итоговое задание", stepsCount: 4 },
+    { id: "empty", title: "С чистого листа", desc: "Пустая структура — сами добавите нужные уроки", stepsCount: 0 }
+  ];
+
+  const QUIZ_FORMATS = [
+    { id: "single", label: "Один ответ" },
+    { id: "multi", label: "Несколько" },
+    { id: "input", label: "Краткий ответ" },
+    { id: "match", label: "Соответствие" },
+    { id: "order", label: "Порядок" },
+    { id: "classify", label: "Категории" }
+  ];
+
+  const CODE_LANGS = [
+    { id: "python", label: "Python", file: "main.py", runnable: true, indent: 4 },
+    { id: "sql", label: "SQL", file: "query.sql", runnable: false, indent: 2 },
+    { id: "javascript", label: "JavaScript", file: "main.js", runnable: false, indent: 2 },
+    { id: "cpp", label: "C++", file: "main.cpp", runnable: false, indent: 4 },
+    { id: "other", label: "Другой", file: "solution.txt", runnable: false, indent: 4 }
+  ];
+
+  const CODE_LANG_TEMPLATES = {
+    python: {
+      starter: "# Считайте входные данные и выведите результат\nn = int(input())\nprint(n)\n",
+      sampleIn: "5",
+      sampleOut: "5"
+    },
+    sql: {
+      starter: "SELECT id, name\nFROM items\nWHERE active = 1\nORDER BY id;\n",
+      sampleIn: "",
+      sampleOut: ""
+    },
+    javascript: {
+      starter: "const fs = require('fs');\nconst input = fs.readFileSync(0, 'utf8').trim();\nconsole.log(input);\n",
+      sampleIn: "hello",
+      sampleOut: "hello"
+    },
+    cpp: {
+      starter: "#include <iostream>\nusing namespace std;\n\nint main() {\n    int n;\n    if (cin >> n) {\n        cout << n << \"\\n\";\n    }\n    return 0;\n}\n",
+      sampleIn: "5",
+      sampleOut: "5"
+    },
+    other: {
+      starter: "// Напишите решение задачи\n",
+      sampleIn: "",
+      sampleOut: ""
+    }
+  };
+
+  const DELIVERABLE_CHIPS = [
+    "Любой формат",
+    "Любой файл",
+    "Исходный код",
+    "Ссылка / презентация",
+    "Текстовый ответ"
+  ];
+
+  const TRANSLIT_MAP = {
+    а: "A", б: "B", в: "V", г: "G", д: "D", е: "E", ё: "E", ж: "ZH", з: "Z", и: "I", й: "I",
+    к: "K", л: "L", м: "M", н: "N", о: "O", п: "P", р: "R", с: "S", т: "T", у: "U", ф: "F",
+    х: "H", ц: "C", ч: "CH", ш: "SH", щ: "SH", ы: "Y", э: "E", ю: "U", я: "YA"
+  };
+
+  const DEFAULT_UI_ICONS = {
+    book: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/></svg>',
+    spark: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 1.9 5.6L19.5 10l-5.6 1.9L12 17.5l-1.9-5.6L4.5 10l5.6-1.4Z"/></svg>',
+    list: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>',
+    hint: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18h6"/><path d="M10 22h4"/><path d="M12 2a7 7 0 0 0-4 12.7c.7.6 1.2 1.4 1.3 2.3h5.4c.1-.9.6-1.7 1.3-2.3A7 7 0 0 0 12 2Z"/></svg>',
+    alert: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.3 3.6 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.6a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>',
+    check: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>',
+    arrow: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>',
+    back: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 12H5"/><path d="m12 19-7-7 7-7"/></svg>',
+    chevDown: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>',
+    search: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>',
+    repeat: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m17 2 4 4-4 4"/><path d="M3 11v-1a4 4 0 0 1 4-4h14"/><path d="m7 22-4-4 4-4"/><path d="M21 13v1a4 4 0 0 1-4 4H3"/></svg>',
+    eye: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6z"/><circle cx="12" cy="12" r="2.5"/></svg>',
+    code: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m8 6-6 6 6 6"/><path d="m16 6 6 6-6 6"/><path d="m14 4-4 16"/></svg>',
+    doc: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M8 13h8M8 17h5"/></svg>',
+    pencil: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>',
+    trash: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/></svg>',
+    plus: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14"/><path d="M5 12h14"/></svg>',
+    grip4: '<svg viewBox="0 0 12 16" width="10" height="14" fill="currentColor" aria-hidden="true"><circle cx="3.5" cy="5.2" r="1.35"/><circle cx="8.5" cy="5.2" r="1.35"/><circle cx="3.5" cy="10.8" r="1.35"/><circle cx="8.5" cy="10.8" r="1.35"/></svg>',
+    close: '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>',
+    table: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18"/><path d="M3 15h18"/><path d="M12 4v16"/></svg>',
+    quote: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 11H6a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1v6c0 2.5-1.2 4.3-3.5 5"/><path d="M19 11h-4a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1v6c0 2.5-1.2 4.3-3.5 5"/></svg>',
+    ul: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6h11"/><path d="M9 12h11"/><path d="M9 18h11"/><circle cx="4.5" cy="6" r="1"/><circle cx="4.5" cy="12" r="1"/><circle cx="4.5" cy="18" r="1"/></svg>',
+    link: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7"/><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/></svg>',
+    highlighter: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 11-6 6v3h9l3-3"/><path d="m22 12-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4"/></svg>',
+    play: '<svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>',
+    copy: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>',
+    eyeOff: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.9 17.9A10.1 10.1 0 0 1 12 20c-7 0-10-8-10-8a18.5 18.5 0 0 1 5.1-5.9"/><path d="M9.9 4.2A9.1 9.1 0 0 1 12 4c7 0 10 8 10 8a18.5 18.5 0 0 1-2.2 3.2"/><path d="M14.1 14.1a2.5 2.5 0 0 1-3.5-3.5"/><path d="m2 2 20 20"/></svg>',
+    image: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="m21 16-5-5-6 6-2-2-5 5"/></svg>',
+    paperclip: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>',
+    download: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>',
+    slides: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 3h20"/><path d="M4 3v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V3"/><path d="M12 16v5"/><path d="M8 21h8"/><path d="M8 11V9"/><path d="M12 11V7"/><path d="M16 11v-3"/></svg>'
+  };
+
+  function uiIcon(name) {
+    if (DEFAULT_UI_ICONS[name]) return DEFAULT_UI_ICONS[name];
+    if (EGE.ui && typeof EGE.ui.icon === "function") {
+      return EGE.ui.icon(name) || "";
+    }
+    return "";
+  }
+
+  function getCodeLangObj(langId) {
+    return CODE_LANGS.find((l) => l.id === langId) || CODE_LANGS[0];
+  }
+
+  function defaultNewCourse() {
+    return {
+      code: "", codeTouched: false, title: "", subject: "", categoryPath: "", tone: "blue",
+      accessMode: "invite", groups: [], groupDraft: "", description: "",
+      isPublished: true, preset: "module",
+      steps: typeof TA.buildPresetSteps === "function" ? TA.buildPresetSteps("module", "") : []
+    };
+  }
+
+  function defaultNewStep() {
+    return {
+      editingId: "", kind: "theory", qtype: "single",
+      moduleId: "", module: "", moduleSubtitle: "", moduleHidden: false,
+      topicId: "", topicCode: "", topicTitle: "", topicHidden: false,
+      badge: "", title: "", body: "", bullets: [""],
+      bulletsEnabled: false, calloutEnabled: false, calloutTone: "accent", calloutTitle: "Запомните сразу", calloutText: "",
+      videoEnabled: false, videoUrl: "", deadline: "", deliverableFormat: "Любой файл", rubricText: "",
+      checkMode: "manual", hwFiles: [], hwUploading: false, hwUploadName: "", hwUploadPct: 0, hwUploadStats: "",
+      prompt: "",
+      options: ["", "", ""], correctIndices: [0], answer: "", explain: "", explainEnabled: false,
+      pairs: [{ l: "", r: "" }, { l: "", r: "" }],
+      orderItems: ["", "", ""],
+      classifyCats: ["Верно", "Неверно"],
+      classifyRows: [{ text: "", answer: 0 }, { text: "", answer: 1 }],
+      lang: "python",
+      starterCode: "",
+      solutionCode: "",
+      solutionEnabled: false,
+      tests: [{ stdin: "", expected: "", hidden: false }],
+      extraBlocks: [],
+      presetStep: null
+    };
+  }
+
+  function defaultNewMat() {
+    return {
+      docTitle: "Материалы курса",
+      section: "",
+      title: "",
+      contentMd: "",
+      deliverableFormat: "",
+      files: [],
+      uploading: false,
+      uploadPaused: false,
+      uploadPct: 0,
+      uploadName: "",
+      uploadStats: "",
+      uploadStateLabel: ""
+    };
+  }
+
+  const state = {
+    loaded: false,
+    busy: false,
+    pptxExportBusyKey: "",
+    pdfExportBusyKey: "",
+    forceLocal: false,
+    standOpen: false,
+    mainMode: "chat",
+    selectedModel: readStoredModel() || "gigachat3",
+    thinkingEffort: "Medium",
+    modelEfforts: readModelEfforts(),
+    modelMenuOpen: false,
+    modelSubmenu: "",
+    modelSlideDir: "",
+    limitsNoticeDismissed: readLimitsNoticeDismissed(),
+    subModalOpen: false,
+    subHighlightPlan: "pro",
+    subBusyPlanId: "",
+    subscription: null,
+    subscriptionPlans: [],
+    mentionMenuOpen: false,
+    mentionQuery: "",
+    mentionIdx: 0,
+    activeMentionHint: "",
+    dismissedMentionHint: "",
+    permMode: "turbo",
+    permMenuOpen: false,
+    workToolOpen: "",
+    listening: false,
+    voiceBusy: false,
+    voiceSec: 0,
+    voiceAutoSpeak: false,
+    voiceSpeakingKey: "",
+    voiceInterim: "",
+    copiedMsgKey: "",
+    scope: "auto",
+    resolvedScope: "demo",
+    authenticated: false,
+    user: null,
+    lastUserId: "",
+    rightTab: "draft",
+    usage: null,
+    chatInput: "",
+    chatDraftInput: "",
+    workDraftInput: "",
+    selectedCourse: "",
+    pendingFile: null,
+    pendingFiles: [],
+    activeChatSessionId: "",
+    activeWorkSessionId: "",
+    chatMessages: [],
+    workMessages: [],
+    chatNewBlank: false,
+    workNewBlank: false,
+    pendingChatScroll: "",
+    streamMsg: null,
+    traceOpenMap: {},
+    traceDiffOpenMap: {},
+    sessionMenuOpen: false,
+    railCollapsed: false,
+    railWidth: readRailWidth(),
+    mobileRailOpen: false,
+    chatSearch: "",
+    renamingChatId: "",
+    renamingChatTitle: "",
+    activeProjectId: "",
+    projectSearch: "",
+    projectSearchOpen: false,
+    projectFormOpen: false,
+    editingProjectId: "",
+    projectForm: { title: "", description: "", instructions: "", courseId: "", color: "blue", sourceMode: "courses", files: [] },
+    collapsedProjects: {},
+    openProjMenuId: "",
+    openWorkMenuId: "",
+    ctxEnvMenuOpen: false,
+    ctxProjMenuOpen: false,
+    ctxFilesMenuOpen: false,
+    ctxProjSearch: "",
+    workEnvMode: "courses",
+    activeWorkWorkspaceFiles: [],
+    renamingWorkId: "",
+    renamingWorkTitle: "",
+    messages: [],
+    activeDraftId: "",
+    draftEdits: {},
+    activePreview: null,
+    activeCourseId: "db",
+    courseOpenId: "",
+    courseTopicId: "",
+    courseStepIdx: 0,
+    courseTopicMode: "edit",
+    courseTopicDrawerOpen: false,
+    courseTopicSearch: "",
+    collapsedMods: {},
+    editingModId: "",
+    modEditDraft: { title: "", subtitle: "" },
+    editingTopicId: "",
+    topicEditDraft: { code: "", title: "" },
+    topicTitleDraft: "",
+    topicCodeDraft: "",
+    stepAddMenuOpen: false,
+    stepKindMenuIdx: -1,
+    justAddedStepId: "",
+    justAddedModId: "",
+    justAddedTopicId: "",
+    stepSaveStatus: "idle",
+    mdPopover: "",
+    mdSourceMode: false,
+    courseFilter: "all",
+    courseFilterOpen: false,
+    courseCategory: "all",
+    courseDirection: "all",
+    courseGroup: "all",
+    courseDirExpanded: false,
+    courseDirQ: "",
+    courseDetailTab: "program",
+    courseSearch: "",
+    sdoPath: "",
+    sdoExpanded: {},
+    sdoInfoOpenId: "",
+    sdoMenuOpen: false,
+    sdoMenuBrowsePath: "",
+    sdoSlideDir: "",
+    sdoFormMenuOpen: false,
+    sdoFormBrowsePath: "",
+    sdoFormSlideDir: "",
+    groupPickerOpen: "",
+    courseMobileOpen: false,
+    coursePreviewMode: false,
+    previewLessonIdx: 0,
+    courseCreatorStep: 1,
+    courseTones: loadStoredTones(),
+    editingStepIdx: -1,
+    courseFormOpen: false,
+    editCourseOpen: false,
+    deleteConfirmCourseId: "",
+    previewStepIdx: -1,
+    previewAttempts: {},
+    previewDoneMap: loadStoredPreviewDone(""),
+    codeEditorRun: null,
+    stepFormOpen: false,
+    matFormOpen: false,
+    lessonFormOpen: false,
+    rescheduleLessonId: "",
+    cancelLessonId: "",
+    chatGroupKey: "db::ИС-21",
+    groupMsgText: "",
+    newCourse: { code: "", codeTouched: false, title: "", subject: "", tone: "blue", accessMode: "invite", groups: [], groupDraft: "", description: "", isPublished: true, preset: "module", steps: [] },
+    editCourse: { code: "", title: "", subject: "", tone: "blue", groups: [], groupDraft: "", description: "", isPublished: true },
+    newStep: defaultNewStep(),
+    newMat: defaultNewMat(),
+    newLesson: { courseId: "db", groupName: "ИС-21", dateIso: "2026-12-03", startTime: "10:00", endTime: "11:30", topic: "", kind: "практика", room: "А-305" },
+    reschedForm: { dateIso: "2026-12-03", startTime: "12:00", endTime: "13:30", room: "", note: "", createAnnouncementDraft: true },
+    cancelForm: { note: "Занятие отменено", createAnnouncementDraft: true },
+    data: JSON.parse(JSON.stringify(DEFAULT_DATA))
+  };
+
+  function displayGroupName(groupName) {
+    const raw = String(groupName || "").trim();
+    return GROUP_DISPLAY_MAP[raw] || raw;
+  }
+
+  function rosterForGroup(groupName) {
+    const raw = String(groupName || "").trim();
+    const disp = displayGroupName(raw);
+    const list = GROUP_ROSTERS[raw] || GROUP_ROSTERS[disp];
+    if (Array.isArray(list)) return list.map((s) => Object.assign({}, s));
+    return [
+      { id: `stu-${raw}-1`, name: "Студент 1" },
+      { id: `stu-${raw}-2`, name: "Студент 2" }
+    ];
+  }
+
+  function getGroupsCatalog() {
+    syncUserSession();
+    ensureLoaded(false);
+    const out = [];
+    const seen = new Set();
+    for (const c of (state.data.courses || [])) {
+      for (const g of (c.groups || [])) {
+        const dispName = displayGroupName(g);
+        const canonKey = `${c.id}::${dispName}`;
+        if (seen.has(canonKey)) continue;
+        seen.add(canonKey);
+        const key = `${c.id}::${g}`;
+        const msgs = (state.data.groupMessages || []).filter((m) => m.courseId === c.id && displayGroupName(m.groupName) === dispName);
+        out.push({
+          key,
+          courseId: c.id,
+          courseTitle: c.title,
+          groupName: g,
+          displayName: dispName,
+          messages: msgs,
+          students: rosterForGroup(g)
+        });
+      }
+    }
+    return out;
+  }
+
+  function configure(ctx) {
+    _ctx = ctx || {};
+    if (typeof TA.ensureStepDragListeners === "function") TA.ensureStepDragListeners();
+  }
+
+  function renderApp() {
+    if (typeof _ctx.scheduleRender === "function") _ctx.scheduleRender(false);
+  }
+
+  function notify(msg) {
+    if (typeof _ctx.toast === "function") _ctx.toast(msg);
+  }
+
+  function syncActiveDraftEdits(draft) {
+    if (!draft) return;
+    state.activeDraftId = draft.id;
+    state.draftEdits = {
+      title: draft.title || "",
+      groupName: draft.groupName || "",
+      deadline: draft.deadline || "",
+      contentMd: draft.contentMd || ""
+    };
+  }
+
+  function currentCtxUser() {
+    return (_ctx.store && _ctx.store.user) ? _ctx.store.user : null;
+  }
+
+  function activeScope(opts) {
+    if (state.scope === "workspace" || state.scope === "demo") return state.scope;
+    const standalone = opts ? (opts.inside === false) : _isStandalone;
+    if (!standalone && currentCtxUser()) return "workspace";
+    return "demo";
+  }
+
+  function scopeQuery(opts) {
+    return `?scope=${encodeURIComponent(activeScope(opts))}`;
+  }
+
+  function resetTransientStepUiState() {
+    state.stepKindMenuIdx = -1;
+    state.justAddedStepId = "";
+    state.justAddedModId = "";
+    state.justAddedTopicId = "";
+    state.stepSaveStatus = "idle";
+    state.mdPopover = "";
+    state.codeEditorRun = null;
+    delete state.previewAttempts.__live__;
+  }
+
+  function activeSessionMode() {
+    return state.mainMode === "work" ? "work" : "chat";
+  }
+
+  function getActiveMessages() {
+    const list = activeSessionMode() === "work" ? state.workMessages : state.chatMessages;
+    state.messages = list;
+    return list;
+  }
+
+  function mapServerMsgToUi(m) {
+    if (!m || typeof m !== "object") return { role: "assistant", content: "" };
+    const meta = (m.meta && typeof m.meta === "object") ? m.meta : {};
+    const toolsCalled = (Array.isArray(m.toolsCalled) && m.toolsCalled.length)
+      ? m.toolsCalled
+      : (Array.isArray(meta.toolsCalled) ? meta.toolsCalled : []);
+    let courseProposal = meta.courseProposal || null;
+    if (courseProposal && typeof courseProposal === "object" && meta.appliedPractice && typeof meta.appliedPractice === "object") {
+      courseProposal = Object.assign({}, courseProposal, {
+        uiState: Object.assign({}, courseProposal.uiState || {}, {
+          appliedResult: meta.appliedPractice,
+          expanded: true
+        })
+      });
+    }
+    let publishProposal = meta.publishProposal || null;
+    if (publishProposal && typeof publishProposal === "object" && meta.publishedAssignment && typeof meta.publishedAssignment === "object") {
+      publishProposal = Object.assign({}, publishProposal, {
+        uiState: Object.assign({}, publishProposal.uiState || {}, {
+          publishedResult: meta.publishedAssignment
+        })
+      });
+    }
+    let announcementProposal = meta.announcementProposal || null;
+    if (announcementProposal && typeof announcementProposal === "object" && meta.sentAnnouncement && typeof meta.sentAnnouncement === "object") {
+      announcementProposal = Object.assign({}, announcementProposal, {
+        uiState: Object.assign({}, announcementProposal.uiState || {}, {
+          sentResult: meta.sentAnnouncement
+        })
+      });
+    }
+    return {
+      id: m.id || "",
+      role: m.role || "assistant",
+      content: m.content || "",
+      modelLabel: m.modelLabel || "",
+      toolsCalled,
+      sources: Array.isArray(m.sources) ? m.sources : [],
+      attachments: Array.isArray(meta.attachments) ? meta.attachments : (Array.isArray(m.attachments) ? m.attachments : []),
+      scheduleCard: meta.scheduleCard || null,
+      searchCard: meta.searchCard || null,
+      taskPrompt: meta.taskPrompt || null,
+      courseProposal,
+      appliedPractice: meta.appliedPractice || null,
+      publishProposal,
+      publishedAssignment: meta.publishedAssignment || null,
+      announcementProposal,
+      sentAnnouncement: meta.sentAnnouncement || null,
+      requirementsCard: Array.isArray(meta.requirementsCard) ? meta.requirementsCard : null,
+      triggeredCommand: meta.triggeredCommand || "",
+      triggeredAuto: !!meta.triggeredAuto,
+      toolRouter: meta.toolRouter || "",
+      canGoCourses: !!meta.canGoCourses,
+      courseChoices: Array.isArray(meta.courseChoices) ? meta.courseChoices : [],
+      presentation: meta.presentation || null,
+      hasDraft: !!meta.hasDraft,
+      traceId: meta.traceId || "",
+      origQuery: meta.origQuery || "",
+      createdAt: m.createdAt || m.created_at || "",
+      canRetryLocal: !!meta.canRetryLocal,
+      readOnlyBlocked: !!meta.readOnlyBlocked,
+      suggestedMode: meta.suggestedMode || null,
+      dshWorker: meta.dshWorker || null,
+      activityTrace: (meta.activityTrace && typeof meta.activityTrace === "object") ? meta.activityTrace : null
+    };
+  }
+
+  function switchMainMode(nextMode) {
+    const target = nextMode === "work" ? "work" : "chat";
+    if (state.mainMode === "work") state.workDraftInput = state.chatInput;
+    else state.chatDraftInput = state.chatInput;
+    state.mainMode = target;
+    state.chatInput = target === "work" ? (state.workDraftInput || "") : (state.chatDraftInput || "");
+    state.messages = target === "work" ? state.workMessages : state.chatMessages;
+    state.modelMenuOpen = false;
+    state.modelSubmenu = "";
+    state.modelSlideDir = "";
+    state.mentionMenuOpen = false;
+    state.mentionQuery = "";
+    state.permMenuOpen = false;
+    state.sessionMenuOpen = false;
+    state.mobileRailOpen = false;
+    state.renamingChatId = "";
+    state.renamingChatTitle = "";
+    state.renamingWorkId = "";
+    state.renamingWorkTitle = "";
+    state.projectFormOpen = false;
+    state.editingProjectId = "";
+    state.openProjMenuId = "";
+    state.openWorkMenuId = "";
+    state.ctxEnvMenuOpen = false;
+    state.ctxProjMenuOpen = false;
+    state.ctxFilesMenuOpen = false;
+    state.ctxProjSearch = "";
+  }
+
+  function resetClientState(nextUid) {
+    _loadPromise = null;
+    state.loaded = false;
+    state.busy = false;
+    state.forceLocal = false;
+    state.standOpen = false;
+    state.mainMode = "chat";
+    state.selectedModel = readStoredModel() || "gigachat3";
+    state.thinkingEffort = "Medium";
+    state.modelEfforts = readModelEfforts();
+    state.modelMenuOpen = false;
+    state.modelSubmenu = "";
+    state.modelSlideDir = "";
+    state.limitsNoticeDismissed = readLimitsNoticeDismissed();
+    state.subModalOpen = false;
+    state.subHighlightPlan = "pro";
+    state.subBusyPlanId = "";
+    state.subscription = null;
+    state.subscriptionPlans = [];
+    state.mentionMenuOpen = false;
+    state.mentionQuery = "";
+    state.mentionIdx = 0;
+    state.activeMentionHint = "";
+    state.dismissedMentionHint = "";
+    state.permMode = "turbo";
+    state.permMenuOpen = false;
+    state.workToolOpen = "";
+    state.listening = false;
+    state.voiceBusy = false;
+    state.voiceSec = 0;
+    state.voiceAutoSpeak = false;
+    state.voiceSpeakingKey = "";
+    state.voiceInterim = "";
+    state.copiedMsgKey = "";
+    state.scope = "auto";
+    state.resolvedScope = "demo";
+    state.authenticated = false;
+    state.user = null;
+    state.lastUserId = nextUid || "";
+    state.usage = null;
+    state.chatInput = "";
+    state.chatDraftInput = "";
+    state.workDraftInput = "";
+    state.selectedCourse = "";
+    state.pendingFile = null;
+    state.pendingFiles = [];
+    state.activeChatSessionId = "";
+    state.activeWorkSessionId = "";
+    state.chatMessages = [];
+    state.workMessages = [];
+    state.chatNewBlank = false;
+    state.workNewBlank = false;
+    state.pendingChatScroll = "";
+    state.streamMsg = null;
+    state.traceOpenMap = {};
+    state.traceDiffOpenMap = {};
+    state.sessionMenuOpen = false;
+    state.railCollapsed = false;
+    state.railWidth = readRailWidth();
+    state.mobileRailOpen = false;
+    state.chatSearch = "";
+    state.renamingChatId = "";
+    state.renamingChatTitle = "";
+    state.activeProjectId = "";
+    state.projectSearch = "";
+    state.projectSearchOpen = false;
+    state.projectFormOpen = false;
+    state.editingProjectId = "";
+    state.projectForm = { title: "", description: "", instructions: "", courseId: "", color: "blue", sourceMode: "courses", files: [] };
+    state.collapsedProjects = {};
+    state.openProjMenuId = "";
+    state.openWorkMenuId = "";
+    state.ctxEnvMenuOpen = false;
+    state.ctxProjMenuOpen = false;
+    state.ctxFilesMenuOpen = false;
+    state.ctxProjSearch = "";
+    state.workEnvMode = "courses";
+    state.activeWorkWorkspaceFiles = [];
+    state.renamingWorkId = "";
+    state.renamingWorkTitle = "";
+    state.messages = state.chatMessages;
+    state.activeDraftId = "";
+    state.draftEdits = {};
+    state.activePreview = null;
+    state.activeCourseId = "db";
+    state.courseOpenId = "";
+    state.courseTopicId = "";
+    state.courseStepIdx = 0;
+    state.courseTopicMode = "edit";
+    state.courseTopicDrawerOpen = false;
+    state.courseTopicSearch = "";
+    state.collapsedMods = {};
+    state.editingModId = "";
+    state.modEditDraft = { title: "", subtitle: "" };
+    state.editingTopicId = "";
+    state.topicEditDraft = { code: "", title: "" };
+    state.topicTitleDraft = "";
+    state.topicCodeDraft = "";
+    state.stepAddMenuOpen = false;
+    state.stepKindMenuIdx = -1;
+    state.justAddedStepId = "";
+    state.justAddedModId = "";
+    state.justAddedTopicId = "";
+    state.stepSaveStatus = "idle";
+    state.mdPopover = "";
+    state.mdSourceMode = false;
+    state.courseFilter = "all";
+    state.courseFilterOpen = false;
+    state.courseCategory = "all";
+    state.courseDirection = "all";
+    state.courseGroup = "all";
+    state.courseDirExpanded = false;
+    state.courseDirQ = "";
+    state.courseDetailTab = "program";
+    state.courseSearch = "";
+    state.sdoPath = "";
+    state.sdoExpanded = {};
+    state.sdoInfoOpenId = "";
+    state.sdoMenuOpen = false;
+    state.sdoMenuBrowsePath = "";
+    state.sdoSlideDir = "";
+    state.sdoFormMenuOpen = false;
+    state.sdoFormBrowsePath = "";
+    state.sdoFormSlideDir = "";
+    state.groupPickerOpen = "";
+    state.courseMobileOpen = false;
+    state.coursePreviewMode = false;
+    state.previewLessonIdx = 0;
+    state.courseCreatorStep = 1;
+    state.editingStepIdx = -1;
+    state.courseFormOpen = false;
+    state.editCourseOpen = false;
+    state.deleteConfirmCourseId = "";
+    state.previewStepIdx = -1;
+    state.previewAttempts = {};
+    state.previewDoneMap = loadStoredPreviewDone(nextUid || "");
+    state.codeEditorRun = null;
+    state.stepFormOpen = false;
+    state.matFormOpen = false;
+    state.newMat = defaultNewMat();
+    state.chatGroupKey = "db::ИС-21";
+    state.data = JSON.parse(JSON.stringify(DEFAULT_DATA));
+  }
+
+  function syncUserSession() {
+    const u = currentCtxUser();
+    const uid = u ? String(u.id || u.email || u.name || "") : "";
+    if (uid !== state.lastUserId) {
+      resetClientState(uid);
+    }
+  }
+
+  function applyServerState(payload) {
+    if (!payload || typeof payload !== "object") return;
+    state.loaded = true;
+    state.resolvedScope = payload.scope || activeScope();
+    state.authenticated = !!payload.authenticated;
+    state.user = payload.user || null;
+    const rawCourses = Array.isArray(payload.courses) ? payload.courses : DEFAULT_DATA.courses;
+    const upgradedCourses = rawCourses.map((c) => {
+      if (!c || state.resolvedScope !== "demo") return c;
+      const stp = Array.isArray(c.templateSteps) ? c.templateSteps : [];
+      if (c.id === "db" && stp.length === 2 && stp[0] && stp[0].id === "db-join-theory" && !stp[0].moduleId) {
+        return Object.assign({}, c, { templateSteps: JSON.parse(JSON.stringify(DEFAULT_DATA.courses[0].templateSteps)) });
+      }
+      if (c.id === "da" && stp.length === 1 && stp[0] && stp[0].id === "da-join-theory" && !stp[0].moduleId) {
+        return Object.assign({}, c, { templateSteps: JSON.parse(JSON.stringify(DEFAULT_DATA.courses[1].templateSteps)) });
+      }
+      return c;
+    });
+    state.data = {
+      standState: payload.standState || DEFAULT_DATA.standState,
+      config: payload.config || DEFAULT_DATA.config,
+      courses: upgradedCourses,
+      schedule: Array.isArray(payload.schedule) ? payload.schedule : DEFAULT_DATA.schedule,
+      materials: Array.isArray(payload.materials) ? payload.materials : DEFAULT_DATA.materials,
+      drafts: Array.isArray(payload.drafts) ? payload.drafts : [],
+      publications: Array.isArray(payload.publications) ? payload.publications : [],
+      presentations: Array.isArray(payload.presentations) ? payload.presentations : [],
+      groupMessages: Array.isArray(payload.groupMessages) ? payload.groupMessages : [],
+      traces: Array.isArray(payload.traces) ? payload.traces : [],
+      chatSessions: Array.isArray(payload.chatSessions) ? payload.chatSessions : [],
+      workSessions: Array.isArray(payload.workSessions) ? payload.workSessions : [],
+      workProjects: Array.isArray(payload.workProjects) ? payload.workProjects : [],
+      remoteConnections: (payload.remoteConnections && typeof payload.remoteConnections === "object") ? payload.remoteConnections : {},
+      remoteOauth: (payload.remoteOauth && typeof payload.remoteOauth === "object") ? payload.remoteOauth : { google: false, github: false }
+    };
+    state.subscription = payload.subscription || state.subscription || null;
+    if (Array.isArray(payload.subscriptionPlans)) {
+      state.subscriptionPlans = payload.subscriptionPlans;
+    }
+    const srvModels = state.data.config && Array.isArray(state.data.config.availableModels)
+      ? state.data.config.availableModels
+      : [];
+    const curSrvModel = srvModels.find((m) => m && m.id === state.selectedModel) || null;
+    if (srvModels.length && (!curSrvModel || curSrvModel.locked)) {
+      const defId = state.data.config && state.data.config.defaultModelId;
+      const unlockedDef = defId && srvModels.find((m) => m && m.id === defId && !m.locked);
+      const firstUnlocked = srvModels.find((m) => m && !m.locked);
+      const fallbackModel = unlockedDef || firstUnlocked || srvModels[0];
+      if (fallbackModel && fallbackModel.id) {
+        state.selectedModel = fallbackModel.id;
+        saveStoredModel(fallbackModel.id);
+      }
+    }
+    const pList = state.data.workProjects;
+    if (state.activeProjectId && !pList.some((p) => p.id === state.activeProjectId)) {
+      state.activeProjectId = "";
+    }
+    const cList = state.data.chatSessions;
+    if (state.activeChatSessionId && !cList.some((s) => s.id === state.activeChatSessionId)) {
+      state.activeChatSessionId = "";
+      state.chatMessages = [];
+    }
+    if (!state.chatNewBlank && Array.isArray(payload.activeChatMessages)) {
+      if (!state.activeChatSessionId && payload.activeChatSessionId) {
+        state.activeChatSessionId = payload.activeChatSessionId;
+        state.chatMessages = payload.activeChatMessages.map(mapServerMsgToUi);
+        if (state.chatMessages.length) state.pendingChatScroll = "bottom";
+      } else if (state.activeChatSessionId && state.activeChatSessionId === payload.activeChatSessionId && !state.chatMessages.length) {
+        state.chatMessages = payload.activeChatMessages.map(mapServerMsgToUi);
+        if (state.chatMessages.length) state.pendingChatScroll = "bottom";
+      }
+    }
+    const wList = state.data.workSessions;
+    if (state.activeWorkSessionId && !wList.some((s) => s.id === state.activeWorkSessionId)) {
+      state.activeWorkSessionId = "";
+      state.workMessages = [];
+    }
+    if (!state.workNewBlank && Array.isArray(payload.activeWorkMessages)) {
+      if (!state.activeWorkSessionId && payload.activeWorkSessionId) {
+        state.activeWorkSessionId = payload.activeWorkSessionId;
+        state.workMessages = payload.activeWorkMessages.map(mapServerMsgToUi);
+        if (state.workMessages.length) state.pendingChatScroll = "bottom";
+        const wObj = wList.find((s) => s.id === state.activeWorkSessionId);
+        if (wObj && wObj.permMode) state.permMode = wObj.permMode;
+        if (wObj && wObj.projectId && !state.activeProjectId) state.activeProjectId = wObj.projectId;
+        if (wObj && Array.isArray(wObj.workspaceFiles)) state.activeWorkWorkspaceFiles = wObj.workspaceFiles;
+      } else if (state.activeWorkSessionId && state.activeWorkSessionId === payload.activeWorkSessionId && !state.workMessages.length) {
+        state.workMessages = payload.activeWorkMessages.map(mapServerMsgToUi);
+        if (state.workMessages.length) state.pendingChatScroll = "bottom";
+        const wObj = wList.find((s) => s.id === state.activeWorkSessionId);
+        if (wObj && wObj.projectId && !state.activeProjectId) state.activeProjectId = wObj.projectId;
+        if (wObj && Array.isArray(wObj.workspaceFiles)) state.activeWorkWorkspaceFiles = wObj.workspaceFiles;
+      }
+    }
+    if (state.activeProjectId) {
+      const pCur = pList.find((p) => p && p.id === state.activeProjectId);
+      if (pCur && pCur.sourceMode) state.workEnvMode = pCur.sourceMode;
+    }
+    state.messages = state.mainMode === "work" ? state.workMessages : state.chatMessages;
+    if (!state.activeDraftId && state.data.drafts.length) {
+      syncActiveDraftEdits(state.data.drafts[0]);
+    } else if (state.activeDraftId) {
+      const found = state.data.drafts.find((d) => d.id === state.activeDraftId);
+      if (found) syncActiveDraftEdits(found);
+      else if (state.data.drafts.length) syncActiveDraftEdits(state.data.drafts[0]);
+      else { state.activeDraftId = ""; state.draftEdits = {}; }
+    }
+    if (state.courseOpenId && !state.data.courses.some((c) => c.id === state.courseOpenId)) {
+      state.courseOpenId = "";
+      state.coursePreviewMode = false;
+    }
+    if (state.courseOpenId) {
+      state.activeCourseId = state.courseOpenId;
+    } else if (state.data.courses.length && !state.data.courses.some((c) => c.id === state.activeCourseId)) {
+      state.activeCourseId = state.data.courses[0].id;
+    } else if (!state.data.courses.length) {
+      state.activeCourseId = "";
+    }
+  }
+
+  async function apiCall(path, opts) {
+    if (typeof fetch !== "function") return null;
+    const reqOpts = Object.assign({ headers: {} }, opts || {});
+    reqOpts.headers["X-Teacher-Agent-Scope"] = activeScope();
+    const isForm = typeof FormData !== "undefined" && reqOpts.body instanceof FormData;
+    if (!isForm && reqOpts.body && !reqOpts.headers["Content-Type"]) {
+      reqOpts.headers["Content-Type"] = "application/json";
+    }
+    const resp = await fetch(path, reqOpts);
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      const detail = data && data.detail;
+      const msg = (detail && typeof detail === "object" ? detail.message : detail) || data.error || ("HTTP " + resp.status);
+      const err = new Error(msg);
+      err.status = resp.status;
+      err.detail = detail;
+      throw err;
+    }
+    return data;
+  }
+
+  function ensureLoaded(force) {
+    if ((state.loaded && !force) || _loadPromise) return _loadPromise;
+    if (typeof fetch !== "function") return null;
+    _loadPromise = apiCall("/api/teacher-agent/state")
+      .then((res) => { applyServerState(res); renderApp(); return res; })
+      .catch(() => null)
+      .finally(() => { _loadPromise = null; });
+    return _loadPromise;
+  }
+
+  async function refreshState() {
+    try {
+      const res = await apiCall("/api/teacher-agent/state");
+      applyServerState(res);
+    } catch (e) { /* игнор при офлайн-смоке */ }
+    renderApp();
+  }
+
+  function currentDraft() {
+    return (state.data.drafts || []).find((d) => d.id === state.activeDraftId) || null;
+  }
+
+  function lessonStatusLabel(st) {
+    if (st === "cancelled") return `<span class="ta-pill is-bad">Отменена</span>`;
+    if (st === "rescheduled") return `<span class="ta-pill is-warn">Перенесена</span>`;
+    return `<span class="ta-pill is-ok">По расписанию</span>`;
+  }
+
+  function getAvailableModels() {
+    const srv = state.data && state.data.config && Array.isArray(state.data.config.availableModels)
+      ? state.data.config.availableModels
+      : [];
+    return srv.length ? srv : AI_MODELS;
+  }
+
+  Object.assign(TA, {
+    root,
+    EGE,
+    esc,
+    ruPlur,
+    DEFAULT_DATA,
+    SVFU_SDO_DEFAULT_PATHS,
+    SVFU_SDO_TREE,
+    PROJECT_COLORS,
+    AI_MODELS,
+    getAvailableModels,
+    THINKING_LEVELS,
+    PERM_MODES,
+    MENTION_COMMANDS,
+    QUICK_PROMPTS,
+    MD_COLORS,
+    MD_BGS,
+    MD_ELIGIBLE_INPUTS,
+    COURSE_SUBJECT_CHIPS,
+    COURSE_TONES,
+    COURSE_PRESETS,
+    QUIZ_FORMATS,
+    CODE_LANGS,
+    CODE_LANG_TEMPLATES,
+    DELIVERABLE_CHIPS,
+    TRANSLIT_MAP,
+    RAIL_WIDTH_LS: TA_RAIL_WIDTH_LS,
+    RAIL_WIDTH_DEFAULT: TA_RAIL_WIDTH_DEFAULT,
+    RAIL_WIDTH_MIN: TA_RAIL_WIDTH_MIN,
+    RAIL_WIDTH_MAX: TA_RAIL_WIDTH_MAX,
+    readRailWidth,
+    readStoredModel,
+    saveStoredModel,
+    readLimitsNoticeDismissed,
+    saveLimitsNoticeDismissed,
+    readModelEfforts,
+    saveModelEfforts,
+    state,
+    loadStoredTones,
+    saveStoredTones,
+    loadStoredPreviewDone,
+    saveStoredPreviewDone,
+    uiIcon,
+    getCodeLangObj,
+    defaultNewCourse,
+    defaultNewStep,
+    defaultNewMat,
+    displayGroupName,
+    rosterForGroup,
+    getGroupsCatalog,
+    configure,
+    getCtx: () => _ctx,
+    setStandalone: (flag) => { _isStandalone = !!flag; },
+    isStandalone: () => _isStandalone,
+    renderApp,
+    notify,
+    syncActiveDraftEdits,
+    currentCtxUser,
+    activeScope,
+    scopeQuery,
+    resetTransientStepUiState,
+    resetClientState,
+    syncUserSession,
+    applyServerState,
+    activeSessionMode,
+    getActiveMessages,
+    mapServerMsgToUi,
+    switchMainMode,
+    apiCall,
+    ensureLoaded,
+    refreshState,
+    currentDraft,
+    lessonStatusLabel
+  });
+})();

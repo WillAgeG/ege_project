@@ -1,20 +1,22 @@
 """Схема таблиц, healthcheck и начальное наполнение SQLite-хранилища."""
 
-import json
+import os
 import time
 from typing import Any
 
+from backend import fast_json as json
 from .common import _iso_utc_now, calc_fee_split
 
 
 class SqliteSchemaMixin:
     def _init_schema(self) -> None:
         now = int(time.time())
+        sync_mode = "OFF" if os.getenv("VEKTOR_FAST_TEST_SQLITE") == "1" else "NORMAL"
         with self._lock:
             self._conn.execute("PRAGMA journal_mode=WAL;")
-            self._conn.execute("PRAGMA synchronous=NORMAL;")
+            self._conn.execute(f"PRAGMA synchronous={sync_mode};")
             self._conn.execute("PRAGMA foreign_keys=ON;")
-            self._conn.execute("PRAGMA busy_timeout=5000;")
+            self._conn.execute("PRAGMA busy_timeout=10000;")
             self._conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS users (
@@ -184,6 +186,8 @@ class SqliteSchemaMixin:
                     ON admin_lesson_requests(student_user_id, created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_admin_lesson_requests_tutor_status_created
                     ON admin_lesson_requests(tutor_id, status, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_admin_lesson_requests_escrow_status
+                    ON admin_lesson_requests(escrow_status, status, slot_date);
                 CREATE TABLE IF NOT EXISTS admin_payout_requests (
                     id TEXT PRIMARY KEY,
                     tutor_id TEXT NOT NULL,
@@ -197,6 +201,8 @@ class SqliteSchemaMixin:
                     created_at TEXT NOT NULL,
                     paid_at TEXT
                 );
+                CREATE INDEX IF NOT EXISTS idx_admin_payout_requests_status_created
+                    ON admin_payout_requests(status, created_at);
                 CREATE TABLE IF NOT EXISTS admin_outbox_events (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     topic TEXT NOT NULL,
@@ -734,6 +740,11 @@ class SqliteSchemaMixin:
 
     def close(self) -> None:
         with self._lock:
+            try:
+                self._conn.execute("PRAGMA optimize;")
+                self._conn.execute("PRAGMA wal_checkpoint(PASSIVE);")
+            except Exception:
+                pass
             self._conn.close()
 
     def ping(self) -> None:

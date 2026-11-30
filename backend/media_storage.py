@@ -1,20 +1,26 @@
-"""Объектное хранилище медиа (аватары и приватные сканы дипломов): локальный том или S3 РФ (SigV4)."""
+"""Унифицированное объектное хранилище медиа на Apache OpenDAL (Rust): локальный том или S3/Yandex/MinIO/R2."""
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+import asyncio
+from collections.abc import AsyncIterator
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
-import hmac
 import io
-import os
 from pathlib import Path
-from typing import Any, Callable
-from urllib.parse import quote, urlsplit
-import uuid
+import threading
+from typing import Any
+from urllib.parse import quote
 
-import httpx
+from opendal import AsyncOperator, exceptions as opendal_exceptions
 
 from .config import MediaConfig, Settings
+
+STORAGE_ENGINE_NAME = "opendal-rust"
+
+_OPENDAL_ERRORS = tuple(
+    v for v in vars(opendal_exceptions).values() if isinstance(v, type) and issubclass(v, Exception)
+)
 
 
 class MediaValidationError(Exception):
@@ -239,7 +245,6 @@ def normalize_avatar_image(
             if max(orig_w, orig_h) > eff_dim:
                 resampling = getattr(Image, "Resampling", Image).LANCZOS
                 converted.thumbnail((eff_dim, eff_dim), resampling)
-            # Создаём чистое изображение из пикселей, гарантированно удаляя EXIF, GPS и ICC.
             clean = Image.frombytes(converted.mode, converted.size, converted.tobytes())
             out = io.BytesIO()
             clean.save(out, format="WEBP", quality=eff_quality, method=4)
@@ -269,97 +274,77 @@ def normalize_avatar_image(
         Image.MAX_IMAGE_PIXELS = prev_max_pixels
 
 
-def _aws_hash_sha256(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
+def _run_sync(coro_factory: Any) -> Any:
+    """Выполняет фабрику корутины внутри asyncio.run() (PyO3/OpenDAL требует активный loop в момент вызова)."""
+    async def _runner() -> Any:
+        return await coro_factory()
+
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(_runner())
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, _runner()).result()
 
 
-def _aws_sign(key: bytes, msg: str) -> bytes:
-    return hmac.new(key, msg.encode("utf-8"), hashlib.sha256).digest()
+def _normalize_bucket_key(bucket: str, key: str) -> tuple[str, str]:
+    raw_bucket = str(bucket or "").strip().strip("/")
+    raw_key = str(key or "").strip().strip("/")
+    if not raw_bucket or not raw_key or "\\" in raw_bucket or "\\" in raw_key or "\x00" in raw_bucket or "\x00" in raw_key:
+        raise MediaStorageError("invalid_key", "Некорректный путь объекта.", 400)
+    b_parts = [p for p in raw_bucket.split("/") if p]
+    k_parts = [p for p in raw_key.split("/") if p]
+    if len(b_parts) != 1 or b_parts[0] in (".", "..") or any(p in (".", "..") for p in k_parts):
+        raise MediaStorageError("invalid_key", "Выход за границы бакета запрещён.", 400)
+    return b_parts[0], "/".join(k_parts)
 
 
-def _aws_signing_key(secret_key: str, date_stamp: str, region: str, service: str = "s3") -> bytes:
-    k_date = hmac.new(("AWS4" + secret_key).encode("utf-8"), date_stamp.encode("utf-8"), hashlib.sha256).digest()
-    k_region = hmac.new(k_date, region.encode("utf-8"), hashlib.sha256).digest()
-    k_service = hmac.new(k_region, service.encode("utf-8"), hashlib.sha256).digest()
-    return hmac.new(k_service, b"aws4_request", hashlib.sha256).digest()
-
-
-def _encode_s3_path(endpoint_path: str, bucket: str, key: str) -> str:
-    base = endpoint_path.rstrip("/")
-    clean_bucket = quote(bucket.strip("/"), safe="")
-    clean_key = "/".join(quote(seg, safe="-_.~") for seg in key.strip("/").split("/") if seg)
-    return f"{base}/{clean_bucket}/{clean_key}"
-
-
-def sign_s3_headers(
+def _s3_opendal_options(
     *,
-    method: str,
+    bucket: str,
     endpoint_url: str,
     region: str,
     access_key: str,
     secret_key: str,
+) -> dict[str, str]:
+    clean_bucket = str(bucket or "").strip().strip("/")
+    clean_endpoint = str(endpoint_url or "").strip().rstrip("/")
+    clean_region = str(region or "ru-central1").strip() or "ru-central1"
+    if not clean_bucket or not clean_endpoint or not access_key or not secret_key:
+        raise MediaStorageError("s3_not_configured", "Параметры S3 не заполнены.", 500)
+    return {
+        "bucket": clean_bucket,
+        "endpoint": clean_endpoint,
+        "region": clean_region,
+        "access_key_id": str(access_key),
+        "secret_access_key": str(secret_key),
+        "disable_config_load": "true",
+        "disable_ec2_metadata": "true",
+    }
+
+
+def create_opendal_s3_operator(
+    *,
     bucket: str,
-    key: str,
-    payload: bytes = b"",
-    content_type: str | None = None,
-    now_utc: datetime | None = None,
-) -> tuple[str, dict[str, str]]:
-    """Подписывает запрос к S3-совместимому API по схеме AWS Signature V4 (path-style)."""
-    parsed = urlsplit(endpoint_url)
-    dt = now_utc or datetime.now(timezone.utc)
-    amz_date = dt.strftime("%Y%m%dT%H%M%SZ")
-    date_stamp = dt.strftime("%Y%m%d")
-    canonical_uri = _encode_s3_path(parsed.path, bucket, key)
-    payload_hash = _aws_hash_sha256(payload)
+    endpoint_url: str,
+    region: str,
+    access_key: str,
+    secret_key: str,
+    async_mode: bool = False,
+) -> Any:
+    """Создаёт оператор Apache OpenDAL (Rust) для S3-совместимых облаков (Yandex/Selectel/Timeweb/MinIO/R2)."""
+    from opendal import Operator
 
-    headers_lower: dict[str, str] = {
-        "host": parsed.netloc,
-        "x-amz-content-sha256": payload_hash,
-        "x-amz-date": amz_date,
-    }
-    if content_type:
-        headers_lower["content-type"] = content_type
-
-    sorted_keys = sorted(headers_lower.keys())
-    canonical_headers = "".join(f"{k}:{headers_lower[k].strip()}\n" for k in sorted_keys)
-    signed_headers = ";".join(sorted_keys)
-    canonical_request = "\n".join(
-        [
-            method.upper(),
-            canonical_uri,
-            "",
-            canonical_headers,
-            signed_headers,
-            payload_hash,
-        ]
+    opts = _s3_opendal_options(
+        bucket=bucket,
+        endpoint_url=endpoint_url,
+        region=region,
+        access_key=access_key,
+        secret_key=secret_key,
     )
-    credential_scope = f"{date_stamp}/{region}/s3/aws4_request"
-    string_to_sign = "\n".join(
-        [
-            "AWS4-HMAC-SHA256",
-            amz_date,
-            credential_scope,
-            hashlib.sha256(canonical_request.encode("utf-8")).hexdigest(),
-        ]
-    )
-    sig = hmac.new(
-        _aws_signing_key(secret_key, date_stamp, region),
-        string_to_sign.encode("utf-8"),
-        hashlib.sha256,
-    ).hexdigest()
-
-    out_headers: dict[str, str] = {
-        "x-amz-content-sha256": payload_hash,
-        "x-amz-date": amz_date,
-        "Authorization": (
-            f"AWS4-HMAC-SHA256 Credential={access_key}/{credential_scope}, "
-            f"SignedHeaders={signed_headers}, Signature={sig}"
-        ),
-    }
-    if content_type:
-        out_headers["Content-Type"] = content_type
-    full_url = f"{parsed.scheme}://{parsed.netloc}{canonical_uri}"
-    return full_url, out_headers
+    if async_mode:
+        return AsyncOperator("s3", **opts)
+    return Operator("s3", **opts)
 
 
 def build_s3_presigned_url(
@@ -371,241 +356,195 @@ def build_s3_presigned_url(
     bucket: str,
     key: str,
     expires_sec: int = 900,
-    now_utc: datetime | None = None,
 ) -> str:
-    """Генерирует временную presigned GET-ссылку (AWS SigV4 Query Auth)."""
-    parsed = urlsplit(endpoint_url)
-    dt = now_utc or datetime.now(timezone.utc)
-    amz_date = dt.strftime("%Y%m%dT%H%M%SZ")
-    date_stamp = dt.strftime("%Y%m%d")
-    canonical_uri = _encode_s3_path(parsed.path, bucket, key)
-    credential_scope = f"{date_stamp}/{region}/s3/aws4_request"
+    """Генерирует временную presigned GET-ссылку средствами Rust reqsign внутри Apache OpenDAL."""
+    clean_bucket, clean_key = _normalize_bucket_key(bucket, key)
     ttl = max(60, min(604800, int(expires_sec)))
-
-    params = [
-        ("X-Amz-Algorithm", "AWS4-HMAC-SHA256"),
-        ("X-Amz-Credential", quote(f"{access_key}/{credential_scope}", safe="-_.~")),
-        ("X-Amz-Date", amz_date),
-        ("X-Amz-Expires", str(ttl)),
-        ("X-Amz-SignedHeaders", "host"),
-    ]
-    canonical_query = "&".join(f"{k}={v}" for k, v in sorted(params, key=lambda x: x[0]))
-    canonical_request = "\n".join(
-        [
-            "GET",
-            canonical_uri,
-            canonical_query,
-            f"host:{parsed.netloc}\n",
-            "host",
-            "UNSIGNED-PAYLOAD",
-        ]
+    op = create_opendal_s3_operator(
+        bucket=clean_bucket,
+        endpoint_url=endpoint_url,
+        region=region,
+        access_key=access_key,
+        secret_key=secret_key,
+        async_mode=True,
     )
-    string_to_sign = "\n".join(
-        [
-            "AWS4-HMAC-SHA256",
-            amz_date,
-            credential_scope,
-            hashlib.sha256(canonical_request.encode("utf-8")).hexdigest(),
-        ]
-    )
-    sig = hmac.new(
-        _aws_signing_key(secret_key, date_stamp, region),
-        string_to_sign.encode("utf-8"),
-        hashlib.sha256,
-    ).hexdigest()
-    return f"{parsed.scheme}://{parsed.netloc}{canonical_uri}?{canonical_query}&X-Amz-Signature={sig}"
+    req = _run_sync(lambda: op.presign_read(clean_key, ttl))
+    return str(req.url)
 
 
-class LocalObjectStorage:
-    """Локальное объектное хранилище (bucket/object_key) в томе /data/media с защитой от path traversal."""
+class OpenDALObjectStorage:
+    """Единое асинхронное хранилище объектов (локальный диск / S3 / MinIO / Yandex / R2) на Apache OpenDAL (Rust)."""
 
-    driver = "local"
-
-    def __init__(self, base_dir: Path, cfg: MediaConfig) -> None:
-        self.base_dir = Path(base_dir).resolve()
-        self.cfg = cfg
-
-    def _safe_path(self, bucket: str, key: str) -> Path:
-        clean_bucket = bucket.strip("/").replace("..", "")
-        clean_key = "/".join(seg for seg in key.strip("/").split("/") if seg and seg not in (".", ".."))
-        if not clean_bucket or not clean_key:
-            raise MediaStorageError("invalid_key", "Некорректный путь объекта.", 400)
-        target = (self.base_dir / clean_bucket / clean_key).resolve()
-        root_bucket = (self.base_dir / clean_bucket).resolve()
-        if not target.is_relative_to(root_bucket):
-            raise MediaStorageError("invalid_key", "Выход за границы бакета запрещён.", 400)
-        return target
-
-    async def put_object(self, bucket: str, key: str, data: bytes, content_type: str) -> dict[str, Any]:
-        del content_type
-        target = self._safe_path(bucket, key)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_name(f".tmp_{uuid.uuid4().hex}")
-        tmp.write_bytes(data)
-        os.replace(tmp, target)
-        return {
-            "driver": self.driver,
-            "bucket": bucket,
-            "objectKey": key,
-            "sizeBytes": len(data),
-            "sha256": hashlib.sha256(data).hexdigest(),
-        }
-
-    async def get_object(self, bucket: str, key: str) -> bytes:
-        target = self._safe_path(bucket, key)
-        if not target.is_file():
-            raise MediaStorageError("media_not_found", "Файл не найден в хранилище.", 404)
-        return target.read_bytes()
-
-    async def delete_object(self, bucket: str, key: str) -> None:
-        target = self._safe_path(bucket, key)
-        target.unlink(missing_ok=True)
-
-    def public_url_for(self, asset_id: str, bucket: str, key: str) -> str:
-        del bucket, key
-        return f"/api/media/public/{asset_id}"
-
-    def presign_get_url(self, bucket: str, key: str) -> str | None:
-        del bucket, key
-        return None
-
-    def status(self) -> dict[str, Any]:
-        files = 0
-        total_bytes = 0
-        if self.base_dir.is_dir():
-            for p in self.base_dir.rglob("*"):
-                if p.is_file() and not p.name.startswith(".tmp_"):
-                    files += 1
-                    total_bytes += int(p.stat().st_size)
-        return {
-            "driver": self.driver,
-            "s3Configured": bool(self.cfg.s3_configured),
-            "localDir": str(self.base_dir),
-            "buckets": {
-                "avatars": self.cfg.s3_bucket_avatars,
-                "diplomas": self.cfg.s3_bucket_diplomas,
-            },
-            "filesCount": files,
-            "totalBytes": total_bytes,
-            "publicBaseUrl": self.cfg.s3_public_base_url,
-            "avatarWebp": {
-                "enabled": bool(self.cfg.avatar_webp_enabled),
-                "pillowWebp": webp_supported(),
-                "maxDim": int(self.cfg.avatar_max_dim),
-                "quality": int(self.cfg.avatar_webp_quality),
-            },
-            "redirect": {
-                "publicRedirect": bool(self.cfg.public_redirect),
-                "privatePresignRedirect": bool(self.cfg.private_presign_redirect),
-            },
-        }
-
-
-class S3ObjectStorage:
-    """Асинхронный S3-клиент (SigV4) для Selectel S3 / Timeweb S3 / Yandex Object Storage / MinIO."""
-
-    driver = "s3"
+    engine = STORAGE_ENGINE_NAME
 
     def __init__(
         self,
+        *,
+        driver: str,
         cfg: MediaConfig,
-        *,
-        http_getter: Callable[[], httpx.AsyncClient | None] | None = None,
+        base_dir: Path | None = None,
     ) -> None:
-        if not cfg.s3_configured or not cfg.s3_endpoint_url or not cfg.s3_access_key_id or not cfg.s3_secret_access_key:
-            raise MediaStorageError("s3_not_configured", "Параметры S3 не заполнены.", 500)
+        clean_driver = "s3" if str(driver).strip().lower() == "s3" else "local"
+        self.driver = clean_driver
         self.cfg = cfg
-        self.endpoint_url = cfg.s3_endpoint_url
-        self.region = cfg.s3_region
-        self.access_key = cfg.s3_access_key_id
-        self.secret_key = cfg.s3_secret_access_key
-        self._http_getter = http_getter
+        self._lock = threading.Lock()
+        self._s3_ops: dict[str, AsyncOperator] = {}
+        self._fs_op: AsyncOperator | None = None
 
-    async def _request(
-        self,
-        method: str,
-        bucket: str,
-        key: str,
-        *,
-        payload: bytes = b"",
-        content_type: str | None = None,
-    ) -> httpx.Response:
-        url, headers = sign_s3_headers(
-            method=method,
-            endpoint_url=self.endpoint_url,
-            region=self.region,
-            access_key=self.access_key,
-            secret_key=self.secret_key,
-            bucket=bucket,
-            key=key,
-            payload=payload,
-            content_type=content_type,
-        )
-        client = self._http_getter() if self._http_getter else None
-        owns = False
-        if client is None:
-            client = httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0))
-            owns = True
+        if clean_driver == "s3":
+            if not cfg.s3_configured or not cfg.s3_endpoint_url or not cfg.s3_access_key_id or not cfg.s3_secret_access_key:
+                raise MediaStorageError("s3_not_configured", "Параметры S3 не заполнены.", 500)
+            self.endpoint_url = cfg.s3_endpoint_url
+            self.region = cfg.s3_region
+            self.access_key = cfg.s3_access_key_id
+            self.secret_key = cfg.s3_secret_access_key
+            self.base_dir = Path(base_dir).resolve() if base_dir is not None else None
+        else:
+            if base_dir is None:
+                raise MediaStorageError("storage_config_error", "Не задан локальный каталог хранилища.", 500)
+            self.base_dir = Path(base_dir).resolve()
+            self.base_dir.mkdir(parents=True, exist_ok=True)
+            self._fs_op = AsyncOperator("fs", root=str(self.base_dir))
+            self.endpoint_url = None
+            self.region = None
+            self.access_key = None
+            self.secret_key = None
+
+    def _resolve_op_and_path(self, bucket: str, key: str) -> tuple[AsyncOperator, str]:
+        clean_bucket, clean_key = _normalize_bucket_key(bucket, key)
+        if self.driver == "local":
+            assert self.base_dir is not None and self._fs_op is not None
+            target = (self.base_dir / clean_bucket / clean_key).resolve()
+            root_bucket = (self.base_dir / clean_bucket).resolve()
+            if not target.is_relative_to(root_bucket):
+                raise MediaStorageError("invalid_key", "Выход за границы бакета запрещён.", 400)
+            return self._fs_op, f"{clean_bucket}/{clean_key}"
+
+        with self._lock:
+            op = self._s3_ops.get(clean_bucket)
+            if op is None:
+                op = create_opendal_s3_operator(
+                    bucket=clean_bucket,
+                    endpoint_url=str(self.endpoint_url or ""),
+                    region=str(self.region or "ru-central1"),
+                    access_key=str(self.access_key or ""),
+                    secret_key=str(self.secret_key or ""),
+                    async_mode=True,
+                )
+                self._s3_ops[clean_bucket] = op
+        return op, clean_key
+
+    async def put_object(self, bucket: str, key: str, data: bytes, content_type: str = "") -> dict[str, Any]:
+        op, obj_path = self._resolve_op_and_path(bucket, key)
+        kwargs: dict[str, Any] = {}
+        if self.driver == "s3" and content_type:
+            kwargs["content_type"] = content_type
         try:
-            if method.upper() == "PUT":
-                return await client.put(url, content=payload, headers=headers)
-            if method.upper() == "DELETE":
-                return await client.delete(url, headers=headers)
-            return await client.get(url, headers=headers)
-        except httpx.HTTPError as exc:
-            raise MediaStorageError("s3_network_error", f"Ошибка подключения к S3: {exc}", 502) from exc
-        finally:
-            if owns:
-                await client.aclose()
-
-    async def put_object(self, bucket: str, key: str, data: bytes, content_type: str) -> dict[str, Any]:
-        resp = await self._request("PUT", bucket, key, payload=data, content_type=content_type)
-        if resp.status_code not in (200, 201, 204):
-            raise MediaStorageError("s3_put_failed", f"S3 PUT вернул HTTP {resp.status_code}", 502)
+            await op.write(obj_path, data, **kwargs)
+        except _OPENDAL_ERRORS as exc:
+            raise MediaStorageError("storage_write_failed", f"Ошибка записи в хранилище: {exc}", 502) from exc
         return {
             "driver": self.driver,
+            "engine": self.engine,
             "bucket": bucket,
             "objectKey": key,
             "sizeBytes": len(data),
             "sha256": hashlib.sha256(data).hexdigest(),
         }
 
+    async def put_stream(self, bucket: str, key: str, chunks: Any, content_type: str = "") -> dict[str, Any]:
+        """Потоковая/multipart загрузка в OpenDAL без буферизации всего объекта в памяти."""
+        op, obj_path = self._resolve_op_and_path(bucket, key)
+        kwargs: dict[str, Any] = {}
+        if self.driver == "s3" and content_type:
+            kwargs["content_type"] = content_type
+        hasher = hashlib.sha256()
+        total = 0
+        try:
+            async with await op.open(obj_path, "wb", **kwargs) as writer:
+                if hasattr(chunks, "__aiter__"):
+                    async for part in chunks:
+                        if part:
+                            bpart = bytes(part)
+                            await writer.write(bpart)
+                            hasher.update(bpart)
+                            total += len(bpart)
+                else:
+                    for part in chunks:
+                        if part:
+                            bpart = bytes(part)
+                            await writer.write(bpart)
+                            hasher.update(bpart)
+                            total += len(bpart)
+        except _OPENDAL_ERRORS as exc:
+            raise MediaStorageError("storage_write_failed", f"Ошибка потоковой записи в хранилище: {exc}", 502) from exc
+        return {
+            "driver": self.driver,
+            "engine": self.engine,
+            "bucket": bucket,
+            "objectKey": key,
+            "sizeBytes": total,
+            "sha256": hasher.hexdigest(),
+        }
+
     async def get_object(self, bucket: str, key: str) -> bytes:
-        resp = await self._request("GET", bucket, key)
-        if resp.status_code == 404:
-            raise MediaStorageError("media_not_found", "Объект не найден в S3.", 404)
-        if resp.status_code != 200:
-            raise MediaStorageError("s3_get_failed", f"S3 GET вернул HTTP {resp.status_code}", 502)
-        return bytes(resp.content)
+        op, obj_path = self._resolve_op_and_path(bucket, key)
+        try:
+            return bytes(await op.read(obj_path))
+        except opendal_exceptions.NotFound as exc:
+            raise MediaStorageError("media_not_found", "Файл не найден в хранилище.", 404) from exc
+        except _OPENDAL_ERRORS as exc:
+            raise MediaStorageError("storage_read_failed", f"Ошибка чтения из хранилища: {exc}", 502) from exc
+
+    async def iter_object(self, bucket: str, key: str, *, chunk_size: int = 262_144) -> AsyncIterator[bytes]:
+        """Потоковое чтение объекта из OpenDAL чанками."""
+        op, obj_path = self._resolve_op_and_path(bucket, key)
+        step = max(4096, int(chunk_size or 262_144))
+        try:
+            async with await op.open(obj_path, "rb") as reader:
+                while True:
+                    chunk = await reader.read(step)
+                    if not chunk:
+                        break
+                    yield bytes(chunk)
+        except opendal_exceptions.NotFound as exc:
+            raise MediaStorageError("media_not_found", "Файл не найден в хранилище.", 404) from exc
+        except _OPENDAL_ERRORS as exc:
+            raise MediaStorageError("storage_read_failed", f"Ошибка потокового чтения из хранилища: {exc}", 502) from exc
 
     async def delete_object(self, bucket: str, key: str) -> None:
-        resp = await self._request("DELETE", bucket, key)
-        if resp.status_code not in (200, 202, 204, 404):
-            raise MediaStorageError("s3_delete_failed", f"S3 DELETE вернул HTTP {resp.status_code}", 502)
+        op, obj_path = self._resolve_op_and_path(bucket, key)
+        try:
+            await op.delete(obj_path)
+        except opendal_exceptions.NotFound:
+            return
+        except _OPENDAL_ERRORS as exc:
+            raise MediaStorageError("storage_delete_failed", f"Ошибка удаления объекта: {exc}", 502) from exc
 
     def public_url_for(self, asset_id: str, bucket: str, key: str) -> str:
-        if self.cfg.s3_public_base_url:
+        if self.driver == "s3" and self.cfg.s3_public_base_url:
             clean_key = "/".join(quote(seg, safe="-_.~") for seg in key.strip("/").split("/") if seg)
             return f"{self.cfg.s3_public_base_url}/{quote(bucket.strip('/'), safe='')}/{clean_key}"
         return f"/api/media/public/{asset_id}"
 
+    async def presign_get_url_async(self, bucket: str, key: str) -> str | None:
+        if self.driver != "s3":
+            return None
+        op, obj_path = self._resolve_op_and_path(bucket, key)
+        ttl = max(60, min(604800, int(self.cfg.presign_ttl_sec)))
+        req = await op.presign_read(obj_path, ttl)
+        return str(req.url)
+
     def presign_get_url(self, bucket: str, key: str) -> str | None:
-        return build_s3_presigned_url(
-            endpoint_url=self.endpoint_url,
-            region=self.region,
-            access_key=self.access_key,
-            secret_key=self.secret_key,
-            bucket=bucket,
-            key=key,
-            expires_sec=self.cfg.presign_ttl_sec,
-        )
+        if self.driver != "s3":
+            return None
+        return _run_sync(lambda: self.presign_get_url_async(bucket, key))
 
     def status(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "driver": self.driver,
-            "s3Configured": True,
-            "endpointUrl": self.endpoint_url,
-            "region": self.region,
+            "engine": self.engine,
+            "s3Configured": bool(self.cfg.s3_configured),
             "buckets": {
                 "avatars": self.cfg.s3_bucket_avatars,
                 "diplomas": self.cfg.s3_bucket_diplomas,
@@ -622,32 +561,66 @@ class S3ObjectStorage:
                 "privatePresignRedirect": bool(self.cfg.private_presign_redirect),
             },
         }
+        if self.driver == "local" and self.base_dir is not None:
+            files = 0
+            total_bytes = 0
+            if self.base_dir.is_dir():
+                for p in self.base_dir.rglob("*"):
+                    if p.is_file() and not p.name.startswith(".tmp_"):
+                        files += 1
+                        total_bytes += int(p.stat().st_size)
+            out["localDir"] = str(self.base_dir)
+            out["filesCount"] = files
+            out["totalBytes"] = total_bytes
+        else:
+            out["endpointUrl"] = self.endpoint_url
+            out["region"] = self.region
+        return out
+
+
+class LocalObjectStorage(OpenDALObjectStorage):
+    """Совместимый алиас локального OpenDAL-хранилища."""
+
+    def __init__(self, base_dir: Path, cfg: MediaConfig) -> None:
+        super().__init__(driver="local", cfg=cfg, base_dir=base_dir)
+
+
+class S3ObjectStorage(OpenDALObjectStorage):
+    """Совместимый алиас S3 OpenDAL-хранилища."""
+
+    def __init__(self, cfg: MediaConfig, *, http_getter: Any = None) -> None:
+        del http_getter
+        super().__init__(driver="s3", cfg=cfg)
 
 
 def create_media_storage(
     settings: Settings,
     *,
-    http_getter: Callable[[], httpx.AsyncClient | None] | None = None,
-) -> LocalObjectStorage | S3ObjectStorage:
-    """Создаёт S3ObjectStorage (при настроенном S3) или LocalObjectStorage."""
+    http_getter: Any = None,
+) -> OpenDALObjectStorage:
+    """Создаёт единый OpenDALObjectStorage (S3 при настроенном S3 или локальный диск)."""
+    del http_getter
     cfg = settings.media
     mode = (cfg.storage or "auto").strip().lower()
     use_s3 = (mode == "s3" and cfg.s3_configured) or (mode == "auto" and cfg.s3_configured)
     if use_s3:
-        return S3ObjectStorage(cfg, http_getter=http_getter)
+        return OpenDALObjectStorage(driver="s3", cfg=cfg)
     local_root = cfg.local_dir or (Path(settings.db_path).resolve().parent / "media")
-    return LocalObjectStorage(local_root, cfg)
+    return OpenDALObjectStorage(driver="local", cfg=cfg, base_dir=local_root)
 
 
 __all__ = [
     "LocalObjectStorage",
     "MediaStorageError",
     "MediaValidationError",
+    "OpenDALObjectStorage",
     "S3ObjectStorage",
+    "STORAGE_ENGINE_NAME",
     "build_s3_presigned_url",
     "create_media_storage",
+    "create_opendal_s3_operator",
+    "detect_and_validate_chat_file",
     "detect_and_validate_media",
     "normalize_avatar_image",
-    "sign_s3_headers",
     "webp_supported",
 ]

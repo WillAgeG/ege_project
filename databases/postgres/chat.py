@@ -699,7 +699,16 @@ class PgChatMixin:
 
                 tut_name = "Преподаватель"
                 tut_wa = ""
+                tut_tg = ""
                 stu_wa = ""
+                stu_name = "Ученик"
+                subj_name = ""
+                slot_label = ""
+                telemost_url = ""
+                price_rub = 0
+                reserved_rub = 0
+                escrow_status = "none"
+                booking_status = ""
                 tut_uid_resolved = auth_info.get("tutorUserId")
 
                 if bk_id:

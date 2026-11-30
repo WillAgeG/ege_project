@@ -8,7 +8,6 @@
 - **OLED Dark (default `:root`)**: `--bg: #000000`, `--surface: #16181D`, `--surface-2: #22252E`, `--ink: #FFFFFF`, `--accent: #1D7BFF`, `--confirm: #22C55E`, `--notif: #FB923C`, `--pro: #A78BFA`.
 - **Sakha & Gold**: `--gold: #C59B5F`, градиенты `goldGrad`, `goldGlass`, `goldTextGrad`; Саха `auroraCyan: #0EA5E9`, `auroraGreen: #10B981`, `glacierLight: #EFF9FF`.
 - **Предметы**: `--c-bio: #7C3AED` (`#A855F7` dark), `--c-chem: #0284C7` (`#38BDF8` dark), `--c-rus: #EA580C` (`#FB923C` dark).
-- **Строгие запреты**: нет `#13794b`, нет `"Вывести 95%"`, нет `"5%:"` на `/brandbook`.
 
 ## 2. CSS-слой (`ux-ui/styles/`)
 - `ux-ui/styles/base.css` — каркас `.shell`/`.side`/`.topbar`/`.tabbar` (`@media (max-width: 899px)`), кнопки `.btn`, `.switch`, `.hh-seg`, `.chip-rail`, `.modal-card`, `.toast.is-side`, `.btn-msg` (`.is-wa`/`.is-tg`/`.is-max`), `.wallet-bar`, `.side-tutor-bal`, `.rt-status-pill`, `.cal-sync-card`, Admin UI Kit (`.adm-kpi-grid`, `.adm-mod-badge`, `.arch-boundary-card`, `.role-switch-banner`).
@@ -19,7 +18,7 @@
 1. **`ux-ui/components/icons.js` → `window.EGE.ui`**: `ICONS` (53 SVG `24×24`), `icon(name)`, `sakhaPatternSVG`, `sakhaOhyorHTML`, `brandLogoSVG`, `BRAND_MARK_HTML`, `BRAND_WORDMARK_HTML`, `brandLockupHTML`, `GOOGLE_SVG`, `getIconCatalog(dark)`, `triggerIconTileAnim(tile)`.
 2. **`ux-ui/components/hh-components.js` → `window.EGE.hh`**: `feeSplitHTML(price, TDATA)` (stateless `95%/5%` fallback), `bidBtnLabelHTML`, `sakhaBidInnerHTML`, `priceHeadlineHTML`, `priceDiffTagsHTML`, `sliderTicksHTML`, `BB_DAYS`, `bbDayObj`, `hhSelectHTML`, `hhMultiSelectHTML`, `tutorAvatarHTML`.
 3. **`ux-ui/components/charts.js` → `window.EGE.charts`** (только графика; завершается `Object.assign(root.EGE.charts || {}, ...)`):
-   - `CHART_STYLE_META` (6 видов), `CHART_PALETTE_20` (20 контрастных цветов без `#13794b`), `monotoneCubicPath(pts)` (сплайн Фрича–Карлсона без выбросов кривой мимо точек).
+   - `CHART_STYLE_META` (6 видов), `CHART_PALETTE_20` (20 контрастных цветов), `monotoneCubicPath(pts)` (сплайн Фрича–Карлсона без выбросов кривой мимо точек).
    - `stickChartHTML`: при `styleId === "combo"` или `bars.length > 10` — единый SVG (`viewBox="0 0 640 206"`) с общей `(cx, cy)` математикой; прореживание подписей X.
    - `lineChartHTML`, `buildMultiSeriesDemo(linesCount, pointsCount, datasetId)`, `multiLineChartHTML(opts)` (до `20` линий × `30+` точек с прореживанием X и `.bb-line-legend`), `DONUT_DATASETS`, `donutChartHTML`.
 4. **`ux-ui/components/tables.js` → дополняет `window.EGE.charts`** (подключается сразу после `charts.js`):

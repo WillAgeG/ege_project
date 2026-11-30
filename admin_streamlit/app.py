@@ -23,7 +23,6 @@ try:
         PAYOUT_STATUS_LABELS,
         REASON_LABELS,
         REQUEST_STATUS_BADGES,
-        REQUEST_STATUS_LABELS,
         ROLE_BADGES,
         ROLE_LABELS,
         build_channels_chart,
@@ -49,7 +48,6 @@ except ModuleNotFoundError:  # Запуск напрямую из admin_streamli
         PAYOUT_STATUS_LABELS,
         REASON_LABELS,
         REQUEST_STATUS_BADGES,
-        REQUEST_STATUS_LABELS,
         ROLE_BADGES,
         ROLE_LABELS,
         build_channels_chart,
@@ -678,7 +676,7 @@ def _render_lessons_log(client: AdminApiClient) -> None:
                 **row,
                 "Канал": CHANNEL_LABELS.get(str(r.get("messengerChannel")), str(r.get("messengerChannel") or "—")),
             }
-            for r, row in zip(filtered, rows)
+            for r, row in zip(filtered, rows, strict=True)
         ]
     )
 
@@ -891,7 +889,7 @@ def _render_tutor_catalog(client: AdminApiClient, tutors: list[dict[str, Any]]) 
                 "Топ": "🚀 Да" if t.get("bumpedToday") else "—",
                 "Источник": CHANNEL_LABELS.get(str(t.get("sourceChannel")), str(t.get("sourceChannel") or "—")),
             }
-            for t, row in zip(filtered, rows)
+            for t, row in zip(filtered, rows, strict=True)
         ]
     )
 
@@ -1134,7 +1132,7 @@ def _render_tutor_applications(
                 "Создана анкета": a.get("createdTutorId") or "",
                 "Комментарий": a.get("reviewNote") or "",
             }
-            for a, row in zip(filtered, rows)
+            for a, row in zip(filtered, rows, strict=True)
         ]
     )
 
@@ -1343,7 +1341,7 @@ def _render_payouts_tab(client: AdminApiClient) -> None:
                 "Ссылка чека ФНС": p.get("npdReceiptUrl") or "",
                 "ID ЮKassa": p.get("providerPayoutId") or "",
             }
-            for p, row in zip(filtered, rows)
+            for p, row in zip(filtered, rows, strict=True)
         ]
     )
 
@@ -1840,7 +1838,7 @@ def _render_feedback(client: AdminApiClient) -> None:
                 "Страница": t.get("pageUrl") or "",
                 "Заметка": t.get("reviewNote") or "",
             }
-            for t, row in zip(filtered, rows)
+            for t, row in zip(filtered, rows, strict=True)
         ]
     )
 

@@ -1,31 +1,14 @@
 """Синхронизация расписания (.ics / GCal) и журнал realtime-событий (PostgreSQL 17)."""
 
-from datetime import datetime, timedelta, timezone
-import json
 import re
 import secrets
 from typing import Any
-import uuid
+
 
 import psycopg
-from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
-from psycopg_pool import ConnectionPool
 
-from databases.sqlite.store import (
-    StorageError,
-    User,
-    deep_merge,
-    hash_password,
-    hash_token,
-    validate_display_name,
-    validate_doc_name,
-    validate_email,
-    validate_password,
-    validate_username,
-    verify_password,
-)
-from .schema import _build_envelope, _iso_utc, _normalize_dow, _normalize_tz, _utc_now
+from .schema import _iso_utc, _normalize_dow, _normalize_tz, _utc_now
 
 
 class PgCalendarRealtimeMixin:

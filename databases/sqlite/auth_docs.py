@@ -2,13 +2,12 @@
 
 from datetime import datetime, timezone
 import hmac
-import json
 import re
 import secrets
-import sqlite3
 import time
 from typing import Any
 
+from backend import fast_json as json
 from .common import (
     StorageError,
     User,
@@ -223,7 +222,7 @@ class SqliteAuthDocsMixin:
             cleaned = "user"
         base = cleaned[:24]
         candidate = base
-        for idx in range(0, 50):
+        for idx in range(50):
             if idx > 0:
                 suffix = f"_{idx}"
                 candidate = base[: 32 - len(suffix)] + suffix
@@ -373,6 +372,10 @@ class SqliteAuthDocsMixin:
         google_info = providers_map.get("google")
         google_connected = bool(google_info is not None or auth_prov == "google")
         google_email = str((google_info and google_info.get("email")) or (user_email if google_connected else "") or "").strip()
+        gh_info = providers_map.get("github")
+        gh_connected = bool(gh_info is not None or auth_prov == "github")
+        gh_email = str((gh_info and gh_info.get("email")) or (user_email if auth_prov == "github" else "") or "").strip()
+        gh_username = str(u_row["username"] or "").strip() if (u_row and auth_prov == "github") else ""
         tg_info = providers_map.get("telegram")
         tg_bot_linked = bool(tg_row)
         tg_bot_username = str(tg_row["telegram_username"] or "").strip().lstrip("@") if tg_row else ""
@@ -381,6 +384,7 @@ class SqliteAuthDocsMixin:
             "local": {"connected": bool("local" in providers_map or auth_prov == "local")},
             "phone": {"connected": bool("phone" in providers_map or auth_prov == "phone")},
             "google": {"connected": google_connected, "email": google_email},
+            "github": {"connected": gh_connected, "email": gh_email, "username": gh_username},
             "telegram": {
                 "connected": tg_connected,
                 "username": tg_bot_username,
@@ -420,7 +424,7 @@ class SqliteAuthDocsMixin:
                 (prov, subj),
             ).fetchone()
             if existing and int(existing["user_id"]) != uid:
-                label = "Google" if prov == "google" else ("Telegram" if prov == "telegram" else prov)
+                label = {"google": "Google", "github": "GitHub", "telegram": "Telegram"}.get(prov, prov)
                 raise StorageError(
                     f"{prov}_already_linked",
                     f"Этот аккаунт {label} уже привязан к другому пользователю.",

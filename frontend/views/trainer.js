@@ -105,7 +105,8 @@
     if (store.backend && store.ready && !store.user && !ui.demoAuthed) parts.push(`<div class="notice"><b>Гостевой режим.</b><span>Прогресс сохраняется только в этом браузере. <button type="button" class="link-btn" data-a="auth-modal-open">Войти или создать аккаунт</button>, чтобы синхронизировать с сервером.</span></div>`);
     if (store.mode === "local" && !store.backend) parts.push(localNotice());
     parts.push(staleNotice());
-    const activeCommTab = ui.commTab === "bids" ? "bids" : "chats";
+    const validFolders = ["chats", "bids", "fav", "unread"];
+    const activeCommTab = validFolders.includes(ui.commTab) ? ui.commTab : "chats";
     const mApi = EGE.views.messenger;
     const mktApi = EGE.views.marketplace;
     const commCounts = mApi && typeof mApi.commBadgeCounts === "function"
@@ -114,20 +115,37 @@
           chats: mApi && typeof mApi.totalUnreadCount === "function" ? Math.max(0, Number(mApi.totalUnreadCount()) || 0) : 0,
           bids: (Array.isArray(mkt().bookings) ? mkt().bookings : []).filter((b) => b && !["cancelled", "declined"].includes(String(b.status || "").toLowerCase())).length
         };
-    const chatsCnt = Math.max(0, Number(commCounts.chats) || 0);
+    const allThreads = mApi && typeof mApi.listThreads === "function" ? mApi.listThreads() : [];
+    const unreadCnt = allThreads.filter((t) => t && Math.max(0, Number(t.unreadCount || 0)) > 0).length;
+    const favIds = mApi && typeof mApi.getFavoriteThreadIds === "function" ? mApi.getFavoriteThreadIds() : [];
+    const favSet = new Set(Array.isArray(favIds) ? favIds : []);
+    const unreadFavCnt = allThreads.filter((t) => t && favSet.has(t.threadId) && Math.max(0, Number(t.unreadCount || 0)) > 0).length;
     const bidsCnt = Math.max(0, Number(commCounts.bids) || 0);
-    const fmtPlus = (n) => (n > 99 ? "99+" : "+" + n);
-    parts.push(`<div class="hh-seg comm-head-seg" role="group" aria-label="Раздел общения">
-      <button type="button" data-a="comm-tab" data-tab="chats" aria-pressed="${activeCommTab === "chats"}"><span>Чаты</span>${chatsCnt > 0 ? `<span class="comm-seg-badge num" aria-label="${chatsCnt} новых в чатах">${fmtPlus(chatsCnt)}</span>` : ""}</button>
-      <button type="button" data-a="comm-tab" data-tab="bids" aria-pressed="${activeCommTab === "bids"}"><span>Отклики</span>${bidsCnt > 0 ? `<span class="comm-seg-badge num" aria-label="${bidsCnt} откликов">${fmtPlus(bidsCnt)}</span>` : ""}</button>
-    </div>`);
+    const folders = [
+      { id: "chats", ico: "all", label: "Все чаты", count: unreadCnt, accent: unreadCnt > 0 },
+      { id: "bids", ico: "bids", label: "Отклики", count: bidsCnt, accent: bidsCnt > 0 },
+      { id: "fav", ico: "fav", label: "Избранное", count: unreadFavCnt, accent: unreadFavCnt > 0 },
+      { id: "unread", ico: "unread", label: "Непрочитанные", count: unreadCnt, accent: unreadCnt > 0 }
+    ];
+    const railHTML = mApi && typeof mApi.renderTgFolderRailHTML === "function"
+      ? mApi.renderTgFolderRailHTML({ folders, activeId: activeCommTab, action: "comm-tab", attrName: "data-tab", includeTitle: true })
+      : "";
+    let mainHTML = "";
     if (activeCommTab === "bids") {
       if (mktApi && typeof mktApi.studentHomeBidsHTML === "function") {
-        parts.push(mktApi.studentHomeBidsHTML());
+        mainHTML = `<div class="stu-tg-bids-pane">${mktApi.studentHomeBidsHTML()}</div>`;
       }
     } else if (mApi && typeof mApi.renderCommWorkspaceHTML === "function") {
-      parts.push(mApi.renderCommWorkspaceHTML({ compact: false }));
+      mainHTML = mApi.renderCommWorkspaceHTML({
+        compact: false,
+        favOnly: activeCommTab === "fav",
+        unreadOnly: activeCommTab === "unread"
+      });
     }
+    parts.push(`<div class="tc-tg-shell" id="tc-tg-shell">
+      ${railHTML}
+      <div class="tc-tg-main">${mainHTML}</div>
+    </div>`);
     return parts.join("");
   }
   function studyOverviewCardsHTML() {
@@ -162,7 +180,7 @@
       <div class="eyebrow">Первый вход</div>
       <h2 class="h2">Давай настроим подготовку</h2>
       <p class="ink2">${cloudText}</p>
-      ${store.user ? "" : `<div class="field"><label for="ob-name">Как к тебе обращаться</label><input class="input" id="ob-name" data-d="ob.name" value="${esc(draft("ob.name", defaultName()))}" maxlength="40"></div>`}
+      ${store.user ? "" : `<fieldset class="stu-notch-field"><legend><label for="ob-name">Как к тебе обращаться</label></legend><input class="stu-notch-input" id="ob-name" data-d="ob.name" value="${esc(draft("ob.name", defaultName()))}" maxlength="40"></fieldset>`}
       <div class="label">Выбери предметы для подготовки</div>
       <div class="chip-rail prep-subj-picker" role="group" aria-label="Предметы для подготовки">
         ${catalog.map((s) => {

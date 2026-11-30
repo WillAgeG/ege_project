@@ -2,7 +2,6 @@
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
-import re
 from typing import Any, Iterator
 import uuid
 
@@ -429,6 +428,9 @@ class PgSchemaMixin:
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_oltp_lesson_requests_tutor_status_created ON oltp.lesson_requests(tutor_id, status, created_at DESC)"
                 )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_oltp_lesson_requests_status_slot ON oltp.lesson_requests(status, slot_date)"
+                )
 
                 conn.execute(
                     """
@@ -448,6 +450,9 @@ class PgSchemaMixin:
                 )
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_oltp_escrow_holds_request ON oltp.escrow_holds(request_id)"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_oltp_escrow_holds_status_req ON oltp.escrow_holds(status, request_id)"
                 )
                 conn.execute(
                     """
@@ -483,6 +488,9 @@ class PgSchemaMixin:
                     "ALTER TABLE IF EXISTS oltp.payout_requests ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()",
                 ):
                     conn.execute(sql)
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_oltp_payout_requests_status_created ON oltp.payout_requests(status, created_at)"
+                )
                 conn.execute(
                     """
                     CREATE UNIQUE INDEX IF NOT EXISTS idx_oltp_payout_requests_idempotency

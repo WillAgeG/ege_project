@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from typing import Any
 from urllib.parse import quote
 import uuid
@@ -10,6 +9,8 @@ import uuid
 from fastapi import APIRouter, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
+
+from .. import fast_json as json
 
 from ..config import Settings
 from ..media_storage import MediaValidationError, detect_and_validate_media
@@ -283,7 +284,7 @@ def create_feedback_router(settings: Settings) -> APIRouter:
         storage = _storage_from(request, settings)
         want_redirect = settings.media.private_presign_redirect if redirect is None else bool(redirect)
         if want_redirect:
-            presigned = storage.presign_get_url(asset["bucket"], asset["objectKey"])
+            presigned = await storage.presign_get_url_async(asset["bucket"], asset["objectKey"])
             if isinstance(presigned, str) and presigned.startswith(("http://", "https://")):
                 return RedirectResponse(
                     url=presigned,

@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-import json
 import re
 import secrets
 from typing import Any
 import uuid
+
+from backend import fast_json as json
 
 import psycopg
 from psycopg.types.json import Jsonb
@@ -136,7 +137,8 @@ class PgMarketplaceMixin:
                 cur_plan = str(w.get("plan_id") or "trial5k")
                 saved_cards = w["saved_cards"] if isinstance(w.get("saved_cards"), list) else []
                 next_plan = (plan_id or "").strip() or cur_plan
-                min_amt = 390 if (next_plan == "ai390" and not initial_paid) else (100 if initial_paid else 490)
+                is_tutor_deposit = next_plan == "tutor_deposit"
+                min_amt = 100 if is_tutor_deposit else (390 if (next_plan == "ai390" and not initial_paid) else (100 if initial_paid else 490))
                 if amt < min_amt or amt > 200_000:
                     raise StorageError(
                         "invalid_amount",
@@ -147,6 +149,37 @@ class PgMarketplaceMixin:
                     if not any(str(c.get("id") or "") == str(card_id) for c in saved_cards if isinstance(c, dict)):
                         raise StorageError("card_not_found", "Указанная карта не найдена.", 404)
                 fee_rub = ((amt * 3 + 50) // 100) if clean_method == "card" else 0
+                if is_tutor_deposit:
+                    conn.execute(
+                        "UPDATE oltp.wallets SET updated_at = NOW() WHERE user_id = %s",
+                        (uid,),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO oltp.wallet_ledger (
+                            user_id, kind, amount_rub, balance_after_rub, fee_rub, method, ref_type, ref_id, note
+                        ) VALUES (%s, 'tutor_deposit', %s, %s, %s, %s, 'tutor_deposit', 'tutor_deposit', %s)
+                        """,
+                        (
+                            uid,
+                            amt,
+                            cur_bal,
+                            fee_rub,
+                            clean_method,
+                            f"Внесение на баланс преподавателя ({'Карта +3%' if clean_method == 'card' else 'СБП'})",
+                        ),
+                    )
+                    self._insert_outbox(
+                        conn,
+                        topic="vektor.payments.ledger.v1",
+                        partition_key=str(uid),
+                        event_type="wallet.tutor_deposit",
+                        user_id=uid,
+                        role="tutor",
+                        view="cabinet",
+                        payload={"amountRub": amt, "feeRub": fee_rub, "method": clean_method},
+                    )
+                    return self._pg_wallet_snapshot(conn, uid)
                 new_bal = cur_bal + amt
                 new_initial = initial_paid or amt >= 490 or new_bal >= 490
                 if not plan_id and new_bal >= 8900:
@@ -334,6 +367,17 @@ class PgMarketplaceMixin:
                 (uid,),
             ).fetchall()
         return [self._pg_tutor_to_public_dict(r) for r in rows]
+
+    def get_tutor(self, tutor_id: str) -> dict[str, Any] | None:
+        tid = str(tutor_id or "").strip()
+        if not tid:
+            return None
+        with self._pool.connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM oltp.tutors WHERE id = %s",
+                (tid,),
+            ).fetchone()
+        return self._pg_tutor_to_public_dict(row) if row else None
 
     def _pg_ensure_tutor_exists(
         self,
@@ -1702,6 +1746,11 @@ class PgMarketplaceMixin:
         if row is None and all_rows:
             row = all_rows[0]
         if not row:
+            dep_row = conn.execute(
+                "SELECT COALESCE(SUM(amount_rub), 0) AS deposited FROM oltp.wallet_ledger WHERE user_id = %s AND kind = 'tutor_deposit'",
+                (uid,),
+            ).fetchone()
+            deposited = int(dep_row["deposited"]) if dep_row else 0
             return {
                 "tutorId": None,
                 "tutor": None,
@@ -1711,14 +1760,16 @@ class PgMarketplaceMixin:
                 "earnedNetRub": 0,
                 "earned30dNetRub": 0,
                 "frozenNetRub": 0,
+                "depositedRub": deposited,
                 "withdrawnRub": 0,
-                "availableRub": 0,
+                "availableRub": max(0, deposited),
                 "completedLessonsCount": 0,
                 "completedLessons30dCount": 0,
                 "minPayoutRub": 500,
                 "payouts": [],
             }
         tid = str(row["id"])
+        deposit_uid = int(row["user_id"]) if row.get("user_id") is not None else None
         target_ids = [tid] if tutor_id else ([str(r["id"]) for r in all_rows] if all_rows else [tid])
         profiles_list = (
             [self._pg_tutor_to_public_dict(r) for r in all_rows]
@@ -1772,6 +1823,15 @@ class PgMarketplaceMixin:
             """,
             (target_ids,),
         ).fetchall()
+        dep_row = (
+            conn.execute(
+                "SELECT COALESCE(SUM(amount_rub), 0) AS deposited FROM oltp.wallet_ledger WHERE user_id = %s AND kind = 'tutor_deposit'",
+                (deposit_uid,),
+            ).fetchone()
+            if deposit_uid is not None
+            else None
+        )
+        deposited = int(dep_row["deposited"]) if dep_row else 0
         earned = int(agg["earned_net"]) if agg else 0
         earned_30d = int(agg["earned_30d_net"]) if agg else 0
         frozen = int(agg["frozen_net"]) if agg else 0
@@ -1787,8 +1847,9 @@ class PgMarketplaceMixin:
             "earnedNetRub": earned,
             "earned30dNetRub": earned_30d,
             "frozenNetRub": frozen,
+            "depositedRub": deposited,
             "withdrawnRub": withdrawn,
-            "availableRub": max(0, earned - withdrawn),
+            "availableRub": max(0, earned + deposited - withdrawn),
             "completedLessonsCount": completed_total,
             "completedLessons30dCount": completed_30d,
             "minPayoutRub": 500,

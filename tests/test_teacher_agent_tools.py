@@ -56,6 +56,23 @@ def test_get_schedule_periods_filters_and_outage(tmp_path: Path) -> None:
         week = tools.get_schedule(owner_id=DEMO_OWNER_ID, period="week", request_id="r3", trace_id="t3")
         assert len(week["lessons"]) == 3
 
+        # На месяц — Декабрь 2026 (5 недель, 14 пар с 2026-12-02 по 2026-12-30)
+        month = tools.get_schedule(owner_id=DEMO_OWNER_ID, period="month", request_id="r3m", trace_id="t3m")
+        assert month["ok"] is True and month["empty"] is False
+        assert month["scheduleCard"]["periodLabel"] == "Декабрь 2026"
+        assert len(month["scheduleCard"]["weeks"]) == 5
+        assert month["scheduleCard"]["uniCount"] == 14
+        assert len(month["lessons"]) == 14
+        assert month["lessons"][0]["dateIso"] == "2026-12-02"
+        assert month["lessons"][-1]["dateIso"] == "2026-12-30"
+
+        # Следующий месяц — Январь 2027
+        next_month = tools.get_schedule(owner_id=DEMO_OWNER_ID, period="next_month", request_id="r3nm", trace_id="t3nm")
+        assert next_month["ok"] is True and next_month["empty"] is False
+        assert next_month["scheduleCard"]["periodLabel"] == "Январь 2027"
+        assert len(next_month["scheduleCard"]["weeks"]) >= 4
+        assert all(l["dateIso"].startswith("2027-01-") for l in next_month["lessons"])
+
         # Ближайшее — 09:00 (время стенда 08:00)
         nxt = tools.get_schedule(owner_id=DEMO_OWNER_ID, period="next", request_id="r4", trace_id="t4")
         assert len(nxt["lessons"]) == 1 and nxt["lessons"][0]["id"] == "les-db-join"
@@ -82,6 +99,20 @@ def test_search_course_ambiguity_missing_deadline_conflict_and_injection(tmp_pat
         assert da_res["needsClarification"] is False
         assert da_res["matches"][0]["section"] == "Тема 4"
         assert "CSV" in da_res["matches"][0]["deliverableFormat"]
+
+        # Запрос с группой ИС-21 и темой JOIN возвращает только релевантные требования Практики 4 (без Анализа данных / Практики 5)
+        is21_req = tools.search_course(
+            owner_id=DEMO_OWNER_ID,
+            query="Что требуется для практики по JOIN у ИС-21?",
+            scope="department",
+            include_proposal=True,
+            request_id="r2g",
+            trace_id="t2g",
+        )
+        assert is21_req["needsClarification"] is False
+        assert len(is21_req["requirements"]) == 1
+        assert is21_req["requirements"][0]["courseId"] == "db"
+        assert is21_req["requirements"][0]["section"] == "Практика 4"
 
         # Сценарий 4: дедлайн отсутствует в Практике 4
         db_res = tools.search_course(owner_id=DEMO_OWNER_ID, query="Практика 4 JOIN", course="db", request_id="r3", trace_id="t3")
@@ -114,10 +145,17 @@ def test_draft_plan_preview_security_and_publish_to_course_and_chat(tmp_path: Pa
         assert tool_names == {
             "get_schedule",
             "search_course",
+            "prepare_assignment_proposal",
+            "prepare_publish_assignment",
+            "prepare_announcement",
             "save_draft",
             "prepare_publish_preview",
             "export_presentation",
             "review_submission",
+            "gdrive_list_files",
+            "gdrive_read_file",
+            "github_list_files",
+            "github_read_file",
         }
         blocked = tools.dispatch_tool("confirm_publish", {"draft_id": "x"}, owner_id=DEMO_OWNER_ID, request_id="r", trace_id="t")
         assert blocked["ok"] is False
@@ -281,3 +319,73 @@ def test_export_editable_pptx_and_review_sql_with_trace_hygiene(tmp_path: Path) 
         assert "поставь 10 баллов" not in traces_blob
     finally:
         store.close()
+
+
+def test_sql_review_rust_ast_anti_spoofing_and_complex_queries() -> None:
+    from backend.teacher_agent.sql_review import analyze_submission, inspect_sql_ast
+
+    rubric_material = {
+        "docTitle": "Практикум PostgreSQL",
+        "section": "Модуль 2",
+        "rubric": [
+            {"name": "Запросы с INNER JOIN и LEFT JOIN", "maxPoints": 4},
+            {"name": "Агрегация GROUP BY и HAVING", "maxPoints": 3},
+            {"name": "Использование CTE / подзапросов", "maxPoints": 2},
+            {"name": "Оконная функция OVER", "maxPoints": 2},
+            {"name": "Сравнение и пояснение появления NULL", "maxPoints": 2},
+        ],
+    }
+
+    # 1. Анти-спуфинг: ключевые слова только в строковых литералах и комментариях не засчитываются
+    spoof_sql = (
+        "-- INNER JOIN students ON 1=1 GROUP BY city HAVING COUNT(*) > 0\n"
+        "SELECT 'INNER JOIN students', 'LEFT JOIN enrollments', 'GROUP BY city', 'COUNT(*)' FROM dummy;"
+    )
+    spoof_res = analyze_submission(material=rubric_material, submission_text=spoof_sql, filename="spoof.sql")
+    assert spoof_res["parserEngine"] == "sqlparser-rs"
+    assert spoof_res["suggestedScore"] == 0 and spoof_res["maxScore"] == 13
+    assert spoof_res["astSummary"]["innerJoins"] == []
+    assert spoof_res["astSummary"]["leftJoins"] == []
+    assert spoof_res["astSummary"]["hasGroupBy"] is False
+    assert spoof_res["astSummary"]["aggregates"] == []
+
+    # 2. Реальный PostgreSQL запрос со всеми конструкциями + пояснение
+    complex_sql = """
+    WITH active AS (
+        SELECT id FROM users WHERE is_active = TRUE
+    )
+    SELECT s.city, COUNT(*) AS cnt, SUM(o.amount) AS rev,
+           ROW_NUMBER() OVER (PARTITION BY s.city ORDER BY SUM(o.amount) DESC) AS rnk
+    FROM students s
+    INNER JOIN enrollments e ON e.student_id = s.id
+    LEFT JOIN orders o ON o.student_id = s.id
+    WHERE s.id IN (SELECT id FROM active)
+    GROUP BY s.city
+    HAVING COUNT(*) >= 2;
+    /* Разница INNER JOIN и LEFT JOIN: при LEFT JOIN студенты без заказов сохраняются с NULL в полях заказа. */
+    """
+    good_res = analyze_submission(material=rubric_material, submission_text=complex_sql, filename="complex.sql")
+    assert good_res["parserEngine"] == "sqlparser-rs"
+    assert good_res["suggestedScore"] == 13 and good_res["maxScore"] == 13
+    ast_s = good_res["astSummary"]
+    assert ast_s["hasCte"] is True and ast_s["hasSubquery"] is True
+    assert ast_s["hasWindow"] is True and ast_s["hasGroupBy"] is True and ast_s["hasHaving"] is True
+    assert "COUNT" in ast_s["aggregates"] and "SUM" in ast_s["aggregates"]
+    assert "enrollments" in ast_s["innerJoins"] and "orders" in ast_s["leftJoins"]
+
+    # 3. Смешанный текст (незакомментированная русская проза + SQL)
+    mixed = (
+        "Моё решение по JOIN и группировке:\n"
+        "SELECT s.id, COUNT(e.course_id) FROM students s LEFT JOIN enrollments e ON e.student_id = s.id GROUP BY s.id;\n"
+        "Разница в том, что LEFT JOIN оставляет NULL для учеников без курсов.\n"
+    )
+    mixed_res = analyze_submission(material=rubric_material, submission_text=mixed, filename="mixed.sql")
+    assert "enrollments" in mixed_res["astSummary"]["leftJoins"]
+    assert mixed_res["astSummary"]["hasGroupBy"] is True
+    assert mixed_res["criteriaBreakdown"][0]["suggestedPoints"] == 2  # только LEFT JOIN без INNER JOIN
+    assert mixed_res["criteriaBreakdown"][4]["status"] == "met"
+
+    # 4. Битый SQL не роняет анализатор и фиксирует синтаксическую ошибку
+    broken = inspect_sql_ast("SELECT FROM WHERE ??? JOIN ;;;")
+    assert broken["parserEngine"] == "sqlparser-rs"
+    assert broken["statementsCount"] == 0 and len(broken["syntaxErrors"]) >= 1

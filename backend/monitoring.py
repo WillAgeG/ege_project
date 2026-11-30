@@ -418,17 +418,16 @@ class ErrorMonitoringMiddleware:
             )
             if response_started:
                 return
-            import json as _json
+            from . import fast_json as _json
 
-            payload = _json.dumps(
+            payload = _json.dumps_bytes(
                 {
                     "code": "internal_error",
                     "message": "Внутренняя ошибка сервера.",
                     "incidentId": incident_id,
                     "requestId": get_request_id(),
-                },
-                ensure_ascii=False,
-            ).encode("utf-8")
+                }
+            )
             await send(
                 {
                     "type": "http.response.start",

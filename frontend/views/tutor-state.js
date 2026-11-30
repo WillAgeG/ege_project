@@ -26,13 +26,35 @@
   const FORMAT_OPTIONS = ["Онлайн", "Очно"];
   const CITY_OPTIONS = ["Якутск", "Москва"];
   const TZ_OPTIONS = [
-    { id: "UTC+9", label: "Якутск (UTC+9)" },
-    { id: "UTC+3", label: "Москва (UTC+3)" }
+    { id: "UTC-11", label: "Паго-Паго, Ниуэ (UTC-11)" },
+    { id: "UTC-10", label: "Гонолулу, Таити (UTC-10)" },
+    { id: "UTC-9", label: "Анкоридж (UTC-9)" },
+    { id: "UTC-8", label: "Лос-Анджелес, Ванкувер (UTC-8)" },
+    { id: "UTC-7", label: "Денвер, Финикс (UTC-7)" },
+    { id: "UTC-6", label: "Чикаго, Мехико (UTC-6)" },
+    { id: "UTC-5", label: "Нью-Йорк, Торонто (UTC-5)" },
+    { id: "UTC-4", label: "Сантьяго, Каракас (UTC-4)" },
+    { id: "UTC-3", label: "Сан-Паулу, Буэнос-Айрес (UTC-3)" },
+    { id: "UTC-2", label: "Южная Георгия (UTC-2)" },
+    { id: "UTC-1", label: "Азорские острова (UTC-1)" },
+    { id: "UTC+0", label: "Лондон, Дублин (UTC+0)" },
+    { id: "UTC+1", label: "Берлин, Париж, Рим (UTC+1)" },
+    { id: "UTC+2", label: "Калининград, Афины (UTC+2)" },
+    { id: "UTC+3", label: "Москва, Стамбул (UTC+3)" },
+    { id: "UTC+4", label: "Самара, Дубай, Тбилиси (UTC+4)" },
+    { id: "UTC+5", label: "Екатеринбург, Ташкент (UTC+5)" },
+    { id: "UTC+6", label: "Омск, Бишкек (UTC+6)" },
+    { id: "UTC+7", label: "Новосибирск, Бангкок (UTC+7)" },
+    { id: "UTC+8", label: "Иркутск, Пекин, Сингапур (UTC+8)" },
+    { id: "UTC+9", label: "Якутск, Токио, Сеул (UTC+9)" },
+    { id: "UTC+10", label: "Владивосток, Сидней (UTC+10)" },
+    { id: "UTC+11", label: "Магадан, Сахалин (UTC+11)" },
+    { id: "UTC+12", label: "Камчатка, Окленд (UTC+12)" }
   ];
   const WA_LEAD_OPTIONS = [
-    { id: "24h", label: "За 24 часа" },
-    { id: "1h", label: "За 1 час" },
-    { id: "15m", label: "За 15 мин" }
+    { id: "24h", label: "За 24 часа", short: "24 ч" },
+    { id: "1h", label: "За 1 час", short: "1 ч" },
+    { id: "15m", label: "За 15 мин", short: "15 мин" }
   ];
   const DEFAULT_WA_LEADS = ["24h", "1h"];
   const AUTO_CHANNELS = [
@@ -41,6 +63,7 @@
     { id: "max", short: "MAX", name: "MAX" }
   ];
   const AUTO_BUMP_HOURS = ["09:00", "14:00", "19:00"];
+  const HOURS_24 = Array.from({ length: 24 }, (_, h) => `${String(h).padStart(2, "0")}:00`);
   const GOAL_PRESETS = [40000, 60000, 90000, 120000];
   const QUICK_TEMPLATES = [
     {
@@ -70,6 +93,7 @@
       dow: "6",
       dayLabel: "Сб, 14 нояб.",
       hour: "16:00",
+      tz: "UTC+9",
       offerPrice: 1100,
       counterPrice: 1100,
       tutorPrice: 1200,
@@ -87,6 +111,7 @@
       dow: "0",
       dayLabel: "Вс, 15 нояб.",
       hour: "14:00",
+      tz: "UTC+9",
       offerPrice: 1500,
       counterPrice: 1500,
       tutorPrice: 1200,
@@ -104,6 +129,7 @@
       dow: "1",
       dayLabel: "Пн, 16 нояб.",
       hour: "18:00",
+      tz: "UTC+9",
       offerPrice: 1200,
       counterPrice: 1200,
       tutorPrice: 1200,
@@ -528,8 +554,8 @@
       if (a.telegram === DEMO_PROFILE_DEFAULTS.telegram) a.telegram = "";
       if (!a.photo && a.hasPhoto !== false && realAvatarUrl) a.photo = realAvatarUrl;
     }
-    a.city = CITY_OPTIONS.find((c) => String(a.city || "").indexOf(c) >= 0) || "Якутск";
-    a.timezone = a.city === "Москва" ? "UTC+3" : "UTC+9";
+    a.city = CITY_OPTIONS.find((c) => String(a.city || "").indexOf(c) >= 0) || "Москва";
+    a.timezone = TZ_OPTIONS.some((t) => t.id === a.timezone) ? a.timezone : "UTC+3";
     if (a.hasPhoto === false) a.photo = "";
     a.hasPhoto = a.hasPhoto != null ? !!a.hasPhoto : Boolean(String(a.photo || "").trim());
     a.whatsapp = a.whatsapp ? formatPhone(a.whatsapp) : "";
@@ -577,8 +603,9 @@
       ? (seed.firstLessonGuarantee !== false)
       : (seed.trialMode ? seed.trialMode === "free" : true);
     const hasAccPhoto = acc.hasPhoto != null ? !!acc.hasPhoto : Boolean(acc.photo);
-    const city = CITY_OPTIONS.find((c) => String(seed.city || acc.city || "").indexOf(c) >= 0) || "Якутск";
-    const timezone = city === "Москва" ? "UTC+3" : "UTC+9";
+    const city = CITY_OPTIONS.find((c) => String(seed.city || acc.city || "").indexOf(c) >= 0) || "Москва";
+    const rawTz = seed.timezone || acc.timezone;
+    const timezone = TZ_OPTIONS.some((t) => t.id === rawTz) ? rawTz : "UTC+3";
     return {
       id: String(seed.id || ""),
       name: String(acc.name || seed.name || ""),
@@ -651,10 +678,8 @@
       sp.name = String(acc.name || "");
       sp.hasPhoto = accHasPhoto;
       sp.photo = accHasPhoto ? String(acc.photo || "") : "";
-      sp.city = CITY_OPTIONS.find((c) => String(acc.city || "").indexOf(c) >= 0) || "Якутск";
-      sp.timezone = TZ_OPTIONS.some((t) => t.id === acc.timezone)
-        ? acc.timezone
-        : (sp.city === "Москва" ? "UTC+3" : "UTC+9");
+      sp.city = CITY_OPTIONS.find((c) => String(acc.city || "").indexOf(c) >= 0) || "Москва";
+      sp.timezone = TZ_OPTIONS.some((t) => t.id === acc.timezone) ? acc.timezone : "UTC+3";
       sp.whatsapp = String(acc.whatsapp || "");
       sp.telegram = String(acc.telegram || "");
       sp.maxHandle = String(acc.maxHandle || "");
@@ -701,6 +726,8 @@
     st.payouts = Array.isArray(st.payouts)
       ? st.payouts.filter((p) => p && !DEMO_PAYOUT_IDS.has(String(p.id || "")))
       : [];
+    st.depositedRub = 0;
+    st.deposits = [];
 
     const hasServerRows = Array.isArray(st.searchProfiles) && st.searchProfiles.some((sp) => sp && sp.id && sp.id !== "tc-my-profile");
     if (!hasServerRows) {
@@ -768,6 +795,10 @@
       studentsScope: "current",
       expandedStudentId: "",
       calAddHour: "",
+      calAddEndHour: "",
+      calAddDayIso: "",
+      calAddDraft: null,
+      calEvents: [],
       calAddOpen: false,
       calImportOpen: false,
       calImportDraft: "",
@@ -817,8 +848,8 @@
         name: demo ? (profName || DEMO_PROFILE_DEFAULTS.name) : profName,
         photo: demo ? "" : ctxAvatar,
         hasPhoto: demo ? false : Boolean(ctxAvatar),
-        city: "Якутск",
-        timezone: "UTC+9",
+        city: "Москва",
+        timezone: "UTC+3",
         whatsapp: demo ? DEMO_PROFILE_DEFAULTS.whatsapp : "",
         telegram: demo ? DEMO_PROFILE_DEFAULTS.telegram : "",
         maxHandle: "",
@@ -829,8 +860,8 @@
           name: profName || DEMO_PROFILE_DEFAULTS.name,
           photo: "",
           hasPhoto: false,
-          city: "Якутск",
-          timezone: "UTC+9",
+          city: "Москва",
+          timezone: "UTC+3",
           whatsapp: DEMO_PROFILE_DEFAULTS.whatsapp,
           telegram: DEMO_PROFILE_DEFAULTS.telegram,
           maxHandle: "",
@@ -874,8 +905,8 @@
         customBadges: demo ? ["Эксперт жюри ВсОШ", ""] : ["", ""],
         exams: demo ? ["ЕГЭ", "ОГЭ"] : ["ЕГЭ"],
         formats: ["Онлайн"],
-        city: "Якутск",
-        timezone: "UTC+9",
+        city: "Москва",
+        timezone: "UTC+3",
         whatsapp: demo ? DEMO_PROFILE_DEFAULTS.whatsapp : "",
         telegram: demo ? DEMO_PROFILE_DEFAULTS.telegram : "",
         maxHandle: "",
@@ -919,6 +950,8 @@
           statusLabel: "Исполнено ✓"
         }
       ] : [],
+      depositedRub: 0,
+      deposits: [],
       serverSummary: null,
       _serverLoaded: false,
       _serverLoading: false,
@@ -950,8 +983,8 @@
       _cache.profile.customBadges = _cache.profile.customBadges.slice(0, 2);
       if (!Array.isArray(_cache.profile.exams) || !_cache.profile.exams.length) _cache.profile.exams = def.profile.exams.slice();
       if (!Array.isArray(_cache.profile.formats) || !_cache.profile.formats.length) _cache.profile.formats = def.profile.formats.slice();
-      _cache.profile.city = CITY_OPTIONS.find((c) => String(_cache.profile.city || "").indexOf(c) >= 0) || "Якутск";
-      _cache.profile.timezone = TZ_OPTIONS.some((tz) => tz.id === _cache.profile.timezone) ? _cache.profile.timezone : "UTC+9";
+      _cache.profile.city = CITY_OPTIONS.find((c) => String(_cache.profile.city || "").indexOf(c) >= 0) || "Москва";
+      _cache.profile.timezone = TZ_OPTIONS.some((tz) => tz.id === _cache.profile.timezone) ? _cache.profile.timezone : "UTC+3";
       if (typeof _cache.profile.photo !== "string") _cache.profile.photo = "";
       if (typeof _cache.profile.customSkills !== "string") {
         _cache.profile.customSkills = Array.isArray(saved.profile && saved.profile.skills) && saved.profile.skills.length
@@ -993,6 +1026,7 @@
       _cache.leadsTblCols = [3, 5, 7].includes(Number(_cache.leadsTblCols)) ? Number(_cache.leadsTblCols) : 5;
       _cache.leadCounterPrices = (_cache.leadCounterPrices && typeof _cache.leadCounterPrices === "object") ? _cache.leadCounterPrices : {};
       _cache.slots = Object.assign({}, def.slots, saved.slots || {});
+      _cache.calEvents = Array.isArray(saved.calEvents) ? saved.calEvents.filter(Boolean) : [];
       _cache.requests = Array.isArray(saved.requests)
         ? (demo ? (saved.requests.length ? saved.requests : def.requests) : saved.requests.filter(Boolean))
         : def.requests;
@@ -1038,6 +1072,8 @@
             statusLabel: "Исполнено ✓"
           }, item))
         : def.payouts.map((p) => Object.assign({}, p));
+      _cache.depositedRub = Math.max(0, Math.round(Number(saved.depositedRub) || 0));
+      _cache.deposits = Array.isArray(saved.deposits) ? saved.deposits.filter(Boolean).slice(0, 50) : [];
     } else {
       _cache = def;
     }
@@ -1215,10 +1251,8 @@
   function profileCompleteness(p, slots) {
     const totalSlots = Object.keys(slots || {}).reduce((s, k) => s + (Array.isArray(slots[k]) ? slots[k].length : 0), 0);
     const hasMessenger =
-      String(p.whatsapp || "").replace(/\D+/g, "").length >= 10 ||
       String(p.telegram || "").trim().length >= 3 ||
-      String(p.maxHandle || "").trim().length >= 2 ||
-      String(p.vk || "").trim().length >= 2;
+      String(p.google || "").includes("@");
     const checks = [
       { ok: String(p.name || "").trim().length >= 3, tip: "укажите имя и фамилию" },
       { ok: String(p.headline || "").trim().length >= 8, tip: "добавьте заголовок специализации" },
@@ -1226,8 +1260,8 @@
       { ok: Number(p.expYears) >= 1, tip: "укажите стаж преподавания (лет)" },
       { ok: String(p.customSkills || "").trim().length >= 8, tip: "впишите ключевые навыки подготовки" },
       { ok: String(p.bio || "").trim().length >= 30, tip: "опишите подход к подготовке (30+ симв.)" },
-      { ok: hasMessenger, tip: "привяжите мессенджер (Telegram, WhatsApp, MAX или ВК) для уведомлений" },
-      { ok: totalSlots >= 4, tip: "откройте минимум 4 окна 10:00–20:00" }
+      { ok: hasMessenger, tip: "привяжите Google или Telegram" },
+      { ok: totalSlots >= 4, tip: "откройте минимум 4 свободных окна" }
     ];
     const done = checks.filter((c) => c.ok).length;
     return {
@@ -1261,10 +1295,8 @@
       : [];
     const customSkillsText = String(p.customSkills || "").trim();
     const hasPhoto = acc.hasPhoto != null ? !!acc.hasPhoto : Boolean(acc.photo);
-    const accCity = CITY_OPTIONS.find((c) => String(acc.city || p.city || "").indexOf(c) >= 0) || "Якутск";
-    const accTz = TZ_OPTIONS.some((t) => t.id === acc.timezone)
-      ? acc.timezone
-      : (accCity === "Москва" ? "UTC+3" : "UTC+9");
+    const accCity = CITY_OPTIONS.find((c) => String(acc.city || p.city || "").indexOf(c) >= 0) || "Москва";
+    const accTz = TZ_OPTIONS.some((t) => t.id === acc.timezone) ? acc.timezone : "UTC+3";
     return {
       id: String(p.id || "tc-my-profile"),
       name: String(acc.name || p.name || "Преподаватель"),
@@ -1405,6 +1437,7 @@
       format: String(bk.format || "Онлайн"),
       city: String(bk.city || ""),
       timezone: String(bk.timezone || ""),
+      tz: String(bk.timezone || (st && st.account && st.account.timezone) || (st && st.profile && st.profile.timezone) || "UTC+3"),
       dow: rawDow,
       dows: Array.isArray(bk.dows) ? bk.dows.slice() : [],
       dayIso,
@@ -1719,6 +1752,8 @@
     }
     if (_cache) {
       _cache.serverSummary = null;
+      _cache.depositedRub = 0;
+      _cache.deposits = [];
       _cache._serverLoaded = false;
       _cache._serverLoading = false;
       _cache._serverError = "";
@@ -1776,6 +1811,7 @@
           earnedNetRub: Number(sumRes.earnedNetRub) || 0,
           earned30dNetRub: Number(sumRes.earned30dNetRub) || 0,
           frozenNetRub: Number(sumRes.frozenNetRub) || 0,
+          depositedRub: Number(sumRes.depositedRub) || 0,
           withdrawnRub: Number(sumRes.withdrawnRub) || 0,
           availableRub: Number(sumRes.availableRub) || 0,
           completedLessonsCount: Number(sumRes.completedLessonsCount) || 0,
@@ -1907,6 +1943,17 @@
     const st = tState();
     const mapped = nextTab === "calendar" ? "students" : nextTab;
     st.tab = ["requests", "leads", "profile", "students", "comm"].includes(mapped) ? mapped : "requests";
+    saveState();
+  }
+
+  function getStudentsSubView() {
+    return tState().studentsSubView === "list" ? "list" : "calendar";
+  }
+
+  function setStudentsSubView(nextSubView) {
+    const st = tState();
+    st.studentsSubView = nextSubView === "list" ? "list" : "calendar";
+    st.confirmDropStudentKey = null;
     saveState();
   }
 
@@ -2044,7 +2091,7 @@
     const stuId = (stu && stu.id) || "";
     const cfg = getLessonNotifyConfig(st, reqId, stu);
     const animCls = consumeSwitchAnimClass("lesson:" + reqId);
-    return `<div class="tc-notify-box" role="group" aria-label="Автоуведомление перед уроком">
+    return `<div class="tc-notify-box${cfg.enabled ? "" : " is-off"}" role="group" aria-label="Автоуведомление перед уроком">
       <div class="tc-notify-top">
         <span class="tc-notify-title">${icon("bell")}<span>Автоуведомление</span></span>
         <button type="button" class="tc-switch-pill${cfg.enabled ? " is-on" : ""}${animCls}" data-a="tc-lesson-notify-toggle" data-id="${esc(reqId)}" data-stu-id="${esc(stuId)}" aria-pressed="${cfg.enabled}"><i class="tc-switch-track" aria-hidden="true"></i><span>${cfg.enabled ? "Вкл" : "Выкл"}</span></button>
@@ -2052,7 +2099,7 @@
       <div class="tc-lead-pills" role="group" aria-label="Когда напомнить">
         ${WA_LEAD_OPTIONS.map((o) => {
           const on = cfg.leads.includes(o.id);
-          return `<button type="button" class="tc-lead-pill${on ? " is-on" : ""}" data-a="tc-lesson-lead-toggle" data-id="${esc(reqId)}" data-stu-id="${esc(stuId)}" data-v="${esc(o.id)}" aria-pressed="${on}">${esc(o.label)}</button>`;
+          return `<button type="button" class="tc-lead-pill${on ? " is-on" : ""}" data-a="tc-lesson-lead-toggle" data-id="${esc(reqId)}" data-stu-id="${esc(stuId)}" data-v="${esc(o.id)}" aria-pressed="${on}" title="${esc(o.label)}" aria-label="${esc(o.label)}">${esc(o.short || o.label)}</button>`;
         }).join("")}
       </div>
     </div>`;
@@ -2101,7 +2148,7 @@
 
   EGE._tutorCab = Object.assign(EGE._tutorCab || {}, {
     TC_LS_KEY, DAY_MS, FOUR_HOURS_MS, PAY_REMIND_COOLDOWN_MS, DAY_LIST, EXAM_OPTIONS, FORMAT_OPTIONS,
-    CITY_OPTIONS, TZ_OPTIONS, WA_LEAD_OPTIONS, DEFAULT_WA_LEADS, AUTO_CHANNELS, AUTO_BUMP_HOURS,
+    CITY_OPTIONS, TZ_OPTIONS, WA_LEAD_OPTIONS, DEFAULT_WA_LEADS, AUTO_CHANNELS, AUTO_BUMP_HOURS, HOURS_24,
     GOAL_PRESETS, QUICK_TEMPLATES, DEFAULT_REQUESTS, DEFAULT_STUDENTS,
     DEMO_REQ_IDS, DEMO_STUDENT_IDS, DEMO_PAYOUT_IDS,
     SAMPLE_GCAL_ICS, MIN_PAYOUT_RUB, PAYOUT_BANKS, SBP_BANK_IDS, validateInn12,
@@ -2118,6 +2165,6 @@
     emptySlotsMap, normalizeSlotsMap, countSlots, mergeAllProfileSlots,
     createEmptySearchProfile, getEditingSearchProfile, syncProfileMirror, applyServerProfile, applyServerProfiles,
     syncPublishedTutor, dayDowFromLabel, syncedRequests, findReq, updateReq,
-    pendingCount, renderDataTable, getTab, setTab, toggleArrayVal
+    pendingCount, renderDataTable, getTab, setTab, getStudentsSubView, setStudentsSubView, toggleArrayVal
   });
 })();

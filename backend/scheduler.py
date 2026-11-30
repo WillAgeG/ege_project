@@ -7,16 +7,18 @@ import asyncio
 import contextlib
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
-import json
 import logging
 import re
 from typing import Any
 
 import httpx
 
+from . import fast_json as json
+
 from .config import SchedulerConfig, Settings, load_settings
 from .npd_fns import FnsNpdClient
 from .otp_delivery import OtpDeliveryService
+from .pally import PallyClient
 from .payouts import YooKassaPayoutsClient
 from .realtime import RealtimeBroker
 from .telegram_bot import TelegramBotService
@@ -106,6 +108,7 @@ class BackgroundScheduler:
         backups: Any | None = None,
         monitor: Any | None = None,
         yookassa: Any | None = None,
+        pally: Any | None = None,
         payout_gateway: Any | None = None,
         npd_client: Any | None = None,
     ) -> None:
@@ -118,6 +121,7 @@ class BackgroundScheduler:
         self.backups = backups
         self.monitor = monitor
         self.yookassa = yookassa
+        self.pally = pally
         self.payout_gateway = payout_gateway
         self.npd_client = npd_client
         self._run_lock = asyncio.Lock()
@@ -581,12 +585,19 @@ class BackgroundScheduler:
                     errors.append({"bookingId": "_backup", "error": str(exc)})
 
             payments_synced = 0
-            if (
+            pay_prov = getattr(getattr(self.settings, "payments", None), "active_provider", "demo")
+            yk_ready = bool(
                 self.yookassa is not None
                 and getattr(getattr(self.settings, "payments", None), "yookassa_configured", False)
-                and self.settings.payments.active_provider == "yookassa"
-            ):
-                from .api.payments import reconcile_payment_intent
+                and pay_prov == "yookassa"
+            )
+            pl_ready = bool(
+                self.pally is not None
+                and getattr(getattr(self.settings, "payments", None), "pally_configured", False)
+                and pay_prov == "pally"
+            )
+            if yk_ready or pl_ready:
+                from .api.payments import reconcile_pally_payment_intent, reconcile_payment_intent
 
                 try:
                     pending_intents = self.db.list_payment_intents(status="pending", limit=200)
@@ -595,7 +606,8 @@ class BackgroundScheduler:
                     errors.append({"bookingId": "_payments", "error": str(exc)})
 
                 for pi in pending_intents:
-                    if pi.get("provider") != "yookassa" or not pi.get("providerPaymentId"):
+                    pi_prov = str(pi.get("provider") or "")
+                    if pi_prov != pay_prov or not pi.get("providerPaymentId"):
                         continue
                     pi_created = parse_iso_utc(pi.get("createdAt"))
                     if pi_created is None:
@@ -604,13 +616,22 @@ class BackgroundScheduler:
                     if age < timedelta(minutes=5) or age > timedelta(hours=24):
                         continue
                     try:
-                        sync_res = await reconcile_payment_intent(
-                            self.db,
-                            self.yookassa,
-                            pi["id"],
-                            realtime=self.realtime,
-                            telegram=self.telegram,
-                        )
+                        if pi_prov == "pally":
+                            sync_res = await reconcile_pally_payment_intent(
+                                self.db,
+                                self.pally,
+                                pi["id"],
+                                realtime=self.realtime,
+                                telegram=self.telegram,
+                            )
+                        else:
+                            sync_res = await reconcile_payment_intent(
+                                self.db,
+                                self.yookassa,
+                                pi["id"],
+                                realtime=self.realtime,
+                                telegram=self.telegram,
+                            )
                         synced_intent = sync_res.get("intent") or {}
                         if sync_res.get("creditedNow") or synced_intent.get("status") == "canceled":
                             payments_synced += 1
@@ -656,11 +677,12 @@ class BackgroundScheduler:
                         errors.append({"bookingId": str(rf.get("id") or "_refund"), "error": str(exc)})
 
             payouts_synced = 0
-            if (
-                self.payout_gateway is not None
-                and getattr(getattr(self.settings, "payouts", None), "yookassa_payouts_configured", False)
-                and self.settings.payouts.active_provider == "yookassa"
-            ):
+            pout_prov = getattr(getattr(self.settings, "payouts", None), "active_provider", "manual")
+            pout_ready = (
+                (pout_prov == "yookassa" and getattr(getattr(self.settings, "payouts", None), "yookassa_payouts_configured", False))
+                or (pout_prov == "pally" and getattr(getattr(self.settings, "payouts", None), "pally_payouts_configured", False))
+            )
+            if self.payout_gateway is not None and pout_ready:
                 from .api.payouts import reconcile_payout_status
 
                 try:
@@ -671,7 +693,7 @@ class BackgroundScheduler:
 
                 eff_npd = self.npd_client or FnsNpdClient(self.settings.payouts)
                 for pout in pending_payouts:
-                    if pout.get("provider") != "yookassa" or not pout.get("providerPayoutId"):
+                    if pout.get("provider") != pout_prov or not pout.get("providerPayoutId"):
                         continue
                     po_created = parse_iso_utc(pout.get("createdAt"))
                     if po_created is None:
@@ -835,7 +857,12 @@ async def _cli_main(*, once: bool, interval_sec: int | None) -> None:
     )
     otp_delivery = OtpDeliveryService(settings.otp, http_getter=lambda: http)
     yookassa = YooKassaClient(settings.payments, http_getter=lambda: http)
-    payout_gateway = YooKassaPayoutsClient(settings.payouts, http_getter=lambda: http)
+    pally = PallyClient(settings.payments, payouts_cfg=settings.payouts, http_getter=lambda: http)
+    payout_gateway = (
+        pally
+        if settings.payouts.active_provider == "pally"
+        else YooKassaPayoutsClient(settings.payouts, http_getter=lambda: http)
+    )
     npd_client = FnsNpdClient(settings.payouts, http_getter=lambda: http)
     scheduler = BackgroundScheduler(
         settings=settings,
@@ -844,6 +871,7 @@ async def _cli_main(*, once: bool, interval_sec: int | None) -> None:
         telegram=telegram,
         otp_delivery=otp_delivery,
         yookassa=yookassa,
+        pally=pally,
         payout_gateway=payout_gateway,
         npd_client=npd_client,
     )

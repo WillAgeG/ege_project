@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-import json
 import re
 from typing import Any
 from urllib.parse import quote
 import uuid
 
+from backend import fast_json as json
 from .common import StorageError, _iso_utc_now
 
 
@@ -677,7 +677,16 @@ class SqliteChatMixin:
 
             tut_name = "Преподаватель"
             tut_wa = ""
+            tut_tg = ""
             stu_wa = ""
+            stu_name = "Ученик"
+            subj_name = ""
+            slot_label = ""
+            telemost_url = ""
+            price_rub = 0
+            reserved_rub = 0
+            escrow_status = "none"
+            booking_status = ""
             tut_uid_resolved = auth_info.get("tutorUserId")
 
             if bk_id:

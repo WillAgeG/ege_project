@@ -127,6 +127,22 @@ def load_google_oauth_config() -> GoogleOAuthConfig:
 
 
 @dataclass(frozen=True)
+class GitHubOAuthConfig:
+    client_id: str | None
+    client_secret: str | None
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.client_id and self.client_secret)
+
+
+def load_github_oauth_config() -> GitHubOAuthConfig:
+    cid = os.environ.get("GITHUB_CLIENT_ID", "").strip() or None
+    csec = os.environ.get("GITHUB_CLIENT_SECRET", "").strip() or None
+    return GitHubOAuthConfig(client_id=cid, client_secret=csec)
+
+
+@dataclass(frozen=True)
 class TelegramAuthConfig:
     bot_username: str | None = None
     bot_token: str | None = None
@@ -204,6 +220,9 @@ class BackupConfig:
     s3_access_key_id: str | None = None
     s3_secret_access_key: str | None = None
     s3_require_encryption: bool = False
+    engine: str = "auto"  # auto | rustic | legacy
+    rustic_repo: str | None = None
+    rustic_bin: str | None = None
 
     @property
     def encryption_enabled(self) -> bool:
@@ -234,6 +253,8 @@ def load_backup_config() -> BackupConfig:
     secret_key = (
         os.environ.get("BACKUP_S3_SECRET_ACCESS_KEY") or os.environ.get("S3_SECRET_ACCESS_KEY") or ""
     ).strip() or None
+    raw_engine = os.environ.get("BACKUP_ENGINE", "auto").strip().lower()
+    engine = raw_engine if raw_engine in ("auto", "rustic", "legacy") else "auto"
     return BackupConfig(
         enabled=_bool_env("BACKUP_ENABLED", True),
         interval_hours=max(1, _int_env("BACKUP_INTERVAL_HOURS", 24)),
@@ -247,6 +268,9 @@ def load_backup_config() -> BackupConfig:
         s3_access_key_id=access_key,
         s3_secret_access_key=secret_key,
         s3_require_encryption=_bool_env("BACKUP_S3_REQUIRE_ENCRYPTION", False),
+        engine=engine,
+        rustic_repo=os.environ.get("BACKUP_RUSTIC_REPO", "").strip() or None,
+        rustic_bin=os.environ.get("BACKUP_RUSTIC_BIN", "").strip() or None,
     )
 
 
@@ -375,7 +399,11 @@ def load_media_config() -> MediaConfig:
 
 @dataclass(frozen=True)
 class PaymentsConfig:
-    provider: str = "auto"  # auto | demo | yookassa
+    provider: str = "auto"  # auto | demo | pally | yookassa
+    pally_shop_id: str | None = None
+    pally_api_token: str | None = None
+    pally_api_url: str = "https://pal24.pro/api/v1"
+    pally_payer_pays_commission: bool = False
     yookassa_shop_id: str | None = None
     yookassa_secret_key: str | None = None
     yookassa_api_url: str = "https://api.yookassa.ru/v3"
@@ -388,21 +416,28 @@ class PaymentsConfig:
     yookassa_fallback_receipt_email: str | None = None
 
     @property
+    def pally_configured(self) -> bool:
+        return bool(self.pally_shop_id and self.pally_api_token)
+
+    @property
     def yookassa_configured(self) -> bool:
         return bool(self.yookassa_shop_id and self.yookassa_secret_key)
 
     @property
     def active_provider(self) -> str:
-        if self.provider == "yookassa":
-            return "yookassa"
-        if self.provider == "auto" and self.yookassa_configured:
-            return "yookassa"
+        if self.provider in ("pally", "yookassa", "demo"):
+            return self.provider
+        if self.provider == "auto":
+            if self.pally_configured:
+                return "pally"
+            if self.yookassa_configured:
+                return "yookassa"
         return "demo"
 
 
 def load_payments_config() -> PaymentsConfig:
     raw_provider = os.environ.get("PAYMENTS_PROVIDER", "auto").strip().lower()
-    provider = raw_provider if raw_provider in ("auto", "demo", "yookassa") else "auto"
+    provider = raw_provider if raw_provider in ("auto", "demo", "pally", "yookassa") else "auto"
     raw_vat = _int_env("YOOKASSA_VAT_CODE", 1)
     vat_code = raw_vat if 1 <= raw_vat <= 6 else 1
     raw_tax_str = os.environ.get("YOOKASSA_TAX_SYSTEM_CODE", "").strip()
@@ -415,6 +450,13 @@ def load_payments_config() -> PaymentsConfig:
     pay_subj = os.environ.get("YOOKASSA_PAYMENT_SUBJECT", "payment").strip() or "payment"
     return PaymentsConfig(
         provider=provider,
+        pally_shop_id=os.environ.get("PALLY_SHOP_ID", "").strip() or None,
+        pally_api_token=os.environ.get("PALLY_API_TOKEN", "").strip() or None,
+        pally_api_url=(
+            os.environ.get("PALLY_API_URL", "https://pal24.pro/api/v1").strip().rstrip("/")
+            or "https://pal24.pro/api/v1"
+        ),
+        pally_payer_pays_commission=_bool_env("PALLY_PAYER_PAYS_COMMISSION", False),
         yookassa_shop_id=os.environ.get("YOOKASSA_SHOP_ID", "").strip() or None,
         yookassa_secret_key=os.environ.get("YOOKASSA_SECRET_KEY", "").strip() or None,
         yookassa_api_url=(
@@ -433,7 +475,9 @@ def load_payments_config() -> PaymentsConfig:
 
 @dataclass(frozen=True)
 class PayoutsConfig:
-    provider: str = "auto"  # auto | manual | yookassa
+    provider: str = "auto"  # auto | manual | pally | yookassa
+    pally_api_token: str | None = None
+    pally_api_url: str = "https://pal24.pro/api/v1"
     yookassa_agent_id: str | None = None
     yookassa_secret_key: str | None = None
     yookassa_api_url: str = "https://api.yookassa.ru/v3"
@@ -452,15 +496,22 @@ class PayoutsConfig:
     npd_platform_name: str = "ООО «Вектор»"
 
     @property
+    def pally_payouts_configured(self) -> bool:
+        return bool(self.pally_api_token)
+
+    @property
     def yookassa_payouts_configured(self) -> bool:
         return bool(self.yookassa_agent_id and self.yookassa_secret_key)
 
     @property
     def active_provider(self) -> str:
-        if self.provider == "yookassa":
-            return "yookassa"
-        if self.provider == "auto" and self.yookassa_payouts_configured:
-            return "yookassa"
+        if self.provider in ("pally", "yookassa", "manual"):
+            return self.provider
+        if self.provider == "auto":
+            if self.pally_payouts_configured:
+                return "pally"
+            if self.yookassa_payouts_configured:
+                return "yookassa"
         return "manual"
 
     @property
@@ -484,11 +535,21 @@ class PayoutsConfig:
 
 def load_payouts_config() -> PayoutsConfig:
     raw_provider = os.environ.get("PAYOUTS_PROVIDER", "auto").strip().lower()
-    provider = raw_provider if raw_provider in ("auto", "manual", "yookassa") else "auto"
+    provider = raw_provider if raw_provider in ("auto", "manual", "pally", "yookassa") else "auto"
     raw_npd = os.environ.get("NPD_PROVIDER", "auto").strip().lower()
     npd_provider = raw_npd if raw_npd in ("auto", "demo", "partner", "lknpd") else "auto"
+    explicit_pally_tok = os.environ.get("PALLY_PAYOUT_API_TOKEN", "").strip() or None
+    if explicit_pally_tok is None and provider == "pally":
+        explicit_pally_tok = os.environ.get("PALLY_API_TOKEN", "").strip() or None
+    pally_payout_url = (
+        os.environ.get("PALLY_PAYOUT_API_URL", "").strip().rstrip("/")
+        or os.environ.get("PALLY_API_URL", "https://pal24.pro/api/v1").strip().rstrip("/")
+        or "https://pal24.pro/api/v1"
+    )
     return PayoutsConfig(
         provider=provider,
+        pally_api_token=explicit_pally_tok,
+        pally_api_url=pally_payout_url,
         yookassa_agent_id=os.environ.get("YOOKASSA_PAYOUT_AGENT_ID", "").strip() or None,
         yookassa_secret_key=os.environ.get("YOOKASSA_PAYOUT_SECRET_KEY", "").strip() or None,
         yookassa_api_url=(
@@ -673,11 +734,19 @@ class Settings:
     ai_rate_window_sec: int = 3600
     admin_require_auth: bool = False
     admin_api_token: str = ""
-    trusted_proxy_ips: tuple[str, ...] = ("127.0.0.1/32", "::1/128", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+    trusted_proxy_ips: tuple[str, ...] = (
+        "127.0.0.1/32",
+        "::1/128",
+        "10.0.0.0/8",
+        "100.64.0.0/10",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+    )
     public_base_url: str | None = None
     realtime_pg_notify_enabled: bool = True
     ai: AIConfig = AIConfig(None, None, None, None, None)
     google: GoogleOAuthConfig = GoogleOAuthConfig(None, None)
+    github: GitHubOAuthConfig = GitHubOAuthConfig(None, None)
     telegram: TelegramAuthConfig = TelegramAuthConfig(None, None)
     scheduler: SchedulerConfig = SchedulerConfig()
     backup: BackupConfig = BackupConfig()
@@ -722,12 +791,13 @@ def load_settings() -> Settings:
         trusted_proxy_ips=(
             _csv_env("TRUSTED_PROXY_IPS")
             or _csv_env("FORWARDED_ALLOW_IPS")
-            or ("127.0.0.1/32", "::1/128", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+            or ("127.0.0.1/32", "::1/128", "10.0.0.0/8", "100.64.0.0/10", "172.16.0.0/12", "192.168.0.0/16")
         ),
         public_base_url=os.environ.get("PUBLIC_BASE_URL", "").strip().rstrip("/") or None,
         realtime_pg_notify_enabled=_bool_env("REALTIME_PG_NOTIFY_ENABLED", True),
         ai=load_ai_config(),
         google=load_google_oauth_config(),
+        github=load_github_oauth_config(),
         telegram=load_telegram_auth_config(),
         scheduler=load_scheduler_config(),
         backup=load_backup_config(),

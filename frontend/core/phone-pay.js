@@ -251,10 +251,11 @@
     return [];
   }
 
-  function calcBalanceTopupMeta(rawAmount, method) {
+  function calcBalanceTopupMeta(rawAmount, method, mode) {
     const clean = String(rawAmount == null ? "" : rawAmount).replace(/\D+/g, "");
     const amt = clean === "" ? 0 : Math.max(0, Math.min(200000, Math.round(Number(clean) || 0)));
     const isCard = method === "card";
+    const isTutorDep = mode === "tutor";
     const fee = isCard ? Math.round(amt * 0.03) : 0;
     const total = amt + fee;
     return {
@@ -263,22 +264,26 @@
       fee,
       total,
       feeText: isCard
-        ? `На баланс: ${amt.toLocaleString("ru-RU")} ₽ · Комиссия карты 3%: +${fee.toLocaleString("ru-RU")} ₽ · К списанию: ${total.toLocaleString("ru-RU")} ₽`
-        : `Комиссия 0% · На баланс зачислится ровно ${amt.toLocaleString("ru-RU")} ₽`,
+        ? `${isTutorDep ? "На счёт" : "На баланс"}: ${amt.toLocaleString("ru-RU")} ₽ · Комиссия карты 3%: +${fee.toLocaleString("ru-RU")} ₽ · К списанию: ${total.toLocaleString("ru-RU")} ₽`
+        : (isTutorDep
+          ? `Комиссия 0% · На счёт зачислится ровно ${amt.toLocaleString("ru-RU")} ₽`
+          : `Комиссия 0% · На баланс зачислится ровно ${amt.toLocaleString("ru-RU")} ₽`),
       btnText: isCard
-        ? `Пополнить на ${amt.toLocaleString("ru-RU")} ₽ · Карта (${total.toLocaleString("ru-RU")} ₽)`
-        : `Пополнить на ${amt.toLocaleString("ru-RU")} ₽ по СБП`
+        ? `${isTutorDep ? "Пополнить счёт на" : "Пополнить на"} ${amt.toLocaleString("ru-RU")} ₽ · Карта (${total.toLocaleString("ru-RU")} ₽)`
+        : `${isTutorDep ? "Пополнить счёт на" : "Пополнить на"} ${amt.toLocaleString("ru-RU")} ₽ по СБП`
     };
   }
 
   function updateBalanceModalLive() {
     const ui = getUi();
     if (!ui.balanceModal || typeof document === "undefined") return;
-    const meta = calcBalanceTopupMeta(ui.balanceModal.customAmount, ui.balanceModal.method);
+    const meta = calcBalanceTopupMeta(ui.balanceModal.customAmount, ui.balanceModal.method, ui.balanceModal.mode);
     const feeEl = typeof document.getElementById === "function" ? document.getElementById("bal-fee-line") : null;
     if (feeEl) feeEl.textContent = meta.feeText;
     const btnEl = typeof document.getElementById === "function" ? document.getElementById("bal-submit-btn") : null;
     if (btnEl) btnEl.textContent = meta.btnText;
+    const legalBtnEl = typeof document.getElementById === "function" ? document.getElementById("bal-legal-btn-name") : null;
+    if (legalBtnEl) legalBtnEl.textContent = meta.btnText;
     if (typeof document.querySelectorAll === "function") {
       document.querySelectorAll('[data-a="bal-chip"]').forEach((chip) => {
         const cv = Number(chip.getAttribute && chip.getAttribute("data-v"));
@@ -316,24 +321,33 @@
     if (!bm) return "";
     const st = getMkt();
     const TDATA = getTDATA();
+    const isTutorDep = bm.mode === "tutor";
+    const tcMod = EGE.views && EGE.views.tutorCabinet;
+    const tutorSummary = isTutorDep && tcMod && typeof tcMod.getWalletSummary === "function"
+      ? tcMod.getWalletSummary()
+      : { availableRub: 0, escrowRub: 0 };
     const trialRub = (TDATA && TDATA.TRIAL_PRICE != null) ? Number(TDATA.TRIAL_PRICE) : 490;
-    const minTopup = st.initialPaid ? 100 : trialRub;
+    const minTopup = isTutorDep ? 100 : (st.initialPaid ? 100 : trialRub);
     const cards = savedCardsForMarket(st);
     const method = (bm.method === "card" && cards.length) ? "card" : "sbp";
     const activeCardId = bm.selectedCardId || (cards[0] && cards[0].id) || "";
-    const customVal = bm.customAmount != null ? String(bm.customAmount) : String(minTopup);
-    const meta = calcBalanceTopupMeta(customVal, method);
+    const customVal = bm.customAmount != null ? String(bm.customAmount) : String(isTutorDep ? 1000 : minTopup);
+    const meta = calcBalanceTopupMeta(customVal, method, bm.mode);
     const stObj = getStore();
     const u = (stObj && stObj.user) || {};
     const prof = getProfile();
-    const ykActive = Boolean(stObj && stObj.payments && stObj.payments.yookassaEnabled);
+    const payObj = (stObj && stObj.payments) || {};
+    const ykActive = Boolean(payObj.enabled || payObj.pallyEnabled || payObj.yookassaEnabled);
+    const payLabel = String(payObj.provider || "").toLowerCase() === "pally" ? "Pally" : "ЮKassa";
     const ykReceiptOn = !stObj.payments || stObj.payments.receiptEnabled !== false;
     const hasReceiptContact = Boolean(
       String(u.email || "").trim() ||
       String(prof.phone || "").trim() ||
       String((st.verifiedContact && st.verifiedContact.value) || "").trim()
     );
-    const chipVals = st.initialPaid ? [500, 1000, 1500, 3000] : [trialRub, 1000, 2150, 4590];
+    const chipVals = isTutorDep
+      ? [500, 1000, 3000, 5000]
+      : (st.initialPaid ? [500, 1000, 1500, 3000] : [trialRub, 1000, 2150, 4590]);
     if (meta.amt >= minTopup && !chipVals.includes(meta.amt)) chipVals.unshift(meta.amt);
     const sbpMark = (EGE.ui && typeof EGE.ui.sbpLogoSVG === "function")
       ? EGE.ui.sbpLogoSVG(28)
@@ -362,19 +376,20 @@
           <span class="sheet-grabber"></span>
         </div>
         <div class="sheet-head is-booking-head">
-          <div class="row" style="gap:8px">${icon("wallet")}<b id="bal-modal-title">Баланс и пополнение</b></div>
+          <div class="row" style="gap:8px">${icon("wallet")}<b id="bal-modal-title">${isTutorDep ? "Пополнение счёта" : "Баланс и пополнение"}</b></div>
           <button type="button" class="icon-btn sm sheet-close-btn" data-a="bal-close" aria-label="Закрыть окно баланса">${icon("x")}</button>
         </div>
         <div class="sheet-body">
           <div class="bal-flat-sec">
-            <span class="small muted">Баланс ученика</span>
-            <strong class="bal-flat-amount num">${(Number(st.balance) || 0).toLocaleString("ru-RU")} ₽</strong>
+            <span class="small muted">${isTutorDep ? "Доступный баланс" : "Баланс ученика"}</span>
+            <strong class="bal-flat-amount num">${(isTutorDep ? tutorSummary.availableRub : (Number(st.balance) || 0)).toLocaleString("ru-RU")} ₽</strong>
+            ${isTutorDep ? `<span class="bal-flat-copy num">В резерве: ${(Number(tutorSummary.escrowRub) || 0).toLocaleString("ru-RU")} ₽</span>` : ""}
             ${bm.reason ? `<span class="bal-flat-need">${esc(bm.reason)}</span>` : ""}
-            ${(stObj && stObj.backend && stObj.user && ((Number(st.balance) || 0) > 0 || bm.refundOpen || (Array.isArray(bm.refunds) && bm.refunds.length)))
+            ${(!isTutorDep && stObj && stObj.backend && stObj.user && ((Number(st.balance) || 0) > 0 || bm.refundOpen || (Array.isArray(bm.refunds) && bm.refunds.length)))
               ? `<div class="bal-refund-bar"><button type="button" class="btn ghost small bal-refund-toggle" data-a="bal-refund-toggle">${bm.refundOpen ? "Скрыть возврат на карту / СБП" : "↩️ Вернуть остаток на карту / СБП"}</button></div>`
               : ""}
           </div>
-          ${bm.refundOpen ? (() => {
+          ${(!isTutorDep && bm.refundOpen) ? (() => {
             const availBal = Math.max(0, Number(st.balance) || 0);
             const refList = Array.isArray(bm.refunds) ? bm.refunds : [];
             const refMax = bm.refundableRub != null ? Math.max(0, Math.min(availBal, Number(bm.refundableRub) || 0)) : availBal;
@@ -419,8 +434,10 @@
             </div>`;
           })() : ""}
           <div class="bal-flat-sec">
-            <b class="small">Как работает оплата и защита счёта</b>
-            <p class="bal-flat-copy">Деньги хранятся на защищённом счёте и переводятся преподавателю только после проведения урока. Контакты в WhatsApp, Telegram и MAX открываются сразу после отправки заявки.</p>
+            <b class="small">${isTutorDep ? "Как работает пополнение счёта" : "Как работает оплата и защита счёта"}</b>
+            <p class="bal-flat-copy">${isTutorDep
+              ? "Пополните счёт по СБП без комиссии (0%) или картой РФ (+3%). Средства сразу зачисляются на доступный баланс."
+              : "Деньги хранятся на защищённом счёте и переводятся преподавателю только после проведения урока. Контакты в WhatsApp, Telegram и MAX открываются сразу после отправки заявки."}</p>
           </div>
           <div class="stack" style="gap:8px">
             <span class="label">Способ оплаты</span>
@@ -449,21 +466,21 @@
           </div>
           <form class="stack" style="gap:10px" data-f="bal-custom">
             <div class="stack" style="gap:8px">
-              <label for="bal-custom-amount" class="label">Сумма зачисления (${st.initialPaid ? "от 100 ₽" : `первый платёж от ${trialRub} ₽`})</label>
+              <label for="bal-custom-amount" class="label">${isTutorDep ? "Сумма пополнения (от 100 ₽)" : `Сумма зачисления (${st.initialPaid ? "от 100 ₽" : `первый платёж от ${trialRub} ₽`})`}</label>
               <div class="chip-rail">
                 ${chipVals.map((v) => `<button type="button" class="chip-btn${meta.amt === v ? " is-on" : ""}" data-a="bal-chip" data-v="${v}">${v.toLocaleString("ru-RU")} ₽</button>`).join("")}
               </div>
             </div>
             <div class="bal-amount-box">
-              <input class="bal-amount-inp num" id="bal-custom-amount" name="amount" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="6" value="${esc(customVal)}" placeholder="${st.initialPaid ? "От 100" : `От ${trialRub}`}">
+              <input class="bal-amount-inp num" id="bal-custom-amount" name="amount" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="6" value="${esc(customVal)}" placeholder="${(isTutorDep || st.initialPaid) ? "От 100" : `От ${trialRub}`}">
               <span class="bal-amount-cur">₽</span>
             </div>
             <div class="bal-fee-line" id="bal-fee-line">${esc(meta.feeText)}</div>
-            ${ykActive ? `<div class="small muted">Оплата через ЮKassa (СБП 0% / карта РФ +3%)${ykReceiptOn ? " · электронный чек по 54-ФЗ" : ""}</div>` : ""}
+            ${ykActive ? `<div class="small muted">Оплата через ${payLabel} (СБП 0% / карта РФ +3%)${ykReceiptOn ? " · электронный чек по 54-ФЗ" : ""}</div>` : ""}
             ${(ykActive && ykReceiptOn && !hasReceiptContact) ? `<div class="field"><label for="bal-receipt-email">Email для чека 54-ФЗ</label><input class="input" id="bal-receipt-email" name="receiptEmail" type="email" autocomplete="email" maxlength="254" value="${esc(bm.receiptEmail || "")}" placeholder="name@example.ru" required></div>` : ""}
             ${bm.error ? `<div class="small" style="color:var(--bad);font-weight:600">${esc(bm.error)}</div>` : ""}
-            <button type="submit" class="btn bal-submit-btn" id="bal-submit-btn"${bm.busy ? " disabled" : ""}>${bm.busy ? "Переходим в ЮKassa…" : esc(meta.btnText)}</button>
-            <p class="bal-legal-note small muted">Нажимая «${esc(meta.btnText)}», вы принимаете <a href="/terms" target="_blank" rel="noopener">Публичную оферту</a>, <a href="/refunds" target="_blank" rel="noopener">Правила возврата и эскроу</a> и <a href="/privacy" target="_blank" rel="noopener">Политику 152-ФЗ</a>.</p>
+            <button type="submit" class="btn bal-submit-btn" id="bal-submit-btn"${bm.busy ? " disabled" : ""}>${bm.busy ? `Переходим в ${payLabel}…` : esc(meta.btnText)}</button>
+            <p class="bal-legal-note small muted">Нажимая «<span id="bal-legal-btn-name">${esc(meta.btnText)}</span>», вы принимаете <a href="/terms" target="_blank" rel="noopener">Публичную оферту</a>, <a href="/refunds" target="_blank" rel="noopener">Правила возврата и эскроу</a> и <a href="/privacy" target="_blank" rel="noopener">Политику 152-ФЗ</a>.</p>
           </form>
         </div>
       </div>
@@ -612,8 +629,9 @@
       resendUntil: 0,
       required: opts.required !== false,
       fromGoogleDemo: !!opts.fromGoogleDemo,
+      fromGithubDemo: !!opts.fromGithubDemo,
       fromTelegramDemo: !!opts.fromTelegramDemo,
-      fromSocialDemo: !!(opts.fromSocialDemo || opts.fromGoogleDemo || opts.fromTelegramDemo),
+      fromSocialDemo: !!(opts.fromSocialDemo || opts.fromGoogleDemo || opts.fromGithubDemo || opts.fromTelegramDemo),
       fromPhoneAuth: !!opts.fromPhoneAuth,
       authProvider: opts.authProvider || "phone",
       authMode: opts.authMode || "login",
@@ -643,7 +661,7 @@
         : `Мы отправили код из 4 цифр в ваш <b>WhatsApp</b> на номер <b>${esc(cv.contact)}</b>. Введите код из сообщения, чтобы продолжить.`);
     const country = phoneCountryByCode(cv.country || "RU");
     const digits = Array.isArray(cv.digits) ? cv.digits : ["", "", "", ""];
-    const canBackToAuth = Boolean(cv.fromSocialDemo || cv.fromPhoneAuth || cv.fromGoogleDemo);
+    const canBackToAuth = Boolean(cv.fromSocialDemo || cv.fromPhoneAuth || cv.fromGoogleDemo || cv.fromGithubDemo);
     const resendRem = cvResendCooldownSec(cv);
     const resendTimerText = resendRem > 0 ? formatCvTimer(resendRem) : "";
     const countryMenuHTML = cv.countryMenuOpen
@@ -1229,9 +1247,9 @@
         const ui = getUi();
         const cv = ui.contactVerifyModal;
         if (!cv) return;
-        if (cv.fromSocialDemo || cv.fromPhoneAuth || cv.fromGoogleDemo || !cv.required) {
+        if (cv.fromSocialDemo || cv.fromPhoneAuth || cv.fromGoogleDemo || cv.fromGithubDemo || !cv.required) {
           stopCvResendTimer();
-          const backToAuth = Boolean(cv.fromSocialDemo || cv.fromPhoneAuth || cv.fromGoogleDemo);
+          const backToAuth = Boolean(cv.fromSocialDemo || cv.fromPhoneAuth || cv.fromGoogleDemo || cv.fromGithubDemo);
           ui.contactVerifyModal = null;
           if (backToAuth) ui.authModal = true;
           renderModal();

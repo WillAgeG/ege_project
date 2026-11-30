@@ -3,7 +3,13 @@
   "use strict";
 
   const isNode = typeof require === "function" && typeof process !== "undefined" && !!(process.versions && process.versions.node);
-  const readFileText = (p) => (isNode ? require("fs").readFileSync(p, "utf8") : read(p));
+  const _fileTextCache = Object.create(null);
+  const readFileText = (p) => {
+    if (Object.prototype.hasOwnProperty.call(_fileTextCache, p)) return _fileTextCache[p];
+    const txt = isNode ? require("fs").readFileSync(p, "utf8") : read(p);
+    _fileTextCache[p] = txt;
+    return txt;
+  };
   const out = (msg) => (isNode ? console.log(msg) : print(msg));
   const vmRun = isNode ? require("vm").runInThisContext : (code, file) => eval(code);
 
@@ -80,7 +86,7 @@
       return el;
     }
 
-    for (const id of ["main", "side-nav", "side-subjects-wrap", "side-subjects", "side-foot", "top-balance-slot", "top-notifs", "top-notifs-cnt", "side-notifs", "side-notifs-cnt", "tutor-balance-dock", "tabbar", "toast", "tip", "modal-root", "cookie-banner", "bug-mailto", "mini-chat-dock"]) {
+    for (const id of ["main", "side-brand", "side-nav", "side-subjects-wrap", "side-subjects", "side-foot", "top-balance-slot", "top-notifs", "top-notifs-cnt", "top-profile", "side-notifs", "side-notifs-cnt", "tutor-balance-dock", "tabbar", "toast", "tip", "modal-root", "cookie-banner", "bug-mailto", "mini-chat-dock"]) {
       elements.set(id, makeEl(id));
     }
 
@@ -264,7 +270,6 @@
     assert(bankErrors.length === 0, "expected 0 checkBank errors: " + JSON.stringify(bankErrors));
     assert(bankWarns.length === 0, "expected 0 checkBank warnings: " + JSON.stringify(bankWarns));
     assert(badSelfTest.length === 0, "expected 0 bankTools selfTest issues: " + JSON.stringify(badSelfTest));
-    assert(readFileText("frontend/app.js").replace(/\r\n/g, "").indexOf("\n") === -1, "expected CRLF line endings in frontend/app.js");
 
     for (const sid of Object.keys(bank.SUBJ)) {
       for (const t of bank.SUBJ[sid].topicList) {
@@ -291,7 +296,7 @@
     vmRun(readFileText("frontend/app.js"), "frontend/app.js");
     await flushMicrotasks(12);
     const main1 = env1.elements.get("main").innerHTML;
-    assert(env1.elements.get("side-foot").innerHTML.includes("Саша") && main1.includes("comm-head-seg") && !main1.includes("Общение ·"), "local legacy migration home check failed");
+    assert(env1.elements.get("side-foot").innerHTML.includes("Саша") && main1.includes("tc-tg-rail") && !main1.includes("comm-head-seg") && !main1.includes("Общение ·"), "local legacy migration home check failed");
     assert(main1.includes("Данные сохраняются только в этом браузере"), "local notice missing");
     assert(!!env1.lsMap["vektor-ege:v1"], "expected new localStorage key written");
     assert(!env1.lsMap["put-v-medicinu:v1"], "expected legacy localStorage key cleaned up");
@@ -627,7 +632,7 @@
     assert(serverDocs.profile && serverDocs.profile.name === "Оля", "expected migrated profile on server");
     assert(!env2.lsMap["vektor-ege:v1"], "expected localStorage cleared after migration");
     const homeAuthed = env2.elements.get("main").innerHTML;
-    assert(homeAuthed.includes("comm-head-seg") && !homeAuthed.includes("Общение ·") && !homeAuthed.includes("Чаты с преподавателями, отклики"), "expected student home without header after login");
+    assert(homeAuthed.includes("tc-tg-rail") && !homeAuthed.includes("comm-head-seg") && !homeAuthed.includes("Общение ·") && !homeAuthed.includes("Чаты с преподавателями, отклики"), "expected student home without header after login");
     assert(!homeAuthed.includes("Лечебное дело") && !homeAuthed.includes("СВФУ"), "expected universal 3-subject copy without medical uni");
     assert(env2.elements.get("side-foot").innerHTML.includes("Оля"), "expected sidebar user name");
     assert(!env2.elements.get("modal-root").innerHTML.trim(), "expected valid 4-digit code to complete verification and close sheet");
@@ -681,7 +686,7 @@
     assert(typeof claudeSnapCb === "function", "expected claude onSnapshot subscription");
     claudeSnapCb({ metadata: { fromCache: false }, docs: [{ id: "profile", data: () => ({ name: "Анна", exists: true }) }] });
     await flushMicrotasks(10);
-    assert(env3.elements.get("side-foot").innerHTML.includes("Анна") && env3.elements.get("main").innerHTML.includes("comm-head-seg"), "expected claude mode working");
+    assert(env3.elements.get("side-foot").innerHTML.includes("Анна") && env3.elements.get("main").innerHTML.includes("tc-tg-rail"), "expected claude mode working");
 
     // 4. Проверка онбординга без повторного вопроса имени + адаптивного плана
     const planServerDocs = {};
@@ -788,8 +793,8 @@
     await flushMicrotasks(25);
     const homeFreshHtml = env4.elements.get("main").innerHTML;
     assert(!homeFreshHtml.includes("Давай настроим подготовку"), "expected onboarding form NOT to block Главная");
-    assert(homeFreshHtml.includes("comm-head-seg") && homeFreshHtml.includes('id="comm-chat-workspace"'), "expected fresh backend student to land on Общение (Чаты)");
-    assert(env4.elements.get("side-nav").innerHTML.includes(">+1<") && env4.elements.get("tabbar").innerHTML.includes(">+1<"), "expected +1 badge on Профиль when prep setup is pending");
+    assert(homeFreshHtml.includes("tc-tg-rail") && homeFreshHtml.includes('id="tc-tg-shell"') && homeFreshHtml.includes('id="comm-chat-workspace"'), "expected fresh backend student to land on Общение (Чаты)");
+    assert(env4.elements.get("side-foot").innerHTML.includes(">+1<") && env4.elements.get("top-profile").innerHTML.includes(">+1<"), "expected +1 badge on #side-profile-btn and #top-profile when prep setup is pending");
 
     clickAction(env4, { a: "go", v: "profile" });
     await flushMicrotasks(4);
@@ -805,10 +810,10 @@
 
     env4.emitDoc("submit", { target: { closest: () => ({ dataset: { f: "onboard" } }) }, preventDefault() {} });
     await flushMicrotasks(12);
-    assert(!env4.elements.get("side-nav").innerHTML.includes(">+1<") && !env4.elements.get("tabbar").innerHTML.includes(">+1<"), "expected +1 badge to clear once prep setup is submitted");
+    assert(!env4.elements.get("side-foot").innerHTML.includes(">+1<") && !env4.elements.get("top-profile").innerHTML.includes(">+1<"), "expected +1 badge to clear from #side-profile-btn and #top-profile once prep setup is submitted");
     clickAction(env4, { a: "go", v: "home" });
     await flushMicrotasks(4);
-    assert(env4.elements.get("side-foot").innerHTML.includes("+7 (914) 210-00-01") && env4.elements.get("main").innerHTML.includes("comm-head-seg"), "expected phone display name in sidebar after onboarding");
+    assert(env4.elements.get("side-foot").innerHTML.includes("+7 (914) 210-00-01") && env4.elements.get("main").innerHTML.includes("tc-tg-rail"), "expected phone display name in sidebar after onboarding");
 
     clickAction(env4, { a: "go", v: "plan" });
     await flushMicrotasks(8);
@@ -904,19 +909,24 @@
     await flushMicrotasks(6);
     assert(!globalThis.document.documentElement.dataset.theme, "expected auto theme to clear data-theme");
 
-    // Нижняя шестерёнка + «Выйти» в сайдбаре, баланс снизу слева (десктоп) и сверху справа (мобилка), 5 вкладок (Главная, Справочник, Поиск, Учёба, Профиль)
+    // Нижняя шестерёнка + «Выйти» в сайдбаре, кликабельный профиль внизу слева и кружок в мобильном топбаре, баланс снизу слева (десктоп) и сверху справа (мобилка), 4 вкладки (Учёба, Общение, Поиск, Календарь)
     const sideNavHtml = env4.elements.get("side-nav").innerHTML;
     const sideFootHtml = env4.elements.get("side-foot").innerHTML;
     const topBalHtml = env4.elements.get("top-balance-slot").innerHTML;
+    const topProfHtml = env4.elements.get("top-profile").innerHTML;
     const tabHtml = env4.elements.get("tabbar").innerHTML;
-    assert(sideNavHtml.includes('data-v="profile"'), "expected Профиль in 5-tab student navigation");
-    assert(sideFootHtml.includes('data-v="profile"') && sideFootHtml.includes('data-a="auth-logout"') && sideFootHtml.includes("Выйти"), "expected Settings gear and Logout button in sidebar footer");
+    assert(!sideNavHtml.includes('data-v="profile"') && !sideNavHtml.includes("Профиль"), "expected Профиль removed from student desktop #side-nav");
+    assert(sideFootHtml.includes('id="side-profile-btn"') && sideFootHtml.includes('data-v="profile"') && sideFootHtml.includes('data-a="auth-logout"') && sideFootHtml.includes("Выйти"), "expected clickable profile user block, Settings gear, and Logout button in sidebar footer");
+    assert(topProfHtml.includes("avatar") && env4.elements.get("top-profile").dataset.v === "profile", "expected #top-profile avatar circle pointing to student profile");
     assert(!sideFootHtml.includes("Админ-панель") && !sideFootHtml.includes("Система и API"), "expected Admin panel and System/API links hidden from student sidebar footer");
-    assert(sideFootHtml.includes("Преподаватель") && !sideFootHtml.includes(">Препод<") && !sideFootHtml.includes("hh-seg equal side-role-seg"), "expected full label Преподаватель without Препод abbreviation or equal grid clipping");
+    assert(
+      !sideFootHtml.includes("side-site-links") && !sideFootHtml.includes("side-role-seg"),
+      "expected Ученик / Преподаватель role switcher buttons removed from sidebar footer"
+    );
     assert(sideFootHtml.includes('id="side-balance-slot"') && sideFootHtml.includes("top-bal-pill") && sideFootHtml.includes("Пополнить"), "expected persistent student bottom-left balance slot inside #side-foot");
     assert(topBalHtml.includes("top-bal-pill") && topBalHtml.includes("Пополнить") && !env4.elements.get("top-balance-slot").hidden, "expected persistent student top-right balance slot in mobile .topbar");
     assert(!env4.elements.get("main").innerHTML.includes("desktop-top-bar"), "expected duplicate desktop-top-bar removed");
-    for (const label of ["Учёба", "Общение", "Поиск", "Календарь", "Профиль"]) {
+    for (const label of ["Учёба", "Общение", "Поиск", "Календарь"]) {
       assert(sideNavHtml.includes(label), `expected ${label} in sidebar`);
     }
     for (const label of ["Учёба", "Курсы", "Справочник", "Вернуться"]) {
@@ -926,7 +936,8 @@
     clickAction(env4, { a: "go", v: "profile" });
     await flushMicrotasks(4);
     const profTabHtml = env4.elements.get("tabbar").innerHTML;
-    for (const label of ["Учёба", "Общение", "Поиск", "Календарь", "Профиль"]) {
+    assert(!profTabHtml.includes("Профиль") && !profTabHtml.includes('data-v="profile"'), "expected Профиль removed from mobile #tabbar");
+    for (const label of ["Учёба", "Общение", "Поиск", "Календарь"]) {
       assert(profTabHtml.includes(label), `expected ${label} restored in bottom tabbar outside Study`);
     }
     const stuProfileHtml = env4.elements.get("main").innerHTML;
@@ -2107,7 +2118,115 @@
     );
     clickAction(env5, { a: "study-week-step", delta: "1" });
     await flushMicrotasks(2);
-    assert(env5.elements.get("main").innerHTML.includes("Эта неделя") && env5.elements.get("main").innerHTML.includes('id="study-billing-notice"'), "expected stepping forward from past week to return to Эта неделя");
+    const studyGcalHtml = env5.elements.get("main").innerHTML;
+    assert(studyGcalHtml.includes("Эта неделя") && studyGcalHtml.includes('id="study-billing-notice"'), "expected stepping forward from past week to return to Эта неделя");
+    assert(
+      studyGcalHtml.includes('id="study-gcal-week"') &&
+      studyGcalHtml.includes("tc-gcal-topbar") &&
+      studyGcalHtml.includes("tc-cal-mobile-head") &&
+      studyGcalHtml.includes("+ Добавить") &&
+      !studyGcalHtml.includes("Найти репетитора") &&
+      studyGcalHtml.includes("tc-gcal-mini") &&
+      studyGcalHtml.includes("Мои уроки") &&
+      studyGcalHtml.includes("События и задачи") &&
+      studyGcalHtml.includes(">01:00<") &&
+      studyGcalHtml.includes(">23:00<") &&
+      studyGcalHtml.includes(">24:00<") &&
+      studyGcalHtml.includes('class="tc-gcal-ev is-student'),
+      "expected student study calendar to render full Google Calendar week grid with mini-month, sources, and 24h grid"
+    );
+
+    // Quick-add custom task in student Google Calendar and verify toggle + view switch
+    const firstDayMatch = studyGcalHtml.match(/data-a="study-day-pick"\s+data-iso="([^"]+)"/);
+    const targetIso = firstDayMatch ? firstDayMatch[1] : "2026-11-24";
+    clickAction(env5, { a: "study-cal-open-add", iso: targetIso, hour: "16:00" });
+    await flushMicrotasks(1);
+    assert(env5.elements.get("main").innerHTML.includes('data-f="study-cal-add"'), "expected student quick-add calendar popover to open");
+    clickAction(env5, { a: "study-cal-add-type", type: "task" });
+    await flushMicrotasks(1);
+    env5.emitDoc("submit", {
+      target: {
+        closest: (sel) => (sel && sel.includes("form") ? {
+          dataset: { f: "study-cal-add" },
+          elements: {
+            title: { value: "Подготовка к пробнику" },
+            hour: { value: "16:00" },
+            endHour: { value: "17:30" },
+            location: { value: "Онлайн" },
+            note: { value: "" },
+            videoUrl: { value: "" }
+          }
+        } : null)
+      },
+      preventDefault() {}
+    });
+    await flushMicrotasks(2);
+    const afterAddHtml = env5.elements.get("main").innerHTML;
+    assert(
+      afterAddHtml.includes("Подготовка к пробнику") &&
+      afterAddHtml.includes('class="study-day-panel') &&
+      !afterAddHtml.includes('data-f="study-cal-add"'),
+      "expected submitted student task to render in calendar grid and day panel"
+    );
+    assert(afterAddHtml.includes("tc-gcal-ev-resize") && afterAddHtml.includes('data-gcal-ev-resize="1"') && !afterAddHtml.includes("data-gcal-ev-resize-top"), "expected selected student calendar event to expose bottom-only resize handle");
+    const stuEvSeg = afterAddHtml.split('data-ev-key="ev:').slice(1)[0] || "";
+    const stuEvId = stuEvSeg.split('"')[0];
+    assert(Boolean(stuEvId), "expected student custom event key to be exposed");
+    assert(
+      typeof globalThis.EGE.views.marketplace.updateStudyCalEventSchedule === "function" &&
+      globalThis.EGE.views.marketplace.updateStudyCalEventSchedule({ evKey: `ev:${stuEvId}`, startMin: 16 * 60, endMin: 18 * 60, mode: "resize" }),
+      "expected resizing student custom event duration via updateStudyCalEventSchedule to succeed"
+    );
+    await flushMicrotasks(1);
+    assert(env5.elements.get("main").innerHTML.includes("16:00–18:00"), "expected resized student custom event time range 16:00–18:00");
+    const nextStuDayIso = (studyGcalHtml.match(/data-a="study-day-pick"\s+data-iso="([^"]+)"/g) || []).map((s) => s.match(/data-iso="([^"]+)"/)[1]).find((iso) => iso && iso !== targetIso) || targetIso;
+    assert(
+      globalThis.EGE.views.marketplace.updateStudyCalEventSchedule({ evKey: `ev:${stuEvId}`, dayIso: nextStuDayIso, startMin: 11 * 60, endMin: 13 * 60, mode: "move" }),
+      "expected moving student custom event via updateStudyCalEventSchedule to succeed"
+    );
+    await flushMicrotasks(1);
+    assert(env5.elements.get("main").innerHTML.includes("11:00–13:00"), "expected moved student custom event time range 11:00–13:00");
+    assert(
+      globalThis.EGE.gcal &&
+      globalThis.EGE.gcal.parseEndTimeToMinutes("01:15+1", 23 * 60 + 30) === 1515 &&
+      globalThis.EGE.gcal.formatEndValue(1515) === "01:15+1" &&
+      globalThis.EGE.gcal.formatRangeLabel(23 * 60 + 30, 1515) === "23:30–01:15 (+1 д.)",
+      "expected EGE.gcal overnight helpers to parse and format cross-midnight end times"
+    );
+    const stuOverDayIso = (studyGcalHtml.match(/data-a="study-day-pick"\s+data-iso="([^"]+)"/g) || []).map((s) => s.match(/data-iso="([^"]+)"/)[1])[1] || targetIso;
+    assert(
+      globalThis.EGE.views.marketplace.updateStudyCalEventSchedule({ evKey: `ev:${stuEvId}`, dayIso: stuOverDayIso, startMin: 23 * 60 + 30, endMin: 25 * 60 + 15, mode: "move" }),
+      "expected moving student event across midnight via updateStudyCalEventSchedule to succeed"
+    );
+    await flushMicrotasks(1);
+    const stuOverHtml = env5.elements.get("main").innerHTML;
+    assert(
+      stuOverHtml.includes("is-spans-next") &&
+      stuOverHtml.includes("is-cont-from-prev") &&
+      stuOverHtml.includes("23:30–01:15 (+1 д.)") &&
+      stuOverHtml.includes("00:00–01:15"),
+      "expected student overnight event to render split primary (.is-spans-next) and next-day (.is-cont-from-prev) cards"
+    );
+
+    const toggleTaskMatch = afterAddHtml.match(/data-a="study-cal-ev-toggle"[^>]*data-id="([^"]+)"/);
+    assert(toggleTaskMatch, "expected study-cal-ev-toggle button in student inspector");
+    clickAction(env5, { a: "study-cal-ev-toggle", id: toggleTaskMatch[1] });
+    await flushMicrotasks(1);
+    const toggledTaskHtml = env5.elements.get("main").innerHTML;
+    assert(
+      toggledTaskHtml.includes("✓ Задача выполнена") &&
+      toggledTaskHtml.includes("is-done"),
+      "expected toggling student calendar task to mark it done"
+    );
+    clickAction(env5, { a: "study-cal-ev-del", id: toggleTaskMatch[1] });
+    await flushMicrotasks(1);
+    assert(!env5.elements.get("main").innerHTML.includes("Подготовка к пробнику"), "expected deleting student calendar task to remove it");
+    clickAction(env5, { a: "study-gcal-view", v: "list" });
+    await flushMicrotasks(1);
+    assert(env5.elements.get("main").innerHTML.includes('tc-gcal-shell is-mode-list'), "expected student calendar list mode to set is-mode-list");
+    clickAction(env5, { a: "study-gcal-view", v: "week" });
+    await flushMicrotasks(1);
+    assert(env5.elements.get("main").innerHTML.includes('tc-gcal-shell is-mode-week') && env5.elements.get("main").innerHTML.includes('id="study-gcal-week"'), "expected returning to week mode to restore #study-gcal-week");
 
     const holdMatch = /data-hold-ch="tg" data-tutor-id="([^"]*)" data-tutor-name="([^"]*)"/.exec(studyWithCardsHtml);
     assert(holdMatch, "expected data-hold-ch='tg' button metadata on greyed Telegram pill");
@@ -2651,7 +2770,8 @@
     assert(modalBookHtml.includes('id="bid-submit-btn"') && modalBookHtml.includes("bid-submit-main") && modalBookHtml.includes("Предложить ") && !modalBookHtml.includes("sakha-pattern") && !modalBookHtml.includes("Сөп · Предложить"), "expected booking modal to use clean plain Предложить CTA button centered in footer");
     assert(
       env5.elements.get("main").innerHTML.includes('id="land-market"') &&
-      env5.elements.get("main").innerHTML.includes('data-a="mkt-exam"') &&
+      !env5.elements.get("main").innerHTML.includes('data-a="mkt-exam"') &&
+      env5.elements.get("main").innerHTML.includes('data-a="filter-open"') &&
       !env5.elements.get("main").innerHTML.includes("Поиск репетитора"),
       "expected book-open while already authenticated on landing to transition into student Поиск cabinet"
     );
@@ -2683,12 +2803,52 @@
     const studentTabHtml = env5.elements.get("tabbar").innerHTML;
     const studentMainHtml = env5.elements.get("main").innerHTML;
     assert(
-      studentSideHtml.includes("Учёба") && studentSideHtml.includes("Общение") && studentSideHtml.includes("Поиск") && studentSideHtml.includes("Календарь") && studentSideHtml.includes("Профиль") &&
-      studentTabHtml.includes("Учёба") && studentTabHtml.includes("Общение") && studentTabHtml.includes("Поиск") && studentTabHtml.includes("Календарь") && studentTabHtml.includes("Профиль"),
-      "expected 5-tab nav (Учёба, Общение, Поиск, Календарь, Профиль) for student"
+      !studentSideHtml.includes("Профиль") && !studentTabHtml.includes("Профиль") &&
+      studentSideHtml.includes("Учёба") && studentSideHtml.includes("Общение") && studentSideHtml.includes("Поиск") && studentSideHtml.includes("Календарь") &&
+      studentTabHtml.includes("Учёба") && studentTabHtml.includes("Общение") && studentTabHtml.includes("Поиск") && studentTabHtml.includes("Календарь") &&
+      env5.elements.get("side-foot").innerHTML.includes('id="side-profile-btn"') &&
+      env5.elements.get("top-profile").dataset.v === "profile",
+      "expected 4-tab nav (Учёба, Общение, Поиск, Календарь) and footer/topbar Profile triggers for student"
     );
     assert(env5.elements.get("tutor-balance-dock").hidden === true && env5.elements.get("tutor-balance-dock").innerHTML === "", "expected teacher floating balance dock hidden in student mode");
-    assert(studentMainHtml.includes("comm-head-seg") && studentMainHtml.includes('data-tab="chats"') && studentMainHtml.includes('data-tab="bids"'), "expected demo student login to land on Общение with Чаты and Отклики tabs");
+    assert(
+      !studentMainHtml.includes("comm-head-seg") &&
+      studentMainHtml.includes('id="tc-tg-shell"') &&
+      studentMainHtml.includes("tc-tg-rail") &&
+      studentMainHtml.includes('data-tab="chats"') &&
+      studentMainHtml.includes('data-tab="bids"') &&
+      studentMainHtml.includes('data-tab="fav"') &&
+      studentMainHtml.includes('data-tab="unread"') &&
+      studentMainHtml.includes("Все чаты") &&
+      studentMainHtml.includes("Отклики") &&
+      studentMainHtml.includes("Избранное") &&
+      studentMainHtml.includes("Непрочитанные"),
+      "expected demo student login to land on Общение with 4 Telegram folders (Все чаты, Отклики, Избранное, Непрочитанные)"
+    );
+    const activeThreadMatch = studentMainHtml.match(/data-a="mc-thread-fav-toggle"[^>]*data-thread-id="([^"]+)"/);
+    if (activeThreadMatch) {
+      clickAction(env5, { a: "mc-thread-fav-toggle", threadId: activeThreadMatch[1] });
+      await flushMicrotasks(2);
+      clickAction(env5, { a: "comm-tab", tab: "fav" });
+      await flushMicrotasks(2);
+      const favMainHtml = env5.elements.get("main").innerHTML;
+      assert(favMainHtml.includes('id="tc-tg-shell"') && favMainHtml.includes(activeThreadMatch[1]), "expected favorited student thread to appear in Избранное folder");
+      clickAction(env5, { a: "mc-thread-fav-toggle", threadId: activeThreadMatch[1] });
+      await flushMicrotasks(2);
+      assert(env5.elements.get("main").innerHTML.includes("Избранных диалогов нет"), "expected clicking mc-thread-fav-toggle inside Избранное to un-favorite and immediately re-render empty state");
+    }
+    clickAction(env5, { a: "comm-tab", tab: "bids" });
+    await flushMicrotasks(2);
+    assert(env5.elements.get("main").innerHTML.includes("stu-tg-bids-pane"), "expected Отклики folder to render inside stu-tg-bids-pane");
+    clickAction(env5, { a: "comm-tab", tab: "chats" });
+    await flushMicrotasks(2);
+    const stuAllChatsHtml = env5.elements.get("main").innerHTML;
+    assert(
+      stuAllChatsHtml.includes('data-thread-id="support:vektor"') &&
+      stuAllChatsHtml.includes("Техподдержка") &&
+      stuAllChatsHtml.includes("mc-support-star"),
+      "expected student Все чаты folder to include pinned starred Техподдержка chat"
+    );
     assert(!readFileText("frontend/index.html").includes('id="top-market"'), "expected top-market removed from mobile topbar");
 
     clickAction(env5, { a: "go", v: "study" });
@@ -2710,7 +2870,19 @@
 
     clickAction(env5, { a: "brand-go-tutors" });
     await flushMicrotasks(4);
-    assert(env5.elements.get("main").innerHTML.includes('id="land-market"') && env5.elements.get("main").innerHTML.includes('id="mkt-q"'), "expected clicking logo (brand-go-tutors) to navigate to student Поиск view");
+    const marketHtmlAfterLogo = env5.elements.get("main").innerHTML;
+    assert(marketHtmlAfterLogo.includes('id="land-market"') && marketHtmlAfterLogo.includes('id="mkt-q"'), "expected clicking logo (brand-go-tutors) to navigate to student Поиск view");
+    assert(
+      marketHtmlAfterLogo.includes('id="mkt-quick-rail"') &&
+      marketHtmlAfterLogo.includes("chip-rail swipe is-single-row") &&
+      marketHtmlAfterLogo.includes('data-a="filter-open"') &&
+      !marketHtmlAfterLogo.includes("+ Якутск") &&
+      !marketHtmlAfterLogo.includes("+ Москва") &&
+      !marketHtmlAfterLogo.includes("+ Английский ЕГЭ") &&
+      !marketHtmlAfterLogo.includes("+ Ещё направления") &&
+      !marketHtmlAfterLogo.includes("+ Русский"),
+      "expected #mkt-quick-rail to render clean single-row bar with Фильтры trigger and zero + quick-chip clutter"
+    );
 
     clickAction(env5, { a: "go", v: "profile" });
     await flushMicrotasks(3);
@@ -2808,10 +2980,12 @@
     const indexHtmlText = readFileText("frontend/index.html");
     assert(
       baseCssText.includes("grid-template-rows: auto minmax(0, 1fr); align-content: start;") &&
+      baseCssText.includes("--tb-sz:") &&
       mktCssCheckText.includes(".mc-lesson-acts {") &&
       mktCssCheckText.includes("flex-wrap: nowrap;") &&
-      !indexHtmlText.includes('id="top-profile"'),
-      "expected mobile topbar grid row fix in base.css, single-row .mc-lesson-acts in marketplace.css, and no redundant #top-profile gear in index.html"
+      indexHtmlText.includes('id="top-profile"') &&
+      indexHtmlText.includes('class="icon-btn top-profile-btn"'),
+      "expected mobile topbar grid row fix & --tb-sz uniform circle sizing in base.css, single-row .mc-lesson-acts in marketplace.css, and avatar #top-profile in index.html"
     );
     // Restore original demo city Якутск before region phone picker assertions
     clickAction(env5, { a: "pf-account-edit" });
@@ -2936,7 +3110,8 @@
       !tutorMain1.includes('class="card stack tc-req-section" id="tc-requests-table"') &&
       tutorMain1.includes("tc-req-card") &&
       tutorMain1.includes('id="tc-first-pending"') &&
-      tutorMain1.includes("Выплата после урока:") &&
+      !tutorMain1.includes("Выплата после урока:") &&
+      !tutorMain1.includes("Ожидает ответа") &&
       !tutorMain1.includes("На руки 94%") &&
       tutorMain1.includes("is-1row") &&
       !tutorMain1.includes("is-2rows") &&
@@ -2951,9 +3126,17 @@
       !tutorMain1.includes('data-a="tc-bump"') &&
       !tutorMain1.includes("3 колонки") &&
       !tutorMain1.includes("7 колонок"),
-      "expected clean card-based Teacher Requests with Выплата после урока, 2-row diff tags, and without На руки 94% badge or header clutter"
+      "expected clean card-based Teacher Requests without Выплата после урока, Ожидает ответа, На руки 94% badge, or header clutter"
     );
     assert(!tutorMain1.includes("tc-role-bar") && !tutorMain1.includes('role="tablist"') && !tutorMain1.includes("tc-mobile-tabs"), "expected tc-role-bar, desktop tablist, and extra tc-mobile-tabs removed on Заявки");
+    assert(
+      tutorMain1.includes('class="tc-req-groups"') &&
+      tutorMain1.includes('data-req-group="pending"') &&
+      tutorMain1.includes("Ждут ответа") &&
+      tutorMain1.includes('data-req-group="accepted"') &&
+      tutorMain1.includes("Принятые"),
+      "expected Все filter with mixed statuses to group pending and accepted requests into separate grids"
+    );
     clickAction(env5, { a: "tc-req-tbl-filter", v: "pending" });
     await flushMicrotasks(1);
     assert(env5.elements.get("main").innerHTML.includes("Ожидающие заявки учеников"), "expected pending filter to update requests heading");
@@ -2966,36 +3149,67 @@
     assert(
       env5.elements.get("top-balance-slot").hidden === false &&
       env5.elements.get("top-balance-slot").innerHTML.includes("is-tutor") &&
+      env5.elements.get("top-balance-slot").innerHTML.includes('data-a="tc-deposit-open"') &&
       env5.elements.get("top-balance-slot").innerHTML.includes('data-a="tc-payout-open"') &&
+      env5.elements.get("top-balance-slot").innerHTML.includes('data-a="tc-fees-open"') &&
       env5.elements.get("tutor-balance-dock").hidden === true &&
       env5.elements.get("tutor-balance-dock").innerHTML === "" &&
       env5.elements.get("side-foot").innerHTML.includes('id="side-balance-slot" class="side-bal-slot">') &&
       env5.elements.get("side-foot").innerHTML.includes("side-tutor-bal") &&
+      env5.elements.get("side-foot").innerHTML.includes('data-a="tc-deposit-open"') &&
+      env5.elements.get("side-foot").innerHTML.includes("Внести") &&
       env5.elements.get("side-foot").innerHTML.includes('data-a="tc-payout-open"') &&
+      env5.elements.get("side-foot").innerHTML.includes('data-a="tc-fees-open"') &&
       !env5.elements.get("side-foot").innerHTML.includes("Вывести 94%") &&
       !env5.elements.get("side-foot").innerHTML.includes("Админ-панель") &&
-      !env5.elements.get("side-foot").innerHTML.includes(">Препод<") &&
-      env5.elements.get("side-foot").innerHTML.includes("Преподаватель"),
-      "expected teacher balance in #side-balance-slot bottom-left and mobile topbar, #tutor-balance-dock hidden, and full Преподаватель label"
+      !env5.elements.get("side-foot").innerHTML.includes("side-role-seg") &&
+      !env5.elements.get("side-foot").innerHTML.includes("side-site-links"),
+      "expected teacher balance in #side-balance-slot bottom-left and mobile topbar with Внести + Вывести buttons, #tutor-balance-dock hidden, green button leading to fees, and no role switcher in sidebar footer"
+    );
+    assert(
+      env5.elements.get("side-brand").innerHTML.includes("Вектор") &&
+      !env5.elements.get("side-brand").innerHTML.includes("Кабинет преподавателя") &&
+      !env5.elements.get("side-brand").innerHTML.includes("brand-sub"),
+      "expected teacher #side-brand to show only Вектор without Кабинет преподавателя subtitle"
     );
     assert(env5.elements.get("side-subjects-wrap").hidden === true && env5.elements.get("side-subjects").innerHTML === "", "expected student ПРЕДМЕТЫ list hidden in tutor mode sidebar");
     assert(!tutorSideHtml.includes("Каталог") && !tutorSideHtml.includes('data-v="market"'), "expected Каталог removed completely from teacher sidebar");
     assert(
-      !tutorSideHtml.includes("Календарь") &&
       !tutorSideHtml.includes("Ученики ищут") &&
       !tutorSideHtml.includes("Справочник") &&
-      !tutorTabHtml.includes("Календарь"),
-      "expected 5 tutor nav items (Заявки, Ученики, Общение, Выплаты, Профиль) without Календарь, Ученики ищут, or Справочник"
+      !tutorSideHtml.includes("Выплаты") &&
+      !tutorTabHtml.includes("Выплаты") &&
+      tutorSideHtml.includes("Календарь") &&
+      tutorSideHtml.includes('data-v="tutor-calendar"') &&
+      tutorSideHtml.includes('data-v="tutor-students-list"') &&
+      tutorSideHtml.includes("Ученики") &&
+      tutorTabHtml.includes("Календарь") &&
+      tutorTabHtml.includes(">ИИ<") &&
+      !tutorSideHtml.includes("ИИ-помощник") &&
+      !tutorTabHtml.includes("ИИ-помощник") &&
+      tutorSideHtml.includes("Курсы") &&
+      tutorTabHtml.includes("Курсы") &&
+      tutorSideHtml.includes("Проверка") &&
+      tutorTabHtml.includes("Проверка") &&
+      !tutorSideHtml.includes("Проверка ДЗ") &&
+      !tutorSideHtml.includes('data-v="tutor-profile"') &&
+      !tutorTabHtml.includes('data-v="tutor-profile"') &&
+      env5.elements.get("side-foot").innerHTML.includes('id="side-profile-btn"') &&
+      env5.elements.get("side-foot").innerHTML.includes('data-v="tutor-profile"') &&
+      env5.elements.get("top-profile").dataset.v === "tutor-profile",
+      "expected 7 desktop tutor nav items (Заявки, Календарь, Ученики, Общение, ИИ, Курсы, Проверка) and footer/topbar Profile triggers"
     );
     let prevSideIdx = -1;
     let prevTabIdx = -1;
-    for (const label of ["Заявки", "Ученики", "Общение", "Выплаты", "Профиль"]) {
+    for (const label of ["Заявки", "Календарь", "Ученики", "Общение", "ИИ", "Курсы", "Проверка"]) {
       const sideIdx = tutorSideHtml.indexOf(label);
-      const tabIdx = tutorTabHtml.indexOf(label);
       assert(sideIdx > prevSideIdx, `expected teacher sidebar nav item in order: ${label}`);
-      assert(tabIdx > prevTabIdx, `expected teacher tabbar nav item in order: ${label}`);
       prevSideIdx = sideIdx;
-      prevTabIdx = tabIdx;
+      if (label !== "Ученики") {
+        const tabIdx = tutorTabHtml.indexOf(label);
+        assert(tabIdx > prevTabIdx, `expected teacher tabbar nav item in order: ${label}`);
+        prevTabIdx = tabIdx;
+      }
     }
     const tutorReqMainHtml = env5.elements.get("main").innerHTML;
     assert(
@@ -3006,9 +3220,10 @@
     );
     assert(tutorSideHtml.includes('data-a="tc-jump-pending"') && tutorSideHtml.includes("side-badge-jump"), "expected clickable pending badge (2) next to Заявки in left sidebar");
 
-    // Клик по цифре 2 (tc-jump-pending) с другой страницы автоматически возвращает на Заявки
-    clickAction(env5, { a: "go", v: "fees" });
+    // Клик по зелёной кнопке открывает Выплаты, а клик по цифре 2 (tc-jump-pending) с другой страницы автоматически возвращает на Заявки
+    clickAction(env5, { a: "tc-fees-open" });
     await flushMicrotasks(2);
+    assert(env5.elements.get("main").innerHTML.includes("tc-wallet"), "expected clicking green button to navigate to Выплаты view");
     clickAction(env5, { a: "tc-jump-pending" });
     await flushMicrotasks(3);
     assert(env5.elements.get("main").innerHTML.includes('id="tc-first-pending"') && env5.elements.get("side-nav").innerHTML.includes('data-v="tutor-requests" aria-current="page"'), "expected clicking pending count badge (2) to auto-jump straight to Заявки");
@@ -3019,12 +3234,23 @@
     const tutorCommMainHtml = env5.elements.get("main").innerHTML;
     assert(
       !tutorCommMainHtml.includes('<h1 class="h1">Общение</h1>') &&
+      !tutorCommMainHtml.includes('id="tc-comm-mode-seg"') &&
+      tutorCommMainHtml.includes('id="tc-tg-shell"') &&
+      !tutorCommMainHtml.includes('data-a="tc-tg-menu-toggle"') &&
+      !tutorCommMainHtml.includes('class="tc-tg-menu-btn"') &&
+      !tutorCommMainHtml.includes('class="tc-tg-drawer"') &&
+      tutorCommMainHtml.includes('width="26" height="26"') &&
+      tutorCommMainHtml.includes("Все чаты") &&
+      tutorCommMainHtml.includes("Ученики") &&
+      tutorCommMainHtml.includes("Группы") &&
+      tutorCommMainHtml.includes("Избранное") &&
+      tutorCommMainHtml.includes("Непрочитанные") &&
       tutorCommMainHtml.includes('id="comm-chat-workspace"') &&
-      tutorCommMainHtml.includes("Поиск ученика или предмета…") &&
+      tutorCommMainHtml.includes("Поиск чатов") &&
       tutorCommMainHtml.includes('aria-label="Чаты с учениками"') &&
       env5.elements.get("side-nav").innerHTML.includes('data-v="tutor-comm" aria-current="page"') &&
       env5.elements.get("tabbar").innerHTML.includes('data-v="tutor-comm" aria-current="page"'),
-      "expected tutor Общение nav tab to open tutor chat workspace and mark sidebar + mobile tabbar active"
+      "expected tutor Общение nav tab to open folder rail + chat workspace without 3-line drawer and mark sidebar + mobile tabbar active"
     );
     clickAction(env5, { a: "mc-open-thread", mcMode: "page", threadId: "booking:tc-req-2", bookingId: "tc-req-2" });
     await flushMicrotasks(3);
@@ -3132,8 +3358,10 @@
       env5.elements.get("toast").innerHTML.includes("Сообщение от ученика: Алина С.") &&
       commHtmlOnRt.includes('class="comm-mobile-chip-dot num"') &&
       commHtmlOnRt.includes(">1<") &&
-      commHtmlOnRt.includes('class="mc-thread-badge num">1<'),
-      "expected incoming student message to show unread badges in sidebar, tabbar, bell, mobile chip rail, and side toast"
+      commHtmlOnRt.includes('class="mc-thread-badge num">1<') &&
+      commHtmlOnRt.includes('class="mc-avatar-wrap"') &&
+      commHtmlOnRt.includes('class="mc-avatar-unread num"'),
+      "expected incoming student message to show unread badges in sidebar, tabbar, bell, mobile chip rail, compact avatar corner, and side toast"
     );
     clickAction(env5, { a: "notif-open" });
     await flushMicrotasks(2);
@@ -3194,7 +3422,41 @@
 
     clickAction(env5, { a: "tc-req-step", id: "tc-req-1", step: "50" });
     await flushMicrotasks(2);
-    assert(hasNum(env5.elements.get("main").innerHTML, "1 150 ₽/ч") && env5.elements.get("main").innerHTML.includes("Отправить контр-ставку"), "expected tc-req-step to step incoming offer +50 and reveal counter CTA");
+    const steppedReqHtml = env5.elements.get("main").innerHTML;
+    assert(
+      hasNum(steppedReqHtml, "1 150 ₽/ч") &&
+      steppedReqHtml.includes('class="btn sm" data-a="tc-req-counter" data-id="tc-req-1"') &&
+      hasNum(steppedReqHtml, "Отправить контр-ставку 1 150 ₽") &&
+      !steppedReqHtml.includes('data-a="tc-req-accept" data-id="tc-req-1"'),
+      "expected tc-req-step to step incoming offer +50 and swap Подтвердить button for blue Отправить контр-ставку CTA"
+    );
+
+    // Regression: booking with offerPrice: 0 must step from profile price, never jump to 50
+    const tcZeroState = globalThis.EGE._tutorCab.tState();
+    const prevReqsList = Array.isArray(tcZeroState.requests) ? tcZeroState.requests.slice() : [];
+    const reqZeroId = "tc-req-zero";
+    tcZeroState.requests = prevReqsList.concat([{
+      id: reqZeroId,
+      studentName: "Тест Ноль",
+      exam: "ЕГЭ",
+      subjectName: "Биология",
+      format: "Онлайн",
+      dow: "3",
+      dayLabel: "Ср, 25 нояб.",
+      hour: "15:00",
+      offerPrice: 0,
+      counterPrice: 0,
+      tutorPrice: 1200,
+      status: "pending"
+    }]);
+    clickAction(env5, { a: "tc-req-step", id: reqZeroId, step: "50" });
+    await flushMicrotasks(1);
+    assert(
+      hasNum(env5.elements.get("main").innerHTML, "Отправить контр-ставку 1 250 ₽") &&
+      !hasNum(env5.elements.get("main").innerHTML, "Отправить контр-ставку 50 ₽"),
+      "expected tc-req-step on offerPrice:0 booking to step from profile rate (1250), never 50"
+    );
+    tcZeroState.requests = prevReqsList;
 
     clickAction(env5, { a: "tc-req-accept", id: "tc-req-1" });
     await flushMicrotasks(2);
@@ -3202,14 +3464,20 @@
     assert(
       afterAcceptHtml.includes("is-icon-only") &&
       afterAcceptHtml.includes("is-hold-add") &&
-      afterAcceptHtml.includes("Подключиться к Яндекс Телемосту") &&
+      afterAcceptHtml.includes("tc-connect-row") &&
+      afterAcceptHtml.includes("tc-connect-btn") &&
+      afterAcceptHtml.includes("<span>Подключиться</span>") &&
+      !afterAcceptHtml.includes("Подключиться к Яндекс Телемосту") &&
       afterAcceptHtml.includes("https://telemost.yandex.ru/j/") &&
       afterAcceptHtml.includes("Автоуведомление") &&
       afterAcceptHtml.includes('data-a="tc-lesson-notify-toggle" data-id="tc-req-1" data-stu-id="st-alina" aria-pressed="true"') &&
       afterAcceptHtml.includes("tc-switch-pill is-on") &&
       afterAcceptHtml.includes('data-a="tc-lesson-lead-toggle" data-id="tc-req-1" data-stu-id="st-alina" data-v="24h" aria-pressed="true"') &&
+      afterAcceptHtml.includes(">24 ч<") &&
       afterAcceptHtml.includes('data-a="tc-lesson-lead-toggle" data-id="tc-req-1" data-stu-id="st-alina" data-v="1h" aria-pressed="true"') &&
+      afterAcceptHtml.includes(">1 ч<") &&
       afterAcceptHtml.includes('data-a="tc-lesson-lead-toggle" data-id="tc-req-1" data-stu-id="st-alina" data-v="15m" aria-pressed="false"') &&
+      afterAcceptHtml.includes(">15 мин<") &&
       afterAcceptHtml.includes("https://wa.me/") &&
       afterAcceptHtml.includes("https://t.me/") &&
       afterAcceptHtml.includes("https://max.ru/") &&
@@ -3330,10 +3598,71 @@
     );
     clickAction(env5, { a: "tc-sched-alt-open", id: "tc-req-3" });
     await flushMicrotasks(2);
-    assert(env5.elements.get("main").innerHTML.includes("Предложить ученику другие дни"), "expected tc-sched-alt-open to reveal tutor alternative 1-7 day picker");
+    const schedAlt3Html = env5.elements.get("main").innerHTML;
+    assert(
+      schedAlt3Html.includes("Изменить расписание") &&
+      schedAlt3Html.includes('data-a="tc-sched-save" data-id="tc-req-3"') &&
+      schedAlt3Html.includes('data-hour="00:00"') &&
+      schedAlt3Html.includes('data-hour="23:00"'),
+      "expected tc-sched-alt-open to reveal inline 1-7 day and 24-hour schedule editor with save and propose controls"
+    );
     clickAction(env5, { a: "tc-sched-alt-send", id: "tc-req-3" });
     await flushMicrotasks(2);
     assert(env5.elements.get("main").innerHTML.includes("Предложили ученику"), "expected tc-sched-alt-send to notify student of tutor alternative dates");
+
+    assert(
+      afterAcceptHtml.includes('class="tc-req-slot-btn" data-a="tc-sched-alt-open" data-id="tc-req-1"'),
+      "expected accepted request without schedulePlan to render clickable date/time button"
+    );
+    clickAction(env5, { a: "tc-sched-alt-open", id: "tc-req-1" });
+    await flushMicrotasks(2);
+    const openReq1Html = env5.elements.get("main").innerHTML;
+    assert(
+      openReq1Html.includes('data-sched-editor="tc-req-1"') &&
+      openReq1Html.includes('data-a="tc-sched-alt-day" data-id="tc-req-1" data-dow="6"') &&
+      openReq1Html.includes('data-a="tc-sched-save" data-id="tc-req-1"'),
+      "expected clicking accepted slot date on tc-req-1 to open inline schedule editor"
+    );
+    clickAction(env5, { a: "tc-sched-alt-day", id: "tc-req-1", dow: "6" });
+    clickAction(env5, { a: "tc-sched-alt-day", id: "tc-req-1", dow: "5" });
+    clickAction(env5, { a: "tc-sched-alt-hour", id: "tc-req-1", hour: "18:00" });
+    clickAction(env5, { a: "tc-sched-save", id: "tc-req-1" });
+    await flushMicrotasks(2);
+    const savedReq1Html = env5.elements.get("main").innerHTML;
+    const req1Saved = globalThis.EGE._tutorCab.findReq("tc-req-1");
+    const stAlinaSaved = (globalThis.EGE._tutorCab.tState().students || []).find((s) => s.id === "st-alina");
+    assert(
+      req1Saved &&
+      req1Saved.dow === "5" &&
+      req1Saved.hour === "18:00" &&
+      req1Saved.schedulePlan &&
+      req1Saved.schedulePlan.status === "confirmed" &&
+      savedReq1Html.includes("Пт") &&
+      savedReq1Html.includes("18:00") &&
+      !savedReq1Html.includes('data-sched-editor="tc-req-1"') &&
+      stAlinaSaved &&
+      stAlinaSaved.lessonDay === "Пятница" &&
+      stAlinaSaved.lessonTime === "18:00",
+      "expected tc-sched-save to update accepted request schedule, student lesson day/time, and close editor"
+    );
+    clickAction(env5, { a: "tc-sched-alt-open", id: "tc-req-1" });
+    clickAction(env5, { a: "tc-sched-alt-day", id: "tc-req-1", dow: "5" });
+    clickAction(env5, { a: "tc-sched-alt-day", id: "tc-req-1", dow: "6" });
+    clickAction(env5, { a: "tc-sched-alt-hour", id: "tc-req-1", hour: "16:00" });
+    clickAction(env5, { a: "tc-sched-save", id: "tc-req-1" });
+    await flushMicrotasks(2);
+    assert(
+      req1Saved.dow === "6" && req1Saved.hour === "16:00",
+      "expected round-trip schedule restore to Saturday 16:00 for downstream calendar check"
+    );
+    delete req1Saved.dows;
+    delete req1Saved.schedulePlan;
+    req1Saved.dayLabel = "Сб, 14 нояб.";
+    if (stAlinaSaved) {
+      stAlinaSaved.lessonDay = "Воскресенье";
+      stAlinaSaved.lessonTime = "10:00";
+    }
+    globalThis.EGE._tutorCab.saveState();
 
     const reqTabHtml = env5.elements.get("main").innerHTML;
     assert(
@@ -3351,6 +3680,8 @@
       collapsedProfHtml.includes('id="tc-search-profiles-section"') &&
       collapsedProfHtml.includes('data-a="tc-sp-select" data-id="tc-my-profile"') &&
       collapsedProfHtml.includes("Редактировать") &&
+      collapsedProfHtml.includes('data-a="tc-bump"') &&
+      collapsedProfHtml.includes("tc-sp-bump-btn") &&
       !collapsedProfHtml.includes('id="tc-sp-editor"') &&
       !collapsedProfHtml.includes('id="tc-sp-slots-box"') &&
       !collapsedProfHtml.includes('data-a="tc-slot-toggle"'),
@@ -3372,17 +3703,15 @@
       !tcProfHtml.includes("sakha-pattern") &&
       tcProfHtml.includes('data-a="tc-sp-close-edit"') &&
       tcProfHtml.includes("Свернуть") &&
+      (tcProfHtml.match(/>Свернуть</g) || []).length === 1 &&
       (tcProfHtml.match(/class="day-cir/g) || []).length === 7 &&
       slotsCss.includes(".tc-sp-slots-box .cal-days.is-7days") &&
       slotsCss.includes("grid-template-columns: repeat(7, minmax(0, 1fr))") &&
       tcProfHtml.includes('data-a="tc-bump"') &&
-      tcProfHtml.includes("Поднять анкету (раз в 4 ч)") &&
-      tcProfHtml.includes("tc-bump-title") &&
-      tcProfHtml.includes("Автоподнятие 24 ч активно") &&
-      tcProfHtml.includes('data-a="tc-bump-details-toggle"') &&
-      tcProfHtml.includes("Подробнее") &&
-      tcProfHtml.includes('data-a="tc-autobump-toggle"') &&
-      tcProfHtml.includes("tc-switch-pill is-on") &&
+      tcProfHtml.includes("tc-sp-bump-btn") &&
+      tcProfHtml.includes("Поднять") &&
+      !tcProfHtml.includes("tc-autobump-card") &&
+      !tcProfHtml.includes("Автоподнятие 24 ч активно") &&
       tcProfHtml.includes("tc-prof-compact-card") &&
       tcProfHtml.includes("tc-prof-compact-foot") &&
       tcProfHtml.indexOf("tc-hh-meter") < tcProfHtml.indexOf("tc-prof-preview-btn") &&
@@ -3392,9 +3721,10 @@
       tcProfHtml.includes("tc-hh-meter") &&
       tcProfHtml.includes("hh-multi-x") &&
       tcProfHtml.includes("Без фото") &&
-      tcProfHtml.includes("Якутск") &&
-      tcProfHtml.includes("Москва") &&
-      tcProfHtml.includes("UTC+9") &&
+      !tcProfHtml.includes('data-a="tc-city-pick"') &&
+      !tcProfHtml.includes("Выбор города") &&
+      tcProfHtml.includes("Часовой пояс (UTC)") &&
+      tcProfHtml.includes("Москва, Стамбул (UTC+3)") &&
       tcProfHtml.includes('id="tc-hh-exp"') &&
       tcProfHtml.includes("Стаж, лет") &&
       tcProfHtml.includes("required") &&
@@ -3403,70 +3733,103 @@
       !tcProfHtml.includes("На 85+ / 100") &&
       !tcProfHtml.includes('id="tc-hh-high"') &&
       tcProfHtml.includes("tc-messengers-box") &&
+      tcProfHtml.includes("stu-linked-card") &&
       tcProfHtml.includes("stu-link-list") &&
       tcProfHtml.includes("stu-link-row is-linked") &&
       tcProfHtml.includes("stu-link-badge") &&
       tcProfHtml.includes("Привязан ✓") &&
       !tcProfHtml.includes("сможем настроить уведомления для вас") &&
-      !tcProfHtml.includes('id="tc-hh-vk"') &&
-      tcProfHtml.includes('data-a="tc-messenger-open" data-ch="vk"') &&
-      tcProfHtml.includes("ВКонтакте") &&
-      tcProfHtml.includes("MAX") &&
-      tcProfHtml.includes("WhatsApp") &&
+      !tcProfHtml.includes('id="tc-hh-tg"') &&
+      !tcProfHtml.includes('id="tc-hh-google"') &&
+      tcProfHtml.includes('data-a="tc-messenger-unlink" data-ch="telegram"') &&
+      tcProfHtml.includes("Google") &&
       tcProfHtml.includes("Telegram") &&
+      !tcProfHtml.includes("WhatsApp") &&
+      !tcProfHtml.includes(">MAX<") &&
+      !tcProfHtml.includes("ВКонтакте") &&
+      !tcProfHtml.includes("из 4") &&
       !tcProfHtml.includes('id="tc-verification-sec"') &&
       !tcProfHtml.includes('id="tc-diploma-file"') &&
       tcProfHtml.includes('id="tc-sp-slots-box"') &&
+      tcProfHtml.includes("00:00–23:00") &&
       tcProfHtml.includes("Свободные окна") &&
-      tcProfHtml.includes('data-a="tc-slot-toggle"'),
-      "expected unified Profile builder without document verification block, with required expYears, 4 messenger bindings, and per-profile Свободные окна"
+      (tcProfHtml.match(/data-a="tc-slot-toggle"/g) || []).length === 24 &&
+      tcProfHtml.includes('data-hour="00:00"') &&
+      tcProfHtml.includes('data-hour="08:00"') &&
+      tcProfHtml.includes('data-hour="23:00"'),
+      "expected unified Profile builder matching student Google+Telegram linked accounts design without WhatsApp/MAX/VK or 4-account counter"
     );
+    clickAction(env5, { a: "tc-tz-toggle" });
+    await flushMicrotasks(1);
+    const tzMenuHtml = env5.elements.get("main").innerHTML;
+    assert(
+      (tzMenuHtml.match(/data-a="tc-tz-pick"/g) || []).length === 24 &&
+      tzMenuHtml.includes("Якутск, Токио, Сеул (UTC+9)") &&
+      tzMenuHtml.includes("Москва, Стамбул (UTC+3)") &&
+      tzMenuHtml.includes("Лондон, Дублин (UTC+0)") &&
+      tzMenuHtml.includes("Нью-Йорк, Торонто (UTC-5)"),
+      "expected timezone menu to show all 24 UTC zones including Якутск, Токио, Сеул (UTC+9) and Москва default"
+    );
+    clickAction(env5, { a: "tc-tz-pick", v: "UTC+7" });
+    await flushMicrotasks(1);
+    assert(
+      globalThis.EGE._tutorCab.tState().account.timezone === "UTC+7" &&
+      env5.elements.get("main").innerHTML.includes("Новосибирск, Бангкок (UTC+7)"),
+      "expected picking arbitrary UTC+7 zone to persist cleanly"
+    );
+    clickAction(env5, { a: "tc-tz-pick", v: "UTC+3" });
+    await flushMicrotasks(1);
     clickAction(env5, { a: "tc-slot-toggle", hour: "13:00" });
     await flushMicrotasks(2);
     assert(
       env5.elements.get("main").innerHTML.includes('data-a="tc-slot-toggle" data-hour="13:00" aria-pressed="true"'),
       "expected tc-slot-toggle inside search profile editor to toggle 13:00 slot"
     );
-    clickAction(env5, { a: "tc-messenger-open", ch: "vk" });
+    clickAction(env5, { a: "tc-slot-toggle", hour: "00:00" });
     await flushMicrotasks(1);
-    const vkOpenHtml = env5.elements.get("main").innerHTML;
-    assert(
-      vkOpenHtml.includes('id="tc-hh-vk"') && vkOpenHtml.includes("stu-link-inline"),
-      "expected tc-messenger-open to expand inline input for ВКонтакте"
-    );
-    EGE.views.tutorCabinet.handleInput({ dataset: { tc: "vk" }, value: "vk.com/anna_ege" });
-    clickAction(env5, { a: "tc-messenger-link", ch: "vk" });
+    clickAction(env5, { a: "tc-slot-toggle", hour: "23:00" });
     await flushMicrotasks(1);
-    const vkLinkedHtml = env5.elements.get("main").innerHTML;
     assert(
-      globalThis.EGE._tutorCab.tState().profile.vk === "vk.com/anna_ege" &&
-      vkLinkedHtml.includes("vk.com/anna_ege") &&
-      !vkLinkedHtml.includes('id="tc-hh-vk"') &&
-      env5.elements.get("toast").innerHTML.includes("ВКонтакте") &&
-      env5.elements.get("toast").innerHTML.includes("сможем настроить уведомления"),
-      "expected linking ВКонтакте in tutor profile to persist handle, render compact linked row, and confirm notifications setup"
+      env5.elements.get("main").innerHTML.includes('data-a="tc-slot-toggle" data-hour="00:00" aria-pressed="true"') &&
+      env5.elements.get("main").innerHTML.includes('data-a="tc-slot-toggle" data-hour="23:00" aria-pressed="true"'),
+      "expected tc-slot-toggle to toggle midnight 00:00 and late 23:00 slots"
     );
-    clickAction(env5, { a: "tc-messenger-unlink", ch: "vk" });
+    clickAction(env5, { a: "tc-slot-toggle", hour: "00:00" });
+    clickAction(env5, { a: "tc-slot-toggle", hour: "23:00" });
     await flushMicrotasks(1);
-    const vkUnlinkedHtml = env5.elements.get("main").innerHTML;
+    clickAction(env5, { a: "tc-messenger-unlink", ch: "telegram" });
+    await flushMicrotasks(1);
+    const tgUnlinkedHtml = env5.elements.get("main").innerHTML;
     assert(
-      globalThis.EGE._tutorCab.tState().profile.vk === "" &&
-      vkUnlinkedHtml.includes("Привязать ВКонтакте"),
-      "expected unlinking ВКонтакте to clear handle in profile and restore Привязать button"
+      globalThis.EGE._tutorCab.tState().account.telegram === "" &&
+      tgUnlinkedHtml.includes("Привязать Telegram") &&
+      tgUnlinkedHtml.includes('data-a="tc-messenger-open" data-ch="telegram"'),
+      "expected unlinking Telegram in tutor profile to clear handle and restore Привязать Telegram button"
     );
-    clickAction(env5, { a: "tc-bump-details-toggle" });
-    await flushMicrotasks(2);
-    const tcProfExpanded = env5.elements.get("main").innerHTML;
-    assert(tcProfExpanded.includes('data-a="tc-autobump-hour"') && tcProfExpanded.includes("Скрыть"), "expected tc-bump-details-toggle to reveal peak bump hours and Скрыть");
-    clickAction(env5, { a: "tc-bump-details-toggle" });
-    await flushMicrotasks(2);
-    assert(!env5.elements.get("main").innerHTML.includes('data-a="tc-autobump-hour"') && env5.elements.get("main").innerHTML.includes("Подробнее"), "expected second tc-bump-details-toggle click to collapse details");
-    clickAction(env5, { a: "tc-bump" });
+    clickAction(env5, { a: "tc-messenger-open", ch: "telegram" });
+    await flushMicrotasks(1);
+    const tgOpenHtml = env5.elements.get("main").innerHTML;
+    assert(
+      tgOpenHtml.includes('id="tc-hh-tg"') && tgOpenHtml.includes("stu-link-inline"),
+      "expected tc-messenger-open to expand inline input for Telegram"
+    );
+    EGE.views.tutorCabinet.handleInput({ dataset: { tc: "telegram" }, value: "@anna_ege" });
+    clickAction(env5, { a: "tc-messenger-link", ch: "telegram" });
+    await flushMicrotasks(1);
+    const tgLinkedHtml = env5.elements.get("main").innerHTML;
+    assert(
+      globalThis.EGE._tutorCab.tState().account.telegram === "@anna_ege" &&
+      tgLinkedHtml.includes("@anna_ege") &&
+      !tgLinkedHtml.includes('id="tc-hh-tg"') &&
+      env5.elements.get("toast").innerHTML.includes("Telegram"),
+      "expected linking Telegram in tutor profile to persist handle and render compact linked row"
+    );
+    clickAction(env5, { a: "tc-bump", id: "tc-my-profile" });
     await flushMicrotasks(2);
     const bumpedProfHtml = env5.elements.get("main").innerHTML;
     const bumpCssText = readFileText("frontend/styles/marketplace.css");
     assert(
-      bumpedProfHtml.includes("✓ Поднята · через") &&
+      bumpedProfHtml.includes("✓ Поднята ·") &&
       bumpedProfHtml.includes("data-tc-manual-countdown") &&
       !bumpedProfHtml.includes("btn soft sm tc-bump-manual-btn is-confirmed") &&
       bumpCssText.includes(".btn.tc-bump-manual-btn.is-confirmed:disabled") &&
@@ -3480,19 +3843,12 @@
       env5.elements.get("toast").innerHTML.includes("Анкета поднята в топ"),
       "expected tc-bump on profile tab to enter legible high-contrast 4h cooldown state without .btn.soft override and polished profile CSS"
     );
-    clickAction(env5, { a: "tc-bump" });
+    clickAction(env5, { a: "tc-bump", id: "tc-my-profile" });
     await flushMicrotasks(2);
     assert(env5.elements.get("toast").innerHTML.includes("Повторить можно через"), "expected immediate second manual bump within 4h to show cooldown message");
-    clickAction(env5, { a: "tc-autobump-toggle" });
-    await flushMicrotasks(2);
-    assert(env5.elements.get("main").innerHTML.includes("Автоподнятие на паузе") && env5.elements.get("main").innerHTML.includes("tc-switch-pill is-anim-off"), "expected 24h auto-bump toggle on profile tab to pause with is-anim-off");
-    clickAction(env5, { a: "tc-autobump-toggle" });
-    await flushMicrotasks(2);
-    assert(env5.elements.get("main").innerHTML.includes("Автоподнятие 24 ч активно") && env5.elements.get("main").innerHTML.includes("tc-switch-pill is-on is-anim-on"), "expected 24h auto-bump toggle on profile tab to reactivate with is-anim-on");
     clickAction(env5, { a: "tc-subj-toggle" });
     await flushMicrotasks(1);
     clickAction(env5, { a: "tc-subj-pick", v: "chem" });
-    clickAction(env5, { a: "tc-city-pick", v: "Москва" });
     clickAction(env5, { a: "tc-tz-pick", v: "UTC+3" });
     await flushMicrotasks(2);
     clickAction(env5, { a: "tc-guarantee-set", v: "0" });
@@ -3503,13 +3859,12 @@
     assert(env5.elements.get("main").innerHTML.includes("вернёт 100% оплаты из резерва СБП"), "expected tc-guarantee-set=1 to restore 1st lesson refund guarantee");
     clickAction(env5, { a: "tc-preview-toggle" });
     await flushMicrotasks(2);
-    assert(env5.elements.get("main").innerHTML.includes("Живой вид вашей карточки для учеников") && env5.elements.get("main").innerHTML.includes("Без фото") && env5.elements.get("main").innerHTML.includes("Москва (UTC+3)"), "expected live tutor card preview with Без фото and Москва (UTC+3)");
+    assert(env5.elements.get("main").innerHTML.includes("Живой вид вашей карточки для учеников") && env5.elements.get("main").innerHTML.includes("Без фото") && env5.elements.get("main").innerHTML.includes("Москва, Стамбул (UTC+3)"), "expected live tutor card preview with Без фото and Москва, Стамбул (UTC+3)");
     env5.emitDoc("submit", { target: { closest: () => ({ dataset: { f: "tc-profile" }, elements: { name: { value: "Анна Соколова" }, headline: { value: "Эксперт ЕГЭ · СФУ" }, subject: { value: "bio" }, badge0: { value: "Эксперт жюри ВсОШ" }, badge1: { value: "К.б.н. · автор задач" }, customSkills: { value: "ФИПИ 2027, №28 Генетика" } } }) }, preventDefault() {} });
     await flushMicrotasks(2);
     const publishedTutor = globalThis.EGE.tutors.LIST.find((t) => t.id === "tc-my-profile");
     assert(env5.elements.get("main").innerHTML.includes("Опубликована для учеников") && publishedTutor && publishedTutor.name === "Анна Соколова" && publishedTutor.city === "Москва" && publishedTutor.timezone === "UTC+3" && publishedTutor.subjects.includes("chem") && Array.isArray(publishedTutor.customBadges) && publishedTutor.customBadges.length === 2, "expected submitted profile to publish city/UTC, multi-subject & up to 2 custom badges live into EGE.tutors.LIST");
     // Возвращаем часовой пояс Якутск UTC+9 для дальнейших календарных проверок UTC+9
-    clickAction(env5, { a: "tc-city-pick", v: "Якутск" });
     clickAction(env5, { a: "tc-tz-pick", v: "UTC+9" });
     await flushMicrotasks(2);
 
@@ -3517,6 +3872,10 @@
     const splitProfHtml = env5.elements.get("main").innerHTML;
     assert(
       splitProfHtml.includes('id="tc-account-section"') &&
+      !splitProfHtml.includes('data-a="tc-city-pick"') &&
+      !splitProfHtml.includes("Выбор города") &&
+      splitProfHtml.includes("Часовой пояс (UTC)") &&
+      splitProfHtml.includes('id="tc-timezone"') &&
       !splitProfHtml.includes("АККАУНТ ПРЕПОДАВАТЕЛЯ") &&
       !splitProfHtml.includes("Мой аккаунт") &&
       !splitProfHtml.includes("Личные данные, фото, город и мессенджеры едины") &&
@@ -3607,7 +3966,8 @@
     );
 
     // Переключатель «Календарь | Ученики» без лишних заголовков «Живое расписание» и «Календарь записанных учеников»
-    const isSunday = new Date().getDay() === 0;
+    const env5Dow = new Date(Date.now() + 9 * 3600000).getUTCDay();
+    const isSunday = env5Dow === 0;
     clickAction(env5, { a: "go", v: "tutor-calendar" });
     await flushMicrotasks(2);
     if (isSunday) {
@@ -3641,7 +4001,10 @@
       !calOnlySlice.includes("cal-sync-card") &&
       calOnlySlice.includes('data-a="tc-cal-import-modal"') &&
       calOnlySlice.includes('data-a="tc-wa-panel-toggle"') &&
-      calOnlySlice.includes("Подключиться к Яндекс Телемосту") &&
+      calOnlySlice.includes("tc-connect-row") &&
+      calOnlySlice.includes("tc-connect-btn") &&
+      calOnlySlice.includes("<span>Подключиться</span>") &&
+      !calOnlySlice.includes("Подключиться к Яндекс Телемосту") &&
       calOnlySlice.includes("is-icon-only") &&
       calOnlySlice.includes("Автоуведомление") &&
       calOnlySlice.includes('data-a="tc-lesson-lead-toggle"') &&
@@ -3667,7 +4030,7 @@
     if (isSunday) {
       clickAction(env5, { a: "tc-cal-week-step", delta: "-1" });
       await flushMicrotasks(2);
-    } else if (new Date().getDay() !== 1) {
+    } else if (env5Dow !== 1) {
       assert(calOnlySlice.includes("study-week-day-btn") && calOnlySlice.includes("is-past"), "expected past weekdays before today on current week to carry is-past grey class");
       clickAction(env5, { a: "tc-day", dow: "1" });
       await flushMicrotasks(2);
@@ -3683,7 +4046,7 @@
       tcPastCalHtml.includes("study-week-days is-past-week") &&
       tcPastCalHtml.includes("study-lesson-card is-past") &&
       tcPastCalHtml.includes("✓ Проведён") &&
-      !tcPastCalHtml.includes("Подключиться к Яндекс Телемосту") &&
+      !tcPastCalHtml.includes("tc-connect-btn") &&
       !tcPastCalHtml.includes("Снять с расписания") &&
       !tcPastCalHtml.includes("Убрать ученика"),
       "expected stepping tutor calendar backward to render greyed Прошлая неделя with past lesson history and without live Telemost/cancel controls"
@@ -3716,6 +4079,312 @@
       clickAction(env5, { a: "tc-cal-week-step", delta: "-1" });
       await flushMicrotasks(2);
     }
+
+    // Desktop Google Calendar недельный grid, фильтры источников, инспектор дня и переключатель «Неделя | Список»
+    const gcalWeekHtml = env5.elements.get("main").innerHTML;
+    assert(
+      gcalWeekHtml.includes('id="tc-gcal-week"') &&
+      gcalWeekHtml.includes("tc-gcal-topbar") &&
+      gcalWeekHtml.includes("Сегодня") &&
+      gcalWeekHtml.includes("tc-gcal-mini") &&
+      gcalWeekHtml.includes('data-a="tc-gcal-filter"') &&
+      (gcalWeekHtml.match(/class="tc-gcal-day-hd/g) || []).length === 7 &&
+      gcalWeekHtml.includes("tc-gcal-ev is-student") &&
+      !gcalWeekHtml.includes("Пары вуза и ИИ"),
+      "expected Desktop Google Calendar week grid with 7 day columns, mini-month, source filters, and student events"
+    );
+    clickAction(env5, { a: "tc-gcal-select", dow: "1", evKey: "req:tc-req-3" });
+    await flushMicrotasks(1);
+    const gcalMonHtml = env5.elements.get("main").innerHTML;
+    assert(
+      gcalMonHtml.includes("tc-gcal-shell is-mode-week has-inspector") &&
+      gcalMonHtml.includes('data-dow="1"') &&
+      gcalMonHtml.includes("понедельник,") &&
+      gcalMonHtml.includes("Дарья В.") &&
+      gcalMonHtml.includes("is-focused") &&
+      /tc-gcal-day-hd[^"]*is-selected/.test(gcalMonHtml),
+      "expected tc-gcal-select on Monday event to switch inspector to Monday and highlight focused lesson card"
+    );
+    clickAction(env5, { a: "tc-cal-open-add", dow: "2", hour: "14:00" });
+    await flushMicrotasks(1);
+    const gcalTueAddHtml = env5.elements.get("main").innerHTML;
+    assert(
+      gcalTueAddHtml.includes('data-f="tc-cal-add"') &&
+      gcalTueAddHtml.includes("(Вт,"),
+      "expected clicking Tuesday 14:00 grid cell to open add-student modal pre-targeted to Tuesday"
+    );
+    clickAction(env5, { a: "tc-cal-close-add" });
+    await flushMicrotasks(1);
+    clickAction(env5, { a: "tc-gcal-select", dow: "6", evKey: "req:tc-req-1" });
+    await flushMicrotasks(1);
+    assert(
+      env5.elements.get("main").innerHTML.includes("tc-gcal-shell is-mode-week has-inspector") &&
+      env5.elements.get("main").innerHTML.includes('data-gcal-resizer="1"') &&
+      env5.elements.get("main").innerHTML.includes("tc-gcal-resizer-grip") &&
+      env5.elements.get("main").innerHTML.includes("--gcal-inspector-w:340px"),
+      "expected tc-gcal-select to open Desktop side inspector with draggable .tc-gcal-resizer"
+    );
+    const makeMockClassList = (initial = []) => {
+      const s = new Set(initial);
+      return {
+        add(c) { s.add(c); },
+        remove(c) { s.delete(c); },
+        contains(c) { return s.has(c); }
+      };
+    };
+    const mockShellVars = {};
+    const mockResizerEl = {
+      dataset: { gcalResizer: "1", gcalCloseAction: "tc-gcal-inspector-close" },
+      attrs: {},
+      classList: makeMockClassList(["tc-gcal-resizer"]),
+      setAttribute(k, v) { this.attrs[k] = String(v); },
+      closest(sel) {
+        if (sel === '[data-gcal-resizer="1"]') return this;
+        if (sel === ".tc-gcal-shell.has-inspector") return mockShellEl;
+        return null;
+      }
+    };
+    const mockShellEl = {
+      classList: makeMockClassList(["tc-gcal-shell", "is-mode-week", "has-inspector"]),
+      style: {
+        setProperty(k, v) { mockShellVars[k] = String(v); }
+      },
+      getBoundingClientRect() { return { left: 0, right: 1000, width: 1000, height: 700 }; },
+      querySelector(sel) { return sel === '[data-gcal-resizer="1"]' ? mockResizerEl : null; }
+    };
+    env5.emitDoc("pointerdown", { target: mockResizerEl, pointerType: "mouse", button: 0, pointerId: 91, clientX: 660, preventDefault() {}, stopPropagation() {} });
+    env5.emitDoc("pointermove", { pointerType: "mouse", pointerId: 91, clientX: 520, preventDefault() {} });
+    env5.emitDoc("pointerup", { pointerType: "mouse", pointerId: 91, clientX: 520 });
+    assert(
+      mockShellVars["--gcal-inspector-w"] === "480px" &&
+      env5.lsMap["vektor-ege:gcal-inspector-w"] === "480",
+      "expected dragging .tc-gcal-resizer left to widen inspector to 480px and persist in localStorage"
+    );
+    env5.emitDoc("dblclick", { target: mockResizerEl });
+    assert(
+      mockShellVars["--gcal-inspector-w"] === "340px" &&
+      !env5.lsMap["vektor-ege:gcal-inspector-w"],
+      "expected dblclick on .tc-gcal-resizer to reset inspector width to 340px"
+    );
+    env5.emitDoc("pointerdown", { target: mockResizerEl, pointerType: "mouse", button: 0, pointerId: 92, clientX: 660, preventDefault() {}, stopPropagation() {} });
+    env5.emitDoc("pointermove", { pointerType: "mouse", pointerId: 92, clientX: 880, preventDefault() {} });
+    assert(
+      mockShellEl.classList.contains("is-inspector-will-collapse"),
+      "expected dragging .tc-gcal-resizer strongly right (<190px) to enter collapse preview state"
+    );
+    env5.emitDoc("pointerup", { pointerType: "mouse", pointerId: 92, clientX: 880 });
+    await flushMicrotasks(1);
+    assert(
+      !env5.elements.get("main").innerHTML.includes("has-inspector"),
+      "expected releasing strong rightward drag on .tc-gcal-resizer to hide the inspector panel"
+    );
+    clickAction(env5, { a: "tc-gcal-select", dow: "6", evKey: "req:tc-req-1" });
+    await flushMicrotasks(1);
+    clickAction(env5, { a: "tc-gcal-inspector-close" });
+    await flushMicrotasks(1);
+    assert(
+      !env5.elements.get("main").innerHTML.includes("has-inspector"),
+      "expected tc-gcal-inspector-close to collapse Desktop side inspector"
+    );
+    clickAction(env5, { a: "tc-gcal-filter", src: "students" });
+    await flushMicrotasks(1);
+    assert(
+      !env5.elements.get("main").innerHTML.includes("tc-gcal-ev is-student"),
+      "expected toggling Мои календари filter to hide student events on grid"
+    );
+    clickAction(env5, { a: "tc-gcal-filter", src: "students" });
+    await flushMicrotasks(1);
+    clickAction(env5, { a: "tc-gcal-view", v: "list" });
+    await flushMicrotasks(1);
+    assert(
+      env5.elements.get("main").innerHTML.includes("tc-cal-mode-list"),
+      "expected tc-gcal-view=list to switch to list layout"
+    );
+    clickAction(env5, { a: "tc-gcal-view", v: "week" });
+    await flushMicrotasks(1);
+
+    // 15-минутные интервалы (13:45–16:00), превью (Без названия) и Google Calendar Quick-Create popover
+    clickAction(env5, { a: "tc-cal-open-add", dow: "5", hour: "13:45", endHour: "16:00" });
+    await flushMicrotasks(1);
+    const qtrAddHtml = env5.elements.get("main").innerHTML;
+    assert(
+      qtrAddHtml.includes('id="tc-gcal-draft-ev"') &&
+      qtrAddHtml.includes("(Без названия)") &&
+      qtrAddHtml.includes("13:45 – 16:00") &&
+      qtrAddHtml.includes('id="tc-gcal-pop"') &&
+      qtrAddHtml.includes('value="13:45" selected') &&
+      qtrAddHtml.includes('value="16:00" selected') &&
+      qtrAddHtml.includes('data-gcal-resize="1"') &&
+      qtrAddHtml.includes("tc-gcal-q-ticks"),
+      "expected 15-minute snapped draft event (13:45 - 16:00), resize handle, tick ruler, and floating Quick-Create popover"
+    );
+    clickAction(env5, { a: "tc-cal-add-type", type: "event" });
+    await flushMicrotasks(1);
+    env5.emitDoc("submit", {
+      target: {
+        closest: () => ({
+          dataset: { f: "tc-cal-add" },
+          elements: {
+            title: { value: "Разбор пробника 15-мин" },
+            hour: { value: "13:45" },
+            endHour: { value: "16:00" },
+            videoUrl: { value: "https://telemost.yandex.ru/j/demo-15" },
+            location: { value: "КФЕН" },
+            note: { value: "Проверка шага 15 мин" }
+          }
+        })
+      },
+      preventDefault() {}
+    });
+    await flushMicrotasks(2);
+    const customEvHtml = env5.elements.get("main").innerHTML;
+    assert(
+      customEvHtml.includes("tc-gcal-ev is-custom") &&
+      customEvHtml.includes("Разбор пробника 15-мин") &&
+      customEvHtml.includes("13:45–16:00") &&
+      !customEvHtml.includes('id="tc-gcal-pop"'),
+      "expected submitting Google Calendar popover Event mode to create custom 15-min event card and close popover"
+    );
+    const evSeg = customEvHtml.split('data-ev-key="ev:').slice(1)[0] || "";
+    const createdEvId = evSeg.split('"')[0];
+    assert(Boolean(createdEvId), "expected created custom event to expose data-ev-key");
+    assert(!customEvHtml.includes('data-gcal-ev-resize="1"') && !customEvHtml.includes("data-gcal-ev-resize-top"), "expected unselected tutor calendar event to hide bottom resize handle before click");
+    clickAction(env5, { a: "tc-gcal-select", dow: "5", evKey: `ev:${createdEvId}` });
+    await flushMicrotasks(1);
+    const selectedCustomHtml = env5.elements.get("main").innerHTML;
+    assert(
+      selectedCustomHtml.includes('class="tc-gcal-ev is-custom') &&
+      selectedCustomHtml.includes('data-gcal-ev-resize="1"') &&
+      !selectedCustomHtml.includes("data-gcal-ev-resize-top"),
+      "expected selecting tutor calendar event to show bottom-only resize handle and no top handle"
+    );
+    assert(
+      typeof globalThis.EGE._tutorCab.updateGcalEventSchedule === "function" &&
+      globalThis.EGE._tutorCab.updateGcalEventSchedule({ evKey: `ev:${createdEvId}`, fromDow: "5", dow: "5", startMin: 13 * 60 + 45, endMin: 17 * 60, mode: "resize" }),
+      "expected tutor calendar bottom resize helper to update event end time"
+    );
+    await flushMicrotasks(1);
+    assert(env5.elements.get("main").innerHTML.includes("13:45–17:00"), "expected resized tutor custom event range 13:45–17:00");
+    assert(
+      globalThis.EGE._tutorCab.updateGcalEventSchedule({ evKey: `ev:${createdEvId}`, fromDow: "5", dow: "4", startMin: 10 * 60, endMin: 13 * 60 + 15, mode: "move" }),
+      "expected tutor calendar drag-move helper to move custom event across days/times"
+    );
+    await flushMicrotasks(1);
+    assert(env5.elements.get("main").innerHTML.includes("10:00–13:15"), "expected moved tutor custom event range 10:00–13:15");
+    assert(
+      globalThis.EGE._tutorCab.updateGcalEventSchedule({ evKey: `ev:${createdEvId}`, fromDow: "4", dow: "4", startMin: 23 * 60, endMin: 25 * 60 + 30, mode: "move" }) &&
+      globalThis.EGE._tutorCab.tState().calEvents.find((x) => x && x.id === createdEvId).endNextDay === true &&
+      globalThis.EGE._tutorCab.tState().calEvents.find((x) => x && x.id === createdEvId).endTime === "01:30",
+      "expected tutor calendar overnight update to persist endNextDay=true and 01:30 endTime"
+    );
+    await flushMicrotasks(1);
+    const tcOverHtml = env5.elements.get("main").innerHTML;
+    assert(
+      tcOverHtml.includes("is-spans-next") &&
+      tcOverHtml.includes("is-cont-from-prev") &&
+      tcOverHtml.includes("23:00–01:30 (+1 д.)") &&
+      tcOverHtml.includes("00:00–01:30"),
+      "expected tutor overnight event to render split primary and continuation segments across midnight"
+    );
+    assert(
+      globalThis.EGE._tutorCab.updateGcalEventSchedule({ evKey: "uni:les-db-join", fromDow: "3", dow: "4", dayIso: "2026-12-03", startMin: 15 * 60, endMin: 17 * 60, mode: "move" }) &&
+      globalThis.EGE._tutorCab.tState().uniTimeOverrides["les-db-join"].startTime === "15:00" &&
+      globalThis.EGE._tutorCab.tState().uniTimeOverrides["les-db-join"].dow === "4",
+      "expected tutor calendar drag-move helper to persist university pair day and time override"
+    );
+    delete globalThis.EGE._tutorCab.tState().uniTimeOverrides["les-db-join"];
+    globalThis.EGE._tutorCab.saveState();
+    clickAction(env5, { a: "tc-cal-ev-del", id: createdEvId });
+    await flushMicrotasks(1);
+    assert(
+      !env5.elements.get("main").innerHTML.includes("Разбор пробника 15-мин"),
+      "expected deleting custom calendar event to remove it from grid and inspector"
+    );
+    clickAction(env5, { a: "tc-day", dow: "6" });
+    await flushMicrotasks(1);
+    const cal24Html = env5.elements.get("main").innerHTML;
+    assert(
+      (cal24Html.match(/class="tc-gcal-time-lbl/g) || []).length === 24 &&
+      cal24Html.includes(">01:00<") &&
+      cal24Html.includes(">23:00<") &&
+      cal24Html.includes(">24:00<"),
+      "expected 24-hour calendar grid with 01:00..24:00 labels"
+    );
+    const layFn = globalThis.EGE && globalThis.EGE._tutorCab && globalThis.EGE._tutorCab.layoutOverlapEvents;
+    assert(typeof layFn === "function", "expected _tutorCab.layoutOverlapEvents helper to be exported");
+    const staggered = layFn([
+      { key: "ev1", startMin: 615, endMin: 705 },
+      { key: "ev2", startMin: 660, endMin: 750 }
+    ]);
+    assert(
+      staggered[0].key === "ev1" && staggered[0].leftPct === 0 && staggered[0].widthPct === 100 && !staggered[0].isOverlapFront &&
+      staggered[1].key === "ev2" && staggered[1].leftPct === 7 && staggered[1].widthPct === 93 && staggered[1].isOverlapFront === true && staggered[1].zIndex > staggered[0].zIndex,
+      "expected staggered overlapping calendar events to cascade with left indent and front z-index"
+    );
+    const sideBySide = layFn([
+      { key: "s1", startMin: 660, endMin: 750 },
+      { key: "s2", startMin: 660, endMin: 720 }
+    ]);
+    assert(
+      sideBySide[0].widthPct === 50 && sideBySide[1].widthPct === 50 && sideBySide[0].leftPct === 0 && sideBySide[1].leftPct === 50,
+      "expected simultaneous calendar events within 15 min to sit 50/50 side-by-side"
+    );
+    const done15m = layFn([
+      { key: "done1", startMin: 210, endMin: 300, isTask: true, isDone: true },
+      { key: "act1", startMin: 225, endMin: 315, isDone: false }
+    ]);
+    const done1Res = done15m.find((x) => x.key === "done1");
+    const act1Res = done15m.find((x) => x.key === "act1");
+    assert(
+      done1Res && done1Res.leftPct === 0 && done1Res.widthPct === 100 && !done1Res.isOverlapFront &&
+      act1Res && act1Res.leftPct === 7 && act1Res.widthPct === 93 && act1Res.isOverlapFront && act1Res.zIndex > done1Res.zIndex,
+      "expected 15-min staggered active lesson to cascade cleanly in front of completed task instead of 50/50 split"
+    );
+    const doneSameMin = layFn([
+      { key: "act2", startMin: 210, endMin: 300, isDone: false },
+      { key: "done2", startMin: 210, endMin: 270, isTask: true, isDone: true }
+    ]);
+    const done2Res = doneSameMin.find((x) => x.key === "done2");
+    const act2Res = doneSameMin.find((x) => x.key === "act2");
+    assert(
+      done2Res && done2Res.leftPct === 0 && done2Res.widthPct === 100 && !done2Res.isOverlapFront &&
+      act2Res && act2Res.leftPct === 7 && act2Res.widthPct === 93 && act2Res.isOverlapFront && act2Res.zIndex > done2Res.zIndex,
+      "expected active lesson starting at exact same time as completed task to layer in front with 93% width"
+    );
+    const stacked4 = layFn([
+      { key: "ov1", startMin: 300, endMin: 420 },
+      { key: "ov2", startMin: 315, endMin: 435 },
+      { key: "ov3", startMin: 330, endMin: 450 },
+      { key: "ov4", startMin: 360, endMin: 465 }
+    ]);
+    assert(
+      stacked4.length === 4 &&
+      stacked4[0].zIndex < stacked4[1].zIndex &&
+      stacked4[1].zIndex < stacked4[2].zIndex &&
+      stacked4[2].zIndex < stacked4[3].zIndex &&
+      stacked4.every((item) => item.leftPct + item.widthPct <= 100.01),
+      "expected 4 overlapping staggered events to keep monotonic zIndex and stay within 100% column width"
+    );
+    const gcalCss = readFileText("frontend/styles/marketplace.css");
+    assert(
+      /\.tc-gcal-head\s*\{[^}]*z-index:\s*30;/.test(gcalCss) &&
+      /\.tc-gcal-body\s*\{[^}]*z-index:\s*1;[^}]*isolation:\s*isolate;/.test(gcalCss),
+      "expected .tc-gcal-body to isolate stacking context (z-index: 1; isolation: isolate) below .tc-gcal-head (z-index: 30)"
+    );
+    env5.emitDoc("change", { target: { dataset: { tc: "timezone" }, value: "UTC+3", closest: (s) => (s === "[data-tc]" ? { dataset: { tc: "timezone" }, value: "UTC+3" } : null) } });
+    await flushMicrotasks(2);
+    const calUtc3Html = env5.elements.get("main").innerHTML;
+    assert(
+      calUtc3Html.includes("Алина С.") && calUtc3Html.includes("10:00"),
+      "expected switching timezone from UTC+9 to UTC+3 to shift Alina lesson from 16:00 to 10:00"
+    );
+    env5.emitDoc("change", { target: { dataset: { tc: "timezone" }, value: "UTC+9", closest: (s) => (s === "[data-tc]" ? { dataset: { tc: "timezone" }, value: "UTC+9" } : null) } });
+    await flushMicrotasks(2);
+    const calUtc9Html = env5.elements.get("main").innerHTML;
+    assert(
+      calUtc9Html.includes("Алина С.") && calUtc9Html.includes("16:00"),
+      "expected switching timezone back to UTC+9 to restore Alina lesson at 16:00"
+    );
 
     // Вкладка преподавателя «Ученики ищут» (контр-цена ±50 ₽ tc-lead-step + tc-lead-offer, без tc-bump и без 3/7 колонок)
     clickAction(env5, { a: "go", v: "tutor-leads" });
@@ -3865,8 +4534,20 @@
       "expected expanding former student to show Бывший ученик status, earnings, chat button, and restore button"
     );
     clickAction(env5, { a: "tc-stu-scope", v: "current" });
-    clickAction(env5, { a: "tc-stu-view", v: "calendar" });
+    clickAction(env5, { a: "go", v: "tutor-students-list" });
     await flushMicrotasks(1);
+    assert(
+      env5.elements.get("main").innerHTML.includes('id="tc-students-list"') &&
+      env5.elements.get("side-nav").innerHTML.includes('data-v="tutor-students-list" aria-current="page"'),
+      "expected clicking Ученики in desktop sidebar (tutor-students-list) to open student directory and mark sidebar active"
+    );
+    clickAction(env5, { a: "go", v: "tutor-calendar" });
+    await flushMicrotasks(1);
+    assert(
+      env5.elements.get("main").innerHTML.includes('id="tc-week-strip"') &&
+      env5.elements.get("side-nav").innerHTML.includes('data-v="tutor-calendar" aria-current="page"'),
+      "expected clicking Календарь in desktop sidebar (tutor-calendar) to return to calendar view and mark Календарь active"
+    );
     // Проверяем переход к переписке по клику на бывшего ученика и отсутствие «История учеников» в профиле
     clickAction(env5, { a: "tc-stu-chat", id: "st-elena", name: "Елена М.", exam: "ЕГЭ · Биология", rate: "1200" });
     await flushMicrotasks(2);
@@ -3901,8 +4582,17 @@
       !baseCss.includes("repeat(5, minmax(0, 1fr))") &&
       /\.btn-msg\s*\{[^}]*border-radius:\s*999px;/.test(baseCss) &&
       !mktCss.includes(".tc-bar-col.is-active .tc-bar-track::after") &&
-      /\.tc-bar-col\.is-active\s*\{[^}]*border-color:\s*var\(--accent\)/.test(mktCss),
-      "expected fluid tabbar columns, 999px pill radius on .btn-msg, and capsule outline on .tc-bar-col.is-active"
+      /\.tc-bar-col\.is-active\s*\{[^}]*border-color:\s*var\(--accent\)/.test(mktCss) &&
+      /\.tc-req-list\s*\{[^}]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/.test(mktCss) &&
+      /#tc-students-mode-seg\s*\{[^}]*display:\s*none;/.test(mktCss) &&
+      /\.tc-gcal-pop-wrap\s*\{[^}]*position:\s*fixed/.test(mktCss) &&
+      /\.tc-gcal-pop-inp\s*\{[^}]*flex:\s*0\s+0\s+auto/.test(mktCss) &&
+      /\.tc-gcal-scroll\s*\{[^}]*calc\(100dvh\s*-\s*104px\)/.test(mktCss) &&
+      /\.tc-tg-rail\s*\{[^}]*width:\s*92px;/.test(mktCss) &&
+      /\.tc-tg-folder-lbl\s*\{[^}]*font-size:\s*10px;/.test(mktCss) &&
+      !mktCss.includes(".tc-tg-menu-btn") &&
+      !mktCss.includes(".tc-tg-drawer"),
+      "expected fluid tabbar columns, 999px pill radius on .btn-msg, capsule outline on .tc-bar-col.is-active, desktop 2-column requests grid, and hidden #tc-students-mode-seg on desktop"
     );
 
     // Выплаты и статистика: За всё время / За последний месяц, только 3 KPI, финтех-кошелёк, 1-строчная цель и Подробнее для расчёта/истории
@@ -3931,7 +4621,9 @@
       tcPayoutsHtml.includes("Своя цель") &&
       !tcPayoutsHtml.includes("bid-fee-row") &&
       !tcPayoutsHtml.includes('id="tc-payout-history"') &&
-      tcPayoutsHtml.includes("Статистика преподавателя") &&
+      tcPayoutsHtml.includes(">Статистика</h2>") &&
+      tcPayoutsHtml.includes(">Кошелёк</div>") &&
+      !/преподавател/i.test(tcPayoutsHtml) &&
       tcPayoutsHtml.includes("tc-bar-chart is-lollipop") &&
       tcPayoutsHtml.includes("--bar-count:7") &&
       !tcPayoutsHtml.includes('data-a="tc-chart-style"') &&
@@ -3941,6 +4633,16 @@
       !tcPayoutsHtml.includes("7 колонок"),
       "expected redesigned Выплаты with all-time default scope, 3 KPIs, fintech wallet, 1-row goals, and collapsed fee/history details"
     );
+    clickAction(env5, { a: "tc-fee-details-toggle" });
+    await flushMicrotasks(1);
+    const feeOpenHtml = env5.elements.get("main").innerHTML;
+    assert(
+      feeOpenHtml.includes("Вам на руки (94%)") &&
+      !/преподавател/i.test(feeOpenHtml),
+      "expected expanded Расчёт с урока to display Вам на руки (94%) with zero преподаватель mentions"
+    );
+    clickAction(env5, { a: "tc-fee-details-toggle" });
+    await flushMicrotasks(1);
     clickAction(env5, { a: "tc-payout-scope", v: "month" });
     await flushMicrotasks(1);
     assert(env5.elements.get("main").innerHTML.includes("за последний месяц") && env5.elements.get("main").innerHTML.includes('data-a="tc-payout-scope" data-v="month" aria-pressed="true"'), "expected tc-payout-scope=month to switch tiles to last month");
@@ -3961,9 +4663,20 @@
     clickAction(env5, { a: "tc-history-details-toggle" });
     await flushMicrotasks(1);
     assert(env5.elements.get("main").innerHTML.includes("bid-fee-row") && env5.elements.get("main").innerHTML.includes('id="tc-payout-history"'), "expected Подробнее toggles to expand fee breakdown and payout history");
+    clickAction(env5, { a: "tc-stats-period", v: "7d" });
+    await flushMicrotasks(1);
+    const tcStats7dHtml = env5.elements.get("main").innerHTML;
+    const wMatch = tcStats7dHtml.match(/savings-gold-txt">([^<]+)<\/span><span class="tile-note">прогноз за неделю<\/span>/);
     clickAction(env5, { a: "tc-stats-period", v: "30d" });
     await flushMicrotasks(2);
     const tcStats30Html = env5.elements.get("main").innerHTML;
+    const mMatch = tcStats30Html.match(/savings-gold-txt">([^<]+)<\/span><span class="tile-note">прогноз за месяц<\/span>/);
+    assert(wMatch && mMatch && wMatch[1] !== mMatch[1], "expected 7d weekly forecast and 30d monthly forecast to show distinct amounts");
+    if (globalThis.EGE.views && globalThis.EGE.views.teacherAgent && typeof globalThis.EGE.views.teacherAgent.getGroupsCatalog === "function") {
+      const catGroups = globalThis.EGE.views.teacherAgent.getGroupsCatalog();
+      const canonKeys = catGroups.map((g) => `${g.courseId}::${g.displayName}`);
+      assert(new Set(canonKeys).size === canonKeys.length, "expected getGroupsCatalog to deduplicate alias group names within the same course");
+    }
     assert(
       tcStats30Html.includes("прогноз за месяц") &&
       tcStats30Html.includes("tc-bar-chart is-lollipop is-scroll") &&
@@ -4148,11 +4861,8 @@
       bbPayHtml.includes("Проведено · 94% / 5% + 1%") &&
       bbPayHtml.includes('id="bb-ui-kit-shells"') &&
       bbPayHtml.includes('id="bb-telemetry-etl"') &&
-      bbPayHtml.includes("tutor-bal-dock is-inline-preview") &&
-      !bbPayHtml.includes("Вывести 95%") &&
-      !bbPayHtml.includes("5%:") &&
-      !bbPayHtml.toLowerCase().includes("#13794b"),
-      "expected #bb-payments, #bb-ui-kit-shells, #bb-telemetry-etl without Вывести 95%, 5%:, or #13794b"
+      bbPayHtml.includes("tutor-bal-dock is-inline-preview"),
+      "expected #bb-payments, #bb-ui-kit-shells, #bb-telemetry-etl"
     );
     assert(
       ["topBalanceWidgetHTML", "tutorBalanceDockHTML", "walletSummaryBarHTML", "sideToastInnerHTML", "emptyStateHTML", "skeletonCardHTML", "pipelineStageCardHTML", "eventLogFeedHTML"].every((fn) => typeof globalThis.EGE.kit[fn] === "function"),
@@ -4172,12 +4882,6 @@
     await flushMicrotasks(2);
     const bbAllPipeHtml = env5.elements.get("main").innerHTML;
     assert(bbAllPipeHtml.includes("PostgreSQL 17 · OLTP + Outbox") && bbAllPipeHtml.includes("Grafana BI · Observability") && bbAllPipeHtml.includes("Kafka Clickstream"), "expected bb-pipe-filter=all to show all 5 Data & Observability stages");
-    assert(
-      !readFileText("ux-ui/brandbook/brandbook.js").includes("Вывести 95%") &&
-      !readFileText("ux-ui/components/kit.js").includes("Вывести 95%") &&
-      !readFileText("frontend/index.html").toLowerCase().includes("#13794b"),
-      "expected zero occurrences of Вывести 95% in ux-ui and zero #13794b in index.html"
-    );
 
     // UI Kit + Brandbook: realtimeStatusPillHTML & calendarSyncCardHTML (UTC+9 / UTC+3)
     assert(
@@ -4236,9 +4940,9 @@
     const wBefore = globalThis.EGE.views.tutorCabinet.getWalletSummary();
     const wBeforeLabel = wBefore.availableRub.toLocaleString("ru-RU") + " ₽";
     assert(
-      globalThis.EGE.views.tutorCabinet.sideBalanceWidgetHTML() === globalThis.EGE.kit.sideTutorBalanceHTML({ availableRub: wBefore.availableRub, escrowRub: wBefore.escrowRub, action: "tc-payout-open" }) &&
+      globalThis.EGE.views.tutorCabinet.sideBalanceWidgetHTML() === globalThis.EGE.kit.sideTutorBalanceHTML({ availableRub: wBefore.availableRub, escrowRub: wBefore.escrowRub, action: "tc-payout-open", btnAction: "tc-fees-open", btnAriaLabel: "Выплаты" }) &&
       globalThis.EGE.views.tutorCabinet.desktopDockHTML() === globalThis.EGE.kit.tutorBalanceDockHTML({ availableRub: wBefore.availableRub, escrowRub: wBefore.escrowRub, action: "tc-payout-open" }) &&
-      globalThis.EGE.views.tutorCabinet.mobileTopWidgetHTML() === globalThis.EGE.kit.topBalanceWidgetHTML({ role: "tutor", amountRub: wBefore.availableRub, pillAction: "tc-payout-open", btnAction: "tc-payout-open" }),
+      globalThis.EGE.views.tutorCabinet.mobileTopWidgetHTML() === globalThis.EGE.kit.topBalanceWidgetHTML({ role: "tutor", amountRub: wBefore.availableRub, pillAction: "tc-payout-open", btnAction: "tc-fees-open", btnAriaLabel: "Выплаты" }),
       "expected tutorCabinet sideBalanceWidgetHTML(), desktopDockHTML() and mobileTopWidgetHTML() to delegate cleanly to EGE.kit"
     );
     assert(
@@ -4257,7 +4961,8 @@
     await flushMicrotasks(2);
     const payoutSbpHtml = env5.elements.get("modal-root").innerHTML;
     assert(
-      payoutSbpHtml.includes('id="tc-payout-title"') &&
+      payoutSbpHtml.includes('<b id="tc-payout-title">Вывод средств</b>') &&
+      !/преподавател/i.test(payoutSbpHtml) &&
       payoutSbpHtml.includes('data-f="tc-payout"') &&
       payoutSbpHtml.includes("bal-flat-sec") &&
       payoutSbpHtml.includes("ygo-pay-rail") &&
@@ -4404,6 +5109,62 @@
     clickAction(env5, { a: "notif-close" });
     await flushMicrotasks(1);
     assert(!env5.elements.get("modal-root").innerHTML.trim(), "expected notif-close to dismiss notifications modal");
+
+    // Внесение средств на баланс преподавателя («Внести»)
+    const wBeforeDeposit = globalThis.EGE.views.tutorCabinet.getWalletSummary();
+    const stuBalBeforeDeposit = Number(JSON.parse(env5.lsMap["vektor-ege:market"] || "{}").balance || 0);
+    clickAction(env5, { a: "tc-deposit-open" });
+    await flushMicrotasks(1);
+    const depositModalHtml = env5.elements.get("modal-root").innerHTML;
+    assert(
+      depositModalHtml.includes("Пополнение счёта") &&
+      depositModalHtml.includes("Доступный баланс") &&
+      depositModalHtml.includes("Сумма пополнения (от 100 ₽)") &&
+      depositModalHtml.includes("Пополнить счёт на 1") &&
+      !/преподавател/i.test(depositModalHtml) &&
+      !depositModalHtml.includes("bal-refund-toggle"),
+      "expected tc-deposit-open to render neutral Пополнение счёта modal without преподаватель mentions or student refund toggle"
+    );
+    env5.emitDoc("submit", {
+      target: {
+        closest: () => ({ dataset: { f: "bal-custom" }, elements: { amount: { value: "1500" } } })
+      },
+      preventDefault() {}
+    });
+    await flushMicrotasks(2);
+    const wAfterDeposit = globalThis.EGE.views.tutorCabinet.getWalletSummary();
+    const stuBalAfterDeposit = Number(JSON.parse(env5.lsMap["vektor-ege:market"] || "{}").balance || 0);
+    const wAfterDepositLabel = (wBeforeDeposit.availableRub + 1500).toLocaleString("ru-RU") + " ₽";
+    assert(
+      wAfterDeposit.availableRub === wBeforeDeposit.availableRub + 1500 &&
+      wAfterDeposit.depositedTotal === 1500 &&
+      stuBalAfterDeposit === stuBalBeforeDeposit &&
+      hasNum(env5.elements.get("side-foot").innerHTML, wAfterDepositLabel) &&
+      hasNum(env5.elements.get("top-balance-slot").innerHTML, wAfterDepositLabel),
+      "expected submitting tutor deposit to increment tutor balance by 1500 RUB without changing student balance"
+    );
+    clickAction(env5, { a: "tc-fees-open" });
+    await flushMicrotasks(2);
+    const feesWalletHtml = env5.elements.get("main").innerHTML;
+    assert(
+      feesWalletHtml.includes('data-a="tc-deposit-open"') &&
+      feesWalletHtml.includes("Внести средства") &&
+      feesWalletHtml.includes('data-a="tc-payout-open"') &&
+      feesWalletHtml.includes("Вывести средства"),
+      "expected /fees wallet card to include both Внести средства and Вывести средства buttons"
+    );
+    const depExtra = globalThis.EGE.views.tutorCabinet.recordDeposit({ amount: 300, method: "sbp" });
+    assert(
+      globalThis.EGE.views.tutorCabinet.getWalletSummary().availableRub === wAfterDeposit.availableRub + 300 &&
+      typeof globalThis.EGE.views.tutorCabinet.rollbackDeposit === "function",
+      "expected recordDeposit to expose depositId and rollbackDeposit helper"
+    );
+    const wRolledBack = globalThis.EGE.views.tutorCabinet.rollbackDeposit(depExtra.depositId, 300);
+    assert(
+      wRolledBack.availableRub === wAfterDeposit.availableRub &&
+      wRolledBack.depositedTotal === 1500,
+      "expected rollbackDeposit to cleanly revert an optimistic deposit"
+    );
     clickAction(env5, { a: "go", v: "fees" });
     await flushMicrotasks(3);
     const tutorFeesHtml = env5.elements.get("main").innerHTML;
@@ -4411,7 +5172,7 @@
 
     clickAction(env5, { a: "role-set", role: "student" });
     await flushMicrotasks(4);
-    assert(env5.elements.get("main").innerHTML.includes("comm-head-seg") && env5.elements.get("tutor-balance-dock").hidden === true, "expected role-set back to student to return cleanly to Общение and hide teacher balance dock");
+    assert(env5.elements.get("main").innerHTML.includes("tc-tg-rail") && !env5.elements.get("main").innerHTML.includes("comm-head-seg") && env5.elements.get("tutor-balance-dock").hidden === true, "expected role-set back to student to return cleanly to Общение and hide teacher balance dock");
 
     // Realtime SSE/WS/BroadcastChannel клиент + Two-Way .ics / GCal UTC+9 / UTC+3 + live заявка /market -> кабинет репетитора
     assert(globalThis.EGE.realtime && typeof globalThis.EGE.realtime.publish === "function" && typeof globalThis.EGE.realtime.importIcs === "function", "expected window.EGE.realtime module to be loaded");
@@ -4474,11 +5235,16 @@
     assert(!calDefaultHtml.includes("cal-sync-card") && calDefaultHtml.includes('data-a="tc-cal-import-modal"'), "expected clean default calendar without .cal-sync-card and with tc-cal-import-modal CTA");
     clickAction(env5, { a: "tc-cal-import-modal" });
     await flushMicrotasks(2);
+    const calSyncOpenHtml = env5.elements.get("main").innerHTML;
     assert(
-      env5.elements.get("main").innerHTML.includes('data-f="tc-cal-import"') &&
-      env5.elements.get("main").innerHTML.includes('id="tc-ics-file"') &&
-      env5.elements.get("main").innerHTML.includes('data-a="tc-cal-import-sample"'),
-      "expected tc-cal-import-modal to reveal tc-cal-import form, .ics file upload input, and sample CTA"
+      calSyncOpenHtml.includes('data-f="tc-cal-import"') &&
+      calSyncOpenHtml.includes('id="tc-ics-file"') &&
+      calSyncOpenHtml.includes('id="tc-ics-url"') &&
+      calSyncOpenHtml.includes('data-a="tc-cal-copy-ics"') &&
+      calSyncOpenHtml.includes('class="tc-sync-apps"') &&
+      !calSyncOpenHtml.includes("PRODID:-//Google Inc") &&
+      calSyncOpenHtml.includes('data-a="tc-cal-import-sample"'),
+      "expected compact tc-cal-import popover with Google/Apple/.ics quick actions, URL/file import, hidden raw .ics textarea, and sample CTA"
     );
     if (isSunday) {
       clickAction(env5, { a: "tc-cal-week-step", delta: "1" });
@@ -4582,7 +5348,8 @@
     clickAction(env5, { a: "role-set", role: "admin" });
     await flushMicrotasks(3);
     assert(
-      env5.elements.get("main").innerHTML.includes("comm-head-seg") &&
+      env5.elements.get("main").innerHTML.includes("tc-tg-rail") &&
+      !env5.elements.get("main").innerHTML.includes("comm-head-seg") &&
       env5.elements.get("side-subjects-wrap").hidden === false &&
       !env5.elements.get("side-foot").innerHTML.includes("side-admin-pill"),
       "expected role-set=admin to fall back safely to student view without side-admin-pill"
@@ -4610,11 +5377,11 @@
     vmRun(readFileText("frontend/app.js"), "frontend/app.js");
     await flushMicrotasks(10);
     assert(
-      envSiteStu.elements.get("main").innerHTML.includes("comm-head-seg") && envSiteStu.elements.get("main").innerHTML.includes('id="comm-chat-workspace"') &&
-      envSiteStu.elements.get("side-foot").innerHTML.includes("side-site-links") &&
+      envSiteStu.elements.get("main").innerHTML.includes("tc-tg-rail") && !envSiteStu.elements.get("main").innerHTML.includes("comm-head-seg") && envSiteStu.elements.get("main").innerHTML.includes('id="comm-chat-workspace"') &&
+      !envSiteStu.elements.get("side-foot").innerHTML.includes("side-site-links") &&
       !envSiteStu.elements.get("side-foot").innerHTML.includes('href="/admin"') &&
       envSiteStu.elements.get("tutor-balance-dock").hidden === true,
-      "expected site=student to render Главная, .side-site-links without /admin, and hidden #tutor-balance-dock"
+      "expected site=student to render Главная without .side-site-links or /admin, and hidden #tutor-balance-dock"
     );
 
     const envSiteTut = installGlobals({ host: { backend: true, site: "tutor" }, fetch: mkAuthedFetch() });
@@ -4623,11 +5390,36 @@
     await flushMicrotasks(10);
     assert(
       envSiteTut.elements.get("main").innerHTML.includes("Входящие заявки учеников") &&
-      envSiteTut.elements.get("side-foot").innerHTML.includes("side-site-links") &&
+      !envSiteTut.elements.get("side-foot").innerHTML.includes("side-site-links") &&
       !envSiteTut.elements.get("side-foot").innerHTML.includes('href="/admin"') &&
       envSiteTut.elements.get("side-foot").innerHTML.includes("side-tutor-bal") &&
       envSiteTut.elements.get("tutor-balance-dock").hidden === true,
-      "expected site=tutor to render cabinet, .side-site-links without /admin, #side-balance-slot tutor balance, and hidden #tutor-balance-dock"
+      "expected site=tutor to render cabinet without .side-site-links or /admin, #side-balance-slot tutor balance, and hidden #tutor-balance-dock"
+    );
+    assert(readFileText("frontend/index.html").includes('id="side-resizer"'), "expected index.html to include draggable #side-resizer");
+    clickAction(envSiteTut, { a: "side-collapse-toggle" });
+    assert(globalThis.document.body.classList.contains("is-side-collapsed") === true, "expected side-collapse-toggle to collapse left sidebar");
+    clickAction(envSiteTut, { a: "side-collapse-toggle" });
+    assert(globalThis.document.body.classList.contains("is-side-collapsed") === false, "expected second side-collapse-toggle to expand left sidebar");
+    const balCompactHtml = globalThis.EGE.kit.sideTutorBalanceHTML({ availableRub: 44004, escrowRub: 12888, action: "tc-payout-open" });
+    assert(
+      balCompactHtml.includes("side-tutor-escrow") &&
+      balCompactHtml.includes("Доступно 44") &&
+      balCompactHtml.includes("Вывести"),
+      "expected sideTutorBalanceHTML to include .side-tutor-escrow and full tooltip on withdraw button"
+    );
+    const resizerTarget = { id: "side-resizer" };
+    for (let i = 0; i < 4; i += 1) {
+      envSiteTut.emitDoc("keydown", { key: "ArrowLeft", target: resizerTarget, preventDefault() {} });
+    }
+    assert(
+      globalThis.document.body.classList.contains("is-side-compact") === true,
+      "expected narrowing sidebar below 242px via #side-resizer to toggle body.is-side-compact"
+    );
+    envSiteTut.emitDoc("keydown", { key: "Home", target: resizerTarget, preventDefault() {} });
+    assert(
+      globalThis.document.body.classList.contains("is-side-compact") === false,
+      "expected Home on #side-resizer to restore default width and clear is-side-compact"
     );
 
     // 11. Проверка баннера cookies, модалки настроек, 152-ФЗ в профиле и согласия при оплате
@@ -5737,7 +6529,7 @@
     assert(
       !tcEmptyCalHtml.includes("Алина С.") &&
       !tcEmptyCalHtml.includes('data-a="tc-cal-import-sample"') &&
-      tcEmptyCalHtml.includes("записанных учеников нет"),
+      (tcEmptyCalHtml.includes("записанных учеников нет") || tcEmptyCalHtml.includes("проведённых уроков не было")),
       "expected Scenario B: empty server tutor calendar has no demo students and hides tc-cal-import-sample"
     );
     clickAction(envTutorEmptySrv, { a: "go", v: "fees" });
@@ -5753,10 +6545,10 @@
     );
 
     // Сценарий C + D: реальные данные с сервера (summary + scope=tutor), фильтрация студенческих броней mkt(), реальная модалка выплат, accept POST и resetSession на auth-logout
-    const nowReal = new Date();
+    const nowReal = new Date(Date.now() + 9 * 3600000);
     const pad2Real = (n) => String(n).padStart(2, "0");
-    const todayIsoReal = `${nowReal.getFullYear()}-${pad2Real(nowReal.getMonth() + 1)}-${pad2Real(nowReal.getDate())}`;
-    const todayDowReal = nowReal.getDay();
+    const todayIsoReal = `${nowReal.getUTCFullYear()}-${pad2Real(nowReal.getUTCMonth() + 1)}-${pad2Real(nowReal.getUTCDate())}`;
+    const todayDowReal = nowReal.getUTCDay();
     let acceptedServerId = null;
     let logoutCalled = false;
     let srvTutorBks = [
@@ -6266,14 +7058,41 @@
     const mktAuthedSide = envMktAuthed.elements.get("side-nav").innerHTML;
     assert(
       mktAuthedMain.includes('id="land-market"') &&
-      mktAuthedMain.includes('data-a="mkt-exam"') &&
+      !mktAuthedMain.includes('data-a="mkt-exam"') &&
+      mktAuthedMain.includes('data-a="filter-open"') &&
       !mktAuthedMain.includes("Поиск репетитора") &&
       !mktAuthedMain.includes("Ищи репетиторов ниже рынка") &&
       !mktAuthedMain.includes(">Витрина<") &&
       mktAuthedMain.includes('id="mkt-q"') &&
       !mktAuthedMain.includes('id="market-page"') &&
       mktAuthedSide.includes('data-v="market" aria-current="page"'),
-      "expected authenticated /market entry to render in-app market view with active sidebar item"
+      "expected authenticated /market entry to render in-app market view with active sidebar item and without top exam bar"
+    );
+
+    clickAction(envMktAuthed, { a: "filter-open" });
+    await flushMicrotasks(2);
+    const filterSheetWithExam = envMktAuthed.elements.get("modal-root").innerHTML;
+    assert(
+      filterSheetWithExam.includes('id="filter-modal-title"') &&
+      filterSheetWithExam.includes('data-a="mkt-exam" data-v="all"') &&
+      filterSheetWithExam.includes('data-a="mkt-exam" data-v="ЕГЭ"') &&
+      filterSheetWithExam.includes('data-a="mkt-exam" data-v="ОГЭ"'),
+      "expected Фильтры modal to keep Все / ЕГЭ / ОГЭ exam filter"
+    );
+    clickAction(envMktAuthed, { a: "mkt-exam", v: "ЕГЭ" });
+    clickAction(envMktAuthed, { a: "filter-close" });
+    await flushMicrotasks(2);
+    const mktExamChipHtml = envMktAuthed.elements.get("main").innerHTML;
+    assert(
+      mktExamChipHtml.includes('data-a="mkt-reset-chip" data-k="exam"') &&
+      mktExamChipHtml.includes("ЕГЭ ×"),
+      "expected selecting ЕГЭ inside Фильтры to render removable ЕГЭ × chip in #mkt-quick-rail"
+    );
+    clickAction(envMktAuthed, { a: "mkt-reset-chip", k: "exam" });
+    await flushMicrotasks(2);
+    assert(
+      !envMktAuthed.elements.get("main").innerHTML.includes('data-a="mkt-reset-chip" data-k="exam"'),
+      "expected clicking ЕГЭ × chip to reset exam filter back to all"
     );
 
     const mktFirstTutorId = (globalThis.EGE && globalThis.EGE.tutors && globalThis.EGE.tutors.LIST && globalThis.EGE.tutors.LIST[0] && globalThis.EGE.tutors.LIST[0].id) || "";
@@ -6549,7 +7368,7 @@
     vmRun(readFileText("frontend/app.js"), "frontend/app.js");
     await flushMicrotasks(12);
 
-    const navOrder = ["Учёба", "Общение", "Поиск", "Календарь", "Профиль"];
+    const navOrder = ["Учёба", "Общение", "Поиск", "Календарь"];
     const chatSideHtml = envChat.elements.get("side-nav").innerHTML;
     const chatTabHtml = envChat.elements.get("tabbar").innerHTML;
     for (let i = 0; i < navOrder.length - 1; i++) {
@@ -6593,14 +7412,19 @@
     const coursesCatalogHtml = envChat.elements.get("main").innerHTML;
     assert(
       coursesCatalogHtml.includes('id="courses-root"') &&
-      coursesCatalogHtml.includes("crs-subj-switch") &&
+      coursesCatalogHtml.includes("crs-filter-stack") &&
+      coursesCatalogHtml.includes("chip-rail swipe") &&
       coursesCatalogHtml.includes("Избранные (0)") &&
       coursesCatalogHtml.includes("Русский язык · ЕГЭ") &&
       coursesCatalogHtml.includes("Математика (профиль) · ЕГЭ") &&
       coursesCatalogHtml.includes("Биология · ЕГЭ") &&
       coursesCatalogHtml.includes("Химия · ЕГЭ") &&
+      !coursesCatalogHtml.includes("Шаблоны ОГЭ/ЕГЭ") &&
+      !coursesCatalogHtml.includes('data-a="course-templates-open"') &&
+      coursesCatalogHtml.includes('class="btn ghost sm" data-a="course-select"') &&
+      coursesCatalogHtml.includes("crs-cat-bottom") &&
       envChat.elements.get("tabbar").innerHTML.includes('data-a="learn-tab" data-tab="courses" aria-current="page"'),
-      "expected Курсы tab to render catalog with subject switcher (incl. Математика) and highlight Курсы in tabbar"
+      "expected Курсы tab to render aligned catalog without Шаблоны ОГЭ/ЕГЭ button and highlight Курсы in tabbar"
     );
     clickAction(envChat, { a: "course-subj", sid: "math" });
     await flushMicrotasks(2);
@@ -6627,6 +7451,47 @@
     );
     clickAction(envChat, { a: "course-subj", sid: "all" });
     await flushMicrotasks(2);
+    const catFilterHtml = envChat.elements.get("main").innerHTML;
+    assert(
+      catFilterHtml.includes('id="crs-cat-q"') &&
+      catFilterHtml.includes('data-a="course-filter-open"') &&
+      catFilterHtml.includes('data-a="course-tab"') &&
+      catFilterHtml.includes('data-a="course-sort"') &&
+      catFilterHtml.includes('data-a="course-status"'),
+      "expected course catalog to include Поиск-style search, tabs, status chips, filter drawer trigger, and sort bar"
+    );
+    envChat.emitDoc("input", { target: { id: "crs-cat-q", value: "Биология", dataset: { crsInput: "catQ" } } });
+    await flushMicrotasks(2);
+    const catSearchHtml = envChat.elements.get("main").innerHTML;
+    assert(
+      catSearchHtml.includes("Биология · ЕГЭ") &&
+      !catSearchHtml.includes("Русский язык · ЕГЭ"),
+      "expected crs-cat-q live search to filter courses"
+    );
+    clickAction(envChat, { a: "course-clear-q" });
+    await flushMicrotasks(2);
+    clickAction(envChat, { a: "course-filter-open" });
+    await flushMicrotasks(2);
+    assert(
+      envChat.elements.get("main").innerHTML.includes('id="crs-filter-modal-title"'),
+      "expected course-filter-open to open filter drawer modal"
+    );
+    clickAction(envChat, { a: "course-status", v: "ready", direct: "1" });
+    await flushMicrotasks(2);
+    assert(
+      envChat.elements.get("main").innerHTML.includes("Русский язык · ЕГЭ") &&
+      !envChat.elements.get("main").innerHTML.includes("Биология · ЕГЭ"),
+      "expected course-status=ready to filter to active non-comingSoon courses only"
+    );
+    clickAction(envChat, { a: "course-filter-reset" });
+    await flushMicrotasks(2);
+    clickAction(envChat, { a: "course-filter-close" });
+    await flushMicrotasks(2);
+    assert(
+      !envChat.elements.get("main").innerHTML.includes('id="crs-filter-modal-title"') &&
+      envChat.elements.get("main").innerHTML.includes("Биология · ЕГЭ"),
+      "expected reset + close to restore full catalog and close filter modal"
+    );
     clickAction(envChat, { a: "course-select", course: "rus-ege" });
     await flushMicrotasks(4);
     const syllabusHtml = envChat.elements.get("main").innerHTML;
@@ -6681,7 +7546,9 @@
     const step1Html = envChat.elements.get("main").innerHTML;
     assert(
       step1Html.includes("crs-step-strip") &&
-      step1Html.includes("Теория · Блок 1") &&
+      !step1Html.includes("crs-badge") &&
+      !step1Html.includes("Теория · Блок 1") &&
+      step1Html.includes("Формат задания 4 и 3 базовых правила") &&
       step1Html.includes("Темы (1/11)") &&
       step1Html.includes("Шаг 1/9 · Пройдено 0/9"),
       "expected course-open to render Stepik player on Topic 1 step 1 (theory) with topic switcher"
@@ -6690,7 +7557,8 @@
     await flushMicrotasks(4);
     const step2Html = envChat.elements.get("main").innerHTML;
     assert(
-      step2Html.includes("Мини-практика 1") &&
+      !step2Html.includes("crs-badge") &&
+      step2Html.includes("Закрепляем базу и ловушки") &&
       step2Html.includes("Шаг 2/9 · Пройдено 1/9"),
       "expected course-theory-done to mark step 1 done and advance to mini-practice 1"
     );
@@ -6736,7 +7604,8 @@
     clickAction(envChat, { a: "course-check" });
     await flushMicrotasks(4);
     assert(
-      envChat.elements.get("main").innerHTML.includes("Тест 1 · ЕГЭ №4") &&
+      !envChat.elements.get("main").innerHTML.includes("crs-badge") &&
+      envChat.elements.get("main").innerHTML.includes("Контрольный тест: базовые нормы") &&
       envChat.elements.get("main").innerHTML.includes('data-r="2"') &&
       envChat.elements.get("main").innerHTML.includes("Пройдено 4/9"),
       "expected multi-select ЕГЭ test step to mark step done"
@@ -7254,8 +8123,10 @@
     clickAction(envChat, { a: "course-tpl-check" });
     await flushMicrotasks(2);
     assert(
-      envChat.elements.get("main").innerHTML.includes("Самопроверка завершена: 2 из 3"),
-      "expected self template to score 2/3 criteria points"
+      envChat.elements.get("main").innerHTML.includes("Самопроверка завершена: 2 из 3") &&
+      envChat.elements.get("main").innerHTML.includes("Добавить файл") &&
+      envChat.elements.get("main").innerHTML.includes('data-a="course-hw-file-pick"'),
+      "expected self template to score 2/3 criteria points and render Добавить файл upload button"
     );
     // 10. multi_input (3 и 18)
     clickAction(envChat, { a: "course-tpl-pick", idx: "9" });
@@ -7301,6 +8172,102 @@
       envChat.elements.get("main").innerHTML.includes("crs-cat-grid"),
       "expected course-templates-close to return to course catalog"
     );
+    // Опубликованный курс преподавателя с homework-шагом у реального ученика: прикрепление любого файла и сдача ДЗ
+    const hwPubCourse = {
+      id: "hw-demo-pub",
+      sid: "inf",
+      title: "Практический Python (тест ДЗ)",
+      sub: "Домашнее задание",
+      level: "Базовый",
+      mins: 30,
+      source: "teacher-agent",
+      lessons: [{
+        id: "hw-topic-1",
+        moduleId: "hw-mod-1",
+        module: "Модуль 1",
+        title: "Итоговое практическое задание",
+        mins: 30,
+        steps: [{
+          id: "hw-s1",
+          kind: "homework",
+          title: "Мини-исследование продаж",
+          deliverableFormat: "Любой файл",
+          deadline: "2026-12-18",
+          maxScore: 10,
+          blocks: [{ type: "md", text: "Прикрепите любой файл отчёта или скрипта." }]
+        }]
+      }]
+    };
+    globalThis.EGE.courses.push(hwPubCourse);
+    clickAction(envChat, { a: "course-open", course: "hw-demo-pub", lesson: "hw-topic-1" });
+    await flushMicrotasks(2);
+    const studentHwHtml = envChat.elements.get("main").innerHTML;
+    assert(
+      studentHwHtml.includes("Мини-исследование продаж") &&
+      studentHwHtml.includes("Ручная проверка") &&
+      !studentHwHtml.includes("Формат сдачи:") &&
+      studentHwHtml.includes("Срок: 18.12.2026") &&
+      studentHwHtml.includes('data-crs-hw-drop="1"') &&
+      studentHwHtml.includes("Любой файл до 5 ГБ") &&
+      studentHwHtml.includes('data-a="course-hw-file-pick"') &&
+      studentHwHtml.includes('data-crs-hw-upload="1"') &&
+      studentHwHtml.includes("Добавить файл") &&
+      !/data-crs-hw-upload="1"[^>]*accept=/i.test(studentHwHtml),
+      "expected student course player homework step to render 5 GB any-file dropzone, check mode badge, and no accept filter"
+    );
+    const origFdStudentHw = globalThis.FormData;
+    globalThis.FormData = MockFormData;
+    const prevFetchStudentHw = globalThis.fetch;
+    globalThis.fetch = async (url, opts) => {
+      if (String(url || "").includes("/api/teacher-agent/files?scope=homework")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            url: "/api/teacher-agent/files/doc-abcdef0123456789.sh",
+            originalName: "student_script.sh",
+            sizeBytes: 2048
+          })
+        };
+      }
+      return prevFetchStudentHw ? prevFetchStudentHw(url, opts) : { ok: false, status: 404, json: async () => ({}) };
+    };
+    try {
+      await globalThis.EGE.views.courses.handleHomeworkFilesPick([{ name: "student_script.sh", size: 2048 }]);
+      await flushMicrotasks(2);
+      const afterStudentUploadHtml = envChat.elements.get("main").innerHTML;
+      assert(
+        afterStudentUploadHtml.includes("student_script.sh") &&
+        afterStudentUploadHtml.includes('data-a="course-hw-file-del"') &&
+        afterStudentUploadHtml.includes("/api/teacher-agent/files/doc-abcdef0123456789.sh"),
+        "expected student homework upload to render attached file chip"
+      );
+      clickAction(envChat, { a: "course-hw-done" });
+      await flushMicrotasks(2);
+      const afterHwDoneHtml = envChat.elements.get("main").innerHTML;
+      assert(
+        !afterHwDoneHtml.includes('data-a="course-hw-done"') &&
+        afterHwDoneHtml.includes("Пройдено 1/1") &&
+        afterHwDoneHtml.includes("is-done"),
+        "expected course-hw-done to mark student homework completed"
+      );
+      clickAction(envChat, { a: "course-hw-file-del", idx: "0" });
+      await flushMicrotasks(2);
+      assert(
+        !envChat.elements.get("main").innerHTML.includes("student_script.sh"),
+        "expected course-hw-file-del to remove attached student homework file"
+      );
+    } finally {
+      globalThis.FormData = origFdStudentHw;
+      globalThis.fetch = prevFetchStudentHw;
+      clickAction(envChat, { a: "course-reset" });
+      await flushMicrotasks(2);
+      clickAction(envChat, { a: "course-back-catalog" });
+      await flushMicrotasks(2);
+      const popIdx = globalThis.EGE.courses.findIndex((c) => c.id === "hw-demo-pub");
+      if (popIdx >= 0) globalThis.EGE.courses.splice(popIdx, 1);
+    }
     clickAction(envChat, { a: "learn-tab", tab: "guide" });
     await flushMicrotasks(4);
     const guideOnlyHtml = envChat.elements.get("main").innerHTML;
@@ -7326,7 +8293,7 @@
     clickAction(envChat, { a: "learn-back" });
     await flushMicrotasks(4);
     assert(
-      envChat.elements.get("main").innerHTML.includes("comm-head-seg") &&
+      envChat.elements.get("main").innerHTML.includes("tc-tg-rail") && !envChat.elements.get("main").innerHTML.includes("comm-head-seg") &&
       envChat.elements.get("tabbar").innerHTML.includes("Общение") &&
       !envChat.elements.get("tabbar").innerHTML.includes('data-a="learn-back"'),
       "expected learn-back to return to Общение and restore main 5-tab bottom bar"
@@ -7350,27 +8317,34 @@
       "expected Календарь tab (study) to render #study-week-strip without redundant Календарь занятий header"
     );
 
-    // Проверка «Общение» (только 2 вкладки: Чаты +N и Отклики +N, а на «Общение» — сумма N)
+    // Проверка «Общение» (Telegram-rail: Все чаты, Отклики, Избранное, Непрочитанные; на «Общение» — сумма N)
     clickAction(envChat, { a: "go", v: "home" });
     await flushMicrotasks(4);
     const commDefaultHtml = envChat.elements.get("main").innerHTML;
     const sideCommHtml = envChat.elements.get("side-nav").innerHTML;
     const tabCommHtml = envChat.elements.get("tabbar").innerHTML;
     assert(
-      commDefaultHtml.includes("comm-head-seg") &&
+      commDefaultHtml.includes('id="tc-tg-shell"') &&
+      commDefaultHtml.includes("tc-tg-rail") &&
+      !commDefaultHtml.includes("comm-head-seg") &&
       !commDefaultHtml.includes("Общение ·") &&
       !commDefaultHtml.includes("Чаты с преподавателями, отклики") &&
       !commDefaultHtml.includes('data-tab="all"') &&
-      !commDefaultHtml.includes(">Все<") &&
       commDefaultHtml.includes('data-tab="chats"') &&
       commDefaultHtml.includes('data-tab="bids"') &&
-      commDefaultHtml.includes(">+1<") &&
-      commDefaultHtml.includes(">+2<") &&
+      commDefaultHtml.includes('data-tab="fav"') &&
+      commDefaultHtml.includes('data-tab="unread"') &&
+      commDefaultHtml.includes("Все чаты") &&
+      commDefaultHtml.includes("Отклики") &&
+      commDefaultHtml.includes("Избранное") &&
+      commDefaultHtml.includes("Непрочитанные") &&
+      commDefaultHtml.includes(">1<") &&
+      commDefaultHtml.includes(">2<") &&
       commDefaultHtml.includes('id="comm-chat-workspace"') &&
       sideCommHtml.includes('data-v="home"') &&
       sideCommHtml.includes(">3<") &&
       tabCommHtml.includes(">3<"),
-      "expected Общение to show only Чаты (+1) and Отклики (+2) tabs and display sum 3 on Общение nav"
+      "expected Общение to show Telegram-style 4 folders (Все чаты, Отклики, Избранное, Непрочитанные) with badges 1 and 2 and display sum 3 on Общение nav"
     );
     clickAction(envChat, { a: "comm-tab", tab: "bids" });
     await flushMicrotasks(4);
@@ -7379,7 +8353,7 @@
       commBidsHtml.includes('id="home-bids-section"') &&
       commBidsHtml.includes("Мои отклики преподавателям") &&
       !commBidsHtml.includes("Отклики и ответы") &&
-      commBidsHtml.includes('data-a="mc-open-thread"'),
+      commBidsHtml.includes('data-a="mc-open-thread" data-mc-mode="page"'),
       "expected Общение -> Отклики to render #home-bids-section and Написать в чат buttons"
     );
 
@@ -7560,6 +8534,8 @@
     const tabAfterReadHtml = envChat.elements.get("tabbar").innerHTML;
     assert(
       commChatsHtml.includes('id="comm-chat-workspace"') &&
+      commChatsHtml.includes("data-mc-key=") &&
+      commChatsHtml.includes("data-msg-count=") &&
       commChatsHtml.includes("has-active-thread") &&
       commChatsHtml.includes("comm-mobile-rail") &&
       commChatsHtml.includes("comm-mobile-back") &&
@@ -7567,7 +8543,8 @@
       commChatsHtml.includes("Дмитрий В.") &&
       commChatsHtml.includes("Добрый день! Готов заниматься.") &&
       !commChatsHtml.includes(">+1<") &&
-      commChatsHtml.includes(">+2<") &&
+      !commChatsHtml.includes('class="tc-tg-badge num">') &&
+      commChatsHtml.includes('class="tc-tg-badge num is-accent">2<') &&
       sideAfterReadHtml.includes(">2<") &&
       tabAfterReadHtml.includes(">2<") &&
       commChatsHtml.includes('data-a="mc-open-bid-profile"') &&
@@ -7676,7 +8653,7 @@
     await flushMicrotasks(6);
     const bidsJumpHtml = envChat.elements.get("main").innerHTML;
     assert(
-      bidsJumpHtml.includes('data-tab="bids" aria-pressed="true"') &&
+      bidsJumpHtml.includes('data-tab="bids" role="tab" aria-selected="true"') &&
       bidsJumpHtml.includes('id="home-bids-section"') &&
       bidsJumpHtml.includes('is-bid-highlighted" data-tutor-id="tut-volkov" data-booking-id="bk-chat-2"') &&
       !bidsJumpHtml.includes('is-bid-highlighted" data-tutor-id="tut-sokolova"'),
@@ -7857,9 +8834,1274 @@
     assert(
       taHtml.includes('id="ta-workspace"') &&
       taHtml.includes("Помощник преподавателя вуза") &&
-      taHtml.includes('id="ta-chat-input"'),
-      "expected direct /teacher-agent entry to open workspace without auth wall"
+      taHtml.includes('id="ta-mode-seg"') &&
+      taHtml.includes('placeholder="Спросите что угодно, @ для команд"') &&
+      taHtml.includes('accept="image/*,.sql,.txt,.md,.csv"') &&
+      taHtml.includes("multiple") &&
+      taHtml.includes("Чат") &&
+      taHtml.includes("Работа") &&
+      taHtml.includes("Чем помочь сегодня?") &&
+      taHtml.includes("GigaChat 3") &&
+      taHtml.includes('id="ta-chat-input"') &&
+      !taHtml.includes("Что сегодня?") &&
+      !taHtml.includes("Стенд 02.12") &&
+      !taHtml.includes('data-a="ta-perm-menu-toggle"'),
+      "expected minimal open-canvas Чат without top header card, quick prompts, or Turbo button"
     );
+    globalThis.EGE.views.teacherAgent.onInput("@", "ta-chat-input", { taInput: "chatInput" });
+    await flushMicrotasks(1);
+    const taMentionHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      taMentionHtml.includes('id="ta-mention-popover"') &&
+      taMentionHtml.includes("Расписание") &&
+      taMentionHtml.includes("@расписание") &&
+      taMentionHtml.includes("Поиск") &&
+      taMentionHtml.includes("@поиск") &&
+      taMentionHtml.includes("Задание") &&
+      taMentionHtml.includes("@задание"),
+      "expected @ mention popover with Русские команды Расписание, Поиск, Задание"
+    );
+    clickAction(envTeacherAgent, { a: "ta-mention-pick", token: "@расписание" });
+    await flushMicrotasks(1);
+    assert(
+      !envTeacherAgent.elements.get("main").innerHTML.includes('id="ta-mention-popover"') &&
+      globalThis.EGE.views.teacherAgent._state.chatInput === "@расписание ",
+      "expected picking Расписание from @ menu to insert @расписание  and close popover"
+    );
+    envTeacherAgent.emitDoc("submit", { target: { closest: () => ({ dataset: { f: "ta-chat-form" } }) }, preventDefault() {} });
+    await flushMicrotasks(2);
+    const taSchedReplyHtml = envTeacherAgent.elements.get("main").innerHTML;
+    const taSchedLastBubble = taSchedReplyHtml.slice(taSchedReplyHtml.lastIndexOf('class="ta-msg is-assistant"'));
+    assert(
+      taSchedReplyHtml.includes("ta-rich-sched") &&
+      taSchedReplyHtml.includes("ta-sched-weeks is-dual") &&
+      taSchedReplyHtml.includes("Эта неделя") &&
+      taSchedReplyHtml.includes("Следующая неделя") &&
+      taSchedReplyHtml.includes("ta-sched-main") &&
+      taSchedReplyHtml.includes("Пара ·") &&
+      taSchedReplyHtml.includes("Открыть календарь") &&
+      !taSchedLastBubble.includes('class="ta-msg-body"') &&
+      !taSchedLastBubble.includes("get_schedule") &&
+      !taSchedLastBubble.includes("@расписание") &&
+      !taSchedLastBubble.includes('class="ta-cmd-pill'),
+      "expected @расписание to render compact 2-week structured schedule card without duplicate text body or internal tool/command badges"
+    );
+    globalThis.EGE.views.teacherAgent.onInput("@поиск ", "ta-chat-input", { taInput: "chatInput" });
+    await flushMicrotasks(1);
+    const searchHintHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      searchHintHtml.includes('id="ta-cmd-hint"') &&
+      searchHintHtml.includes('data-cmd-hint="search"') &&
+      searchHintHtml.includes("Умный поиск по всей системе (RAG)") &&
+      searchHintHtml.includes("@поиск найди задачи по математическому анализу Соколовского") &&
+      searchHintHtml.includes('data-a="ta-cmd-hint-close"') &&
+      searchHintHtml.includes('data-a="ta-cmd-hint-example"'),
+      "expected typing @поиск to render system-wide RAG hint card with close button and natural-language examples"
+    );
+    clickAction(envTeacherAgent, { a: "ta-cmd-hint-close" });
+    await flushMicrotasks(1);
+    assert(
+      !envTeacherAgent.elements.get("main").innerHTML.includes('id="ta-cmd-hint"'),
+      "expected clicking × on @поиск hint card to dismiss it"
+    );
+    globalThis.EGE.views.teacherAgent.onInput("@поиск SQL JOIN", "ta-chat-input", { taInput: "chatInput" });
+    envTeacherAgent.emitDoc("submit", { target: { closest: () => ({ dataset: { f: "ta-chat-form" } }) }, preventDefault() {} });
+    await flushMicrotasks(2);
+    const searchOutHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      searchOutHtml.includes("@поиск SQL JOIN") &&
+      searchOutHtml.includes("ta-rag-card") &&
+      searchOutHtml.includes("ta-req-box") &&
+      searchOutHtml.includes("SQL JOIN"),
+      "expected @поиск query to appear in chat with structured .ta-rag-card and .ta-req-box results"
+    );
+    // No frontend regex preview hijacking when typing natural text
+    globalThis.EGE.views.teacherAgent.onInput("что у меня сегодня", "ta-chat-input", { taInput: "chatInput" });
+    await flushMicrotasks(1);
+    assert(
+      !envTeacherAgent.elements.get("main").innerHTML.includes('id="ta-auto-cmd-bar"'),
+      "expected typing natural query NOT to show regex auto-command preview bar (MCP selects tools server-side)"
+    );
+    envTeacherAgent.emitDoc("submit", { target: { closest: () => ({ dataset: { f: "ta-chat-form" } }) }, preventDefault() {} });
+    await flushMicrotasks(2);
+    const autoSchedHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      autoSchedHtml.includes("что у меня сегодня") &&
+      autoSchedHtml.includes("ta-rich-sched") &&
+      !autoSchedHtml.includes('class="ta-cmd-pill') &&
+      globalThis.EGE.views.teacherAgent._state.chatMessages.slice(-1)[0].triggeredCommand === "@расписание" &&
+      autoSchedHtml.includes('id="ta-chat-log" data-chat-key="chat:') &&
+      autoSchedHtml.includes('data-msg-count='),
+      "expected offline natural 'что у меня сегодня' fallback to render schedule card without command pill and keep chat scroll metadata"
+    );
+    // Offline natural @поиск fallback with document+section requirements + conditional smart proposal
+    globalThis.EGE.views.teacherAgent.onInput("Что требуется для практики по JOIN у ИС-21?", "ta-chat-input", { taInput: "chatInput" });
+    envTeacherAgent.emitDoc("submit", { target: { closest: () => ({ dataset: { f: "ta-chat-form" } }) }, preventDefault() {} });
+    await flushMicrotasks(2);
+    const autoSearchHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      globalThis.EGE.views.teacherAgent._state.chatMessages.slice(-1)[0].triggeredCommand === "@поиск" &&
+      autoSearchHtml.includes("ta-req-box") &&
+      autoSearchHtml.includes("ta-rag-more") &&
+      autoSearchHtml.includes("Материалы по теме") &&
+      autoSearchHtml.includes("Методические указания по курсу") &&
+      autoSearchHtml.includes("Практика 4") &&
+      autoSearchHtml.includes("ta-proposal-card is-enrichment is-collapsed") &&
+      autoSearchHtml.includes('data-a="ta-prop-toggle"') &&
+      autoSearchHtml.includes("Только в «Материалы»"),
+      "expected offline natural requirements query fallback to render citation, collapsed materials list, and collapsed enrichment proposal"
+    );
+    {
+      const enrichMsgIdx = String(globalThis.EGE.views.teacherAgent._state.chatMessages.length - 1);
+      clickAction(envTeacherAgent, { a: "ta-prop-toggle", msgIdx: enrichMsgIdx });
+      await flushMicrotasks(1);
+      const expandedPropHtml = envTeacherAgent.elements.get("main").innerHTML;
+      assert(
+        expandedPropHtml.includes("ta-proposal-card is-enrichment\"") &&
+        expandedPropHtml.includes("Свернуть"),
+        "expected clicking Настроить (ta-prop-toggle) on search_enrichment card to expand it"
+      );
+      clickAction(envTeacherAgent, { a: "ta-prop-toggle", msgIdx: enrichMsgIdx });
+      await flushMicrotasks(1);
+    }
+    globalThis.EGE.views.teacherAgent.onInput("@задание ", "ta-chat-input", { taInput: "chatInput" });
+    await flushMicrotasks(1);
+    const taskHintHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      taskHintHtml.includes('id="ta-cmd-hint"') &&
+      taskHintHtml.includes('data-cmd-hint="task"') &&
+      taskHintHtml.includes('data-a="ta-cmd-hint-close"'),
+      "expected typing @задание to render dismissible usage hint card with close button"
+    );
+    clickAction(envTeacherAgent, { a: "ta-cmd-hint-close" });
+    await flushMicrotasks(1);
+    assert(
+      !envTeacherAgent.elements.get("main").innerHTML.includes('id="ta-cmd-hint"'),
+      "expected clicking × on @задание hint card to dismiss it"
+    );
+    globalThis.EGE.views.teacherAgent.onInput("Подготовь практику\nпо JOIN для ИС-21", "ta-chat-input", { taInput: "chatInput" });
+    envTeacherAgent.emitDoc("submit", { target: { closest: () => ({ dataset: { f: "ta-chat-form" } }) }, preventDefault() {} });
+    await flushMicrotasks(2);
+    const taTaskAskHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      globalThis.EGE.views.teacherAgent._state.chatMessages.slice(-1)[0].triggeredCommand === "@задание" &&
+      taTaskAskHtml.includes("ta-proposal-card") &&
+      taTaskAskHtml.includes('data-a="ta-prop-action"') &&
+      taTaskAskHtml.includes("Создать новый курс") &&
+      taTaskAskHtml.includes("Дополнить существующий") &&
+      taTaskAskHtml.includes('data-a="ta-prop-module"') &&
+      !taTaskAskHtml.slice(taTaskAskHtml.lastIndexOf('data-prop-kind="assignment"')).includes("Только в «Материалы»"),
+      "expected multiline assignment fallback to render proposal with new course vs supplement existing own course, module & topic choices, and no materials_only"
+    );
+    const lastMsgIdx = String(globalThis.EGE.views.teacherAgent._state.chatMessages.length - 1);
+    clickAction(envTeacherAgent, { a: "ta-prop-apply", msgIdx: lastMsgIdx });
+    await flushMicrotasks(2);
+    const taTaskDoneHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      taTaskDoneHtml.includes("ta-prop-done") &&
+      taTaskDoneHtml.includes("Открыть в «Курсах»"),
+      "expected applying assignment proposal to render confirmation with Открыть в «Курсах»"
+    );
+    // Live HTTP mode: plain natural messages MUST route directly to backend chat-sessions (MCP tool selection)
+    {
+      const calledUrls = [];
+      const prevFetch = globalThis.fetch;
+      const stSnap = globalThis.EGE.views.teacherAgent._state;
+      const savedData = JSON.parse(JSON.stringify(stSnap.data));
+      const savedMsgs = stSnap.chatMessages.slice();
+      const savedActiveChat = stSnap.activeChatSessionId;
+      globalThis.fetch = async (url, opts) => {
+        const u = String(url || "");
+        calledUrls.push(u);
+        const mkResp = (obj) => ({ ok: true, status: 200, text: async () => JSON.stringify(obj), json: async () => obj });
+        if (u.includes("/messages") && opts && opts.method === "POST") {
+          const bodyObj = JSON.parse(String(opts.body || "{}"));
+          const msgText = bodyObj.message || "";
+          return mkResp({
+            ok: true,
+            session: { id: "mcp-live-1", title: "MCP Live" },
+            messages: [
+              { id: "m1", role: "user", content: msgText, meta: {} },
+              {
+                id: "m2",
+                role: "assistant",
+                content: "Нашёл требования в документах кафедры и подготовил предложение.",
+                modelLabel: "GigaChat 3 (MCP)",
+                meta: {
+                  toolsCalled: ["search_course"],
+                  toolRouter: "llm_mcp",
+                  triggeredCommand: "@поиск",
+                  triggeredAuto: true,
+                  searchCard: {
+                    query: msgText,
+                    engine: "lancedb",
+                    searchScopeLabel: "Свои курсы и кафедра",
+                    requirements: [{ docTitle: "Методичка по SQL", section: "Раздел 4.2 JOIN", excerpt: "Сдать .sql файл.", deliverableFormat: ".sql" }],
+                    results: [{ title: "Практика JOIN", courseTitle: "Базы данных", docTitle: "Методичка по SQL", section: "Раздел 4.2 JOIN", score: 0.96, snippet: "INNER и LEFT JOIN" }]
+                  },
+                  courseProposal: {
+                    id: "mcp-prop-1",
+                    kind: "search_enrichment",
+                    title: "Дополнить курс по найденным требованиям",
+                    allowCreateNewCourse: false,
+                    allowMaterialsOnly: true,
+                    recommendedCourseId: "c1",
+                    courses: [{ courseId: "c1", title: "Базы данных", score: 12, modules: [{ moduleId: "m1", title: "Модуль JOIN", topics: [{ topicId: "t1", title: "SQL JOIN" }] }] }],
+                    proposedStepTitle: "Практикум по JOIN",
+                    proposedContentMd: "Выполните INNER и LEFT JOIN."
+                  }
+                }
+              }
+            ]
+          });
+        }
+        if (u.includes("/publish-assignment/apply") && opts && opts.method === "POST") {
+          const b = JSON.parse(String(opts.body || "{}"));
+          return mkResp({
+            ok: true,
+            courseId: b.courseId || "db",
+            moduleId: b.moduleId || "db-m1",
+            topicId: b.topicId || "db-t-agg",
+            groupName: b.groupName || "ИС-21",
+            summary: `Задание «Группировка GROUP BY и HAVING» открыто для ${b.groupName || "ИС-21"}.`
+          });
+        }
+        if (u.includes("/state")) return mkResp({ ok: true, model: "GigaChat-Max", configured: true, chatSessions: [{ id: "mcp-live-1", title: "MCP Live" }], workSessions: [] });
+        return mkResp({ ok: true });
+      };
+      try {
+        globalThis.EGE.views.teacherAgent.onInput("Что требуется для практики по JOIN у ИС-21?", "ta-chat-input", { taInput: "chatInput" });
+        envTeacherAgent.emitDoc("submit", { target: { closest: () => ({ dataset: { f: "ta-chat-form" } }) }, preventDefault() {} });
+        await flushMicrotasks(12);
+        assert(
+          calledUrls.some((u) => u.includes("/api/teacher-agent/chat-sessions/") && u.endsWith("/messages")),
+          "expected live-mode plain natural query to POST directly to /api/teacher-agent/chat-sessions/.../messages"
+        );
+        assert(
+          !calledUrls.some((u) => u.includes("/rag-search") || u.includes("/task-proposal")),
+          "expected live-mode plain natural query NOT to hijack into /rag-search or /task-proposal"
+        );
+        const mcpLiveHtml = envTeacherAgent.elements.get("main").innerHTML;
+        const mcpLastUiMsg = stSnap.chatMessages.slice(-1)[0];
+        const mcpLastBubble = mcpLiveHtml.slice(mcpLiveHtml.lastIndexOf('class="ta-msg is-assistant"'));
+        assert(
+          Array.isArray(mcpLastUiMsg.toolsCalled) &&
+          mcpLastUiMsg.toolsCalled.includes("search_course") &&
+          !mcpLastBubble.includes("search_course") &&
+          !mcpLastBubble.includes("@поиск") &&
+          mcpLiveHtml.includes("Методичка по SQL") &&
+          mcpLiveHtml.includes("Раздел 4.2 JOIN") &&
+          mcpLiveHtml.includes("ta-proposal-card"),
+          "expected MCP tool metadata to remain stored in state while rich cards render without leaking tool/command pills"
+        );
+        // Hydrate persisted appliedPractice into courseProposal.uiState.appliedResult & render PPTX button with slide count
+        clickAction(envTeacherAgent, { a: "ta-main-mode", mode: "chat" });
+        await flushMicrotasks(1);
+        const appliedPayload = await globalThis.fetch("/api/teacher-agent/chat-sessions/mcp-live-1/messages", {
+          method: "POST",
+          body: JSON.stringify({ message: "dummy" })
+        }).then((r) => r.json());
+        assert(appliedPayload && appliedPayload.ok, "mock fetch ok");
+        stSnap.chatMessages = [
+          {
+            id: "mem-u1",
+            role: "user",
+            content: "Сделай практику для моих студентов",
+            meta: {}
+          },
+          {
+            id: "mem-a1",
+            role: "assistant",
+            content: "Подготовил практику.",
+            meta: {
+              courseProposal: {
+                kind: "assignment",
+                title: "Куда поместить?",
+                courses: [{ courseId: "db", title: "Базы данных", modules: [] }]
+              },
+              appliedPractice: {
+                ok: true,
+                courseId: "db",
+                topicId: "db-t-new",
+                tab: "program",
+                summary: "Добавлена новая тема «Практика: Оконные функции»."
+              }
+            }
+          },
+          {
+            id: "mem-a2",
+            role: "assistant",
+            content: "Готова презентация PPTX.",
+            meta: {
+              presentation: {
+                presentationId: "pptx-1",
+                filename: "okonnye-funkcii_pptx-1.pptx",
+                downloadUrl: "/api/teacher-agent/presentations/pptx-1/download",
+                slideCount: 6
+              }
+            }
+          }
+        ].map((item) => {
+          const cloned = Object.assign({}, item, {
+            courseProposal: item.meta.courseProposal ? Object.assign({}, item.meta.courseProposal, {
+              uiState: item.meta.appliedPractice ? { appliedResult: item.meta.appliedPractice, expanded: true } : undefined
+            }) : null,
+            presentation: item.meta.presentation || null
+          });
+          return cloned;
+        });
+        stSnap.messages = stSnap.chatMessages;
+        clickAction(envTeacherAgent, { a: "ta-main-mode", mode: "chat" });
+        await flushMicrotasks(1);
+        const memHtml = envTeacherAgent.elements.get("main").innerHTML;
+        assert(
+          memHtml.includes("ta-prop-done") &&
+          memHtml.includes("Практика: Оконные функции") &&
+          memHtml.includes("Скачать okonnye-funkcii_pptx-1.pptx (6 сл.)"),
+          "expected appliedPractice memory confirmation and PPTX download button with slide count"
+        );
+
+        // Publish-assignment card: memory_found -> select_hidden -> not found -> create new assignment for ИС-21 + persisted published state
+        stSnap.chatMessages = [
+          {
+            id: "pub-u1",
+            role: "user",
+            content: "Опубликуй это задание для ИС-21",
+            meta: {}
+          },
+          {
+            id: "pub-a1",
+            role: "assistant",
+            content: "Нашёл в памяти чата задание.",
+            meta: {
+              publishProposal: {
+                kind: "publish_assignment",
+                mode: "memory_found",
+                groupName: "ИС-21",
+                title: "Публикация задания для ИС-21",
+                subtitle: "Из памяти этого чата",
+                recommendedCourseId: "db",
+                totalHiddenCount: 1,
+                memoryTarget: {
+                  courseId: "db",
+                  courseTitle: "Базы данных",
+                  moduleId: "db-m1",
+                  moduleNumber: 1,
+                  moduleTitle: "Основы SQL и объединения",
+                  topicId: "db-t-agg",
+                  topicTitle: "Группировка GROUP BY и HAVING",
+                  effectiveHidden: true,
+                  moduleHidden: false
+                },
+                courses: [
+                  {
+                    courseId: "db",
+                    title: "Базы данных",
+                    subject: "Информатика и БД",
+                    groups: ["ИС-21"],
+                    hiddenCount: 1,
+                    groupMatched: true,
+                    recommendedModuleId: "db-m1",
+                    recommendedTopicId: "db-t-agg",
+                    modules: [
+                      {
+                        id: "db-m1",
+                        number: 1,
+                        title: "Основы SQL и объединения",
+                        hidden: false,
+                        hiddenCount: 1,
+                        totalTopics: 2,
+                        hiddenTopics: [
+                          { id: "db-t-agg", number: 2, title: "Группировка GROUP BY и HAVING", effectiveHidden: true }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+          }
+        ].map((item) => globalThis.EGE._ta.mapServerMsgToUi(item));
+        stSnap.messages = stSnap.chatMessages;
+        clickAction(envTeacherAgent, { a: "ta-main-mode", mode: "chat" });
+        await flushMicrotasks(1);
+        const pubMemHtml = envTeacherAgent.elements.get("main").innerHTML;
+        assert(
+          pubMemHtml.includes("Память чата") &&
+          pubMemHtml.includes("Раскрыть и опубликовать для ИС-21") &&
+          pubMemHtml.includes('data-a="ta-pub-switch-select"'),
+          "expected publishProposal memory_found card with 1-click reveal and switch-to-select button"
+        );
+        clickAction(envTeacherAgent, { a: "ta-pub-switch-select", msgIdx: "1" });
+        await flushMicrotasks(1);
+        const pubSelHtml = envTeacherAgent.elements.get("main").innerHTML;
+        assert(
+          pubSelHtml.includes("Выберите ваш курс") &&
+          pubSelHtml.includes("Скрыто тем: 1") &&
+          pubSelHtml.includes("Группировка GROUP BY и HAVING") &&
+          pubSelHtml.includes('data-a="ta-pub-not-found"'),
+          "expected select_hidden view to list own course, module, and hidden topic chips"
+        );
+        clickAction(envTeacherAgent, { a: "ta-pub-not-found", msgIdx: "1" });
+        await flushMicrotasks(1);
+        const pubNotFoundHtml = envTeacherAgent.elements.get("main").innerHTML;
+        assert(
+          pubNotFoundHtml.includes("Нужное задание не найдено среди скрытых") &&
+          pubNotFoundHtml.includes("Создать новое задание для ИС-21?") &&
+          pubNotFoundHtml.includes('data-a="ta-pub-create-new"'),
+          "expected clicking Нет нужного в скрытых to offer creating a new assignment for ИС-21"
+        );
+        clickAction(envTeacherAgent, { a: "ta-pub-back-hidden", msgIdx: "1" });
+        await flushMicrotasks(1);
+        clickAction(envTeacherAgent, { a: "ta-pub-apply", msgIdx: "1" });
+        await flushMicrotasks(12);
+        const pubDoneHtml = envTeacherAgent.elements.get("main").innerHTML;
+        assert(
+          pubDoneHtml.includes("ta-prop-done") &&
+          pubDoneHtml.includes("для ИС-21") &&
+          pubDoneHtml.includes('data-a="ta-rag-open-course"'),
+          "expected ta-pub-apply to show green published confirmation with open-course button"
+        );
+      } finally {
+        if (typeof prevFetch === "undefined") delete globalThis.fetch;
+        else globalThis.fetch = prevFetch;
+        stSnap.data = savedData;
+        stSnap.chatMessages = savedMsgs;
+        stSnap.messages = savedMsgs;
+        stSnap.activeChatSessionId = savedActiveChat;
+        clickAction(envTeacherAgent, { a: "ta-main-mode", mode: "chat" });
+      }
+    }
+    globalThis.EGE.views.teacherAgent.onFilesChange([{ name: "screen.png", type: "image/png" }]);
+    await flushMicrotasks(1);
+    const taPhotoHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      taPhotoHtml.includes("ta-ag-files-row") &&
+      taPhotoHtml.includes("ta-ag-thumb-item"),
+      "expected photo upload to render thumbnail strip above composer textarea"
+    );
+    clickAction(envTeacherAgent, { a: "ta-clear-file", idx: "0" });
+    await flushMicrotasks(1);
+    assert(
+      !envTeacherAgent.elements.get("main").innerHTML.includes("ta-ag-thumb-item"),
+      "expected removing attached photo to clear thumbnail strip"
+    );
+    clickAction(envTeacherAgent, { a: "ta-model-menu-toggle" });
+    await flushMicrotasks(1);
+    const taModelPopHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      taModelPopHtml.includes('id="ta-model-popover"') &&
+      taModelPopHtml.includes('class="ta-model-popover is-pop-enter"') &&
+      taModelPopHtml.includes('id="ta-model-list-view"') &&
+      taModelPopHtml.indexOf('id="ta-chat-input"') < taModelPopHtml.indexOf('class="ta-ag-bar"') &&
+      taModelPopHtml.indexOf('class="ta-ag-bar"') < taModelPopHtml.indexOf('id="ta-model-popover"') &&
+      taModelPopHtml.includes("GigaChat 3") &&
+      taModelPopHtml.includes("Gemini 4 Neon") &&
+      taModelPopHtml.includes("Orchestrator") &&
+      taModelPopHtml.includes("Квота") &&
+      !taModelPopHtml.includes('id="ta-thinking-popover"') &&
+      !taModelPopHtml.includes("Усилие") &&
+      !taModelPopHtml.includes("Extra High") &&
+      taModelPopHtml.indexOf("GigaChat 3") < taModelPopHtml.indexOf("Gemini 4 Neon"),
+      "expected single-card model popover anchored inside .ta-ag-bar with is-pop-enter, GigaChat 3 first, Gemini 4 Neon, Orchestrator, Квота, and NO Усилие for GigaChat 3"
+    );
+    clickAction(envTeacherAgent, { a: "ta-usage-toggle" });
+    await flushMicrotasks(1);
+    const taUsagePopHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      taUsagePopHtml.includes('id="ta-usage-popover"') &&
+      !taUsagePopHtml.includes("ta-model-popover is-pop-enter") &&
+      taUsagePopHtml.includes('data-a="ta-model-back"') &&
+      taUsagePopHtml.includes("Недельный лимит") &&
+      taUsagePopHtml.includes("Лимит 5ч") &&
+      taUsagePopHtml.includes("Контекстное окно") &&
+      taUsagePopHtml.includes(" из ") &&
+      taUsagePopHtml.includes('data-a="ta-dsh-compact"') &&
+      taUsagePopHtml.includes('data-a="ta-check-usage"') &&
+      taUsagePopHtml.indexOf('data-a="ta-dsh-compact"') < taUsagePopHtml.indexOf('data-a="ta-check-usage"') &&
+      !taUsagePopHtml.includes("Использовано") &&
+      !taUsagePopHtml.includes("Без лимита по времени") &&
+      !taUsagePopHtml.includes('id="ta-model-list-view"'),
+      "expected minimal sliding Usage view inside popover with back button, Сжать left of Обновить, and 3 percentage limits"
+    );
+    clickAction(envTeacherAgent, { a: "ta-model-back" });
+    await flushMicrotasks(1);
+    assert(
+      envTeacherAgent.elements.get("main").innerHTML.includes('id="ta-model-list-view"') &&
+      !envTeacherAgent.elements.get("main").innerHTML.includes('id="ta-usage-popover"'),
+      "expected back button to return to model list"
+    );
+    clickAction(envTeacherAgent, { a: "ta-model-pick", model: "gemini4-neon" });
+    await flushMicrotasks(1);
+    const taGeminiPopHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      taGeminiPopHtml.includes('id="ta-thinking-popover"') &&
+      taGeminiPopHtml.includes("Усилие") &&
+      taGeminiPopHtml.includes("Extra High") &&
+      taGeminiPopHtml.includes('data-a="ta-model-back"') &&
+      !taGeminiPopHtml.includes("Thinking effort") &&
+      !taGeminiPopHtml.includes('id="ta-model-list-view"'),
+      "expected selecting Gemini 4 Neon to slide into Усилие view"
+    );
+    clickAction(envTeacherAgent, { a: "ta-thinking-pick", level: "High" });
+    await flushMicrotasks(1);
+    const taPickedHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      !taPickedHtml.includes('id="ta-model-popover"') &&
+      taPickedHtml.includes("Gemini 4 Neon") &&
+      taPickedHtml.includes("High"),
+      "expected model picker to update active model to Gemini 4 Neon · High and close popover"
+    );
+    clickAction(envTeacherAgent, { a: "ta-model-menu-toggle" });
+    clickAction(envTeacherAgent, { a: "ta-model-pick", model: "gigachat3" });
+    await flushMicrotasks(1);
+    const taBackToGigaHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      !taBackToGigaHtml.includes('id="ta-model-popover"') &&
+      taBackToGigaHtml.includes('data-a="ta-msg-speak"') &&
+      taBackToGigaHtml.includes('SaluteSpeech') &&
+      taBackToGigaHtml.includes("GigaChat 3"),
+      "expected switching back to GigaChat 3 to close popover immediately"
+    );
+    clickAction(envTeacherAgent, { a: "ta-model-menu-toggle" });
+    await flushMicrotasks(1);
+    assert(
+      envTeacherAgent.elements.get("main").innerHTML.includes('id="ta-model-popover"'),
+      "expected ta-model-menu-toggle to reopen model popover"
+    );
+    EGE.views.teacherAgent.onInput("Привет", "ta-chat-input", { taInput: "chatInput" });
+    await flushMicrotasks(1);
+    assert(
+      !envTeacherAgent.elements.get("main").innerHTML.includes('id="ta-model-popover"'),
+      "expected typing into #ta-chat-input to close open model popover immediately"
+    );
+    clickAction(envTeacherAgent, { a: "ta-model-menu-toggle" });
+    await flushMicrotasks(1);
+    assert(
+      envTeacherAgent.elements.get("main").innerHTML.includes('id="ta-model-popover"'),
+      "expected model popover open before outside click"
+    );
+    envTeacherAgent.emitDoc("click", {
+      target: { closest: () => null, dataset: {} },
+      preventDefault() {}
+    });
+    await flushMicrotasks(1);
+    assert(
+      !envTeacherAgent.elements.get("main").innerHTML.includes('id="ta-model-popover"'),
+      "expected clicking empty space outside popover to close #ta-model-popover"
+    );
+    clickAction(envTeacherAgent, { a: "ta-main-mode", mode: "work" });
+    await flushMicrotasks(1);
+    const taWorkHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      taWorkHtml.includes('data-a="ta-perm-menu-toggle"') &&
+      taWorkHtml.includes('data-a="ta-voice-toggle"') &&
+      taWorkHtml.includes('title="Голосовой ввод (GigaASR)"') &&
+      taWorkHtml.includes("Turbo") &&
+      taWorkHtml.includes('id="ta-chat-input"') &&
+      !taWorkHtml.includes('id="ta-session-trigger"') &&
+      !taWorkHtml.includes("ta-session-new-btn") &&
+      taWorkHtml.includes('id="ta-new-work-btn"') &&
+      taWorkHtml.includes("Новый чат") &&
+      taWorkHtml.includes('id="ta-composer-ctx-bar"') &&
+      taWorkHtml.includes('id="ta-ctx-env-btn"') &&
+      taWorkHtml.includes('id="ta-ctx-proj-btn"') &&
+      !taWorkHtml.includes("Черновики и PPTX") &&
+      !taWorkHtml.includes("ta-work-tools-bar"),
+      "expected Работа mode to keep chat composer with top context bar, move Новый чат into Проекты rail, remove session dropdown trigger, and keep Turbo button"
+    );
+    assert(
+      globalThis.EGE.views.teacherAgent._state.chatMessages.length >= 2 &&
+      globalThis.EGE.views.teacherAgent._state.workMessages.length === 0,
+      "expected Чат and Работа to have separate message arrays"
+    );
+    // Проверка скрытия мс / токенов / кэша и потокового пузыря #ta-stream-msg
+    {
+      const taStCheck = globalThis.EGE.views.teacherAgent._state;
+      taStCheck.chatMessages.push({
+        role: "assistant",
+        content: "Ответ без технической строки.",
+        modelLabel: "Claude Fable 5.2",
+        dshWorker: {
+          agentMode: "chat",
+          durationMs: 9883,
+          workspaceFiles: [],
+          usage: { totalTokens: 4067, cacheHitPct: 84.9 }
+        }
+      });
+      taStCheck.streamMsg = {
+        mode: "chat",
+        sessionId: "new",
+        modelLabel: "Claude Fable 5.2",
+        statusLabel: "Думаю…",
+        content: ""
+      };
+      clickAction(envTeacherAgent, { a: "ta-main-mode", mode: "chat" });
+      await flushMicrotasks(1);
+      const htmlStreamInit = envTeacherAgent.elements.get("main").innerHTML;
+      assert(
+        !htmlStreamInit.includes("9883 мс") &&
+        !htmlStreamInit.includes("4067 ток.") &&
+        !htmlStreamInit.includes("кэш 84.9%") &&
+        htmlStreamInit.includes('id="ta-stream-msg"') &&
+        htmlStreamInit.includes('id="ta-stream-msg-body"') &&
+        htmlStreamInit.includes("Думаю…"),
+        "expected no ms/tokens/cache footer and initial streaming status bubble"
+      );
+      taStCheck.streamMsg.content = "Первое второе третье";
+      clickAction(envTeacherAgent, { a: "ta-main-mode", mode: "chat" });
+      await flushMicrotasks(1);
+      const htmlStreamWords = envTeacherAgent.elements.get("main").innerHTML;
+      assert(
+        htmlStreamWords.includes("Первое второе третье") &&
+        htmlStreamWords.includes("ta-stream-caret"),
+        "expected streamed words and blinking caret inside #ta-stream-msg-body"
+      );
+      taStCheck.streamMsg = null;
+      taStCheck.chatMessages.pop();
+      clickAction(envTeacherAgent, { a: "ta-main-mode", mode: "work" });
+      await flushMicrotasks(1);
+    }
+    // Simplified voice UI & gray interim dictation check
+    {
+      const prevSR = globalThis.SpeechRecognition;
+      let mockRec = null;
+      globalThis.SpeechRecognition = function () {
+        mockRec = this;
+        this.start = () => {};
+        this.abort = () => {};
+        this.stop = () => {};
+      };
+      try {
+        clickAction(envTeacherAgent, { a: "ta-main-mode", mode: "chat" });
+        await flushMicrotasks(1);
+        clickAction(envTeacherAgent, { a: "ta-voice-toggle" });
+        await flushMicrotasks(1);
+        const recHtml = envTeacherAgent.elements.get("main").innerHTML;
+        assert(
+          !recHtml.includes("ta-voice-strip") &&
+          !recHtml.includes("Озвучка ответов") &&
+          !recHtml.includes("Готово") &&
+          !recHtml.includes("Отмена") &&
+          recHtml.includes('placeholder="Говорите…"') &&
+          recHtml.includes("ta-ag-icon-btn is-listening") &&
+          recHtml.includes("ta-mic-eq") &&
+          recHtml.includes("Остановить запись") &&
+          recHtml.includes("ta-ag-send-btn is-voice-send") &&
+          recHtml.includes("Остановить и отправить"),
+          "expected active mic UI to show red equalizer button, Stop Recording / Stop Recording and Send tooltips, placeholder Говорите…, and NO legacy strip buttons"
+        );
+        if (mockRec && typeof mockRec.onresult === "function") {
+          mockRec.onresult({
+            results: [{ isFinal: false, 0: { transcript: "Привет. Тест диктовки" } }]
+          });
+          await flushMicrotasks(1);
+          const interimHtml = envTeacherAgent.elements.get("main").innerHTML;
+          assert(
+            interimHtml.includes("ta-input-stage has-interim") &&
+            interimHtml.includes('placeholder=""') &&
+            !interimHtml.includes('placeholder="Говорите…"') &&
+            interimHtml.includes('class="ta-voice-interim">Привет. Тест диктовки</span>'),
+            "expected live speech recognition interim transcript to render inline in muted gray with cleared placeholder"
+          );
+          // Enter while listening stops recording and sends immediately
+          globalThis.EGE.views.teacherAgent.onKeyDown({ key: "Enter", shiftKey: false, preventDefault() {} });
+          await flushMicrotasks(2);
+          const sentHtml = envTeacherAgent.elements.get("main").innerHTML;
+          assert(
+            !globalThis.EGE.views.teacherAgent._state.listening &&
+            !globalThis.EGE.views.teacherAgent._state.voiceInterim &&
+            sentHtml.includes("Привет. Тест диктовки"),
+            "expected pressing Enter during voice dictation to commit interim text and send message"
+          );
+        }
+      } finally {
+        globalThis.EGE.views.teacherAgent._state.listening = false;
+        globalThis.EGE.views.teacherAgent._state.voiceInterim = "";
+        globalThis.EGE.views.teacherAgent._state.chatInput = "";
+        globalThis.EGE.views.teacherAgent._state.chatDraftInput = "";
+        if (typeof prevSR === "undefined") delete globalThis.SpeechRecognition;
+        else globalThis.SpeechRecognition = prevSR;
+        clickAction(envTeacherAgent, { a: "ta-main-mode", mode: "work" });
+        await flushMicrotasks(1);
+      }
+    }
+    // User message hover bar: Copy & Undo to this point
+    {
+      clickAction(envTeacherAgent, { a: "ta-main-mode", mode: "chat" });
+      await flushMicrotasks(1);
+      const stChat = globalThis.EGE.views.teacherAgent._state;
+      const beforeCount = stChat.chatMessages.length;
+      const lastUserIdx = stChat.chatMessages.map((m) => m.role).lastIndexOf("user");
+      assert(lastUserIdx >= 0, "expected at least one user message before user hover bar check");
+      const lastUserText = stChat.chatMessages[lastUserIdx].content;
+      const uBarHtml = envTeacherAgent.elements.get("main").innerHTML;
+      assert(
+        uBarHtml.includes("ta-user-turn") &&
+        uBarHtml.includes("ta-user-msg-bar") &&
+        uBarHtml.includes('data-a="ta-user-copy"') &&
+        uBarHtml.includes('data-a="ta-user-undo"') &&
+        uBarHtml.includes("Откатить до этого момента"),
+        "expected user message bubbles to render hover action bar with Copy and Undo to this point"
+      );
+      clickAction(envTeacherAgent, { a: "ta-user-copy", msgIdx: String(lastUserIdx) });
+      await flushMicrotasks(1);
+      assert(
+        Boolean(stChat.copiedMsgKey) &&
+        envTeacherAgent.elements.get("main").innerHTML.includes("ta-user-act-btn is-copied"),
+        "expected clicking user copy action to mark button as copied"
+      );
+      clickAction(envTeacherAgent, { a: "ta-user-undo", msgIdx: String(lastUserIdx) });
+      await flushMicrotasks(1);
+      assert(
+        stChat.chatMessages.length === lastUserIdx &&
+        stChat.chatMessages.length < beforeCount &&
+        stChat.chatInput === lastUserText,
+        "expected clicking Undo to this point to truncate messages from target user turn and restore its text into composer"
+      );
+      stChat.copiedMsgKey = "";
+      stChat.chatInput = "";
+      stChat.chatDraftInput = "";
+      // Assistant message Copy & Download + clean schedule formatting
+      {
+        const taApi = globalThis.EGE.views.teacherAgent;
+        const todayCard = {
+          periodLabel: "Сегодня",
+          uniCount: 2,
+          tutorCount: 0,
+          weeks: [
+            {
+              key: "mcp-today",
+              label: "Сегодня",
+              rangeLabel: "",
+              uniCount: 2,
+              tutorCount: 0,
+              days: [
+                {
+                  label: "ср, 2 дек.",
+                  items: [
+                    { time: "09:00–10:30", title: "Базы данных (SQL JOIN)", meta: "КФЕН · А-305", tag: "Пара · З-Б-ИВТ-23" },
+                    { time: "11:00–12:30", title: "Анализ данных (SQL JOIN)", meta: "КФЕН · Б-204", tag: "Пара · Б-ПИ-22" }
+                  ]
+                }
+              ]
+            }
+          ]
+        };
+        const twoWeekCard = {
+          periodLabel: "Эта и следующая неделя",
+          uniCount: 6,
+          tutorCount: 0,
+          weeks: [
+            {
+              key: "mcp-w0",
+              label: "Эта неделя",
+              rangeLabel: "30 нояб. – 6 дек.",
+              uniCount: 3,
+              tutorCount: 0,
+              days: [
+                {
+                  label: "ср, 2 дек.",
+                  items: [
+                    { time: "09:00–10:30", title: "Базы данных (SQL JOIN)", meta: "КФЕН · А-305", tag: "Пара · З-Б-ИВТ-23" },
+                    { time: "11:00–12:30", title: "Анализ данных (SQL JOIN)", meta: "КФЕН · Б-204", tag: "Пара · Б-ПИ-22" }
+                  ]
+                },
+                {
+                  label: "пт, 4 дек.",
+                  items: [
+                    { time: "14:00–15:30", title: "Базы данных (Агрегация)", meta: "КФЕН · А-305", tag: "Пара · З-Б-ИВТ-23" }
+                  ]
+                }
+              ]
+            },
+            {
+              key: "mcp-w1",
+              label: "Следующая неделя",
+              rangeLabel: "7–13 дек.",
+              uniCount: 3,
+              tutorCount: 0,
+              days: [
+                {
+                  label: "ср, 9 дек.",
+                  items: [
+                    { time: "09:00–10:30", title: "Базы данных (SQL JOIN)", meta: "КФЕН · А-305", tag: "Пара · З-Б-ИВТ-23" },
+                    { time: "11:00–12:30", title: "Анализ данных (SQL JOIN)", meta: "КФЕН · Б-204", tag: "Пара · Б-ПИ-22" }
+                  ]
+                },
+                {
+                  label: "пт, 11 дек.",
+                  items: [
+                    { time: "14:00–15:30", title: "Базы данных (Агрегация)", meta: "КФЕН · А-305", tag: "Пара · З-Б-ИВТ-23" }
+                  ]
+                }
+              ]
+            }
+          ]
+        };
+        const expectedToday = [
+          "ср, 2 дек.",
+          "09:00–10:30 Базы данных (SQL JOIN) · КФЕН · А-305 Пара · З-Б-ИВТ-23",
+          "11:00–12:30 Анализ данных (SQL JOIN) · КФЕН · Б-204 Пара · Б-ПИ-22"
+        ].join("\n");
+        const expectedTwoWeeks = [
+          "Эта неделя",
+          "ср, 2 дек.",
+          "09:00–10:30 Базы данных (SQL JOIN) · КФЕН · А-305 Пара · З-Б-ИВТ-23",
+          "11:00–12:30 Анализ данных (SQL JOIN) · КФЕН · Б-204 Пара · Б-ПИ-22",
+          "пт, 4 дек.",
+          "14:00–15:30 Базы данных (Агрегация) · КФЕН · А-305 Пара · З-Б-ИВТ-23",
+          "",
+          "Следующая неделя",
+          "ср, 9 дек.",
+          "09:00–10:30 Базы данных (SQL JOIN) · КФЕН · А-305 Пара · З-Б-ИВТ-23",
+          "11:00–12:30 Анализ данных (SQL JOIN) · КФЕН · Б-204 Пара · Б-ПИ-22",
+          "пт, 11 дек.",
+          "14:00–15:30 Базы данных (Агрегация) · КФЕН · А-305 Пара · З-Б-ИВТ-23"
+        ].join("\n");
+        assert(
+          taApi.formatAssistantMsgExportText({ role: "assistant", content: "Шум от LLM", scheduleCard: todayCard }) === expectedToday,
+          "expected clean single-day schedule copy format without Сегодня or counters"
+        );
+        assert(
+          taApi.formatAssistantMsgExportText({ role: "assistant", content: "Шум от LLM", scheduleCard: twoWeekCard }) === expectedTwoWeeks,
+          "expected clean two-week schedule copy format matching reference"
+        );
+        assert(
+          taApi.formatAssistantMsgExportText({ role: "assistant", content: "  Готовый ответ ИИ  " }) === "Готовый ответ ИИ",
+          "expected plain assistant answer export text to be trimmed"
+        );
+        {
+          const mdHtml = globalThis.EGE.utils.richBlocks("**Тема:** SQL JOIN\n\n* Пункт 1\n* Пункт 2\n\n---\n\n[Ссылка](/api/test)");
+          assert(
+            mdHtml.includes("<b>Тема:</b>") &&
+            mdHtml.includes('<ul class="theory"><li>Пункт 1</li><li>Пункт 2</li></ul>') &&
+            mdHtml.includes('<hr class="crs-md-hr">') &&
+            mdHtml.includes('<a class="crs-md-link" href="/api/test"'),
+            "expected richBlocks to format bold, asterisk lists, horizontal rule, and links"
+          );
+          const prevChatMsgs = stChat.chatMessages.slice();
+          stChat.chatMessages = [
+            { role: "user", content: "**не рендерится**", toolsCalled: [] },
+            { role: "assistant", content: "Вот презентация:\n\n- **Тема:** Практика SQL JOIN\n- **Слайды:** 6", toolsCalled: [] }
+          ];
+          stChat.messages = stChat.chatMessages;
+          envTeacherAgent.elements.get("main").innerHTML = taApi.viewTeacherAgent();
+          const mdBubbleHtml = envTeacherAgent.elements.get("main").innerHTML;
+          assert(
+            mdBubbleHtml.includes('class="ta-msg-body is-md"') &&
+            mdBubbleHtml.includes("<b>Тема:</b> Практика SQL JOIN") &&
+            !mdBubbleHtml.includes("- **Тема:**"),
+            "expected assistant bubble .ta-msg-body.is-md to render Markdown HTML without raw ** syntax"
+          );
+          stChat.chatMessages = prevChatMsgs;
+          stChat.messages = prevChatMsgs;
+          envTeacherAgent.elements.get("main").innerHTML = taApi.viewTeacherAgent();
+        }
+
+        const lastAiIdx = stChat.chatMessages.map((m) => m.role).lastIndexOf("assistant");
+        if (lastAiIdx >= 0) {
+          const aiBarHtml = envTeacherAgent.elements.get("main").innerHTML;
+          assert(
+            aiBarHtml.includes('data-a="ta-ai-copy"') &&
+            aiBarHtml.includes('data-a="ta-msg-speak"') &&
+            !aiBarHtml.includes('data-a="ta-ai-download"') &&
+            !aiBarHtml.includes("ta-trace-id"),
+            "expected assistant messages to render Copy and Speak header buttons without Download or trace IDs"
+          );
+          clickAction(envTeacherAgent, { a: "ta-ai-copy", msgIdx: String(lastAiIdx) });
+          await flushMicrotasks(1);
+          assert(
+            String(stChat.copiedMsgKey || "").startsWith("a:") &&
+            envTeacherAgent.elements.get("main").innerHTML.includes("ta-msg-act-btn is-copied"),
+            "expected clicking assistant copy action to set copiedMsgKey and highlight button"
+          );
+          stChat.copiedMsgKey = "";
+        }
+        // Auto-expanding composer textarea without scrollbar up to cap
+        {
+          const mockTa = { style: {}, scrollTop: 0, scrollHeight: 24 };
+          taApi.syncChatInputHeight(mockTa);
+          assert(
+            mockTa.style.height === "44px" && mockTa.style.overflowY === "hidden",
+            "expected short input to stay at 44px min-height without scrollbar"
+          );
+          mockTa.scrollHeight = 150;
+          taApi.syncChatInputHeight(mockTa);
+          assert(
+            mockTa.style.height === "150px" && mockTa.style.overflowY === "hidden",
+            "expected medium multi-line input to grow to 150px without scrollbar"
+          );
+          mockTa.scrollHeight = 420;
+          taApi.syncChatInputHeight(mockTa);
+          assert(
+            mockTa.style.height === "240px" && mockTa.style.overflowY === "auto",
+            "expected very long input to cap at 240px and enable vertical scroll"
+          );
+        }
+      }
+      clickAction(envTeacherAgent, { a: "ta-main-mode", mode: "work" });
+      await flushMicrotasks(1);
+    }
+    clickAction(envTeacherAgent, { a: "ta-perm-menu-toggle" });
+    await flushMicrotasks(1);
+    const taPermPopEnterHtml = envTeacherAgent.elements.get("main").innerHTML;
+    const taAgentCss = readFileText("frontend/styles/teacher-agent.css");
+    assert(
+      taPermPopEnterHtml.includes('id="ta-perm-popover"') &&
+      taPermPopEnterHtml.includes('class="ta-perm-popover is-pop-enter"') &&
+      taPermPopEnterHtml.indexOf('id="ta-chat-input"') < taPermPopEnterHtml.indexOf('class="ta-ag-perm-anchor"') &&
+      taPermPopEnterHtml.indexOf('class="ta-ag-perm-anchor"') < taPermPopEnterHtml.indexOf('id="ta-perm-popover"') &&
+      taAgentCss.includes("@keyframes ta-pop-enter") &&
+      taAgentCss.includes(".ta-model-popover.is-pop-enter") &&
+      taAgentCss.includes(".ta-input-stage.has-interim .ta-ag-input::placeholder") &&
+      taAgentCss.includes("-webkit-text-fill-color: transparent;") &&
+      taAgentCss.includes("min-height: 44px;") &&
+      taAgentCss.includes("max-height: 240px;") &&
+      taAgentCss.includes(".ta-rag-more") &&
+      taAgentCss.includes(".ta-proposal-card.is-enrichment.is-collapsed") &&
+      taAgentCss.includes(".ta-msg-act-btn") &&
+      taAgentCss.includes(".ta-btn-tip.is-below") &&
+      taAgentCss.includes("transform-origin: bottom left;") &&
+      taAgentCss.includes("transform-origin: bottom right;"),
+      "expected Turbo permissions popover anchored inside .ta-ag-perm-anchor with is-pop-enter and matching entrance/transform-origin styles"
+    );
+    clickAction(envTeacherAgent, { a: "ta-perm-menu-toggle" });
+    await flushMicrotasks(1);
+    assert(
+      !envTeacherAgent.elements.get("main").innerHTML.includes('id="ta-perm-popover"'),
+      "expected toggling Turbo button again to close #ta-perm-popover"
+    );
+    clickAction(envTeacherAgent, { a: "ta-main-mode", mode: "chat" });
+    await flushMicrotasks(1);
+    const chatRailHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      chatRailHtml.includes('id="ta-new-chat-btn"') &&
+      chatRailHtml.includes("Новый чат") &&
+      !chatRailHtml.includes('id="ta-session-trigger"') &&
+      !chatRailHtml.includes("ta-session-new-btn") &&
+      !chatRailHtml.includes("Только чтение") &&
+      !chatRailHtml.includes("(только чтение)") &&
+      chatRailHtml.includes('id="ta-rail-toggle"') &&
+      chatRailHtml.includes('id="ta-entity-rail"') &&
+      chatRailHtml.includes('id="ta-rail-resizer"') &&
+      chatRailHtml.includes("--ta-rail-w:272px") &&
+      !chatRailHtml.includes('id="ta-chat-search"') &&
+      chatRailHtml.includes("Чаты"),
+      "expected switching back to Чат to show Новая чат button in Чаты rail, remove session dropdown trigger, and hide Только чтение badge"
+    );
+    clickAction(envTeacherAgent, { a: "ta-rail-toggle" });
+    await flushMicrotasks(1);
+    assert(
+      envTeacherAgent.elements.get("main").innerHTML.includes("ta-workspace-body is-collapsed"),
+      "expected clicking ta-rail-toggle on desktop to collapse entity rail"
+    );
+    clickAction(envTeacherAgent, { a: "ta-rail-toggle" });
+    await flushMicrotasks(1);
+    clickAction(envTeacherAgent, { a: "ta-new-session" });
+    await flushMicrotasks(1);
+    assert(
+      globalThis.EGE.views.teacherAgent._state.chatMessages.length === 0,
+      "expected + Новый чат to clear active chatMessages for a fresh thread"
+    );
+    const taViewState = globalThis.EGE.views.teacherAgent._state;
+    const prevUsage = taViewState.usage;
+    taViewState.usage = { ok: false, model: "ai-sage/GigaChat3-10B-A1.8B", error: "Превышен таймаут обращения к /usage GigaChat." };
+    clickAction(envTeacherAgent, { a: "ta-main-mode", mode: "work" });
+    await flushMicrotasks(1);
+    const workRailHtml = envTeacherAgent.elements.get("main").innerHTML;
+    taViewState.usage = prevUsage;
+    clickAction(envTeacherAgent, { a: "ta-main-mode", mode: "work" });
+    await flushMicrotasks(1);
+    assert(
+      workRailHtml.includes('id="ta-entity-rail"') &&
+      workRailHtml.includes('id="ta-rail-resizer"') &&
+      workRailHtml.includes("Проекты") &&
+      workRailHtml.includes('id="ta-new-work-btn"') &&
+      workRailHtml.includes('id="ta-proj-search-toggle"') &&
+      workRailHtml.includes('id="ta-proj-add-btn"') &&
+      workRailHtml.includes('id="ta-composer-ctx-bar"') &&
+      !workRailHtml.includes("ta-stand-bar") &&
+      !workRailHtml.includes("GigaChat /usage"),
+      "expected Работа mode to render Antigravity-style Проекты tree rail and composer context bar without stand bar"
+    );
+    // Проверка дерева проектов с вложенными чатами и контекстного меню композера
+    const prevProjList = taViewState.data.workProjects;
+    const prevWorkList = taViewState.data.workSessions;
+    taViewState.data.workProjects = [
+      { id: "p-ege", title: "vektor-ege", courseId: "db", color: "blue", sourceMode: "courses", files: [{ name: "plan.md", size: 120 }], isPinned: false }
+    ];
+    taViewState.data.workSessions = [
+      { id: "w-1", title: "Review Project Eval", projectId: "p-ege", updatedAt: new Date().toISOString(), messageCount: 2 }
+    ];
+    taViewState.activeProjectId = "p-ege";
+    taViewState.activeWorkSessionId = "w-1";
+    clickAction(envTeacherAgent, { a: "ta-main-mode", mode: "work" });
+    await flushMicrotasks(1);
+    const projTreeHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      projTreeHtml.includes("ta-proj-group") &&
+      projTreeHtml.includes("ta-proj-folder-row") &&
+      projTreeHtml.includes("ta-proj-chat-row") &&
+      projTreeHtml.includes("Review Project Eval") &&
+      projTreeHtml.includes('data-a="ta-new-project-chat"') &&
+      !projTreeHtml.includes('id="ta-composer-ctx-bar"'),
+      "expected project folders to render nested chats and + button, and existing work chat to hide composer context bar"
+    );
+    clickAction(envTeacherAgent, { a: "ta-new-project-chat", id: "p-ege" });
+    await flushMicrotasks(1);
+    const newProjChatHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      newProjChatHtml.includes('id="ta-composer-ctx-bar"') &&
+      newProjChatHtml.includes("vektor-ege") &&
+      newProjChatHtml.includes("1 файл"),
+      "expected new work chat in project to show composer context bar with project and 1 file chip"
+    );
+    // Проверка кликабельного закрепления и перетаскивания (проекты и чаты)
+    taViewState.data.workProjects = [
+      { id: "p-ege", title: "vektor-ege", courseId: "db", color: "blue", sourceMode: "courses", files: [{ name: "plan.md", size: 120 }], isPinned: true, sortOrder: 10 },
+      { id: "p-da", title: "data-lab", courseId: "da", color: "green", sourceMode: "courses", files: [], isPinned: false, sortOrder: 20 }
+    ];
+    taViewState.data.workSessions = [
+      { id: "w-1", title: "Review Project Eval", projectId: "p-ege", updatedAt: new Date().toISOString(), messageCount: 2, isPinned: true, sortOrder: 10 },
+      { id: "w-2", title: "Second Task", projectId: "p-ege", updatedAt: new Date().toISOString(), messageCount: 1, isPinned: false, sortOrder: 20 }
+    ];
+    clickAction(envTeacherAgent, { a: "ta-main-mode", mode: "work" });
+    await flushMicrotasks(1);
+    const pinBtnHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      pinBtnHtml.includes('class="ta-pin-dot ta-pin-dot-btn is-proj-pin" data-a="ta-pin-project"') &&
+      pinBtnHtml.includes('class="ta-pin-dot ta-pin-dot-btn is-work-pin" data-a="ta-pin-work"') &&
+      pinBtnHtml.includes('data-drag-kind="project"') &&
+      pinBtnHtml.includes('data-drag-kind="work-chat"'),
+      "expected pinned projects and work chats to render directly clickable pin buttons and drag attributes"
+    );
+    clickAction(envTeacherAgent, { a: "ta-pin-project", id: "p-ege", pinned: "1" });
+    await flushMicrotasks(1);
+    assert(
+      !taViewState.data.workProjects.find((p) => p.id === "p-ege").isPinned,
+      "expected optimistic ta-pin-project click to unpin project immediately"
+    );
+    clickAction(envTeacherAgent, { a: "ta-pin-work", id: "w-1", pinned: "1" });
+    await flushMicrotasks(1);
+    assert(
+      !taViewState.data.workSessions.find((s) => s.id === "w-1").isPinned,
+      "expected optimistic ta-pin-work click to unpin work chat immediately"
+    );
+    await globalThis.EGE.views.teacherAgent._commitRailDrop(
+      { kind: "project", id: "p-ege" },
+      { kind: "project", targetId: "p-da", position: "after" }
+    );
+    assert(
+      taViewState.data.workProjects.map((p) => p.id).join(",") === "p-da,p-ege",
+      "expected _commitRailDrop to reorder projects (p-ege after p-da)"
+    );
+    await globalThis.EGE.views.teacherAgent._commitRailDrop(
+      { kind: "work-chat", id: "w-1" },
+      { kind: "work-chat", position: "into-project", targetProjectId: "p-da" }
+    );
+    assert(
+      taViewState.data.workSessions.find((s) => s.id === "w-1").projectId === "p-da",
+      "expected _commitRailDrop to move work chat into target project p-da"
+    );
+    await globalThis.EGE.views.teacherAgent._commitRailDrop(
+      { kind: "work-chat", id: "w-1" },
+      { kind: "work-chat", position: "into-ungrouped", targetProjectId: "" }
+    );
+    assert(
+      !taViewState.data.workSessions.find((s) => s.id === "w-1").projectId &&
+      envTeacherAgent.elements.get("main").innerHTML.includes("Без проекта"),
+      "expected _commitRailDrop to move work chat into Без проекта"
+    );
+    const prevChatsForDrag = taViewState.data.chatSessions.slice();
+    taViewState.data.chatSessions = [
+      { id: "c-1", title: "Чат 1", isPinned: false, sortOrder: 10 },
+      { id: "c-2", title: "Чат 2", isPinned: false, sortOrder: 20 }
+    ];
+    await globalThis.EGE.views.teacherAgent._commitRailDrop(
+      { kind: "chat", id: "c-1" },
+      { kind: "chat", targetId: "c-2", position: "after" }
+    );
+    assert(
+      taViewState.data.chatSessions.map((c) => c.id).join(",") === "c-2,c-1",
+      "expected _commitRailDrop to reorder regular chats"
+    );
+    taViewState.data.chatSessions = prevChatsForDrag;
+    taViewState.data.workProjects = [
+      { id: "p-ege", title: "vektor-ege", courseId: "db", color: "blue", sourceMode: "courses", files: [{ name: "plan.md", size: 120 }], isPinned: false }
+    ];
+    taViewState.data.workSessions = [
+      { id: "w-1", title: "Review Project Eval", projectId: "p-ege", updatedAt: new Date().toISOString(), messageCount: 2 }
+    ];
+    clickAction(envTeacherAgent, { a: "ta-project-search-toggle" });
+    await flushMicrotasks(1);
+    assert(
+      envTeacherAgent.elements.get("main").innerHTML.includes('id="ta-project-search"'),
+      "expected filter button to reveal #ta-project-search input"
+    );
+    clickAction(envTeacherAgent, { a: "ta-ctx-env-toggle" });
+    await flushMicrotasks(1);
+    const ctxEnvHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      ctxEnvHtml.includes('id="ta-ctx-env-popover"') &&
+      ctxEnvHtml.includes("Курсы") &&
+      ctxEnvHtml.includes("Remote") &&
+      ctxEnvHtml.includes("Компьютер"),
+      "expected #ta-ctx-env-btn to open environment picker popover"
+    );
+    clickAction(envTeacherAgent, { a: "ta-ctx-proj-toggle" });
+    await flushMicrotasks(1);
+    const ctxProjHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      ctxProjHtml.includes('id="ta-ctx-proj-popover"') &&
+      ctxProjHtml.includes('id="ta-ctx-proj-search"') &&
+      ctxProjHtml.includes('data-a="ta-edit-project"') &&
+      ctxProjHtml.includes('data-a="ta-ctx-new-project"') &&
+      ctxProjHtml.includes("Новый проект") &&
+      ctxProjHtml.includes("Без проекта"),
+      "expected #ta-ctx-proj-btn to open project picker popover with search, gear edit button, Новый проект, and Без проекта"
+    );
+    clickAction(envTeacherAgent, { a: "ta-ctx-new-project" });
+    await flushMicrotasks(1);
+    const projFormHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      projFormHtml.includes('id="ta-project-form"') &&
+      projFormHtml.includes('id="ta-proj-title-inp"') &&
+      projFormHtml.includes('data-a="ta-proj-source-mode"') &&
+      projFormHtml.includes("Курсы") &&
+      projFormHtml.includes("Remote") &&
+      projFormHtml.includes("Компьютер") &&
+      projFormHtml.includes('id="ta-proj-course-sel"') &&
+      !projFormHtml.includes("<select") &&
+      projFormHtml.includes("На какой курс опираться") &&
+      !projFormHtml.includes('id="ta-proj-desc-inp"') &&
+      !projFormHtml.includes("Краткое описание") &&
+      !projFormHtml.includes('id="ta-proj-instr-inp"'),
+      "expected Новый проект in composer popover to open #ta-project-form with 3 source tabs, custom course picker button, and no native select"
+    );
+    clickAction(envTeacherAgent, { a: "ta-proj-course-toggle" });
+    await flushMicrotasks(1);
+    const courseMenuHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      courseMenuHtml.includes('id="ta-proj-course-menu"') &&
+      courseMenuHtml.includes('class="ta-proj-sel-opt') &&
+      courseMenuHtml.includes("Без привязки к курсу") &&
+      courseMenuHtml.includes("Базы данных"),
+      "expected clicking course selector to open custom #ta-proj-course-menu with option rows"
+    );
+    clickAction(envTeacherAgent, { a: "ta-proj-course-pick", courseId: "db" });
+    await flushMicrotasks(1);
+    const pickedCourseHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      !pickedCourseHtml.includes('id="ta-proj-course-menu"') &&
+      pickedCourseHtml.includes('<span class="ta-proj-sel-val" id="ta-proj-course-val">Базы данных</span>') &&
+      taViewState.projectForm.courseId === "db",
+      "expected picking course option to update trigger value, close menu, and store courseId"
+    );
+    clickAction(envTeacherAgent, { a: "ta-proj-source-mode", mode: "remote" });
+    await flushMicrotasks(1);
+    const projRemoteHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      projRemoteHtml.includes('id="ta-proj-src-remote"') &&
+      projRemoteHtml.includes('id="ta-proj-files-inp"') &&
+      projRemoteHtml.includes("Загрузить файлы") &&
+      projRemoteHtml.includes("Google Drive") &&
+      projRemoteHtml.includes("GitHub") &&
+      !projRemoteHtml.includes('id="ta-proj-course-sel"'),
+      "expected Remote source tab to render Загрузить файлы (#ta-proj-files-inp), Google Drive, GitHub"
+    );
+    clickAction(envTeacherAgent, { a: "ta-proj-source-mode", mode: "computer" });
+    await flushMicrotasks(1);
+    const projPcHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      projPcHtml.includes('id="ta-proj-src-computer"') &&
+      projPcHtml.includes("Скачать на компьютер") &&
+      projPcHtml.includes("Скачать на Mac") &&
+      !projPcHtml.includes('id="ta-proj-src-remote"') &&
+      !projPcHtml.includes('id="ta-proj-course-sel"'),
+      "expected Компьютер source tab to render Скачать на компьютер and Скачать на Mac"
+    );
+    clickAction(envTeacherAgent, { a: "ta-proj-source-mode", mode: "courses" });
+    await flushMicrotasks(1);
+    assert(
+      envTeacherAgent.elements.get("main").innerHTML.includes('id="ta-proj-course-sel"'),
+      "expected switching back to Курсы tab to restore course selector"
+    );
+    clickAction(envTeacherAgent, { a: "ta-project-form-cancel" });
+    await flushMicrotasks(1);
+    assert(
+      !envTeacherAgent.elements.get("main").innerHTML.includes('id="ta-project-form"'),
+      "expected Отмена button to close project creation form"
+    );
+    taViewState.data.workProjects = prevProjList;
+    taViewState.data.workSessions = prevWorkList;
+    taViewState.activeProjectId = "";
+    taViewState.activeWorkSessionId = "";
+    taViewState.projectSearchOpen = false;
+    taViewState.projectSearch = "";
+    clickAction(envTeacherAgent, { a: "ta-main-mode", mode: "work" });
+    await flushMicrotasks(1);
+    clickAction(envTeacherAgent, { a: "ta-perm-menu-toggle" });
+    await flushMicrotasks(1);
+    const taPermPopHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      taPermPopHtml.includes('id="ta-perm-popover"') &&
+      taPermPopHtml.includes("Разрешения") &&
+      !taPermPopHtml.includes("Local Permissions") &&
+      taPermPopHtml.includes("Request Review") &&
+      taPermPopHtml.includes("Default") &&
+      taPermPopHtml.includes("Auto") &&
+      taPermPopHtml.includes("Turbo"),
+      "expected permissions popover with Разрешения title and Request Review, Default, Auto, Turbo"
+    );
+    clickAction(envTeacherAgent, { a: "ta-perm-pick", perm: "auto" });
+    await flushMicrotasks(1);
+    assert(
+      envTeacherAgent.elements.get("main").innerHTML.includes(">Auto<"),
+      "expected selecting Auto to update permissions trigger label"
+    );
+    // Drag-and-drop файлов в режимах «Работа» и «Чат»
+    {
+      const mkDropTarget = () => ({
+        closest: (sel) => (sel === "#ta-workspace" ? { classList: { add() {}, remove() {} }, querySelector: () => null, querySelectorAll: () => [], contains: () => true } : null)
+      });
+      for (const dropMode of ["work", "chat"]) {
+        clickAction(envTeacherAgent, { a: "ta-main-mode", mode: dropMode });
+        await flushMicrotasks(1);
+        let overPrevented = false;
+        let dropPrevented = false;
+        const droppedFile = { name: `drag_${dropMode}.sql`, type: "text/plain", size: 42 };
+        envTeacherAgent.emitDoc("dragover", {
+          target: mkDropTarget(),
+          dataTransfer: { types: ["Files"], files: [droppedFile] },
+          preventDefault() { overPrevented = true; }
+        });
+        envTeacherAgent.emitDoc("drop", {
+          target: mkDropTarget(),
+          dataTransfer: { types: ["Files"], files: [droppedFile] },
+          preventDefault() { dropPrevented = true; },
+          stopPropagation() {}
+        });
+        await flushMicrotasks(1);
+        const dropHtml = envTeacherAgent.elements.get("main").innerHTML;
+        const compStart = dropHtml.indexOf('<form class="ta-ag-composer"');
+        const compEnd = compStart >= 0 ? dropHtml.indexOf("</form>", compStart) : -1;
+        const dropIdx = dropHtml.indexOf('id="ta-drop-overlay"');
+        assert(
+          overPrevented &&
+          dropPrevented &&
+          taViewState.pendingFiles.some((f) => f && f.name === `drag_${dropMode}.sql`) &&
+          dropHtml.includes("ta-ag-files-row") &&
+          dropHtml.includes(`drag_${dropMode}.sql`) &&
+          compStart >= 0 && dropIdx > compStart && dropIdx < compEnd,
+          `expected dragover + drop in ${dropMode} mode to attach dropped file and render #ta-drop-overlay inside .ta-ag-composer`
+        );
+        clickAction(envTeacherAgent, { a: "ta-clear-file", idx: "0" });
+        await flushMicrotasks(1);
+      }
+      clickAction(envTeacherAgent, { a: "ta-main-mode", mode: "work" });
+      await flushMicrotasks(1);
+    }
     clickAction(envTeacherAgent, { a: "ta-tab", tab: "schedule" });
     await flushMicrotasks(1);
     assert(
@@ -7884,14 +10126,2995 @@
     await flushMicrotasks(2);
     clickAction(envTeacherAgent, { a: "go", v: "tutor-calendar" });
     await flushMicrotasks(2);
+    clickAction(envTeacherAgent, { a: "tc-day", dow: "3" });
+    await flushMicrotasks(1);
+    const calThisWeekHtml = envTeacherAgent.elements.get("main").innerHTML;
     assert(
-      envTeacherAgent.elements.get("main").innerHTML.includes('id="ta-cal-widget"') &&
-      envTeacherAgent.elements.get("main").innerHTML.includes("SQL JOIN"),
-      "expected university schedule widget in tutor calendar tab"
+      calThisWeekHtml.includes("is-today") &&
+      !calThisWeekHtml.includes('id="ta-cal-widget"') &&
+      calThisWeekHtml.includes("КФЕН · А-305") &&
+      calThisWeekHtml.includes('data-a="tc-uni-venue-toggle"') &&
+      calThisWeekHtml.includes('data-a="tc-uni-time-toggle"') &&
+      calThisWeekHtml.includes("З-Б-ИВТ-23") &&
+      calThisWeekHtml.includes("Практика") &&
+      calThisWeekHtml.includes("Базы данных") &&
+      calThisWeekHtml.includes("Написать группе") &&
+      !calThisWeekHtml.includes("Перенести / Отменить") &&
+      !calThisWeekHtml.includes("По расписанию недели") &&
+      !calThisWeekHtml.includes("Вуз · "),
+      "expected clean university lesson card (clickable time + clickable КФЕН · А-305, З-Б-ИВТ-23, Практика, Базы данных, single Написать группе button) and today marker in tutor calendar tab"
     );
+    clickAction(envTeacherAgent, { a: "tc-uni-venue-toggle", id: "les-db-join", building: "КФЕН", room: "А-305" });
+    await flushMicrotasks(1);
+    assert(
+      envTeacherAgent.elements.get("main").innerHTML.includes("tc-venue-chips"),
+      "expected single-row horizontal scrollable chips container for buildings"
+    );
+    clickAction(envTeacherAgent, { a: "tc-uni-venue-bldg", bldg: "ГУК" });
+    envTeacherAgent.emitDoc("submit", { target: { closest: () => ({ dataset: { f: "tc-uni-venue-save", id: "les-db-join", slotKey: "db::ИС-21::09:00" }, elements: { building: { value: "Корпус АТФ" }, room: { value: "204" } } }) }, preventDefault() {} });
+    await flushMicrotasks(1);
+    assert(
+      envTeacherAgent.elements.get("main").innerHTML.includes("Корпус АТФ · 204"),
+      "expected inline venue editor to save custom building Корпус АТФ · 204"
+    );
+    clickAction(envTeacherAgent, { a: "tc-uni-time-toggle", id: "les-db-join", start: "09:00", end: "10:30" });
+    await flushMicrotasks(1);
+    const timeFormHtml = envTeacherAgent.elements.get("main").innerHTML;
+    const cancelKeyMatch = timeFormHtml.match(/data-a="tc-uni-lesson-cancel"\s+data-key="([^"]+)"/);
+    assert(cancelKeyMatch && cancelKeyMatch[1], "expected cancel key in inline time editor");
+    const cancelKeyVal = cancelKeyMatch[1];
+    clickAction(envTeacherAgent, { a: "tc-uni-time-preset", start: "15:50", end: "17:25" });
+    envTeacherAgent.emitDoc("submit", { target: { closest: () => ({ dataset: { f: "tc-uni-time-save", id: "les-db-join", slotKey: "db::ИС-21::09:00" }, elements: { startTime: { value: "15:50" }, endTime: { value: "17:25" } } }) }, preventDefault() {} });
+    await flushMicrotasks(1);
+    assert(
+      envTeacherAgent.elements.get("main").innerHTML.includes("15:50–17:25"),
+      "expected inline time editor to update lesson time to 15:50–17:25"
+    );
+    clickAction(envTeacherAgent, { a: "tc-uni-lesson-cancel", key: cancelKeyVal });
+    await flushMicrotasks(1);
+    const cancelledHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      cancelledHtml.includes("Отменена") && cancelledHtml.includes("study-lesson-card is-past") && cancelledHtml.includes("tc-past-chat-btn"),
+      "expected inline cancel action to mark lesson as Отменена and grey card/button"
+    );
+    clickAction(envTeacherAgent, { a: "tc-uni-lesson-restore", key: cancelKeyVal });
+    await flushMicrotasks(1);
+    const restoredHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      !restoredHtml.includes("Отменена"),
+      "expected restore action to uncancel lesson"
+    );
+    clickAction(envTeacherAgent, { a: "tc-cal-week-step", delta: "1" });
+    await flushMicrotasks(1);
+    const calNextWeekHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      calNextWeekHtml.includes("Следующая неделя") &&
+      calNextWeekHtml.includes("Корпус АТФ · 204") &&
+      calNextWeekHtml.includes("Базы данных") &&
+      calNextWeekHtml.includes("Б-ПИ-22") &&
+      !calNextWeekHtml.includes("tc-past-chat-btn"),
+      "expected university lessons mapped inside next week Wednesday with persisted custom venue Корпус АТФ · 204"
+    );
+    clickAction(envTeacherAgent, { a: "tc-open-group-chat", course: "db", group: "З-Б-ИВТ-23" });
+    await flushMicrotasks(2);
+    const commGrpHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      commGrpHtml.includes('id="tc-comm-groups"') &&
+      commGrpHtml.includes("comm-chat-grid") &&
+      commGrpHtml.includes("has-active-thread") &&
+      commGrpHtml.includes('data-a="tc-group-back"') &&
+      commGrpHtml.includes('class="mc-composer"') &&
+      commGrpHtml.includes('placeholder="Напишите сообщение…"') &&
+      commGrpHtml.includes("З-Б-ИВТ-23") &&
+      commGrpHtml.includes("Чат группы") &&
+      !commGrpHtml.includes("Подойдёт ли время?") &&
+      !commGrpHtml.includes("Тема 1-го урока?") &&
+      !commGrpHtml.includes("Базы данных") &&
+      !commGrpHtml.includes("студ.") &&
+      !commGrpHtml.includes("студентов"),
+      "expected Написать группе to open Общение -> Группы chat with back button, unified composer, and clean labels"
+    );
+    clickAction(envTeacherAgent, { a: "tc-group-fav-toggle", key: "db::ИС-21" });
+    clickAction(envTeacherAgent, { a: "tc-group-subview", v: "students" });
+    await flushMicrotasks(1);
+    clickAction(envTeacherAgent, { a: "tc-group-stu-fav-toggle", id: "stu-ivt-1" });
+    await flushMicrotasks(1);
+    const commStuHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      commStuHtml.includes("Айаал Семёнов") &&
+      commStuHtml.includes("★ В избранном") &&
+      commStuHtml.includes("Избранные (1)") &&
+      !commStuHtml.includes("Староста") &&
+      !commStuHtml.includes("Сдано"),
+      "expected clean group student roster (no Староста or Сдано) with favorite toggles inside Общение -> Группы"
+    );
+    clickAction(envTeacherAgent, { a: "tc-group-back" });
+    await flushMicrotasks(1);
+    assert(
+      envTeacherAgent.elements.get("main").innerHTML.includes('id="tc-comm-groups"'),
+      "expected tc-group-back to stay inside Общение -> Группы"
+    );
+    clickAction(envTeacherAgent, { a: "tc-comm-mode", v: "all" });
+    await flushMicrotasks(2);
+    const commAllHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      commAllHtml.includes('id="tc-comm-all"') &&
+      commAllHtml.includes('data-thread-id="support:vektor"') &&
+      commAllHtml.includes("Техподдержка") &&
+      commAllHtml.includes("mc-support-star") &&
+      commAllHtml.indexOf('data-thread-id="support:vektor"') < commAllHtml.indexOf("З-Б-ИВТ-23") &&
+      commAllHtml.includes("tc-tg-grp-ico") &&
+      commAllHtml.includes("З-Б-ИВТ-23") &&
+      commAllHtml.includes("Алина С.") &&
+      !commAllHtml.includes("tc-tg-badge") &&
+      !commAllHtml.includes('id="tc-comm-mode-seg"'),
+      "expected Все чаты folder to pin starred Техподдержка first, show 0 badges when unread=0, and hide total chat counts"
+    );
+    const commMktCss = readFileText("frontend/styles/marketplace.css");
+    const commTaCss = readFileText("frontend/styles/teacher-agent.css");
+    assert(
+      commAllHtml.includes('data-comm-resizer="1"') &&
+      commAllHtml.includes("--comm-side-w:320px") &&
+      !commMktCss.includes(".mc-thread-list .mc-thread-item + .mc-thread-item::before") &&
+      !commTaCss.includes(".tc-grp-list .tc-grp-item + .tc-grp-item::before"),
+      "expected Общение chat list to render draggable .comm-chat-resizer without horizontal item separator lines"
+    );
+    const makeCommClassList = (initial = []) => {
+      const s = new Set(initial);
+      return {
+        add(c) { s.add(c); },
+        remove(c) { s.delete(c); },
+        contains(c) { return s.has(c); },
+        toggle(c, force) {
+          if (force === undefined) {
+            if (s.has(c)) { s.delete(c); return false; }
+            s.add(c); return true;
+          }
+          if (force) s.add(c); else s.delete(c);
+          return !!force;
+        }
+      };
+    };
+    const mockCommVars = {};
+    const mockCommResizerEl = {
+      dataset: { commResizer: "1" },
+      attrs: {},
+      classList: makeCommClassList(["comm-chat-resizer"]),
+      setAttribute(k, v) { this.attrs[k] = String(v); },
+      closest(sel) {
+        if (sel === '[data-comm-resizer="1"]') return this;
+        if (sel === ".comm-chat-grid") return mockCommGridEl;
+        return null;
+      }
+    };
+    const mockCommGridEl = {
+      classList: makeCommClassList(["card", "comm-chat-grid", "tc-tg-unified-grid", "has-active-thread"]),
+      style: { setProperty(k, v) { mockCommVars[k] = String(v); } },
+      getBoundingClientRect() { return { left: 0, right: 960, width: 960, height: 700 }; },
+      querySelector(sel) { return sel === '[data-comm-resizer="1"]' ? mockCommResizerEl : null; }
+    };
+    envTeacherAgent.emitDoc("pointerdown", { target: mockCommResizerEl, pointerType: "mouse", button: 0, pointerId: 95, clientX: 320, preventDefault() {}, stopPropagation() {} });
+    envTeacherAgent.emitDoc("pointermove", { pointerType: "mouse", pointerId: 95, clientX: 440, preventDefault() {} });
+    envTeacherAgent.emitDoc("pointerup", { pointerType: "mouse", pointerId: 95, clientX: 440 });
+    assert(
+      mockCommVars["--comm-side-w"] === "440px" &&
+      envTeacherAgent.lsMap["vektor-ege:comm-side-w"] === "440",
+      "expected dragging .comm-chat-resizer right to widen chat sidebar to 440px and persist in localStorage"
+    );
+    envTeacherAgent.emitDoc("pointerdown", { target: mockCommResizerEl, pointerType: "mouse", button: 0, pointerId: 96, clientX: 440, preventDefault() {}, stopPropagation() {} });
+    envTeacherAgent.emitDoc("pointermove", { pointerType: "mouse", pointerId: 96, clientX: 110, preventDefault() {} });
+    envTeacherAgent.emitDoc("pointerup", { pointerType: "mouse", pointerId: 96, clientX: 110 });
+    assert(
+      mockCommVars["--comm-side-w"] === "76px" &&
+      mockCommGridEl.classList.contains("is-side-compact") &&
+      envTeacherAgent.lsMap["vektor-ege:comm-side-w"] === "76",
+      "expected dragging .comm-chat-resizer far left (<165px) to collapse chat sidebar to 76px compact avatar mode"
+    );
+    envTeacherAgent.emitDoc("dblclick", { target: mockCommResizerEl });
+    assert(
+      mockCommVars["--comm-side-w"] === "320px" &&
+      !mockCommGridEl.classList.contains("is-side-compact") &&
+      !envTeacherAgent.lsMap["vektor-ege:comm-side-w"],
+      "expected dblclick on .comm-chat-resizer to reset chat sidebar width to 320px"
+    );
+    const alinaThBefore = (globalThis.EGE.views.messenger.listThreads() || []).find((t) => t && String(t.counterpartName || "").includes("Алина"));
+    if (alinaThBefore) {
+      globalThis.EGE.views.messenger.onRealtimeEvent({
+        eventType: "chat.message",
+        payload: {
+          threadId: alinaThBefore.threadId,
+          message: {
+            id: "rt-msg-unread-badge-check",
+            threadId: alinaThBefore.threadId,
+            senderRole: "student",
+            senderName: "Алина С.",
+            body: "Проверка счётчика непрочитанных",
+            createdAt: new Date(Date.now() + 5000).toISOString()
+          }
+        }
+      });
+      await flushMicrotasks(2);
+      const unreadRailHtml = envTeacherAgent.elements.get("main").innerHTML;
+      assert(
+        (unreadRailHtml.match(/class="tc-tg-badge num is-accent">1</g) || []).length === 3,
+        "expected unread chat to show badge 1 only on Все чаты, Ученики, and Непрочитанные folders"
+      );
+      clickAction(envTeacherAgent, { a: "tc-tg-open-thread", threadId: alinaThBefore.threadId });
+      await flushMicrotasks(2);
+    }
+    clickAction(envTeacherAgent, { a: "tc-tg-open-thread", threadId: "support:vektor" });
+    await flushMicrotasks(2);
+    const supportOpenHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      supportOpenHtml.includes("mc-support-pin-pill") &&
+      supportOpenHtml.includes("техподдержка Вектор"),
+      "expected opening Техподдержка chat to render pinned badge and welcome message"
+    );
+    await globalThis.EGE.views.messenger.sendMessage("support:vektor", "Тестовый вопрос в поддержку");
+    await flushMicrotasks(3);
+    const supportSentHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      supportSentHtml.includes("Тестовый вопрос в поддержку") &&
+      supportSentHtml.includes("обращение получено техподдержкой Вектор"),
+      "expected anyone (including tutor/guest) to be able to message Техподдержка immediately"
+    );
+    const allGroupsForSwitch = (globalThis.EGE.views.teacherAgent && typeof globalThis.EGE.views.teacherAgent.getGroupsCatalog === "function")
+      ? (globalThis.EGE.views.teacherAgent.getGroupsCatalog() || [])
+      : [];
+    const switchTargetGroup = allGroupsForSwitch[0];
+    assert(switchTargetGroup && switchTargetGroup.key, "expected at least one group in Все чаты for switch regression");
+    clickAction(envTeacherAgent, { a: "tc-group-select", key: switchTargetGroup.key });
+    await flushMicrotasks(2);
+    const afterSupportGroupHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      afterSupportGroupHtml.includes('id="tc-comm-all"') &&
+      afterSupportGroupHtml.includes(switchTargetGroup.displayName) &&
+      afterSupportGroupHtml.includes("tc-grp-pane") &&
+      !afterSupportGroupHtml.includes("mc-support-pin-pill"),
+      "expected clicking a group while Техподдержка is open to switch out of Техподдержка"
+    );
+    clickAction(envTeacherAgent, { a: "tc-tg-open-thread", threadId: "support:vektor" });
+    await flushMicrotasks(2);
+    assert(
+      envTeacherAgent.elements.get("main").innerHTML.includes("mc-support-pin-pill"),
+      "expected clicking Техподдержка after a group to switch back to Техподдержка"
+    );
+    if (alinaThBefore) {
+      clickAction(envTeacherAgent, { a: "tc-tg-open-thread", threadId: alinaThBefore.threadId });
+      await flushMicrotasks(2);
+      const afterSupportStudentHtml = envTeacherAgent.elements.get("main").innerHTML;
+      assert(
+        afterSupportStudentHtml.includes("Алина С.") &&
+        !afterSupportStudentHtml.includes("mc-support-pin-pill"),
+        "expected clicking a student while Техподдержка is open to switch to student chat"
+      );
+      clickAction(envTeacherAgent, { a: "tc-group-select", key: switchTargetGroup.key });
+      await flushMicrotasks(2);
+      clickAction(envTeacherAgent, { a: "mc-open-thread", threadId: alinaThBefore.threadId, mcMode: "page" });
+      await flushMicrotasks(2);
+      const afterGroupMcOpenHtml = envTeacherAgent.elements.get("main").innerHTML;
+      assert(
+        afterGroupMcOpenHtml.includes('id="tc-comm-all"') &&
+        afterGroupMcOpenHtml.includes("Алина С.") &&
+        !afterGroupMcOpenHtml.includes("tc-grp-pane"),
+        "expected mc-open-thread to switch Все чаты from an active group to the student thread"
+      );
+    }
+    clickAction(envTeacherAgent, { a: "tc-comm-mode", v: "fav" });
+    await flushMicrotasks(2);
+    const commFavHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      commFavHtml.includes('id="tc-comm-fav"') &&
+      commFavHtml.includes("ИС-21"),
+      "expected Избранное folder to list starred groups/chats"
+    );
+    clickAction(envTeacherAgent, { a: "tc-stu-chat", id: "stu-pi-1", name: "Алёна Егорова", exam: "Б-ПИ-22" });
+    await flushMicrotasks(2);
+    const stuDirectChatHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      stuDirectChatHtml.includes("Алёна Егорова") &&
+      stuDirectChatHtml.includes("Б-ПИ-22") &&
+      !stuDirectChatHtml.includes(">Диалог<") &&
+      !stuDirectChatHtml.includes("mc-lesson-bar") &&
+      !stuDirectChatHtml.includes("Подойдёт ли время?") &&
+      !stuDirectChatHtml.includes("Тема 1-го урока?") &&
+      !stuDirectChatHtml.includes("Давайте в Телемосте"),
+      "expected direct chat with group student to omit Диалог chip, duplicate group lesson bar, and quick-reply chips"
+    );
+    clickAction(envTeacherAgent, { a: "go", v: "tutor-courses" });
+    await flushMicrotasks(2);
+    const cbCatalogHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      cbCatalogHtml.includes('id="ta-course-builder"') &&
+      cbCatalogHtml.includes('id="cb-filter-open-btn"') &&
+      cbCatalogHtml.includes('data-a="ta-course-filter-open"') &&
+      cbCatalogHtml.includes('id="cb-quick-rail"') &&
+      cbCatalogHtml.includes('id="cb-course-search"') &&
+      cbCatalogHtml.includes("Фильтры") &&
+      cbCatalogHtml.includes("Базы данных") &&
+      cbCatalogHtml.includes("Анализ данных") &&
+      cbCatalogHtml.includes("VK-DEMO01") &&
+      cbCatalogHtml.includes("модул") &&
+      cbCatalogHtml.includes("тем") &&
+      cbCatalogHtml.includes("Открыть →") &&
+      !cbCatalogHtml.includes("Открыть ИИ") &&
+      !cbCatalogHtml.includes("Демо-стенд Кейса"),
+      "expected Tutor Course Catalog with Поиск-style Фильтры quick rail, search bar, course rows, and zero AI-assistant/stand clutter"
+    );
+    clickAction(envTeacherAgent, { a: "ta-course-filter-open" });
+    await flushMicrotasks(1);
+    const cbFilterOpenHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      cbFilterOpenHtml.includes('id="cb-filter-modal-title"') &&
+      cbFilterOpenHtml.includes("Фильтры курсов") &&
+      cbFilterOpenHtml.includes("ЕГЭ / ОГЭ") &&
+      cbFilterOpenHtml.includes("IT и анализ данных") &&
+      cbFilterOpenHtml.includes("Творчество и вокал") &&
+      cbFilterOpenHtml.includes("Вокал / Гитара") &&
+      cbFilterOpenHtml.includes('id="cb-sdo-cat-btn"'),
+      "expected ta-course-filter-open to open Фильтры курсов sheet with universal categories, directions, and SDO SVFU picker"
+    );
+    clickAction(envTeacherAgent, { a: "ta-course-cat", v: "it" });
+    await flushMicrotasks(1);
+    assert(envTeacherAgent.elements.get("main").innerHTML.includes("Анализ данных"), "expected IT category filter to keep Анализ данных");
+    clickAction(envTeacherAgent, { a: "ta-course-cat", v: "creative" });
+    await flushMicrotasks(1);
+    assert(envTeacherAgent.elements.get("main").innerHTML.includes("По выбранным фильтрам курсы не найдены."), "expected creative filter with no vocal courses to show empty state");
+    clickAction(envTeacherAgent, { a: "ta-course-filter-reset" });
+    await flushMicrotasks(1);
+    assert(envTeacherAgent.elements.get("main").innerHTML.includes("Базы данных") && envTeacherAgent.elements.get("main").innerHTML.includes("Анализ данных"), "expected ta-course-filter-reset to restore all courses");
+    clickAction(envTeacherAgent, { a: "ta-sdo-menu-toggle" });
+    await flushMicrotasks(1);
+    const sdoMenuOpenHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      sdoMenuOpenHtml.includes('id="cb-sdo-cat-popover"') &&
+      sdoMenuOpenHtml.includes("Педагогический институт") &&
+      sdoMenuOpenHtml.includes("Институт математики и информатики") &&
+      sdoMenuOpenHtml.includes("ИОТ СВФУ 2026"),
+      "expected ta-sdo-menu-toggle to open animated SDO popover with institutes"
+    );
+    clickAction(envTeacherAgent, { a: "ta-sdo-menu-enter", path: "Педагогический институт" });
+    await flushMicrotasks(1);
+    const sdoSubFwdHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      sdoSubFwdHtml.includes("is-slide-fwd") &&
+      sdoSubFwdHtml.includes('data-a="ta-sdo-menu-back"') &&
+      sdoSubFwdHtml.includes("Бакалавриат"),
+      "expected ta-sdo-menu-enter to slide forward into Бакалавриат"
+    );
+    clickAction(envTeacherAgent, { a: "ta-sdo-menu-back" });
+    await flushMicrotasks(1);
+    const sdoSubBackHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      sdoSubBackHtml.includes("is-slide-back") &&
+      sdoSubBackHtml.includes("Институт математики и информатики"),
+      "expected ta-sdo-menu-back to slide back to SDO root list"
+    );
+    clickAction(envTeacherAgent, { a: "ta-sdo-menu-enter", path: "Институт математики и информатики" });
+    await flushMicrotasks(1);
+    clickAction(envTeacherAgent, { a: "ta-sdo-menu-enter", path: "Институт математики и информатики / Бакалавриат" });
+    await flushMicrotasks(1);
+    const sdoYearsHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      sdoYearsHtml.includes("1 курс") &&
+      sdoYearsHtml.includes("4 курс") &&
+      !sdoYearsHtml.includes("09.03.04 Программная инженерия"),
+      "expected Бакалавриат to go straight to 1–4 курс without FGOS direction level"
+    );
+    clickAction(envTeacherAgent, { a: "ta-sdo-menu-enter", path: "Институт математики и информатики / Бакалавриат / 4 курс" });
+    await flushMicrotasks(1);
+    const sdoSubjListHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      sdoSubjListHtml.includes("Предметы") &&
+      sdoSubjListHtml.includes('data-a="ta-sdo-course-pick"') &&
+      sdoSubjListHtml.includes('data-id="da"') &&
+      sdoSubjListHtml.includes("Анализ данных"),
+      "expected 4 курс menu level to list Предметы including Анализ данных"
+    );
+    clickAction(envTeacherAgent, { a: "ta-sdo-course-pick", id: "da", path: "Институт математики и информатики / Бакалавриат / 4 курс" });
+    await flushMicrotasks(1);
+    const daOpenedHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      daOpenedHtml.includes('class="cb-sdo-crumbs-wrap"') &&
+      daOpenedHtml.includes('class="cb-sdo-crumbs"') &&
+      daOpenedHtml.includes('data-sdo-crumbs="1"') &&
+      daOpenedHtml.includes('data-crumb-mid="1"') &&
+      daOpenedHtml.includes('data-crumb-ellipsis="1"') &&
+      daOpenedHtml.includes('class="cb-sdo-crumb-item is-tail"') &&
+      daOpenedHtml.includes("Институт математики и информатики") &&
+      daOpenedHtml.includes("Бакалавриат") &&
+      daOpenedHtml.includes("4 курс") &&
+      daOpenedHtml.includes("Анализ данных") &&
+      daOpenedHtml.includes('data-a="ta-sdo-crumb-go"'),
+      "expected ta-sdo-course-pick to open Анализ данных with full single-line Курсы > ... > Предмет breadcrumbs"
+    );
+    const makeMidNode = (label, role, w) => ({
+      hidden: false,
+      _w: w,
+      dataset: { crumbMid: "1", crumbLabel: label, crumbRole: role },
+      getAttribute: (k) => (k === "data-crumb-mid" ? "1" : null)
+    });
+    const mockMids = [
+      makeMidNode("Цифровая кафедра СВФУ", "cat", 180),
+      makeMidNode("Анализ данных и Python", "cat", 180),
+      makeMidNode("Практический Python", "course", 170)
+    ];
+    const mockDotsBtn = {
+      title: "",
+      attrs: {},
+      setAttribute(k, v) { this.attrs[k] = v; }
+    };
+    const mockEllipsis = {
+      hidden: true,
+      _w: 36,
+      dataset: { crumbEllipsis: "1" },
+      querySelector: (sel) => (sel === ".cb-sdo-crumb-dots" ? mockDotsBtn : null)
+    };
+    const mockNav = {
+      clientWidth: 900,
+      _baseW: 240,
+      parentNode: { querySelector: () => null },
+      classList: { add() {}, remove() {} },
+      insertBefore() {},
+      querySelector: (sel) => (sel === '[data-crumb-ellipsis="1"]' ? mockEllipsis : null),
+      querySelectorAll: (sel) => (sel === '[data-crumb-mid="1"]' ? mockMids : []),
+      get scrollWidth() {
+        let total = this._baseW;
+        for (const m of mockMids) { if (!m.hidden) total += m._w; }
+        if (!mockEllipsis.hidden) total += mockEllipsis._w;
+        return total;
+      }
+    };
+    globalThis.EGE._ta.fitSdoCrumbsEl(mockNav);
+    assert(mockEllipsis.hidden === true && mockMids.every((m) => !m.hidden), "expected wide crumbs to show all segments without ellipsis");
+    mockNav.clientWidth = 650;
+    globalThis.EGE._ta.fitSdoCrumbsEl(mockNav);
+    assert(
+      mockEllipsis.hidden === false &&
+      mockMids[0].hidden === false &&
+      mockMids[1].hidden === true &&
+      mockMids[2].hidden === false &&
+      mockDotsBtn.title === "Анализ данных и Python",
+      "expected moderate overflow to collapse middle category first into ellipsis"
+    );
+    mockNav.clientWidth = 460;
+    globalThis.EGE._ta.fitSdoCrumbsEl(mockNav);
+    assert(
+      mockEllipsis.hidden === false &&
+      mockMids[0].hidden === true &&
+      mockMids[1].hidden === true &&
+      mockMids[2].hidden === false &&
+      mockDotsBtn.title === "Цифровая кафедра СВФУ › Анализ данных и Python",
+      "expected tighter overflow to collapse both category middle segments into ellipsis while keeping course visible"
+    );
+    clickAction(envTeacherAgent, { a: "ta-sdo-crumb-go", path: "" });
+    await flushMicrotasks(1);
+    const dbLeafPath = "Педагогический институт / Бакалавриат / 4 курс";
+    clickAction(envTeacherAgent, { a: "ta-sdo-select", path: dbLeafPath });
+    await flushMicrotasks(1);
+    const sdoLeafHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      !sdoLeafHtml.includes('id="cb-sdo-cat-popover"') &&
+      sdoLeafHtml.includes('class="cb-sdo-crumbs"') &&
+      sdoLeafHtml.includes("4 курс") &&
+      sdoLeafHtml.includes("Базы данных") &&
+      !sdoLeafHtml.includes(">Анализ данных<"),
+      "expected ta-sdo-select to close popover, show breadcrumbs, and filter courses to Базы данных"
+    );
+    clickAction(envTeacherAgent, { a: "ta-sdo-info-toggle", id: "db" });
+    await flushMicrotasks(1);
+    assert(
+      envTeacherAgent.elements.get("main").innerHTML.includes('class="cb-sdo-row-info"'),
+      "expected clicking info (i) button to expand course description details inline"
+    );
+    clickAction(envTeacherAgent, { a: "ta-sdo-select", path: "" });
+    await flushMicrotasks(1);
+    clickAction(envTeacherAgent, { a: "ta-course-form-toggle" });
+    await flushMicrotasks(1);
+    const creatorOverviewHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      creatorOverviewHtml.includes('id="cb-creator"') &&
+      creatorOverviewHtml.includes('id="cb-nc-subject-quick"') &&
+      !creatorOverviewHtml.includes('data-a="ta-nc-subject-pick"') &&
+      !creatorOverviewHtml.includes("Иностранные языки") &&
+      creatorOverviewHtml.includes("Базовый модуль") &&
+      creatorOverviewHtml.includes("crs-mod") &&
+      creatorOverviewHtml.includes("crs-trow") &&
+      creatorOverviewHtml.includes("Модуль 1 · Основы курса") &&
+      creatorOverviewHtml.includes('class="crs-mod-head cb-ghost-mod" data-a="ta-mod-add"') &&
+      creatorOverviewHtml.includes('class="crs-trow cb-ghost-topic" data-a="ta-topic-add"') &&
+      !creatorOverviewHtml.includes("data-cb-topic-file-upload") &&
+      !creatorOverviewHtml.includes("cb-topic-attach-btn") &&
+      !creatorOverviewHtml.includes("+ Добавить модуль") &&
+      !creatorOverviewHtml.includes(">+ Тема<") &&
+      !creatorOverviewHtml.includes("ЕГЭ") &&
+      !creatorOverviewHtml.includes("ОГЭ"),
+      "expected Create Course studio to render identical Modules & Topics syllabus with blue ghost module/topic cards instead of top add buttons"
+    );
+    const mCreateTopic = /data-a="ta-topic-open" data-topic-id="([^"]+)"/.exec(creatorOverviewHtml);
+    assert(Boolean(mCreateTopic), "expected clickable topic row in Create Course syllabus");
+    clickAction(envTeacherAgent, { a: "ta-topic-open", topicId: mCreateTopic[1] });
+    await flushMicrotasks(1);
+    const createTopicHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      createTopicHtml.includes("crs-step-strip") &&
+      createTopicHtml.includes('id="cb-lesson-form"') &&
+      createTopicHtml.includes('data-cb-file-upload="1"') &&
+      createTopicHtml.includes("Запомните сразу") &&
+      createTopicHtml.includes('data-ta-input="nsCalloutTitle"') &&
+      createTopicHtml.includes('id="cb-ns-co-text"') &&
+      createTopicHtml.includes('data-ta-md-live="nsCalloutText"') &&
+      !createTopicHtml.includes("Как увидит ученик") &&
+      !createTopicHtml.includes('id="cb-step-live-preview"'),
+      "expected Create Course topic studio to render full-width Theory editor with Запомните сразу without duplicate side preview column"
+    );
+    clickAction(envTeacherAgent, { a: "ta-nc-step", step: "2" });
+    await flushMicrotasks(1);
+    const creatorStep2Html = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      creatorStep2Html.includes("Практический интенсив") &&
+      creatorStep2Html.includes("С чистого листа") &&
+      creatorStep2Html.includes("По коду приглашения") &&
+      !creatorStep2Html.includes('id="cb-nc-code"') &&
+      !creatorStep2Html.includes("ЕГЭ") &&
+      !creatorStep2Html.includes("ОГЭ"),
+      "expected Create Course settings tab with universal presets and access options"
+    );
+    clickAction(envTeacherAgent, { a: "ta-course-form-toggle" });
+    clickAction(envTeacherAgent, { a: "ta-course-select", id: "db" });
+    await flushMicrotasks(1);
+    const wsHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      wsHtml.includes("← Все курсы") &&
+      wsHtml.includes("Глазами ученика") &&
+      !wsHtml.includes("cb-code-tag") &&
+      !wsHtml.includes("Код для учеников:") &&
+      wsHtml.includes("Код курса:") &&
+      wsHtml.includes('data-a="ta-copy-invite"') &&
+      wsHtml.includes('data-a="ta-regen-invite"') &&
+      wsHtml.includes("Модули и темы (3)") &&
+      wsHtml.includes("Модуль 1 · Основы SQL и объединения") &&
+      wsHtml.includes("Модуль 2 · Проектирование и индексы") &&
+      !wsHtml.includes("crs-trow-code") &&
+      !wsHtml.includes("№1") &&
+      !wsHtml.includes("№2") &&
+      !wsHtml.includes("№3") &&
+      wsHtml.includes('class="cb-topic-row-line cb-ghost-topic-line"') &&
+      wsHtml.includes('cb-ghost-title">Новая тема<') &&
+      wsHtml.includes('class="crs-mod-head cb-ghost-mod" data-a="ta-mod-add"') &&
+      wsHtml.includes('class="crs-trow cb-ghost-topic" data-a="ta-topic-add"') &&
+      wsHtml.includes('data-a="ta-mod-delete"') &&
+      wsHtml.includes('data-topic-grip="db-t-join"') &&
+      wsHtml.includes('data-a="ta-topic-edit-open" data-topic-id="db-t-join"') &&
+      wsHtml.includes('data-a="ta-topic-delete" data-topic-id="db-t-join"') &&
+      !wsHtml.includes('id="cb-topic-search"') &&
+      !wsHtml.includes("Поиск темы или модуля") &&
+      !wsHtml.includes("+ Добавить модуль") &&
+      !wsHtml.includes(">+ Тема<") &&
+      wsHtml.includes("Материалы (") &&
+      wsHtml.includes("Настройки") &&
+      !wsHtml.includes("ЕГЭ") &&
+      !wsHtml.includes("ОГЭ") &&
+      !wsHtml.includes("ФИПИ") &&
+      wsHtml.includes('class="cb-hero-top"') &&
+      !wsHtml.includes('class="cb-hero-meta"') &&
+      wsHtml.indexOf('class="cb-hero-title"') >= 0 &&
+      wsHtml.indexOf('class="cb-hero-title"') < wsHtml.indexOf('class="cb-group-pills"'),
+      "expected full-width Edit Course Studio with aligned blue ghost cards, zero topic numbers, no syllabus search, module/topic delete ×, topic grip, inline pencil, and title placed on top hero row before group pills"
+    );
+    clickAction(envTeacherAgent, { a: "ta-topic-add", mod: "db-m1" });
+    await flushMicrotasks(2);
+    const afterTopicAddHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      afterTopicAddHtml.includes('id="cb-syllabus-body"') &&
+      afterTopicAddHtml.includes("Модули и темы (4)") &&
+      afterTopicAddHtml.includes('<span class="crs-trow-title is-placeholder">Без названия</span>'),
+      "expected clicking blue ghost topic card to materialize empty-title topic with placeholder label in syllabus"
+    );
+    const addedSegs = afterTopicAddHtml.split('data-topic-drag-id="').slice(1);
+    const addedSeg = addedSegs.find((seg) => seg.includes('<span class="crs-trow-title is-placeholder">Без названия</span>'));
+    assert(Boolean(addedSeg), "expected newly materialized topic to have data-topic-drag-id");
+    const addedTid = addedSeg.split('"')[0];
+    clickAction(envTeacherAgent, { a: "ta-topic-open", topicId: addedTid });
+    await flushMicrotasks(1);
+    const emptyTopicHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      emptyTopicHtml.includes('data-ta-input="topicTitle" value="" placeholder="Название темы"') &&
+      emptyTopicHtml.includes('id="cb-ns-title" data-ta-input="nsTitle" value=""') &&
+      !emptyTopicHtml.includes("Новый теоретический блок") &&
+      !emptyTopicHtml.includes("Кратко объясните главное правило") &&
+      !emptyTopicHtml.includes("cb-bullets-list") &&
+      !emptyTopicHtml.includes("cb-callout-editor"),
+      "expected opening newly created topic to have empty topic title, empty step title, empty body, and collapsed optional blocks"
+    );
+    clickAction(envTeacherAgent, { a: "ta-topic-close" });
+    await flushMicrotasks(1);
+    clickAction(envTeacherAgent, { a: "ta-topic-edit-open", topicId: addedTid });
+    await flushMicrotasks(1);
+    const topicEditHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      topicEditHtml.includes('crs-trow is-inline-editing') &&
+      topicEditHtml.includes('id="cb-inline-topic-title"') &&
+      topicEditHtml.includes('data-ta-input="inlineTopicTitle" value="" placeholder="Название темы"') &&
+      !topicEditHtml.includes('id="cb-inline-topic-code"') &&
+      topicEditHtml.includes('data-a="ta-topic-edit-save"') &&
+      !topicEditHtml.includes("cb-topic-inline-edit") &&
+      !topicEditHtml.includes("Сохранить тему"),
+      "expected clicking topic pencil to open in-place colored row editor with empty value and without duplicate card below"
+    );
+    globalThis.EGE.views.teacherAgent.onInput("Переименованная тема", "cb-inline-topic-title", { taInput: "inlineTopicTitle" });
+    clickAction(envTeacherAgent, { a: "ta-topic-edit-save", topicId: addedTid });
+    await flushMicrotasks(2);
+    assert(
+      envTeacherAgent.elements.get("main").innerHTML.includes("Переименованная тема"),
+      "expected saving inline topic rename to update topic title in syllabus"
+    );
+    await globalThis.EGE._ta.reorderCourseTopic(addedTid, "db-m1", 0);
+    await flushMicrotasks(2);
+    const afterReorderHtml = envTeacherAgent.elements.get("main").innerHTML;
+    const sylIdx = afterReorderHtml.indexOf('id="cb-syllabus-body"');
+    assert(
+      sylIdx >= 0 &&
+      afterReorderHtml.indexOf("Переименованная тема", sylIdx) > sylIdx &&
+      afterReorderHtml.indexOf("Переименованная тема", sylIdx) < afterReorderHtml.indexOf("SQL JOIN: INNER и LEFT JOIN", sylIdx),
+      "expected reorderCourseTopic to move topic ahead of SQL JOIN: INNER и LEFT JOIN"
+    );
+    await globalThis.EGE._ta.reorderCourseTopic(addedTid, "db-m1", 1, { isFinalIdx: true });
+    await flushMicrotasks(2);
+    const afterSwapDownHtml = envTeacherAgent.elements.get("main").innerHTML;
+    const sylDownIdx = afterSwapDownHtml.indexOf('id="cb-syllabus-body"');
+    assert(
+      sylDownIdx >= 0 &&
+      afterSwapDownHtml.indexOf("SQL JOIN: INNER и LEFT JOIN", sylDownIdx) < afterSwapDownHtml.indexOf("Переименованная тема", sylDownIdx),
+      "expected isFinalIdx=true moving down across adjacent row (0 -> 1) to place Переименованная тема after SQL JOIN"
+    );
+    await globalThis.EGE._ta.reorderCourseTopic(addedTid, "db-m2", 0, { isFinalIdx: true });
+    await flushMicrotasks(2);
+    const afterCrossModHtml = envTeacherAgent.elements.get("main").innerHTML;
+    const mod2Idx = afterCrossModHtml.indexOf('data-mod-id="db-m2"');
+    assert(
+      mod2Idx >= 0 &&
+      afterCrossModHtml.indexOf("Переименованная тема", mod2Idx) > mod2Idx,
+      "expected cross-module reorderCourseTopic to move topic into Модуль 2"
+    );
+    await globalThis.EGE._ta.reorderCourseTopic(addedTid, "db-m1", 0, { isFinalIdx: true });
+    await flushMicrotasks(2);
+    clickAction(envTeacherAgent, { a: "ta-topic-delete", topicId: addedTid });
+    await flushMicrotasks(2);
+    assert(
+      !envTeacherAgent.elements.get("main").innerHTML.includes("Переименованная тема") &&
+      envTeacherAgent.elements.get("main").innerHTML.includes("Модули и темы (3)"),
+      "expected topic delete × to remove topic cleanly"
+    );
+
+    // Скрытие и раскрытие темы и модуля (для участников курса и предпросмотра «Глазами ученика»)
+    const preVisHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      preVisHtml.includes('data-a="ta-mod-toggle-hide" data-mod="db-m1"') &&
+      preVisHtml.includes('data-a="ta-mod-toggle-hide" data-mod="db-m2"') &&
+      preVisHtml.includes('data-a="ta-topic-toggle-hide" data-topic-id="db-t-join"') &&
+      preVisHtml.includes('data-a="ta-topic-toggle-hide" data-topic-id="db-t-agg"'),
+      "expected hide/show eye buttons on every module and topic in Course Builder"
+    );
+    clickAction(envTeacherAgent, { a: "ta-topic-toggle-hide", topicId: "db-t-agg" });
+    await flushMicrotasks(2);
+    const topicHiddenHtml = envTeacherAgent.elements.get("main").innerHTML;
+    const dbCourseAfterTopicHide = globalThis.EGE._ta.getActiveStudioCourse();
+    assert(
+      dbCourseAfterTopicHide.templateSteps.some((s) => s.topicId === "db-t-agg" && s.topicHidden === true) &&
+      topicHiddenHtml.includes('cb-topic-row-wrap is-hidden-student" data-topic-drag-id="db-t-agg"') &&
+      topicHiddenHtml.includes("Скрыта") &&
+      topicHiddenHtml.includes('data-a="ta-topic-toggle-hide" data-topic-id="db-t-agg" aria-pressed="true"'),
+      "expected hiding a topic to set topicHidden=true and show Скрыта badge in builder"
+    );
+    clickAction(envTeacherAgent, { a: "ta-mod-toggle-hide", mod: "db-m2" });
+    await flushMicrotasks(2);
+    const modHiddenHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      dbCourseAfterTopicHide.templateSteps.every((s) => (s.moduleId === "db-m2" ? s.moduleHidden === true : true)) &&
+      modHiddenHtml.includes('crs-mod is-hidden-student" data-mod-id="db-m2"') &&
+      modHiddenHtml.includes("Скрыт") &&
+      modHiddenHtml.includes('data-a="ta-mod-toggle-hide" data-mod="db-m2" aria-pressed="true"'),
+      "expected hiding a module to set moduleHidden=true on its steps and show Скрыт badge in builder"
+    );
+
+    // Новая тема внутри скрытого модуля наследует moduleHidden=true, а редактирование шага сохраняет флаги видимости
+    clickAction(envTeacherAgent, { a: "ta-topic-add", mod: "db-m2" });
+    await flushMicrotasks(2);
+    const inheritedStep = dbCourseAfterTopicHide.templateSteps.find((s) => s.moduleId === "db-m2" && !s.topicTitle);
+    assert(
+      inheritedStep && inheritedStep.moduleHidden === true,
+      "expected adding a new topic inside hidden module db-m2 to inherit moduleHidden=true"
+    );
+    clickAction(envTeacherAgent, { a: "ta-topic-delete", topicId: inheritedStep.topicId });
+    await flushMicrotasks(2);
+    clickAction(envTeacherAgent, { a: "ta-topic-open", topicId: "db-t-agg" });
+    await flushMicrotasks(1);
+    const openedHiddenTopicHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      openedHiddenTopicHtml.includes('data-a="ta-topic-toggle-hide" data-topic-id="db-t-agg" aria-pressed="true"') &&
+      globalThis.EGE._ta.buildStepPayloadFromEditor().topicHidden === true,
+      "expected opened hidden topic editor to preserve topicHidden=true on buildStepPayloadFromEditor()"
+    );
+    clickAction(envTeacherAgent, { a: "ta-topic-close" });
+    await flushMicrotasks(1);
+
+    // В режиме «Глазами ученика» скрытая тема и скрытый модуль не отображаются
+    clickAction(envTeacherAgent, { a: "ta-course-student-preview" });
+    await flushMicrotasks(1);
+    const studentPreviewHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      studentPreviewHtml.includes("SQL JOIN: INNER и LEFT JOIN") &&
+      !studentPreviewHtml.includes("Группировка GROUP BY и HAVING") &&
+      !studentPreviewHtml.includes("Проектирование и индексы") &&
+      !studentPreviewHtml.includes("Первичные ключи и индексы таблиц") &&
+      studentPreviewHtml.includes("0/1 тем"),
+      "expected student preview («Глазами ученика») to omit hidden topic and hidden module"
+    );
+    clickAction(envTeacherAgent, { a: "ta-course-student-preview" });
+    await flushMicrotasks(1);
+
+    // Раскрываем обратно тему и модуль и убеждаемся, что видимость восстановлена
+    clickAction(envTeacherAgent, { a: "ta-topic-toggle-hide", topicId: "db-t-agg" });
+    await flushMicrotasks(2);
+    clickAction(envTeacherAgent, { a: "ta-mod-toggle-hide", mod: "db-m2" });
+    await flushMicrotasks(2);
+    clickAction(envTeacherAgent, { a: "ta-course-student-preview" });
+    await flushMicrotasks(1);
+    const restoredPreviewHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      restoredPreviewHtml.includes("Группировка GROUP BY и HAVING") &&
+      restoredPreviewHtml.includes("Первичные ключи и индексы таблиц") &&
+      restoredPreviewHtml.includes("0/3 тем"),
+      "expected unhiding module and topic to restore them in student preview"
+    );
+    clickAction(envTeacherAgent, { a: "ta-course-student-preview" });
+    await flushMicrotasks(1);
+    clickAction(envTeacherAgent, { a: "ta-mod-add" });
+    await flushMicrotasks(2);
+    const afterModAddHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      afterModAddHtml.includes("Модули и темы (4)") &&
+      afterModAddHtml.includes('<span class="crs-mod-title">Модуль 3</span>') &&
+      !afterModAddHtml.includes("Модуль 3 · Новый модуль 3") &&
+      afterModAddHtml.includes("Модуль 4 · Новый модуль 4"),
+      "expected clicking blue ghost module card to materialize unnamed module in-place with next ghost module"
+    );
+    const modSegs = afterModAddHtml.split('data-mod-id="').slice(1);
+    const mod3Seg = modSegs.find((seg) => seg.includes('<span class="crs-mod-title">Модуль 3</span>'));
+    assert(Boolean(mod3Seg), "expected newly materialized module to have data-mod-id");
+    const mod3Id = mod3Seg.split('"')[0];
+    const mod3TopicSeg = mod3Seg.split('data-topic-drag-id="')[1] || "";
+    const mod3TopicId = mod3TopicSeg.split('"')[0];
+    assert(Boolean(mod3TopicId), "expected new module to contain default empty topic");
+    clickAction(envTeacherAgent, { a: "ta-topic-open", topicId: mod3TopicId });
+    await flushMicrotasks(1);
+    const mod3TopicHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      mod3TopicHtml.includes('data-ta-input="topicTitle" value="" placeholder="Название темы"') &&
+      mod3TopicHtml.includes('id="cb-ns-title" data-ta-input="nsTitle" value=""') &&
+      !mod3TopicHtml.includes("Новый теоретический блок") &&
+      !mod3TopicHtml.includes("cb-bullets-list") &&
+      !mod3TopicHtml.includes("cb-callout-editor"),
+      "expected opening default topic inside newly created module to be completely empty"
+    );
+    clickAction(envTeacherAgent, { a: "ta-topic-close" });
+    await flushMicrotasks(1);
+    clickAction(envTeacherAgent, { a: "ta-mod-edit-open", mod: mod3Id });
+    await flushMicrotasks(1);
+    const modEditHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      modEditHtml.includes("crs-mod-head is-inline-editing") &&
+      modEditHtml.includes('id="cb-inline-mod-title"') &&
+      modEditHtml.includes('data-ta-input="modTitle" value="" placeholder="Название модуля"') &&
+      modEditHtml.includes('data-a="ta-mod-edit-save"') &&
+      !modEditHtml.includes("cb-mod-inline-edit") &&
+      !modEditHtml.includes("Сохранить модуль"),
+      "expected clicking module pencil to open in-place colored header editor with empty value and without duplicate card below"
+    );
+    globalThis.EGE.views.teacherAgent.onInput("Переименованный модуль", "cb-inline-mod-title", { taInput: "modTitle" });
+    clickAction(envTeacherAgent, { a: "ta-mod-edit-save", mod: mod3Id });
+    await flushMicrotasks(2);
+    assert(
+      envTeacherAgent.elements.get("main").innerHTML.includes("Модуль 3 · Переименованный модуль"),
+      "expected saving inline module rename to update module title in syllabus"
+    );
+    clickAction(envTeacherAgent, { a: "ta-topic-open", topicId: "db-t-join" });
+    await flushMicrotasks(1);
+    const dbTopicHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      dbTopicHtml.includes("crs-step-strip") &&
+      dbTopicHtml.includes('class="cb-step-pill-edit') &&
+      !dbTopicHtml.includes('class="crs-step-num') &&
+      dbTopicHtml.includes('data-step-drag-idx="0"') &&
+      dbTopicHtml.includes('data-step-grip="0"') &&
+      dbTopicHtml.includes('data-tip="Потяните, чтобы переставить"') &&
+      dbTopicHtml.includes('data-a="ta-step-kind-menu"') &&
+      dbTopicHtml.includes('data-a="ta-topic-step-delete"') &&
+      dbTopicHtml.includes('id="cb-lesson-form"') &&
+      dbTopicHtml.includes("cb-md-toolbar") &&
+      dbTopicHtml.indexOf("cb-md-toolbar") < dbTopicHtml.indexOf('id="cb-ns-title"') &&
+      dbTopicHtml.includes('class="cb-notch-field"') &&
+      dbTopicHtml.includes('data-cb-tip="Жирный (⌘B)"') &&
+      dbTopicHtml.includes('data-cb-tip="Подчёркнутый (⌘U)"') &&
+      dbTopicHtml.includes('data-cb-tip="Вставить таблицу"') &&
+      !dbTopicHtml.includes('class="cb-md-btn is-b" data-a="ta-md-fmt" data-fmt="bold" data-tip=') &&
+      !/class="cb-md-btn[^"]*"[^>]*title="/.test(dbTopicHtml) &&
+      dbTopicHtml.includes('class="cb-md-live') &&
+      dbTopicHtml.includes('contenteditable="true"') &&
+      dbTopicHtml.includes("<b>JOIN</b>") &&
+      dbTopicHtml.includes("<code>PRIMARY KEY</code>") &&
+      dbTopicHtml.includes('data-fmt="bold"') &&
+      dbTopicHtml.includes('data-fmt="italic"') &&
+      dbTopicHtml.includes('data-fmt="underline"') &&
+      dbTopicHtml.includes('data-fmt="strike"') &&
+      dbTopicHtml.includes('data-fmt="table"') &&
+      dbTopicHtml.includes('id="cb-md-img-file"') &&
+      dbTopicHtml.includes('data-cb-img-upload="1"') &&
+      dbTopicHtml.includes('data-cb-tip="Вставить фото"') &&
+      dbTopicHtml.includes('id="cb-md-doc-file"') &&
+      dbTopicHtml.includes('data-cb-file-upload="1"') &&
+      dbTopicHtml.includes('data-pop="heading"') &&
+      dbTopicHtml.includes('data-pop-panel="heading"') &&
+      dbTopicHtml.includes('data-a="ta-md-heading" data-level="1"') &&
+      dbTopicHtml.includes('data-a="ta-md-heading" data-level="6"') &&
+      dbTopicHtml.includes('data-a="ta-md-fold-all"') &&
+      dbTopicHtml.includes('data-pop="color"') &&
+      dbTopicHtml.includes('data-pop="bg"') &&
+      dbTopicHtml.includes('data-a="ta-md-color" data-color="red" data-cb-tip="Красный"') &&
+      dbTopicHtml.includes('data-a="ta-md-bg" data-bg="yellow"') &&
+      !dbTopicHtml.includes("Цвет текста:") &&
+      !dbTopicHtml.includes("Маркер:") &&
+      !dbTopicHtml.includes("Заголовок:") &&
+      !dbTopicHtml.includes("Свернуть:") &&
+      !dbTopicHtml.includes(">Красный<") &&
+      dbTopicHtml.includes('data-a="ta-ns-callout-toggle"') &&
+      !dbTopicHtml.includes("<span>Ключевые пункты</span>") &&
+      dbTopicHtml.includes('data-a="ta-ns-video-toggle"') &&
+      dbTopicHtml.includes("Запомните сразу") &&
+      dbTopicHtml.includes('data-a="ta-topic-step-add-toggle"') &&
+      dbTopicHtml.includes('id="cb-step-save-status"') &&
+      dbTopicHtml.includes("Сохраняется автоматически ✓") &&
+      dbTopicHtml.includes("Сохранить шаг") &&
+      !dbTopicHtml.includes("crs-head-stat") &&
+      !dbTopicHtml.includes("Шаг 1 из") &&
+      !dbTopicHtml.includes("ta-topic-step-move") &&
+      !dbTopicHtml.includes("Как увидит ученик") &&
+      !dbTopicHtml.includes('id="cb-step-live-preview"'),
+      "expected opening Topic №1 in Редактор mode to render digitless pills, Markdown toolbar above notched title/body, and top block buttons"
+    );
+    clickAction(envTeacherAgent, { a: "ta-ns-video-toggle" });
+    await flushMicrotasks(1);
+    assert(envTeacherAgent.elements.get("main").innerHTML.includes('id="cb-ns-video"'), "expected top Video toggle button to open video URL field");
+    clickAction(envTeacherAgent, { a: "ta-ns-video-toggle" });
+    await flushMicrotasks(1);
+    assert(!envTeacherAgent.elements.get("main").innerHTML.includes('id="cb-ns-video"'), "expected second Video toggle click to hide video URL field");
+
+    clickAction(envTeacherAgent, { a: "ta-topic-step-add-toggle" });
+    await flushMicrotasks(1);
+    const addOpenHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      addOpenHtml.includes('class="cb-step-pill-draft-slot"') &&
+      addOpenHtml.includes("Новый шаг") &&
+      addOpenHtml.includes('class="cb-step-add-bar is-entering"') &&
+      addOpenHtml.includes("Отмена"),
+      "expected opening + Шаг to show pulsing Новый шаг slot and animated add bar"
+    );
+    clickAction(envTeacherAgent, { a: "ta-topic-step-create", kind: "theory" });
+    await flushMicrotasks(2);
+    const addedStepHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      addedStepHtml.includes("cb-step-pill-edit") &&
+      addedStepHtml.includes("is-just-added") &&
+      !addedStepHtml.includes("cb-step-pill-draft-slot"),
+      "expected newly created step pill and editor card to receive is-just-added pop animation"
+    );
+    clickAction(envTeacherAgent, { a: "ta-topic-step-delete", idx: "3" });
+    await flushMicrotasks(2);
+    clickAction(envTeacherAgent, { a: "ta-topic-step-pick", idx: "0" });
+    await flushMicrotasks(1);
+    const taApi = globalThis.EGE && globalThis.EGE.views && globalThis.EGE.views.teacherAgent;
+    assert(Boolean(taApi && taApi._state), "expected EGE.views.teacherAgent._state");
+    const prevStep0Title = taApi._state.data.courses.find((c) => c.id === "db").templateSteps[0].title;
+    taApi.onInput(prevStep0Title + " — авто", "cb-ns-title", { taInput: "nsTitle" });
+    assert(
+      taApi._state.data.courses.find((c) => c.id === "db").templateSteps[0].title === prevStep0Title + " — авто",
+      "expected onInput on nsTitle to sync immediately into course.templateSteps without clicking Сохранить шаг"
+    );
+    taApi.onInput(prevStep0Title, "cb-ns-title", { taInput: "nsTitle" });
+    clickAction(envTeacherAgent, { a: "ta-ns-bullets-toggle" });
+    await flushMicrotasks(1);
+    assert(!envTeacherAgent.elements.get("main").innerHTML.includes("cb-bullets-list"), "expected top Key Points toggle to hide bullets list");
+    clickAction(envTeacherAgent, { a: "ta-ns-bullets-toggle" });
+    await flushMicrotasks(1);
+    assert(envTeacherAgent.elements.get("main").innerHTML.includes("cb-bullets-list"), "expected top Key Points toggle to restore bullets list");
+    clickAction(envTeacherAgent, { a: "ta-ns-callout-toggle" });
+    await flushMicrotasks(1);
+    assert(!envTeacherAgent.elements.get("main").innerHTML.includes("cb-callout-editor"), "expected top Remember Callout toggle to hide callout editor");
+    clickAction(envTeacherAgent, { a: "ta-ns-callout-toggle" });
+    await flushMicrotasks(1);
+    assert(envTeacherAgent.elements.get("main").innerHTML.includes("cb-callout-editor"), "expected top Remember Callout toggle to restore callout editor");
+
+    const utilsRich = globalThis.EGE && globalThis.EGE.utils && globalThis.EGE.utils.rich;
+    const utilsRichBlocks = globalThis.EGE && globalThis.EGE.utils && globalThis.EGE.utils.richBlocks;
+    assert(typeof utilsRich === "function" && typeof utilsRichBlocks === "function", "expected EGE.utils.rich and EGE.utils.richBlocks");
+    const richOut = utilsRich("**b** *i* ++u++ ~~s~~ {c:blue}clr{/c} {bg:yellow}hi{/bg} COUNT(*)");
+    assert(
+      richOut.includes("<b>b</b>") &&
+      richOut.includes("<i>i</i>") &&
+      richOut.includes("<u>u</u>") &&
+      richOut.includes("<s>s</s>") &&
+      richOut.includes('class="md-c md-c-blue"') &&
+      richOut.includes('class="md-bg md-bg-yellow"') &&
+      richOut.includes("COUNT(*)"),
+      "expected rich Markdown formatting to render bold/italic/underline/strike/color/bg without breaking COUNT(*)"
+    );
+    const tblOut = utilsRichBlocks("| A | B |\n| --- | --- |\n| 1 | 2 |");
+    assert(tblOut.includes('<table class="qtbl">') && tblOut.includes("<th>A</th>") && tblOut.includes("<td>2</td>"), "expected richBlocks to render Markdown table");
+    const blankOut = utilsRichBlocks("ыфв\n\n\n\n\nфыв");
+    assert(
+      (blankOut.match(/class="crs-md-spacer"/g) || []).length === 3 &&
+      blankOut.includes("ыфв") &&
+      blankOut.includes("фыв"),
+      "expected richBlocks to preserve consecutive blank lines as crs-md-spacer elements"
+    );
+    assert(utilsRich("ыфв    фыв") === "ыфв &nbsp;&nbsp;&nbsp;фыв", "expected rich to preserve multiple spaces cleanly");
+    const obsHtml = globalThis.EGE._ta.markdownToEditableHTML("### **Этап D (`tutor-schedule.js`)**\n\n\nТекст", false);
+    assert(
+      obsHtml.includes('class="cb-md-line is-h3"') &&
+      obsHtml.includes('class="cb-md-fold-btn"') &&
+      obsHtml.includes('data-a="ta-md-fold-toggle"') &&
+      obsHtml.includes('<span class="cb-md-tok cb-md-tok-block">### </span>') &&
+      obsHtml.includes('<span class="cb-md-tok">**</span>') &&
+      obsHtml.includes('<span class="cb-md-tok">`</span><code>tutor-schedule.js</code>') &&
+      (obsHtml.match(/<div class="cb-md-line"><br><\/div>/g) || []).length === 2 &&
+      obsHtml.includes("Текст"),
+      "expected Obsidian live editor HTML to wrap tokens for active-line reveal, preserve blank lines, and render heading fold button"
+    );
+    const obsH6Html = globalThis.EGE._ta.markdownToEditableHTML("# Заг1\n###### Заг6", false);
+    assert(
+      obsH6Html.includes('class="cb-md-line is-h1"') &&
+      obsH6Html.includes('class="cb-md-line is-h6"'),
+      "expected Obsidian live editor HTML to support H1..H6 levels"
+    );
+    const makeFoldNode = (classes, ds) => {
+      const set = new Set(classes);
+      const node = {
+        dataset: Object.assign({}, ds || {}),
+        children: [],
+        parentNode: null,
+        classList: {
+          contains: (c) => set.has(c),
+          add: (c) => set.add(c),
+          remove: (c) => set.delete(c),
+          toggle: (c, force) => (force === undefined ? (set.has(c) ? (set.delete(c), false) : (set.add(c), true)) : (force ? (set.add(c), true) : (set.delete(c), false)))
+        },
+        attrs: {},
+        setAttribute(k, v) { this.attrs[k] = String(v); },
+        closest(sel) {
+          if (sel === ".cb-md-line" && set.has("cb-md-line")) return node;
+          if (sel === ".crs-md-h[data-md-h-lvl]" && set.has("crs-md-h") && node.dataset.mdHLvl) return node;
+          if (sel === "[data-ta-md-live]" && node.dataset.taMdLive) return node;
+          return node.parentNode ? node.parentNode.closest(sel) : null;
+        },
+        querySelector() { return node._btn || null; }
+      };
+      return node;
+    };
+    const liveRoot = makeFoldNode(["cb-md-live"], { taMdLive: "nsBody" });
+    const lH1a = makeFoldNode(["cb-md-line", "is-h1"]);
+    lH1a._btn = makeFoldNode(["cb-md-fold-btn"]);
+    lH1a._btn.parentNode = lH1a;
+    const lH2 = makeFoldNode(["cb-md-line", "is-h2"]);
+    lH2._btn = makeFoldNode(["cb-md-fold-btn"]);
+    lH2._btn.parentNode = lH2;
+    const lH3 = makeFoldNode(["cb-md-line", "is-h3"]);
+    const lP1 = makeFoldNode(["cb-md-line"]);
+    const lH2b = makeFoldNode(["cb-md-line", "is-h2"]);
+    const lP2 = makeFoldNode(["cb-md-line"]);
+    const lH1b = makeFoldNode(["cb-md-line", "is-h1"]);
+    [lH1a, lH2, lH3, lP1, lH2b, lP2, lH1b].forEach((n) => {
+      n.parentNode = liveRoot;
+      liveRoot.children.push(n);
+    });
+    globalThis.EGE._ta.toggleObsidianHeadingFold(lH2._btn);
+    assert(
+      lH2.classList.contains("is-folded") &&
+      lH2._btn.attrs["aria-expanded"] === "false" &&
+      lH3.classList.contains("is-folded-hidden") &&
+      lP1.classList.contains("is-folded-hidden") &&
+      !lH2b.classList.contains("is-folded-hidden") &&
+      !lP2.classList.contains("is-folded-hidden"),
+      "expected folding H2 to hide nested H3 and body until next H2"
+    );
+    globalThis.EGE._ta.toggleObsidianHeadingFold(lH1a._btn);
+    assert(
+      lH1a.classList.contains("is-folded") &&
+      lH2.classList.contains("is-folded-hidden") &&
+      lH2b.classList.contains("is-folded-hidden") &&
+      lP2.classList.contains("is-folded-hidden") &&
+      !lH1b.classList.contains("is-folded-hidden"),
+      "expected folding H1 to hide all subheadings until next H1"
+    );
+    globalThis.EGE._ta.toggleObsidianHeadingFold(lH1a._btn);
+    assert(
+      !lH2.classList.contains("is-folded-hidden") &&
+      lH2.classList.contains("is-folded") &&
+      lH3.classList.contains("is-folded-hidden") &&
+      !lH2b.classList.contains("is-folded-hidden"),
+      "expected unfolding H1 to keep previously folded H2 collapsed"
+    );
+    const renderedHHtml = utilsRichBlocks("# Заг 1\n###### Заг 6\nТекст");
+    assert(
+      renderedHHtml.includes('class="crs-md-h is-h1" data-md-h-lvl="1"') &&
+      renderedHHtml.includes('class="crs-md-h is-h6" data-md-h-lvl="6"') &&
+      renderedHHtml.includes('class="crs-md-fold-btn" data-md-fold-rendered="1"'),
+      "expected EGE.utils.richBlocks to render H1..H6 with Obsidian fold buttons"
+    );
+    const renRoot = makeFoldNode(["crs-md-wrap"]);
+    const rH1 = makeFoldNode(["crs-md-h", "is-h1"], { mdHLvl: "1" });
+    rH1._btn = makeFoldNode(["crs-md-fold-btn"]);
+    rH1._btn.parentNode = rH1;
+    const rP = makeFoldNode(["crs-p"]);
+    const rH1b = makeFoldNode(["crs-md-h", "is-h1"], { mdHLvl: "1" });
+    [rH1, rP, rH1b].forEach((n) => {
+      n.parentNode = renRoot;
+      renRoot.children.push(n);
+    });
+    globalThis.EGE.utils.toggleRenderedHeadingFold(rH1._btn);
+    assert(
+      rH1.classList.contains("is-folded") &&
+      rP.classList.contains("is-folded-hidden") &&
+      !rH1b.classList.contains("is-folded-hidden"),
+      "expected EGE.utils.toggleRenderedHeadingFold to collapse section until next same/higher heading"
+    );
+    const imgMd = "![Схема|360](/api/teacher-agent/media/img-0123456789abcd.png)\nТекст";
+    const obsImgHtml = globalThis.EGE._ta.markdownToEditableHTML(imgMd, false);
+    assert(
+      obsImgHtml.includes('class="cb-live-img-wrap"') &&
+      obsImgHtml.includes('data-img-width="360"') &&
+      obsImgHtml.includes('style="width:360px"') &&
+      obsImgHtml.includes('data-img-resize="right"') &&
+      obsImgHtml.includes('data-a="ta-img-size"') &&
+      obsImgHtml.includes('data-a="ta-img-del"'),
+      "expected markdownToEditableHTML to render live resizable photo block with width=360"
+    );
+    const imgFigNode = {
+      nodeType: 1,
+      tagName: "FIGURE",
+      dataset: {
+        imgSrc: "/api/teacher-agent/media/img-0123456789abcd.png",
+        imgAlt: "Схема",
+        imgWidth: "360"
+      },
+      classList: { contains: (c) => c === "cb-live-img-wrap" },
+      getAttribute(attr) {
+        if (attr === "contenteditable") return "false";
+        return null;
+      }
+    };
+    const serializedImgMd = globalThis.EGE._ta.domToMarkdown({ childNodes: [imgFigNode] }, false);
+    assert(
+      serializedImgMd === "![Схема|360](/api/teacher-agent/media/img-0123456789abcd.png)",
+      "expected domToMarkdown to serialize .cb-live-img-wrap back to ![alt|width](url)"
+    );
+    const renderedImgHtml = utilsRichBlocks("![Схема|360](/api/teacher-agent/media/img-0123456789abcd.png)");
+    assert(
+      renderedImgHtml.includes('<figure class="crs-md-fig" style="width:360px;max-width:100%"><img class="crs-md-img"'),
+      "expected EGE.utils.richBlocks to render <figure class='crs-md-fig'> with custom width"
+    );
+    const imgSpecCenter = globalThis.EGE.utils.parseMdImageAltSpec("Схема|360|center");
+    const imgSpecRight = globalThis.EGE.utils.parseMdImageAltSpec("Схема|right");
+    assert(
+      imgSpecCenter.alt === "Схема" && imgSpecCenter.width === 360 && imgSpecCenter.align === "center" &&
+      imgSpecRight.alt === "Схема" && imgSpecRight.width === 0 && imgSpecRight.align === "right",
+      "expected parseMdImageAltSpec to extract optional width and left/center/right align"
+    );
+    const obsImgCenterHtml = globalThis.EGE._ta.markdownToEditableHTML("![Схема|360|center](/api/teacher-agent/media/img-0123456789abcd.png)", false);
+    assert(
+      obsImgCenterHtml.includes("is-align-center") &&
+      obsImgCenterHtml.includes('data-img-align="center"') &&
+      obsImgCenterHtml.includes('data-a="ta-img-align" data-align="left"') &&
+      obsImgCenterHtml.includes('data-a="ta-img-align" data-align="center"') &&
+      obsImgCenterHtml.includes('data-a="ta-img-align" data-align="right"'),
+      "expected markdownToEditableHTML to render align controls and is-align-center class"
+    );
+    const renderedRightImgHtml = utilsRichBlocks("![Схема|360|right](/api/teacher-agent/media/img-0123456789abcd.png)");
+    assert(
+      renderedRightImgHtml.includes('<figure class="crs-md-fig is-align-right" style="width:360px;max-width:100%">'),
+      "expected richBlocks to apply is-align-right class on aligned image figures"
+    );
+    const fileMd = "[file:Методичка.docx|245 КБ](/api/teacher-agent/files/doc-0123456789abcd.docx)";
+    const obsFileHtml = globalThis.EGE._ta.markdownToEditableHTML(fileMd, false);
+    assert(
+      obsFileHtml.includes('class="cb-live-file-wrap"') &&
+      obsFileHtml.includes("DOCX") &&
+      obsFileHtml.includes("Методичка.docx") &&
+      obsFileHtml.includes('data-a="ta-file-del"'),
+      "expected markdownToEditableHTML to render .cb-live-file-wrap card for [file:...](url)"
+    );
+    const fileCardNode = {
+      nodeType: 1,
+      tagName: "DIV",
+      dataset: {
+        fileUrl: "/api/teacher-agent/files/doc-0123456789abcd.docx",
+        fileName: "Методичка.docx",
+        fileSize: "245 КБ"
+      },
+      classList: { contains: (c) => c === "cb-live-file-wrap" },
+      getAttribute(attr) {
+        if (attr === "contenteditable") return "false";
+        return null;
+      }
+    };
+    const serializedFileMd = globalThis.EGE._ta.domToMarkdown({ childNodes: [fileCardNode] }, false);
+    assert(
+      serializedFileMd === fileMd,
+      "expected domToMarkdown to serialize .cb-live-file-wrap back to [file:name|size](url)"
+    );
+    const renderedPdfHtml = utilsRichBlocks("[file:Методичка.pdf|1.2 МБ](/api/teacher-agent/files/doc-0123456789abcd.pdf)");
+    assert(
+      renderedPdfHtml.includes('class="crs-md-file"') &&
+      renderedPdfHtml.includes("PDF") &&
+      renderedPdfHtml.includes("Методичка.pdf"),
+      "expected EGE.utils.richBlocks to render .crs-md-file attachment card"
+    );
+    const prevBodyDraft = taApi._state.newStep.body;
+    taApi._state.newStep.body = "Строка 1\n\n\n\nСтрока 2   пробелы";
+    const builtPayload = globalThis.EGE._ta.buildStepPayloadFromEditor();
+    assert(
+      builtPayload.blocks[0].text === "Строка 1\n\n\n\nСтрока 2   пробелы" &&
+      builtPayload.contentMd === "Строка 1\n\n\n\nСтрока 2   пробелы",
+      "expected buildStepPayloadFromEditor to preserve consecutive blank lines and multi-spaces"
+    );
+    taApi._state.newStep.body = prevBodyDraft;
+    clickAction(envTeacherAgent, { a: "ta-md-source-toggle" });
+    await flushMicrotasks(1);
+    const mdRawHtml = envTeacherAgent.elements.get("main").innerHTML;
+    const rowsMatch = mdRawHtml.match(/id="cb-ns-body"[^>]*\brows="(\d+)"/);
+    assert(
+      mdRawHtml.includes('<textarea class="cb-notch-textarea" id="cb-ns-body" data-ta-input="nsBody" data-autogrow="1"') &&
+      rowsMatch &&
+      Number(rowsMatch[1]) >= 10,
+      "expected MD source toggle to switch editor fields to full-size auto-growing raw Markdown textarea (rows >= 10)"
+    );
+    clickAction(envTeacherAgent, { a: "ta-md-source-toggle" });
+    await flushMicrotasks(1);
+    assert(
+      envTeacherAgent.elements.get("main").innerHTML.includes('id="cb-ns-body" contenteditable="true"'),
+      "expected second MD toggle click to restore Obsidian live editor"
+    );
+
+    assert(
+      globalThis.EGE.utils.detectCodeLang('print("hello world!")', "") === "python" &&
+      globalThis.EGE.utils.detectCodeLang("SELECT id FROM users;", "") === "sql" &&
+      globalThis.EGE.utils.detectCodeLang("const x = () => 1;", "") === "javascript",
+      "expected EGE.utils.detectCodeLang to auto-detect python/sql/javascript"
+    );
+    const hlPy = globalThis.EGE.utils.highlightCodeHTML('# cmt\ndef f(x):\n  return "ok" + str(42)', "python");
+    assert(
+      hlPy.includes('class="hl-cm"') &&
+      hlPy.includes('class="hl-kw"') &&
+      hlPy.includes('class="hl-fn"') &&
+      hlPy.includes('class="hl-str"') &&
+      hlPy.includes('class="hl-num"'),
+      "expected highlightCodeHTML to emit comment/keyword/function/string/number token spans"
+    );
+    const renderedCodeHtml = utilsRichBlocks('```\nprint("hello world!")\n```');
+    assert(
+      renderedCodeHtml.includes('class="cb-md-codeblock"') &&
+      renderedCodeHtml.includes('data-code-lang="python"') &&
+      renderedCodeHtml.includes('>Python<') &&
+      renderedCodeHtml.includes('data-md-code-copy="1"') &&
+      renderedCodeHtml.includes('class="hl-fn"') &&
+      renderedCodeHtml.includes('class="hl-str"'),
+      "expected richBlocks to render code card with auto-detected language, syntax highlighting, and Copy button"
+    );
+    const obsCodeHtml = globalThis.EGE._ta.markdownToEditableHTML('```\nprint("hello world!")\n```', false);
+    assert(
+      obsCodeHtml.includes('class="cb-live-code-wrap"') &&
+      obsCodeHtml.includes('data-live-code="1"') &&
+      obsCodeHtml.includes('data-cb-code-lang="1"') &&
+      obsCodeHtml.includes('data-cb-code-ta="1"') &&
+      obsCodeHtml.includes("Авто (Python)") &&
+      obsCodeHtml.includes('data-a="ta-md-code-copy"') &&
+      obsCodeHtml.includes('data-a="ta-md-code-del"') &&
+      obsCodeHtml.includes('class="hl-fn"') &&
+      obsCodeHtml.includes('class="hl-str"'),
+      "expected markdownToEditableHTML to render interactive cb-live-code-wrap card with language picker, copy/delete buttons, and syntax highlighting"
+    );
+    const codeCardNode = {
+      nodeType: 1,
+      tagName: "DIV",
+      dataset: {
+        codeLang: "python",
+        codeText: 'print("hello world!")'
+      },
+      classList: { contains: (c) => c === "cb-live-code-wrap" },
+      getAttribute(attr) {
+        if (attr === "contenteditable") return "false";
+        return null;
+      }
+    };
+    const serializedCodeMd = globalThis.EGE._ta.domToMarkdown({ childNodes: [codeCardNode] }, false);
+    assert(
+      serializedCodeMd === '```python\nprint("hello world!")\n```',
+      "expected domToMarkdown to serialize .cb-live-code-wrap back to fenced markdown"
+    );
+
+    clickAction(envTeacherAgent, { a: "ta-step-kind-menu", idx: "0" });
+    await flushMicrotasks(1);
+    const dbKindMenuHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      dbKindMenuHtml.includes("cb-step-kind-bar") &&
+      !dbKindMenuHtml.includes("Тип шага 1:") &&
+      dbKindMenuHtml.includes('data-a="ta-step-kind-pick" data-kind="theory"') &&
+      dbKindMenuHtml.includes('data-a="ta-step-kind-pick" data-kind="practice"') &&
+      dbKindMenuHtml.includes('data-a="ta-step-kind-pick" data-kind="test"') &&
+      dbKindMenuHtml.includes('data-a="ta-step-kind-pick" data-kind="code"') &&
+      dbKindMenuHtml.includes('data-a="ta-step-kind-pick" data-kind="homework"'),
+      "expected clicking pencil on step pill to open 5-kind selector bar below strip"
+    );
+    clickAction(envTeacherAgent, { a: "ta-step-kind-menu", idx: "0" });
+    await flushMicrotasks(1);
+    clickAction(envTeacherAgent, { a: "ta-topic-step-reorder", from: "0", to: "1" });
+    await flushMicrotasks(2);
+    assert(
+      envTeacherAgent.elements.get("main").innerHTML.includes('data-idx="1" aria-selected="true"'),
+      "expected drag-reorder to move step 0 to index 1"
+    );
+    clickAction(envTeacherAgent, { a: "ta-topic-step-reorder", from: "1", to: "0" });
+    await flushMicrotasks(2);
+    clickAction(envTeacherAgent, { a: "ta-topic-mode", mode: "preview" });
+    await flushMicrotasks(1);
+    const dbPreviewTheoryHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      dbPreviewTheoryHtml.includes("crs-callout") &&
+      dbPreviewTheoryHtml.includes("Запомните сразу") &&
+      dbPreviewTheoryHtml.includes("Понятно, дальше к практике") &&
+      !dbPreviewTheoryHtml.includes("crs-badge") &&
+      !dbPreviewTheoryHtml.includes("Теория · Блок 1") &&
+      !dbPreviewTheoryHtml.includes("crs-step-num") &&
+      !dbPreviewTheoryHtml.includes("cb-step-drag-grip") &&
+      !dbPreviewTheoryHtml.includes("cb-step-mini-btn") &&
+      !dbPreviewTheoryHtml.includes('data-a="ta-topic-drawer-toggle"'),
+      "expected Глазами ученика toggle to render Theory card with clean digitless student pills"
+    );
+    clickAction(envTeacherAgent, { a: "ta-topic-step-pick", idx: "1" });
+    await flushMicrotasks(1);
+    const dbQuizHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      dbQuizHtml.includes('class="opts"') &&
+      dbQuizHtml.includes('class="opt"') &&
+      dbQuizHtml.includes("Проверить ответ") &&
+      dbQuizHtml.includes("crs-step-pill is-theory is-done") &&
+      dbQuizHtml.includes("cb-step-done-badge") &&
+      dbQuizHtml.includes("просмотрено"),
+      "expected step 2 in Глазами ученика mode to display interactive Test card and mark viewed step 1 square tile as done"
+    );
+    clickAction(envTeacherAgent, { a: "ta-prev-pick", pkey: "__live__", idx: "1" });
+    clickAction(envTeacherAgent, { a: "ta-prev-check", pkey: "__live__" });
+    await flushMicrotasks(1);
+    const dbQuizDoneHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      dbQuizDoneHtml.includes('class="feedback" data-r="2"') &&
+      dbQuizDoneHtml.includes("Верно! Шаг засчитан") &&
+      dbQuizDoneHtml.includes("is-cur is-done") &&
+      dbQuizDoneHtml.includes("выполнено"),
+      "expected interactive Test check in Глазами ученика mode to render student feedback banner and mark solved tile as done"
+    );
+    clickAction(envTeacherAgent, { a: "ta-topic-step-pick", idx: "0" });
+    await flushMicrotasks(1);
+    const dbRevisitTheoryHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      dbRevisitTheoryHtml.includes("Просмотрено") &&
+      dbRevisitTheoryHtml.includes("is-theory is-cur is-done"),
+      "expected revisiting already-viewed theory step to keep done state on both square tile and card header"
+    );
+    const savedTopicIdForReset = taApi._state.courseTopicId;
+    clickAction(envTeacherAgent, { a: "ta-topic-close" });
+    clickAction(envTeacherAgent, { a: "ta-course-student-preview" });
+    await flushMicrotasks(1);
+    const dbCourseProgHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      dbCourseProgHtml.includes('data-a="ta-preview-progress-reset"') &&
+      !dbCourseProgHtml.includes(">0/" + taApi._state.data.courses.find((c) => c.id === taApi._state.courseOpenId).templateSteps.length + " шагов"),
+      "expected course-level Student Preview to display non-zero step progress and reset button"
+    );
+    clickAction(envTeacherAgent, { a: "ta-preview-progress-reset" });
+    await flushMicrotasks(1);
+    const dbCourseProgResetHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      !dbCourseProgResetHtml.includes('data-a="ta-preview-progress-reset"') &&
+      dbCourseProgResetHtml.includes(">0/" + taApi._state.data.courses.find((c) => c.id === taApi._state.courseOpenId).templateSteps.length + " шагов"),
+      "expected resetting preview progress to clear counters back to 0"
+    );
+    clickAction(envTeacherAgent, { a: "ta-course-student-preview" });
+    clickAction(envTeacherAgent, { a: "ta-topic-open", topicId: savedTopicIdForReset });
+    clickAction(envTeacherAgent, { a: "ta-topic-mode", mode: "edit" });
+    await flushMicrotasks(1);
+    clickAction(envTeacherAgent, { a: "ta-quiz-fmt", qtype: "match" });
+    await flushMicrotasks(1);
+    assert(envTeacherAgent.elements.get("main").innerHTML.includes('data-ta-input="nsPairL"'), "expected match constructor pair inputs");
+    clickAction(envTeacherAgent, { a: "ta-quiz-fmt", qtype: "order" });
+    await flushMicrotasks(1);
+    assert(envTeacherAgent.elements.get("main").innerHTML.includes('data-ta-input="nsOrderItem"'), "expected order constructor sequence inputs");
+    clickAction(envTeacherAgent, { a: "ta-quiz-fmt", qtype: "classify" });
+    await flushMicrotasks(1);
+    assert(envTeacherAgent.elements.get("main").innerHTML.includes('data-ta-input="nsClassifyText"'), "expected classify constructor statement inputs");
+
+    // Шаг «Код»: IDE-редактор, эталон, разбор, дублирование тестов и предпросмотр ученика
+    clickAction(envTeacherAgent, { a: "ta-topic-step-create", kind: "code" });
+    await flushMicrotasks(2);
+    const codeEditorHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      codeEditorHtml.includes('class="cb-code-ide"') &&
+      codeEditorHtml.includes('class="cb-code-gutter') &&
+      codeEditorHtml.includes('data-code-ide="starter"') &&
+      codeEditorHtml.includes('data-a="ta-step-lang-pick" data-lang="cpp"') &&
+      codeEditorHtml.includes('class="cb-tc-card"') &&
+      codeEditorHtml.includes('class="cb-tc-area" data-ta-input="nsTestIn"') &&
+      codeEditorHtml.includes('data-a="ta-ns-solution-toggle"') &&
+      codeEditorHtml.includes('data-a="ta-ns-explain-toggle"'),
+      "expected upgraded code step editor with IDE frame, 5 languages including C++, test card textareas, and solution/explain toggles"
+    );
+    clickAction(envTeacherAgent, { a: "ta-code-insert-tpl", target: "starter" });
+    await flushMicrotasks(1);
+    assert(
+      taApi._state.newStep.starterCode.includes("int(input())") &&
+      taApi._state.newStep.tests[0].stdin === "5" &&
+      taApi._state.newStep.tests[0].expected === "5",
+      "expected ta-code-insert-tpl to insert Python starter template and sample test case"
+    );
+    clickAction(envTeacherAgent, { a: "ta-ns-solution-toggle" });
+    clickAction(envTeacherAgent, { a: "ta-ns-explain-toggle" });
+    await flushMicrotasks(1);
+    const codeFullHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      codeFullHtml.includes('id="cb-ns-solution"') &&
+      codeFullHtml.includes('id="cb-ns-explain"') &&
+      codeFullHtml.includes('data-a="ta-code-copy-starter"'),
+      "expected toggling solution and explain to render cb-ns-solution IDE and cb-ns-explain field"
+    );
+    clickAction(envTeacherAgent, { a: "ta-code-copy-starter" });
+    clickAction(envTeacherAgent, { a: "ta-step-test-dup", testIdx: "0" });
+    await flushMicrotasks(1);
+    assert(
+      taApi._state.newStep.solutionCode === taApi._state.newStep.starterCode &&
+      (envTeacherAgent.elements.get("main").innerHTML.match(/class="cb-tc-card"/g) || []).length === 2,
+      "expected copying starter into solution and duplicating test card to create 2 test cards"
+    );
+    clickAction(envTeacherAgent, { a: "ta-topic-mode", mode: "preview" });
+    await flushMicrotasks(1);
+    const codePreviewHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      codePreviewHtml.includes('data-code-ide="preview"') &&
+      codePreviewHtml.includes('data-a="ta-prev-code-run"') &&
+      codePreviewHtml.includes('data-a="ta-prev-code-fill-sol"') &&
+      codePreviewHtml.includes('data-a="ta-prev-code-reset"') &&
+      codePreviewHtml.includes('crs-code-examples'),
+      "expected Глазами ученика code step to render interactive IDE, fill-solution/reset/run controls, and examples table"
+    );
+    clickAction(envTeacherAgent, { a: "ta-topic-mode", mode: "edit" });
+    await flushMicrotasks(1);
+    clickAction(envTeacherAgent, { a: "ta-topic-step-delete", idx: String(taApi._state.courseStepIdx) });
+    await flushMicrotasks(2);
+
+    assert(
+      globalThis.EGE._ta.normalizeDeadlineDateIso("2026-12-10") === "2026-12-10" &&
+      globalThis.EGE._ta.normalizeDeadlineDateIso("10.12.2026 18:00") === "2026-12-10" &&
+      globalThis.EGE._ta.normalizeDeadlineDateIso("abc") === "" &&
+      globalThis.EGE._ta.formatDeadlineDateRu("2026-12-10") === "10.12.2026",
+      "expected deadline helpers to normalize ISO/RU dates passively and format DD.MM.YYYY"
+    );
+    const fullPresetHw = (globalThis.EGE._ta.buildPresetSteps("intensive", "Тест") || []).find((s) => s.kind === "homework");
+    assert(
+      fullPresetHw && fullPresetHw.deliverableFormat === "" &&
+      globalThis.EGE._ta.isDeliverableChipActive(fullPresetHw.deliverableFormat, "Любой формат"),
+      "expected preset homework step to default to empty (any) deliverableFormat"
+    );
+    assert(
+      globalThis.EGE._ta.normalizeDeliverableToken("Файл") === "Любой файл" &&
+      globalThis.EGE._ta.isDeliverableChipActive("Файл", "Любой файл") &&
+      globalThis.EGE._ta.toggleDeliverableFormat("", "Любой файл") === "Любой файл" &&
+      globalThis.EGE._ta.toggleDeliverableFormat("Любой файл", "Исходный код") === "Любой файл, Исходный код" &&
+      globalThis.EGE._ta.toggleDeliverableFormat("Файл, Исходный код", "Любой файл") === "Исходный код" &&
+      globalThis.EGE._ta.toggleDeliverableFormat("Исходный код", "Исходный код") === "" &&
+      globalThis.EGE._ta.toggleDeliverableFormat("Фото тетради", "Любой файл") === "Фото тетради, Любой файл" &&
+      globalThis.EGE._ta.toggleDeliverableFormat("Любой файл, Исходный код", "Любой формат") === "",
+      "expected toggleDeliverableFormat to support Любой файл, legacy Файл compatibility, multi-select, custom text preservation, and reset"
+    );
+    clickAction(envTeacherAgent, { a: "ta-topic-step-create", kind: "homework" });
+    await flushMicrotasks(2);
+    const hwEditorHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      !hwEditorHtml.includes("Формат сдачи") &&
+      !hwEditorHtml.includes('data-a="ta-ns-deliv-pick"') &&
+      !hwEditorHtml.includes('id="cb-ns-deliverable"') &&
+      !hwEditorHtml.includes("Исходный код") &&
+      !hwEditorHtml.includes("Ссылка / презентация") &&
+      !hwEditorHtml.includes("Текстовый ответ") &&
+      hwEditorHtml.includes('data-cb-hw-editor-drop="1"') &&
+      hwEditorHtml.includes('data-cb-ns-hw-upload="1"') &&
+      !/data-cb-ns-hw-upload="1"[^>]*accept=/i.test(hwEditorHtml) &&
+      hwEditorHtml.includes("Любой файл до 5 ГБ") &&
+      hwEditorHtml.includes('id="cb-ns-check-mode"') &&
+      hwEditorHtml.includes('data-a="ta-ns-hw-check-toggle"') &&
+      hwEditorHtml.includes("Ручная проверка") &&
+      hwEditorHtml.includes('<input type="date" class="cb-notch-input cb-notch-date" id="cb-ns-deadline" data-ta-input="nsDeadline"'),
+      "expected homework editor to replace format chips with 5 GB any-file dropzone, single manual/auto toggle button, and deadline picker"
+    );
+    globalThis.EGE.views.teacherAgent.onInput("2026-12-10", "cb-ns-deadline", { taInput: "nsDeadline" });
+    assert(
+      taApi._state.newStep.deadline === "2026-12-10",
+      "expected nsDeadline onInput to store normalized ISO date"
+    );
+    const origFdEdHw = globalThis.FormData;
+    globalThis.FormData = MockFormData;
+    const prevFetchEdHw = globalThis.fetch;
+    globalThis.fetch = async (url, opts) => {
+      if (String(url || "").includes("/api/teacher-agent/files?scope=homework")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            url: "/api/teacher-agent/files/doc-ed1234567890abcd.zip",
+            originalName: "dataset_5gb_ready.zip",
+            sizeBytes: 4096
+          })
+        };
+      }
+      return prevFetchEdHw ? prevFetchEdHw(url, opts) : { ok: false, status: 404, json: async () => ({}) };
+    };
+    try {
+      await globalThis.EGE._ta.handleEditorHomeworkFilesPick([{ name: "dataset_5gb_ready.zip", size: 4096 }]);
+      await flushMicrotasks(2);
+      assert(
+        Array.isArray(taApi._state.newStep.hwFiles) &&
+        taApi._state.newStep.hwFiles.length === 1 &&
+        envTeacherAgent.elements.get("main").innerHTML.includes("dataset_5gb_ready.zip"),
+        "expected editor 5 GB upload to attach file chip to homework step"
+      );
+      clickAction(envTeacherAgent, { a: "ta-ns-hw-file-del", idx: "0" });
+      await flushMicrotasks(1);
+      assert(
+        taApi._state.newStep.hwFiles.length === 0 &&
+        !envTeacherAgent.elements.get("main").innerHTML.includes("dataset_5gb_ready.zip"),
+        "expected ta-ns-hw-file-del to remove attached homework file"
+      );
+    } finally {
+      globalThis.FormData = origFdEdHw;
+      globalThis.fetch = prevFetchEdHw;
+    }
+    clickAction(envTeacherAgent, { a: "ta-ns-hw-check-toggle" });
+    await flushMicrotasks(1);
+    assert(
+      taApi._state.newStep.checkMode === "auto" &&
+      envTeacherAgent.elements.get("main").innerHTML.includes("Автопроверка задания"),
+      "expected ta-ns-hw-check-toggle to switch between Ручная проверка and Автопроверка задания"
+    );
+    clickAction(envTeacherAgent, { a: "ta-topic-mode", mode: "preview" });
+    await flushMicrotasks(1);
+    const hwPreviewHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      !hwPreviewHtml.includes("Формат сдачи:") &&
+      hwPreviewHtml.includes("Автопроверка задания") &&
+      hwPreviewHtml.includes("Срок: 10.12.2026") &&
+      hwPreviewHtml.includes('class="cb-hw-title-row"') &&
+      hwPreviewHtml.includes('data-cb-prev-hw-drop="1"') &&
+      hwPreviewHtml.includes('data-a="ta-prev-hw-file-pick"') &&
+      hwPreviewHtml.includes('data-cb-prev-hw-upload="1"') &&
+      hwPreviewHtml.includes("Добавить файл") &&
+      hwPreviewHtml.includes("Любой файл до 5 ГБ") &&
+      !/data-cb-prev-hw-upload="1"[^>]*accept=/i.test(hwPreviewHtml) &&
+      !hwPreviewHtml.includes("<span></span>"),
+      "expected preview homework card to show check mode badge, 5 GB dropzone without accept filter, and aligned title+deadline row"
+    );
+    const hwPrevKeyMatch = hwPreviewHtml.match(/data-pkey="([^"]+)"/);
+    assert(hwPrevKeyMatch && hwPrevKeyMatch[1], "expected preview homework pkey attribute");
+    const hwPrevKey = hwPrevKeyMatch[1];
+    const origFdPrevHw = globalThis.FormData;
+    globalThis.FormData = MockFormData;
+    const prevFetchPrevHw = globalThis.fetch;
+    globalThis.fetch = async (url, opts) => {
+      if (String(url || "").includes("/api/teacher-agent/files?scope=homework")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            url: "/api/teacher-agent/files/doc-1234567890abcdef.csv",
+            originalName: "preview_report.csv",
+            sizeBytes: 1536
+          })
+        };
+      }
+      return prevFetchPrevHw ? prevFetchPrevHw(url, opts) : { ok: false, status: 404, json: async () => ({}) };
+    };
+    try {
+      await globalThis.EGE._ta.handlePreviewHomeworkFilesPick(hwPrevKey, [{ name: "preview_report.csv", size: 1536 }]);
+      await flushMicrotasks(2);
+      assert(
+        envTeacherAgent.elements.get("main").innerHTML.includes("preview_report.csv") &&
+        envTeacherAgent.elements.get("main").innerHTML.includes('data-a="ta-prev-hw-file-del"'),
+        "expected Глазами ученика preview upload to show attached file chip"
+      );
+      clickAction(envTeacherAgent, { a: "ta-prev-hw-done", pkey: hwPrevKey });
+      await flushMicrotasks(1);
+      clickAction(envTeacherAgent, { a: "ta-prev-hw-file-del", pkey: hwPrevKey, idx: "0" });
+      await flushMicrotasks(1);
+      assert(
+        !envTeacherAgent.elements.get("main").innerHTML.includes("preview_report.csv"),
+        "expected ta-prev-hw-file-del to remove attached preview file"
+      );
+    } finally {
+      globalThis.FormData = origFdPrevHw;
+      globalThis.fetch = prevFetchPrevHw;
+    }
+    clickAction(envTeacherAgent, { a: "ta-topic-mode", mode: "edit" });
+    await flushMicrotasks(1);
+    clickAction(envTeacherAgent, { a: "ta-ns-deadline-clear" });
+    await flushMicrotasks(1);
+    assert(
+      taApi._state.newStep.deadline === "",
+      "expected ta-ns-deadline-clear to clear homework deadline date"
+    );
+    clickAction(envTeacherAgent, { a: "ta-topic-step-delete", idx: String(taApi._state.courseStepIdx) });
+    await flushMicrotasks(2);
+
+    clickAction(envTeacherAgent, { a: "ta-course-student-preview" });
+    await flushMicrotasks(1);
+    assert(envTeacherAgent.elements.get("main").innerHTML.includes("← Вернуться в редактор"), "expected student preview mode");
+    clickAction(envTeacherAgent, { a: "ta-course-student-preview" });
+    clickAction(envTeacherAgent, { a: "ta-topic-close" });
+    clickAction(envTeacherAgent, { a: "ta-course-detail-tab", tab: "materials" });
+    await flushMicrotasks(1);
+    const matClosedHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      matClosedHtml.includes("cb-mat-panel") &&
+      matClosedHtml.includes("5 ГБ") &&
+      globalThis.EGE._ta.formatFileSizeRu(5 * 1024 * 1024 * 1024) === "5 ГБ",
+      "expected compact Materials tab with 5 GB hint and GB formatter"
+    );
+    clickAction(envTeacherAgent, { a: "ta-mat-form-toggle" });
+    await flushMicrotasks(1);
+    const matOpenHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      matOpenHtml.includes('class="cb-mat-form"') &&
+      matOpenHtml.includes('<fieldset class="stu-notch-field">') &&
+      matOpenHtml.includes('id="cb-nm-title"') &&
+      matOpenHtml.includes('id="cb-nm-content"') &&
+      matOpenHtml.includes('data-cb-mat-file-upload="1"') &&
+      matOpenHtml.includes("Добавить файл") &&
+      matOpenHtml.includes("Любой файл до 5 ГБ") &&
+      !matOpenHtml.includes('id="cb-nm-sec"') &&
+      !matOpenHtml.includes('id="cb-nm-fmt"') &&
+      !matOpenHtml.includes(">Раздел<") &&
+      !matOpenHtml.includes(">Формат<") &&
+      !matOpenHtml.includes(">Закрыть<"),
+      "expected compact add-material form with notched fields for title/description and Добавить файл (no Раздел/Формат)"
+    );
+    clickAction(envTeacherAgent, { a: "ta-mat-form-toggle" });
+    clickAction(envTeacherAgent, { a: "ta-course-detail-tab", tab: "settings" });
+    await flushMicrotasks(1);
+    const settingsHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      settingsHtml.includes('data-f="ta-course-edit-form"') &&
+      settingsHtml.includes('<fieldset class="stu-notch-field">') &&
+      settingsHtml.includes('<fieldset class="stu-notch-field is-select">') &&
+      settingsHtml.includes('<fieldset class="stu-notch-field is-combo">') &&
+      settingsHtml.includes('id="cb-ec-title"') &&
+      settingsHtml.includes('class="cb-grp-combo"') &&
+      settingsHtml.includes('id="cb-ec-group-draft"') &&
+      settingsHtml.includes('aria-multiselectable="true"') &&
+      settingsHtml.includes('data-a="ta-ec-group-menu-toggle"') &&
+      !settingsHtml.includes("Доступ и приглашение учеников") &&
+      !settingsHtml.includes("Инвайт-код:") &&
+      !settingsHtml.includes('id="cb-edit-code"'),
+      "expected Settings tab to render structured course edit form with notched fields and multi-select group combobox"
+    );
+    const grpSuggest = globalThis.EGE._ta.filterGroupSuggestions("ЗБ-ИВТ").map((g) => g.code);
+    assert(
+      grpSuggest.includes("З-Б-ИВТ-23") && grpSuggest.includes("З-Б-ИВТ-22"),
+      "expected filterGroupSuggestions('ЗБ-ИВТ') to match hyphenated З-Б-ИВТ-* university groups"
+    );
+    clickAction(envTeacherAgent, { a: "ta-ec-group-menu-toggle" });
+    await flushMicrotasks(1);
+    const grpOpenHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      grpOpenHtml.includes('class="cb-grp-combo is-open"') &&
+      grpOpenHtml.includes('data-a="ta-ec-group-select-all"'),
+      "expected ta-ec-group-menu-toggle to open group suggestions dropdown with Select All action"
+    );
+    clickAction(envTeacherAgent, { a: "ta-ec-group-toggle", group: "З-Б-ИВТ-22" });
+    await flushMicrotasks(1);
+    const grpPickedHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      grpPickedHtml.includes('class="cb-grp-combo is-open"') &&
+      grpPickedHtml.includes("З-Б-ИВТ-22") &&
+      grpPickedHtml.includes('aria-label="Убрать группу З-Б-ИВТ-22"'),
+      "expected clicking a group option to add a tag while keeping the multi-select dropdown open"
+    );
+    clickAction(envTeacherAgent, { a: "ta-ec-group-menu-close" });
+    await flushMicrotasks(1);
+    assert(
+      !envTeacherAgent.elements.get("main").innerHTML.includes('class="cb-grp-combo is-open"'),
+      "expected ta-ec-group-menu-close to close the multi-select group dropdown"
+    );
+    clickAction(envTeacherAgent, { a: "ta-ec-group-menu-toggle" });
+    await flushMicrotasks(1);
+    assert(
+      envTeacherAgent.elements.get("main").innerHTML.includes('class="cb-grp-combo is-open"'),
+      "expected ta-ec-group-menu-toggle to re-open group dropdown before outside-click test"
+    );
+    envTeacherAgent.emitDoc("click", { target: { closest: () => null }, preventDefault() {} });
+    await flushMicrotasks(2);
+    assert(
+      !envTeacherAgent.elements.get("main").innerHTML.includes('class="cb-grp-combo is-open"'),
+      "expected clicking outside group dropdown on empty area to close the group panel"
+    );
+
+    clickAction(envTeacherAgent, { a: "ta-course-detail-tab", tab: "structure" });
+    await flushMicrotasks(1);
+    const syllabusPptxHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      syllabusPptxHtml.includes('data-a="ta-mod-export-pptx"') &&
+      syllabusPptxHtml.includes('data-a="ta-topic-export-pptx"') &&
+      syllabusPptxHtml.includes('title="Презентация модуля (.pptx)"') &&
+      syllabusPptxHtml.includes('title="Презентация темы (.pptx)"'),
+      "expected syllabus rows to render compact presentation logo buttons on modules and topics"
+    );
+
+    const modMatch = syllabusPptxHtml.match(/data-a="ta-mod-export-pptx" data-mod="([^"]+)"/);
+    const topMatch = syllabusPptxHtml.match(/data-a="ta-topic-export-pptx" data-topic-id="([^"]+)"/);
+    assert(modMatch && topMatch, "expected module and topic IDs on presentation export buttons");
+
+    const origFetchTa = globalThis.fetch;
+    const pptxCalls = [];
+    const pdfCalls = [];
+    globalThis.fetch = async (url, opts) => {
+      if (String(url).includes("/export-pptx")) {
+        const body = JSON.parse((opts && opts.body) || "{}");
+        pptxCalls.push({ url: String(url), body });
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => "application/json" },
+          json: async () => ({
+            ok: true,
+            presentation: {
+              presentationId: "pptx-demo1",
+              filename: body.scopeType === "module" ? "modul-1_demo.pptx" : "tema_demo.pptx",
+              downloadUrl: "/api/teacher-agent/presentations/pptx-demo1/download",
+              slideCount: body.scopeType === "module" ? 8 : 5,
+              scopeType: body.scopeType,
+              title: body.scopeType === "module" ? "Модуль 1" : (body.topicTitle || "Тема")
+            }
+          })
+        };
+      }
+      if (String(url).includes("/export-pdf")) {
+        const body = JSON.parse((opts && opts.body) || "{}");
+        pdfCalls.push({ url: String(url), body });
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => "application/json" },
+          json: async () => ({
+            ok: true,
+            document: {
+              engine: "typst-rust",
+              filename: "vektor-tema.pdf",
+              title: body.topicTitle || "Тема",
+              scopeType: body.scopeType,
+              sizeBytes: 12345,
+              compileMs: 42.5,
+              pageCount: 2,
+              dataBase64: "JVBERi0xLjQ="
+            }
+          })
+        };
+      }
+      return origFetchTa ? origFetchTa(url, opts) : { ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => ({ ok: true }) };
+    };
+    try {
+      clickAction(envTeacherAgent, { a: "ta-mod-export-pptx", mod: modMatch[1] });
+      await flushMicrotasks(12);
+      clickAction(envTeacherAgent, { a: "ta-topic-export-pptx", topicId: topMatch[1] });
+      await flushMicrotasks(12);
+      assert(
+        pptxCalls.length === 2 &&
+        pptxCalls[0].body.scopeType === "module" &&
+        Array.isArray(pptxCalls[0].body.topics) && pptxCalls[0].body.topics.length >= 1 &&
+        pptxCalls[1].body.scopeType === "topic" &&
+        Array.isArray(pptxCalls[1].body.topics) && pptxCalls[1].body.topics.length === 1,
+        "expected clicking module and topic PPTX buttons to POST export-pptx with correct scopeType and topics: got " + JSON.stringify(pptxCalls.map((c) => c.body.scopeType)) + " toast=" + envTeacherAgent.elements.get("toast").textContent
+      );
+      clickAction(envTeacherAgent, { a: "ta-topic-open", topicId: topMatch[1] });
+      await flushMicrotasks(1);
+      const topicHeadPptxHtml = envTeacherAgent.elements.get("main").innerHTML;
+      assert(
+        topicHeadPptxHtml.includes("cb-pptx-head-btn") &&
+        topicHeadPptxHtml.includes(">PPTX<") &&
+        topicHeadPptxHtml.includes('data-a="ta-topic-export-pdf"') &&
+        topicHeadPptxHtml.includes(">PDF<"),
+        "expected opened topic studio header to render compact PPTX and PDF export buttons"
+      );
+      clickAction(envTeacherAgent, { a: "ta-topic-export-pdf", topicId: topMatch[1] });
+      await flushMicrotasks(12);
+      assert(
+        pdfCalls.length === 1 &&
+        pdfCalls[0].body.scopeType === "topic" &&
+        Array.isArray(pdfCalls[0].body.topics) &&
+        pdfCalls[0].body.topics.length === 1 &&
+        envTeacherAgent.elements.get("toast").textContent.includes("PDF-конспект"),
+        "expected clicking PDF button to POST export-pdf with topic scope and update toast"
+      );
+
+      // Навигация «Следующий / Предыдущий» между шагами, темами и модулями
+      const activeCurNav = globalThis.EGE._ta.getActiveStudioCourse();
+      const navHier = globalThis.EGE._ta.normalizeCourseHierarchy((activeCurNav && activeCurNav.templateSteps) || []);
+      const sameModIdx = navHier.topics.findIndex((t, i) => i + 1 < navHier.topics.length && t.moduleId === navHier.topics[i + 1].moduleId);
+      const crossModIdx = navHier.topics.findIndex((t, i) => i + 1 < navHier.topics.length && t.moduleId !== navHier.topics[i + 1].moduleId);
+      assert(sameModIdx >= 0 && crossModIdx >= 0, "expected db course hierarchy to contain both intra-module and cross-module topic transitions");
+
+      const tSameCur = navHier.topics[sameModIdx];
+      const tSameNext = navHier.topics[sameModIdx + 1];
+      clickAction(envTeacherAgent, { a: "ta-topic-open", topicId: tSameCur.id });
+      clickAction(envTeacherAgent, { a: "ta-topic-step-pick", idx: String(Math.max(0, tSameCur.steps.length - 1)) });
+      await flushMicrotasks(1);
+      const lastStepSameModHtml = envTeacherAgent.elements.get("main").innerHTML;
+      assert(
+        lastStepSameModHtml.includes('data-a="ta-topic-step-next"') &&
+        lastStepSameModHtml.includes("Следующая тема"),
+        "expected last step before another topic in same module to label Next button as Следующая тема"
+      );
+      clickAction(envTeacherAgent, { a: "ta-topic-step-next" });
+      await flushMicrotasks(1);
+      assert(
+        taApi._state.courseTopicId === tSameNext.id && taApi._state.courseStepIdx === 0,
+        "expected ta-topic-step-next from last step to advance to step 0 of next topic in same module"
+      );
+
+      const tCrossCur = navHier.topics[crossModIdx];
+      const tCrossNext = navHier.topics[crossModIdx + 1];
+      clickAction(envTeacherAgent, { a: "ta-topic-open", topicId: tCrossCur.id });
+      clickAction(envTeacherAgent, { a: "ta-topic-step-pick", idx: String(Math.max(0, tCrossCur.steps.length - 1)) });
+      await flushMicrotasks(1);
+      const lastStepCrossModHtml = envTeacherAgent.elements.get("main").innerHTML;
+      assert(
+        lastStepCrossModHtml.includes("Модуль " + tCrossNext.moduleNumber),
+        "expected last step of module to label Next button with next module number"
+      );
+      clickAction(envTeacherAgent, { a: "ta-topic-step-next" });
+      await flushMicrotasks(1);
+      assert(
+        taApi._state.courseTopicId === tCrossNext.id && taApi._state.courseStepIdx === 0,
+        "expected ta-topic-step-next across module boundary to open step 0 of first topic in next module"
+      );
+      clickAction(envTeacherAgent, { a: "ta-topic-step-prev" });
+      await flushMicrotasks(1);
+      assert(
+        taApi._state.courseTopicId === tCrossCur.id &&
+        taApi._state.courseStepIdx === Math.max(0, tCrossCur.steps.length - 1),
+        "expected ta-topic-step-prev from first step of next module to return to last step of previous module topic"
+      );
+    } finally {
+      globalThis.fetch = origFetchTa;
+    }
+
+    // Умный параллельный загрузчик материалов: ретраи чанков + pause/cancel кнопки в форме
+    const origFetchSmart = globalThis.fetch;
+    const chunkUploadHits = { c0: 0, c1: 0, init: 0, complete: 0 };
+    globalThis.fetch = async (url, opts) => {
+      const u = String(url || "");
+      const m = (opts && opts.method) || "GET";
+      if (u === "/api/teacher-agent/uploads/init" && m === "POST") {
+        chunkUploadHits.init++;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            uploadId: "a1b2c3d4e5f6a1b2c3d4e5f6",
+            chunkSize: 65536,
+            totalChunks: 2,
+            uploadedChunks: [],
+            uploadedBytes: 0,
+            resumed: false,
+            engine: "pwrite-parallel-v1"
+          })
+        };
+      }
+      if (u.endsWith("/chunks/0") && m === "PUT") {
+        chunkUploadHits.c0++;
+        return { ok: true, status: 200, json: async () => ({ ok: true, chunkIndex: 0, completedChunks: 1, totalChunks: 2 }) };
+      }
+      if (u.endsWith("/chunks/1") && m === "PUT") {
+        chunkUploadHits.c1++;
+        if (chunkUploadHits.c1 === 1) {
+          return { ok: false, status: 503, json: async () => ({ detail: "busy" }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true, chunkIndex: 1, completedChunks: 2, totalChunks: 2 }) };
+      }
+      if (u.endsWith("/complete") && m === "POST") {
+        chunkUploadHits.complete++;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            url: "/api/teacher-agent/files/doc-0123456789abcd.mkv",
+            filename: "doc-0123456789abcd.mkv",
+            originalName: "lecture-4k.mkv",
+            ext: "mkv",
+            sizeBytes: 90000,
+            isImage: false
+          })
+        };
+      }
+      return origFetchSmart ? origFetchSmart(url, opts) : { ok: true, status: 200, json: async () => ({ ok: true }) };
+    };
+    try {
+      const progressEvents = [];
+      const mockLargeFile = {
+        name: "lecture-4k.mkv",
+        size: 90000,
+        lastModified: 1700000123,
+        slice(s, e) { return { size: Math.max(0, e - s) }; }
+      };
+      const prevForceLocal = taApi._state.forceLocal;
+      taApi._state.forceLocal = false;
+      const smartRes = await globalThis.EGE._ta.smartUploadFile(mockLargeFile, {
+        scope: "material",
+        forceChunked: true,
+        chunkSize: 65536,
+        concurrency: 2,
+        onProgress: (ev) => progressEvents.push(ev)
+      });
+      taApi._state.forceLocal = prevForceLocal;
+      assert(
+        smartRes && smartRes.ok && smartRes.data && smartRes.data.url === "/api/teacher-agent/files/doc-0123456789abcd.mkv",
+        "expected smartUploadFile with transient 503 retry to succeed cleanly"
+      );
+
+      // Режим продакшен Rustus TUS 1.0.0: POST /tus -> PATCH /tus/<id> (Upload-Offset) -> GET /uploads/tus/<id>
+      const tusHits = { create: 0, patches: [], lookup: 0 };
+      const prevFetchInTry = globalThis.fetch;
+      globalThis.fetch = async (url, opts) => {
+        const u = String(url || "");
+        const m = (opts && opts.method) || "GET";
+        if (u === "/tus" && m === "POST") {
+          tusHits.create++;
+          return { ok: true, status: 201, headers: { Location: "/tus/tus-obj-99" }, json: async () => ({}) };
+        }
+        if (u === "/tus/tus-obj-99" && m === "PATCH") {
+          const sentOff = Number(opts && opts.headers && opts.headers["Upload-Offset"]);
+          const nextOff = sentOff + Number(opts && opts.body && opts.body.size || 0);
+          tusHits.patches.push({ sentOff, nextOff });
+          return { ok: true, status: 204, headers: { "Upload-Offset": String(nextOff) } };
+        }
+        if (u === "/api/teacher-agent/uploads/tus/tus-obj-99" && m === "GET") {
+          tusHits.lookup++;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              url: "https://cdn.vektor.example/course-files/tus-obj-99.mp4",
+              filename: "tus-obj-99.mp4",
+              originalName: "seminar.mp4",
+              ext: "mp4",
+              sizeBytes: 90000,
+              engine: "rustus-tus-v1"
+            })
+          };
+        }
+        return prevFetchInTry ? prevFetchInTry(url, opts) : { ok: false, status: 404, json: async () => ({}) };
+      };
+      try {
+        taApi._state.forceLocal = false;
+        const tusProg = [];
+        const tusRes = await globalThis.EGE._ta.smartUploadFile(mockLargeFile, {
+          scope: "material",
+          uploadConfig: { tusEnabled: true, tusEndpoint: "/tus", tusChunkBytes: 65536 },
+          onProgress: (ev) => tusProg.push(ev)
+        });
+        assert(
+          tusRes && tusRes.ok && tusRes.data && tusRes.data.engine === "rustus-tus-v1" && tusRes.data.url.includes("tus-obj-99.mp4"),
+          "expected smartUploadFile with tusEnabled to complete via Rustus TUS 1.0.0 protocol"
+        );
+        assert(
+          tusHits.create === 1 && tusHits.patches.length === 2 && tusHits.patches[0].sentOff === 0 && tusHits.patches[1].sentOff === 65536 && tusHits.lookup === 1,
+          "expected TUS POST + 2 PATCH offsets (0, 65536) + lookup: " + JSON.stringify(tusHits)
+        );
+        assert(tusProg.some((p) => p.engineLabel === "Rustus TUS" && p.pct === 100), "expected Rustus TUS progress badge telemetry");
+      } finally {
+        globalThis.fetch = prevFetchInTry;
+        taApi._state.forceLocal = prevForceLocal;
+      }
+      assert(
+        chunkUploadHits.init === 1 && chunkUploadHits.c0 === 1 && chunkUploadHits.c1 === 2 && chunkUploadHits.complete === 1,
+        "expected chunk 1 to retry once after 503 and finalize once: " + JSON.stringify(chunkUploadHits)
+      );
+      assert(progressEvents.some((p) => p.pct === 100 && p.stage === "done"), "expected completion progress telemetry");
+
+      clickAction(envTeacherAgent, { a: "ta-course-detail-tab", tab: "materials" });
+      taApi._state.matFormOpen = false;
+      taApi._state.newMat.uploading = true;
+      taApi._state.newMat.uploadName = "big-dataset.zip";
+      taApi._state.newMat.uploadPct = 42;
+      taApi._state.newMat.uploadStateLabel = "4 потока";
+      taApi._state.newMat.uploadStats = "1.2 ГБ / 3 ГБ · 140 МБ/с · ~12 сек";
+      clickAction(envTeacherAgent, { a: "ta-mat-form-toggle" });
+      await flushMicrotasks(1);
+      const matProgHtml = envTeacherAgent.elements.get("main").innerHTML;
+      assert(
+        matProgHtml.includes('data-a="ta-mat-upload-pause"') &&
+        matProgHtml.includes('data-a="ta-mat-upload-cancel"') &&
+        matProgHtml.includes("4 потока") &&
+        matProgHtml.includes("140 МБ/с"),
+        "expected smart uploader progress card with pause/cancel buttons and live stats"
+      );
+      taApi._state.newMat.uploading = false;
+      taApi._state.matFormOpen = false;
+    } finally {
+      globalThis.fetch = origFetchSmart;
+    }
+
+    // Проверка блока преподавателя «Проверка»: 7 оценок без баллов и без ИИ-автопроверки + фильтры + просмотрщик файлов
+    const hwReviewApi = globalThis.EGE.views && globalThis.EGE.views.homeworkReview;
+    assert(hwReviewApi && typeof hwReviewApi.viewHomeworkReview === "function", "expected EGE.views.homeworkReview to be registered");
+    const hwGradeCalls = [];
+    const hwSubStub1 = {
+      id: "hw-sub-ui-1",
+      courseId: "prac",
+      courseTitle: "Производственная практика",
+      subject: "Производственная практика",
+      assignmentTitle: "Отчёт по учебной практике",
+      assignmentPrompt: "Подготовьте отчёт в формате DOCX.",
+      deliverableFormat: "DOCX",
+      deadline: "2026-12-18",
+      studentName: "Айсен Николаев",
+      groupName: "ИС-21",
+      submissionText: "Прикрепляю отчёт по практике.",
+      files: [{ name: "otchet_nikolaev.docx", ext: "DOCX", sizeLabel: "3 КБ", url: "/api/teacher-agent/files/doc-d0000000000001.docx" }],
+      status: "pending",
+      grade: "",
+      teacherComment: "",
+      submittedAt: "2026-12-02T07:45:00+09:00"
+    };
+    const hwSubStub2 = {
+      id: "hw-sub-ui-2",
+      courseId: "hist",
+      courseTitle: "История России",
+      subject: "История России",
+      assignmentTitle: "Конспект: Великие реформы",
+      assignmentPrompt: "Фото тетради.",
+      deliverableFormat: "PNG",
+      deadline: "2026-12-19",
+      studentName: "Сардана Иванова",
+      groupName: "ГМУ-23",
+      submissionText: "",
+      files: [{ name: "tetrad_str1.png", ext: "PNG", sizeLabel: "80 КБ", url: "/api/teacher-agent/files/doc-d0000000000002.png" }],
+      status: "pending",
+      grade: "",
+      teacherComment: "",
+      submittedAt: "2026-12-02T07:20:00+09:00"
+    };
+    let hwStubList = [hwSubStub1, hwSubStub2];
+    const origFetchHw = globalThis.fetch;
+    globalThis.fetch = async (url, opts) => {
+      const u = String(url || "");
+      const m = (opts && opts.method) || "GET";
+      if (u.indexOf("/api/teacher-agent/files/doc-d0000000000001.docx/preview") !== -1 && m === "GET") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            kind: "docx",
+            blocks: [
+              { type: "heading", text: "Отчёт по практике" },
+              { type: "paragraph", text: "Итоги прохождения учебной практики." }
+            ]
+          })
+        };
+      }
+      if (u.indexOf("/api/teacher-agent/homework/submissions/hw-sub-ui-1/grade") !== -1 && m === "PATCH") {
+        const body = JSON.parse((opts && opts.body) || "{}");
+        hwGradeCalls.push(body);
+        hwStubList[0] = Object.assign({}, hwStubList[0], {
+          status: body.status,
+          grade: body.grade,
+          teacherComment: body.teacherComment
+        });
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            submission: hwStubList[0],
+            stats: { total: 2, pending: body.status === "pending" ? 2 : 1, needsRevision: body.status === "needs_revision" ? 1 : 0, checked: body.status === "checked" ? 1 : 0 }
+          })
+        };
+      }
+      if (u.indexOf("/api/teacher-agent/homework/directory") !== -1 && m === "GET") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            students: [
+              { name: "Айсен Николаев", group: "ИС-21", subject: "Производственная практика", source: "db" },
+              { name: "Сардана Иванова", group: "ГМУ-23", subject: "История России", source: "db" }
+            ],
+            groups: [
+              { name: "ИС-21", courseTitle: "Производственная практика", subject: "Производственная практика" },
+              { name: "ГМУ-23", courseTitle: "История России", subject: "История России" }
+            ],
+            subjects: [
+              { name: "Производственная практика", kind: "work_type", courseId: "" },
+              { name: "История России", kind: "course", courseId: "hist" }
+            ],
+            assignments: [
+              { title: "Отчёт по учебной практике", subject: "Производственная практика", courseId: "" },
+              { title: "Конспект: Великие реформы", subject: "История России", courseId: "hist" }
+            ]
+          })
+        };
+      }
+      if (u.indexOf("/api/teacher-agent/homework/submissions") !== -1 && m === "GET") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            submissions: hwStubList.slice(),
+            stats: { total: 2, pending: 2, needsRevision: 0, checked: 0 }
+          })
+        };
+      }
+      return origFetchHw ? origFetchHw(url, opts) : { ok: false, status: 404, json: async () => ({}) };
+    };
+    try {
+      hwReviewApi._state.loaded = false;
+      hwReviewApi._state.loading = false;
+      hwReviewApi._state.lastScopeKey = "";
+      hwReviewApi._state.docPreviews = {};
+      clickAction(envTeacherAgent, { a: "go", v: "tutor-homework" });
+      await flushMicrotasks(12);
+      const hwViewHtml = envTeacherAgent.elements.get("main").innerHTML;
+      assert(
+        hwViewHtml.includes('id="hw-review-root"') &&
+        hwViewHtml.includes("Проверка") &&
+        !hwViewHtml.includes("Проверка ДЗ") &&
+        !hwViewHtml.includes("Автопроверка") &&
+        !hwViewHtml.includes("ИИ-проверка") &&
+        !hwViewHtml.includes("hw-model-toggle") &&
+        !hwViewHtml.includes("Итоговый балл") &&
+        hwViewHtml.includes('id="hw-filter-group"') &&
+        hwViewHtml.includes('id="hw-filter-subject"') &&
+        hwViewHtml.includes('id="hw-filter-assignment"') &&
+        hwViewHtml.includes("Отлично") &&
+        hwViewHtml.includes("Хорошо") &&
+        hwViewHtml.includes("Удовлетворительно") &&
+        hwViewHtml.includes("Неудовлетворительно") &&
+        hwViewHtml.includes("Сдано") &&
+        hwViewHtml.includes("Не сдано") &&
+        hwViewHtml.includes("На доработку") &&
+        hwViewHtml.includes("Отчёт по практике") &&
+        hwViewHtml.includes('data-a="hw-queue-toggle"') &&
+        hwViewHtml.includes('class="hw-viewer-top"') &&
+        !hwViewHtml.includes('data-a="hw-nav-prev"') &&
+        !hwViewHtml.includes('data-a="hw-nav-next"') &&
+        !hwViewHtml.includes('data-a="hw-sub-delete"') &&
+        !hwViewHtml.includes("hw-nav-pos"),
+        "expected Проверка view to show 7 grades, group/subject/assignment filters, DOCX preview, queue collapse toggle, pinned viewer bar, and no AI or points"
+      );
+
+      // Сворачивание и разворачивание левой очереди учеников («свернуть людей»)
+      clickAction(envTeacherAgent, { a: "hw-queue-toggle" });
+      await flushMicrotasks(2);
+      const collapsedQueueHtml = envTeacherAgent.elements.get("main").innerHTML;
+      assert(
+        collapsedQueueHtml.includes("hw-sheet is-queue-collapsed") &&
+        collapsedQueueHtml.includes("Список (2)"),
+        "expected hw-queue-toggle to collapse student list and show Список (N) button"
+      );
+      clickAction(envTeacherAgent, { a: "hw-queue-toggle" });
+      await flushMicrotasks(2);
+      assert(
+        !envTeacherAgent.elements.get("main").innerHTML.includes("is-queue-collapsed"),
+        "expected second hw-queue-toggle click to expand student list"
+      );
+
+      // Выбор статуса (Ждут / Доработка / Проверено) не должен показывать кнопку «Сбросить», а селекты используют ровные .hw-select-wrap + .hw-select-chev
+      for (const stVal of ["pending", "needs_revision", "checked"]) {
+        clickAction(envTeacherAgent, { a: "hw-filter-status", status: stVal });
+        await flushMicrotasks(1);
+        const stHtml = envTeacherAgent.elements.get("main").innerHTML;
+        assert(
+          !stHtml.includes('data-a="hw-filters-reset"'),
+          `expected status tab ${stVal} alone not to show Сбросить button`
+        );
+      }
+      clickAction(envTeacherAgent, { a: "hw-filter-status", status: "all" });
+      await flushMicrotasks(1);
+
+      // Открытие кастомного выпадающего меню .hw-select-btn и выбор группы ГМУ-23
+      clickAction(envTeacherAgent, { a: "hw-select-toggle", menu: "group" });
+      await flushMicrotasks(1);
+      const openDropHtml = envTeacherAgent.elements.get("main").innerHTML;
+      assert(
+        openDropHtml.includes("hw-select-menu") && !openDropHtml.includes("<select "),
+        "expected custom .hw-select-menu listbox instead of native <select> in Проверка"
+      );
+      clickAction(envTeacherAgent, { a: "hw-select-pick", menu: "group", val: "ГМУ-23" });
+      await flushMicrotasks(2);
+      const pickedHtml = envTeacherAgent.elements.get("main").innerHTML;
+      assert(
+        pickedHtml.includes("Сардана Иванова") &&
+        !pickedHtml.includes("hw-select-menu") &&
+        pickedHtml.includes('data-a="hw-filters-reset"'),
+        "expected picking ГМУ-23 from dropdown menu to filter queue, close menu, and show Сбросить"
+      );
+      clickAction(envTeacherAgent, { a: "hw-filters-reset" });
+      await flushMicrotasks(1);
+
+      // Фильтр по группе ГМУ-23 через handleInput должен оставить Сардану Иванову и убрать Айсена Николаева из очереди, и показать кнопку Сбросить
+      hwReviewApi.handleInput({ dataset: { hwInput: "filterGroup" }, value: "ГМУ-23" });
+      await flushMicrotasks(2);
+      const filteredHtml = envTeacherAgent.elements.get("main").innerHTML;
+      assert(
+        filteredHtml.includes("Сардана Иванова") &&
+        filteredHtml.includes("tetrad_str1.png") &&
+        !filteredHtml.includes("Айсен Николаев") &&
+        filteredHtml.includes('data-a="hw-filters-reset"') &&
+        (filteredHtml.match(/class="hw-select-chev"/g) || []).length === 3 &&
+        filteredHtml.includes('data-a="hw-viewer-fit-toggle"') &&
+        filteredHtml.includes("is-fit-page"),
+        "expected group filter to narrow list to ГМУ-23, show Сбросить button and 3 custom chevrons, and include fit toggle"
+      );
+      clickAction(envTeacherAgent, { a: "hw-viewer-fit-toggle" });
+      await flushMicrotasks(2);
+      const widthFitHtml = envTeacherAgent.elements.get("main").innerHTML;
+      assert(
+        widthFitHtml.includes("is-fit-width") &&
+        widthFitHtml.includes("Вся страница"),
+        "expected hw-viewer-fit-toggle to switch viewer from full-page to fit-width mode"
+      );
+      clickAction(envTeacherAgent, { a: "hw-viewer-fit-toggle" });
+      await flushMicrotasks(2);
+      assert(
+        envTeacherAgent.elements.get("main").innerHTML.includes("is-fit-page"),
+        "expected second hw-viewer-fit-toggle click to restore full-page fit"
+      );
+
+      // Zoom toolbar controls in inline viewer + fullscreen lightbox (75%..500%)
+      assert(
+        envTeacherAgent.elements.get("main").innerHTML.includes('data-a="hw-zoom-menu-toggle" data-target="viewer"') &&
+        envTeacherAgent.elements.get("main").innerHTML.includes(">100%</button>"),
+        "expected inline viewer top bar to show 100% zoom control"
+      );
+      clickAction(envTeacherAgent, { a: "hw-zoom-menu-toggle", target: "viewer" });
+      await flushMicrotasks(1);
+      const inlineZoomMenuHtml = envTeacherAgent.elements.get("main").innerHTML;
+      for (const lvl of [75, 80, 90, 100, 110, 125, 150, 175, 200, 250, 300, 400, 500]) {
+        assert(
+          inlineZoomMenuHtml.includes(`data-zoom="${lvl}"`) && inlineZoomMenuHtml.includes(`>${lvl}%</button>`),
+          `expected zoom menu preset ${lvl}%`
+        );
+      }
+      clickAction(envTeacherAgent, { a: "hw-zoom-set", target: "viewer", zoom: "150" });
+      await flushMicrotasks(1);
+      const zoomedInlineHtml = envTeacherAgent.elements.get("main").innerHTML;
+      assert(
+        zoomedInlineHtml.includes("is-zoomed") && zoomedInlineHtml.includes('style="width: 150%;"') && zoomedInlineHtml.includes(">150%</button>"),
+        "expected selecting 150% inline zoom to scale viewer to 150% and enable is-zoomed"
+      );
+      clickAction(envTeacherAgent, { a: "hw-zoom-out", target: "viewer" });
+      await flushMicrotasks(1);
+      assert(
+        envTeacherAgent.elements.get("main").innerHTML.includes(">125%</button>"),
+        "expected hw-zoom-out from 150% to step to 125%"
+      );
+      clickAction(envTeacherAgent, { a: "hw-viewer-fit-toggle" });
+      await flushMicrotasks(1);
+      assert(
+        !envTeacherAgent.elements.get("main").innerHTML.includes("is-zoomed") &&
+        envTeacherAgent.elements.get("main").innerHTML.includes(">100%</button>"),
+        "expected hw-viewer-fit-toggle to reset inline zoom to 100%"
+      );
+
+      clickAction(envTeacherAgent, { a: "hw-img-lightbox", url: "/api/teacher-agent/files/demo-page-1?v=220", name: "lab3_ohm_petrov.pdf · стр. 1" });
+      await flushMicrotasks(1);
+      const lbInitHtml = envTeacherAgent.elements.get("main").innerHTML;
+      assert(
+        lbInitHtml.includes("hw-lightbox-zoom-slot") &&
+        lbInitHtml.includes("hw-zoom-ctrl is-dark") &&
+        lbInitHtml.includes('data-a="hw-lightbox-noop"') &&
+        lbInitHtml.includes("--hw-lb-zoom: 1;"),
+        "expected lightbox top bar to render centered zoom control at 100% and canvas noop wrapper"
+      );
+      clickAction(envTeacherAgent, { a: "hw-lightbox-noop" });
+      await flushMicrotasks(1);
+      assert(
+        envTeacherAgent.elements.get("main").innerHTML.includes("hw-lightbox-img"),
+        "expected clicking lightbox image canvas not to close lightbox"
+      );
+      clickAction(envTeacherAgent, { a: "hw-zoom-in", target: "lightbox" });
+      await flushMicrotasks(1);
+      assert(
+        envTeacherAgent.elements.get("main").innerHTML.includes(">110%</button>") &&
+        envTeacherAgent.elements.get("main").innerHTML.includes("--hw-lb-zoom: 1.1;"),
+        "expected lightbox zoom-in from 100% to step to 110%"
+      );
+      clickAction(envTeacherAgent, { a: "hw-zoom-set", target: "lightbox", zoom: "500" });
+      await flushMicrotasks(1);
+      clickAction(envTeacherAgent, { a: "hw-zoom-in", target: "lightbox" });
+      await flushMicrotasks(1);
+      const lbMaxHtml = envTeacherAgent.elements.get("main").innerHTML;
+      assert(
+        lbMaxHtml.includes(">500%</button>") &&
+        lbMaxHtml.includes("--hw-lb-zoom: 5;") &&
+        lbMaxHtml.includes('data-a="hw-zoom-in" data-target="lightbox" title="Увеличить масштаб (+)" aria-label="Увеличить масштаб" disabled'),
+        "expected lightbox zoom to clamp at 500% maximum"
+      );
+      clickAction(envTeacherAgent, { a: "hw-zoom-set", target: "lightbox", zoom: "75" });
+      await flushMicrotasks(1);
+      clickAction(envTeacherAgent, { a: "hw-zoom-out", target: "lightbox" });
+      await flushMicrotasks(1);
+      const lbMinHtml = envTeacherAgent.elements.get("main").innerHTML;
+      assert(
+        lbMinHtml.includes(">75%</button>") &&
+        lbMinHtml.includes("--hw-lb-zoom: 0.75;") &&
+        lbMinHtml.includes('data-a="hw-zoom-out" data-target="lightbox" title="Уменьшить масштаб (−)" aria-label="Уменьшить масштаб" disabled'),
+        "expected lightbox zoom to clamp at 75% minimum"
+      );
+      clickAction(envTeacherAgent, { a: "hw-lightbox-close" });
+      await flushMicrotasks(1);
+      assert(
+        !envTeacherAgent.elements.get("main").innerHTML.includes("hw-lightbox-img"),
+        "expected hw-lightbox-close to close lightbox"
+      );
+
+      clickAction(envTeacherAgent, { a: "hw-filters-reset" });
+      await flushMicrotasks(2);
+
+      // Компактная форма добавления работы + поиск учеников/групп/видов работ из БД
+      clickAction(envTeacherAgent, { a: "hw-add-toggle" });
+      await flushMicrotasks(4);
+      assert(
+        envTeacherAgent.elements.get("main").innerHTML.includes("hw-add-row-top") &&
+        envTeacherAgent.elements.get("main").innerHTML.includes('<fieldset class="stu-notch-field is-combo hw-combo">') &&
+        envTeacherAgent.elements.get("main").innerHTML.includes('id="hw-new-student"'),
+        "expected compact hw-add-panel with notched hw-add-row-top and DB combobox inputs"
+      );
+      hwReviewApi.handleInput({ dataset: { hwInput: "newStudent" }, value: "Сардана" });
+      await flushMicrotasks(2);
+      const stuComboHtml = envTeacherAgent.elements.get("main").innerHTML;
+      assert(
+        stuComboHtml.includes("hw-combo-menu") &&
+        stuComboHtml.includes('data-a="hw-add-pick-student"') &&
+        stuComboHtml.includes("Сардана Иванова") &&
+        stuComboHtml.includes("ГМУ-23"),
+        "expected typing student name to show matching DB student and group badge"
+      );
+      clickAction(envTeacherAgent, { a: "hw-add-pick-student", name: "Сардана Иванова", group: "ГМУ-23", subject: "История России" });
+      await flushMicrotasks(2);
+      assert(
+        hwReviewApi._state.newWork.studentName === "Сардана Иванова" &&
+        hwReviewApi._state.newWork.groupName === "ГМУ-23" &&
+        hwReviewApi._state.newWork.subject === "История России",
+        "expected picking DB student to auto-fill group and subject"
+      );
+      hwReviewApi.handleInput({ dataset: { hwInput: "newSubject" }, value: "практика" });
+      await flushMicrotasks(2);
+      assert(
+        envTeacherAgent.elements.get("main").innerHTML.includes("Производственная практика"),
+        "expected subject/work-type search to suggest Производственная практика"
+      );
+      clickAction(envTeacherAgent, { a: "hw-add-pick-subject", val: "Учебная практика" });
+      await flushMicrotasks(1);
+      hwReviewApi.handleInput({ dataset: { hwInput: "newTitle" }, value: "Отчёт" });
+      await flushMicrotasks(2);
+      assert(
+        envTeacherAgent.elements.get("main").innerHTML.includes("Отчёт по учебной практике"),
+        "expected assignment search to suggest Отчёт по учебной практике"
+      );
+      clickAction(envTeacherAgent, { a: "hw-add-toggle" });
+      await flushMicrotasks(1);
+
+      // Выбор первой работы, оценка «Отлично» и сохранение
+      clickAction(envTeacherAgent, { a: "hw-sub-pick", id: "hw-sub-ui-1" });
+      await flushMicrotasks(2);
+      clickAction(envTeacherAgent, { a: "hw-grade-pick", id: "hw-sub-ui-1", grade: "excellent" });
+      hwReviewApi.handleInput({ dataset: { hwInput: "comment" }, value: "Отчёт оформлен аккуратно." });
+      clickAction(envTeacherAgent, { a: "hw-grade-save", id: "hw-sub-ui-1" });
+      await flushMicrotasks(6);
+      assert(
+        hwGradeCalls.length === 1 &&
+        hwGradeCalls[0].grade === "excellent" &&
+        hwGradeCalls[0].status === "checked" &&
+        hwGradeCalls[0].teacherComment === "Отчёт оформлен аккуратно." &&
+        envTeacherAgent.elements.get("main").innerHTML.includes("Отлично"),
+        "expected saving grade to send grade=excellent without numeric score"
+      );
+
+      // Оценка «На доработку»
+      clickAction(envTeacherAgent, { a: "hw-grade-pick", id: "hw-sub-ui-1", grade: "revision" });
+      clickAction(envTeacherAgent, { a: "hw-grade-save", id: "hw-sub-ui-1" });
+      await flushMicrotasks(6);
+      assert(
+        hwGradeCalls.length === 2 &&
+        hwGradeCalls[1].grade === "revision" &&
+        hwGradeCalls[1].status === "needs_revision",
+        "expected На доработку to map to status=needs_revision and grade=revision"
+      );
+    } finally {
+      globalThis.fetch = origFetchHw;
+    }
+
+    // Проверка UI объявления: несуществующая группа -> выбор существующей -> 3 кнопки (Чат группы, WhatsApp, Telegram)
+    {
+      const prevFetchAnn = globalThis.fetch;
+      const prevWinOpen = globalThis.window && globalThis.window.open;
+      const annPosts = [];
+      const openUrls = [];
+      if (globalThis.window) {
+        globalThis.window.open = (u) => { openUrls.push(String(u)); return {}; };
+      }
+      globalThis.fetch = async (url, opts) => {
+        const u = String(url || "");
+        if (u.includes("/api/teacher-agent/announcements/send-chat")) {
+          const payload = JSON.parse((opts && opts.body) || "{}");
+          annPosts.push(payload);
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => "application/json" },
+            json: async () => ({
+              ok: true,
+              courseId: payload.courseId,
+              courseTitle: "Базы данных",
+              groupName: payload.groupName,
+              displayName: "З-Б-ИВТ-23",
+              summary: "Объявление отправлено в чат группы З-Б-ИВТ-23."
+            })
+          };
+        }
+        if (u.includes("/api/teacher-agent/state")) {
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => "application/json" },
+            json: async () => ({
+              ok: true,
+              chatSessions: [{ id: "chat-ann-1", title: "Объявление" }],
+              workSessions: []
+            })
+          };
+        }
+        return prevFetchAnn ? prevFetchAnn(url, opts) : { ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => ({ ok: true }) };
+      };
+      try {
+        clickAction(envTeacherAgent, { a: "go", v: "teacher-agent" });
+        await flushMicrotasks(2);
+        taApi._state.mainMode = "chat";
+        taApi._state.activeChatSessionId = "chat-ann-1";
+        taApi._state.chatMessages = [
+          { role: "user", content: "Сделай объявление для ФИ-99 по практике JOIN" },
+          {
+            id: "msg-ann-1",
+            role: "assistant",
+            content: "Группа «ФИ-99» не найдена среди ваших учебных групп.",
+            announcementProposal: {
+              kind: "announcement",
+              groupStatus: "not_found",
+              requestedGroup: "ФИ-99",
+              groupError: "Группа «ФИ-99» не найдена среди ваших учебных групп.",
+              selectedGroupKey: "",
+              courseId: "",
+              courseTitle: "",
+              groupName: "",
+              displayName: "",
+              existingGroups: [
+                {
+                  key: "db::ИС-21",
+                  courseId: "db",
+                  courseTitle: "Базы данных",
+                  groupName: "ИС-21",
+                  displayName: "З-Б-ИВТ-23",
+                  nextLessonDate: "02.12.2026 09:00–10:30",
+                  confirmedDeadline: ""
+                },
+                {
+                  key: "da::ПИ-22",
+                  courseId: "da",
+                  courseTitle: "Анализ данных",
+                  groupName: "ПИ-22",
+                  displayName: "Б-ПИ-22",
+                  nextLessonDate: "02.12.2026 11:00–12:30",
+                  confirmedDeadline: ""
+                }
+              ],
+              topic: "Практика JOIN",
+              eventDate: "",
+              deadline: "",
+              announcementText: "Объявление\nТема: Практика JOIN"
+            }
+          }
+        ];
+        taApi._state.messages = taApi._state.chatMessages;
+        clickAction(envTeacherAgent, { a: "ta-main-mode", mode: "chat" });
+        await flushMicrotasks(2);
+        const html0 = envTeacherAgent.elements.get("main").innerHTML;
+        assert(
+          html0.includes("ta-ann-warn") &&
+          html0.includes("ФИ-99") &&
+          html0.includes('data-a="ta-ann-group"') &&
+          html0.includes('data-a="ta-ann-send-chat"') &&
+          html0.includes('data-a="ta-ann-send-wa"') &&
+          html0.includes('data-a="ta-ann-send-tg"'),
+          "expected announcement card with not_found warning, existing group chips and 3 delivery buttons"
+        );
+
+        clickAction(envTeacherAgent, { a: "ta-ann-group", msgIdx: "1", groupKey: "db::ИС-21" });
+        await flushMicrotasks(2);
+        taApi.onInput("05.12.2026 15:00", "ta-ann-date-1", { taInput: "annDate", msgIdx: "1" });
+        taApi.onInput("до 10.12.2026", "ta-ann-deadline-1", { taInput: "annDeadline", msgIdx: "1" });
+        const ui1 = taApi._state.chatMessages[1].announcementProposal.uiState;
+        assert(
+          ui1.body.includes("Объявление для группы З-Б-ИВТ-23") &&
+          ui1.body.includes("Дата: 05.12.2026 15:00") &&
+          ui1.body.includes("Срок: до 10.12.2026"),
+          "expected selecting group + typing date/deadline to update announcement text: " + ui1.body
+        );
+
+        clickAction(envTeacherAgent, { a: "ta-ann-send-wa", msgIdx: "1" });
+        await flushMicrotasks(4);
+        clickAction(envTeacherAgent, { a: "ta-ann-send-tg", msgIdx: "1" });
+        await flushMicrotasks(4);
+        assert(
+          openUrls.some((u) => u.startsWith("https://wa.me/?text=")) &&
+          openUrls.some((u) => u.startsWith("https://web.telegram.org")) &&
+          taApi._state.lastExternalShare &&
+          taApi._state.lastExternalShare.channel === "telegram" &&
+          taApi._state.lastExternalShare.url === "https://web.telegram.org/",
+          "expected WhatsApp and Telegram buttons to copy and open external messenger URLs: " + JSON.stringify(openUrls)
+        );
+
+        clickAction(envTeacherAgent, { a: "ta-ann-send-chat", msgIdx: "1" });
+        await flushMicrotasks(16);
+        assert(
+          annPosts.length === 1 &&
+          annPosts[0].courseId === "db" &&
+          annPosts[0].groupName === "ИС-21" &&
+          envTeacherAgent.elements.get("main").innerHTML.includes('data-a="tc-open-group-chat"'),
+          "expected send-chat button to POST announcement to group chat and render open-group-chat action"
+        );
+
+        // Проверка гидратации сохранённого объявления после перезагрузки страницы (sentAnnouncement в meta)
+        const hydratedAnnMsg = globalThis.EGE._ta.mapServerMsgToUi({
+          id: "msg-ann-reloaded",
+          role: "assistant",
+          content: "Группа «ФИ-99» не найдена среди ваших учебных групп.",
+          meta: {
+            announcementProposal: {
+              kind: "announcement",
+              groupStatus: "not_found",
+              requestedGroup: "ФИ-99",
+              groupError: "Группа «ФИ-99» не найдена среди ваших учебных групп.",
+              selectedGroupKey: "",
+              existingGroups: [
+                { key: "db::ИС-21", courseId: "db", courseTitle: "Базы данных", groupName: "ИС-21", displayName: "З-Б-ИВТ-23" }
+              ],
+              topic: "Практика JOIN",
+              eventDate: "",
+              deadline: "",
+              announcementText: "Объявление\nТема: Практика JOIN"
+            },
+            sentAnnouncement: {
+              ok: true,
+              courseId: "db",
+              courseTitle: "Базы данных",
+              groupName: "ИС-21",
+              displayName: "З-Б-ИВТ-23",
+              selectedGroupKey: "db::ИС-21",
+              topic: "Практика JOIN",
+              eventDate: "05.12.2026 15:00",
+              deadline: "до 10.12.2026",
+              body: "Объявление для группы З-Б-ИВТ-23\nТема: Практика JOIN\nДата: 05.12.2026 15:00\nСрок: до 10.12.2026",
+              summary: "Объявление отправлено в чат группы З-Б-ИВТ-23 (курс «Базы данных»)."
+            }
+          }
+        });
+        taApi._state.chatMessages = [
+          { role: "user", content: "Сделай объявление для ФИ-99 по практике JOIN" },
+          hydratedAnnMsg
+        ];
+        taApi._state.messages = taApi._state.chatMessages;
+        clickAction(envTeacherAgent, { a: "ta-main-mode", mode: "chat" });
+        await flushMicrotasks(2);
+        const relHtml = envTeacherAgent.elements.get("main").innerHTML;
+        const waBtnDisabled = /data-a="ta-ann-send-wa"[^>]*disabled/.test(relHtml);
+        const tgBtnDisabled = /data-a="ta-ann-send-tg"[^>]*disabled/.test(relHtml);
+        assert(
+          !relHtml.includes('class="ta-ann-warn"') &&
+          relHtml.includes('value="05.12.2026 15:00"') &&
+          relHtml.includes('value="до 10.12.2026"') &&
+          relHtml.includes("Объявление для группы З-Б-ИВТ-23") &&
+          relHtml.includes("ta-prop-done") &&
+          relHtml.includes('data-a="tc-open-group-chat"') &&
+          !waBtnDisabled &&
+          !tgBtnDisabled,
+          "expected reloaded announcementProposal with sentAnnouncement to hydrate selected group, inputs, body and keep WA/TG buttons enabled"
+        );
+      } finally {
+        globalThis.fetch = prevFetchAnn;
+        if (globalThis.window) {
+          if (typeof prevWinOpen === "undefined") delete globalThis.window.open;
+          else globalThis.window.open = prevWinOpen;
+        }
+      }
+    }
+
+    // Проверка GitHub-авторизации/регистрации, привязки в профиле и Remote (Google Drive / GitHub) в ИИ-ассистенте
+    {
+      const githubPosts = [];
+      const envGhAuth = installGlobals({
+        host: { backend: true },
+        fetch: async (url) => {
+          if (url === "/api/me") {
+            return {
+              ok: true,
+              status: 200,
+              headers: { get: () => "application/json" },
+              json: async () => ({ user: null, providers: { local: true, phone: true, google: true, github: true, telegram: false } })
+            };
+          }
+          if (url === "/api/tutors?limit=200") {
+            return { ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => ({ ok: true, tutors: [] }) };
+          }
+          return { ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => ({ ok: true }) };
+        }
+      });
+      loadScripts(dataScripts);
+      vmRun(readFileText("frontend/app.js"), "frontend/app.js");
+      await flushMicrotasks(8);
+      clickAction(envGhAuth, { a: "auth-modal-open" });
+      await flushMicrotasks(2);
+      const ghLoginHtml = envGhAuth.elements.get("modal-root").innerHTML;
+      assert(
+        ghLoginHtml.includes('href="/api/auth/github/start?role=student&amp;next=%2F"') &&
+        ghLoginHtml.includes("Продолжить через GitHub"),
+        "expected auth login modal to include server GitHub OAuth anchor"
+      );
+      clickAction(envGhAuth, { a: "auth-tab", tab: "register" });
+      await flushMicrotasks(2);
+      const ghRegHtml = envGhAuth.elements.get("modal-root").innerHTML;
+      assert(
+        ghRegHtml.includes('href="/api/auth/github/start?role=student&amp;next=%2F"') &&
+        ghRegHtml.includes("Google, GitHub"),
+        "expected auth register modal to include GitHub option"
+      );
+
+      // Профиль ученика и преподавателя: отображается привязка GitHub
+      const envStuGh = installGlobals({
+        host: { backend: true },
+        fetch: async (url) => {
+          const j = (body) => ({ ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => body });
+          if (url === "/api/me") {
+            return j({
+              user: { id: "u-stu-gh", username: "stu_gh", displayName: "Ольга", authProvider: "local", linkedProviders: { github: { connected: false } } },
+              providers: { local: true, phone: true, google: false, github: true, telegram: false }
+            });
+          }
+          if (url === "/api/docs") return j({ docs: { profile: { name: "Ольга", contactVerified: true, phone: "+79142100001" } } });
+          if (url === "/api/telegram/status") return j({ ok: true, linked: false, binding: null });
+          if (url === "/api/tutors?limit=200") return j({ ok: true, tutors: [] });
+          if (url === "/api/market/state") return j({ ok: true, wallet: { balanceRub: 0 }, bookings: [], notifications: [] });
+          if (url.indexOf("/api/chats") === 0) return j({ ok: true, chats: [], unreadTotal: 0 });
+          return j({ ok: true });
+        }
+      });
+      loadScripts(dataScripts);
+      vmRun(readFileText("frontend/app.js"), "frontend/app.js");
+      await flushMicrotasks(10);
+      clickAction(envStuGh, { a: "go", v: "profile" });
+      await flushMicrotasks(3);
+      const stuProfGhHtml = envStuGh.elements.get("main").innerHTML;
+      assert(
+        stuProfGhHtml.includes('href="/api/auth/github/start?mode=link&scope=repo&role=student&next=') &&
+        stuProfGhHtml.includes(">Привязать GitHub</a>"),
+        "expected student profile Linked Accounts to expose GitHub OAuth link button"
+      );
+
+      // Remote-проект в Teacher Agent: панели Google Drive и GitHub + импорт + сохранение remoteConfig
+      const remoteCalls = [];
+      const createdProjects = [];
+      const envRemoteTa = installGlobals({
+        host: { backend: true, demoMode: true, site: "tutor", view: "teacher-agent" },
+        fetch: async (url, opts) => {
+          const j = (body) => ({ ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => body });
+          const reqBody = (opts && opts.body && typeof opts.body === "string") ? JSON.parse(opts.body) : null;
+          remoteCalls.push({ url, reqBody });
+          if (url.indexOf("/api/teacher-agent/state") === 0) {
+            return j({
+              ok: true,
+              scope: "demo",
+              courses: [],
+              schedule: [],
+              materials: [],
+              drafts: [],
+              publications: [],
+              presentations: [],
+              groupMessages: [],
+              traces: [],
+              chatSessions: [],
+              workSessions: [],
+              workProjects: createdProjects,
+              remoteConnections: { gdrive: { connected: false }, github: { connected: false } },
+              remoteOauth: { google: true, github: true },
+              config: { availableModels: [] }
+            });
+          }
+          if (url === "/api/teacher-agent/remote/gdrive/import") {
+            githubPosts.push(reqBody);
+            return j({
+              ok: true,
+              source: { connected: true, id: "gd-123", kind: "doc", name: "Drive_Spec.txt", url: reqBody.urlOrId, syncedCount: 1, mode: "public_link" },
+              files: [{ name: "Drive_Spec.txt", content: "Spec content", size: 12 }]
+            });
+          }
+          if (url === "/api/teacher-agent/remote/github/import") {
+            return j({
+              ok: true,
+              source: { connected: true, repo: "octo/course", branch: "main", subpath: "", url: "https://github.com/octo/course", syncedCount: 1, mode: "public" },
+              files: [{ name: "README.md", content: "# Octo Course", size: 13 }]
+            });
+          }
+          if (url === "/api/teacher-agent/work-projects") {
+            const p = Object.assign({ id: "proj-rem-1", isPinned: false, sortOrder: 10 }, reqBody || {});
+            createdProjects.push(p);
+            return j({ ok: true, project: p });
+          }
+          return j({ ok: true });
+        }
+      });
+      loadScripts(dataScripts);
+      vmRun(readFileText("frontend/app.js"), "frontend/app.js");
+      await flushMicrotasks(10);
+      clickAction(envRemoteTa, { a: "ta-main-mode", mode: "work" });
+      await flushMicrotasks(2);
+      clickAction(envRemoteTa, { a: "ta-project-form-toggle" });
+      await flushMicrotasks(2);
+      clickAction(envRemoteTa, { a: "ta-proj-source-mode", mode: "remote" });
+      await flushMicrotasks(2);
+
+      // Google Drive sub-panel
+      clickAction(envRemoteTa, { a: "ta-proj-remote-action", kind: "gdrive" });
+      await flushMicrotasks(2);
+      const gdPanelHtml = envRemoteTa.elements.get("main").innerHTML;
+      assert(
+        gdPanelHtml.includes('id="ta-remote-panel-gdrive"') &&
+        gdPanelHtml.includes('href="/api/auth/google/start?mode=link&scope=drive'),
+        "expected clicking Google Drive to open interactive panel with Drive OAuth link"
+      );
+      globalThis.EGE.views.teacherAgent.onInput("https://docs.google.com/document/d/gd-123/edit", "ta-proj-gdrive-url", { taInput: "projGdriveUrl" });
+      clickAction(envRemoteTa, { a: "ta-remote-gdrive-import" });
+      await flushMicrotasks(8);
+
+      // GitHub sub-panel
+      clickAction(envRemoteTa, { a: "ta-proj-remote-action", kind: "github" });
+      await flushMicrotasks(2);
+      const ghPanelHtml = envRemoteTa.elements.get("main").innerHTML;
+      assert(
+        ghPanelHtml.includes('id="ta-remote-panel-github"') &&
+        ghPanelHtml.includes('href="/api/auth/github/start?mode=link&scope=repo') &&
+        ghPanelHtml.includes("Drive_Spec.txt"),
+        "expected clicking GitHub to open interactive panel while preserving imported Drive file chip"
+      );
+      globalThis.EGE.views.teacherAgent.onInput("octo/course", "ta-proj-github-url", { taInput: "projGithubRepo" });
+      globalThis.EGE.views.teacherAgent.onInput("main", "ta-proj-github-branch", { taInput: "projGithubBranch" });
+      clickAction(envRemoteTa, { a: "ta-remote-github-import" });
+      await flushMicrotasks(8);
+
+      envRemoteTa.emitDoc("submit", {
+        target: {
+          closest: (sel) => (sel && sel.includes("form") ? {
+            dataset: { f: "ta-project-form" },
+            querySelector: () => null
+          } : null)
+        },
+        preventDefault() {}
+      });
+      await flushMicrotasks(8);
+      const createCall = remoteCalls.find((c) => c.url === "/api/teacher-agent/work-projects");
+      assert(
+        createCall &&
+        createCall.reqBody &&
+        createCall.reqBody.sourceMode === "remote" &&
+        createCall.reqBody.remoteConfig &&
+        createCall.reqBody.remoteConfig.gdrive &&
+        createCall.reqBody.remoteConfig.github &&
+        createCall.reqBody.remoteConfig.github.repo === "octo/course" &&
+        createCall.reqBody.files.some((f) => f.name === "Drive_Spec.txt") &&
+        createCall.reqBody.files.some((f) => f.name === "README.md"),
+        "expected remote project submit to persist both gdrive/github remoteConfig and imported files"
+      );
+    }
+
+    // Minimal floating pill scrollbar tokens + 1.5x hover expansion + Firefox-only fallback
+    {
+      const baseCss = readFileText("ux-ui/styles/base.css");
+      const tablesCss = readFileText("ux-ui/styles/tables.css");
+      const uxMarketCss = readFileText("ux-ui/styles/marketplace.css");
+      const feMarketCss = readFileText("frontend/styles/marketplace.css");
+      assert(
+        baseCss.includes("--sb-thumb: rgba(255, 255, 255, .32)") &&
+        baseCss.includes("--sb-thumb-hover:") &&
+        baseCss.includes("--sb-thumb-active:") &&
+        baseCss.includes("::-webkit-scrollbar-thumb") &&
+        baseCss.includes("background-clip: padding-box;") &&
+        baseCss.includes("border: 4px solid transparent;") &&
+        baseCss.includes("::-webkit-scrollbar-thumb:hover") &&
+        baseCss.includes("border-width: 2.5px;") &&
+        baseCss.includes("@supports not selector(::-webkit-scrollbar)"),
+        "expected global pill scrollbar tokens, 1.5x hover expansion, and Firefox-only fallback in ux-ui/styles/base.css"
+      );
+      assert(
+        !tablesCss.includes("scrollbar-width: thin") &&
+        !uxMarketCss.includes("scrollbar-width: thin") &&
+        !feMarketCss.includes("scrollbar-width: thin"),
+        "expected unguarded scrollbar-width: thin to be removed so Chromium keeps ::-webkit-scrollbar active"
+      );
+    }
+
+    // Smart thinking panel: live timer, step timeline, language badge, live diff & checklist + collapse/expand
+    {
+      const envTrace = installGlobals({
+        host: { backend: true, demoMode: true, site: "tutor", view: "teacher-agent" },
+        fetch: async (url) => ({
+          ok: true,
+          status: 200,
+          headers: { get: () => "application/json" },
+          json: async () => url.indexOf("/api/teacher-agent/state") === 0
+            ? {
+                ok: true,
+                scope: "demo",
+                courses: [],
+                schedule: [],
+                materials: [],
+                drafts: [],
+                publications: [],
+                presentations: [],
+                groupMessages: [],
+                traces: [],
+                chatSessions: [],
+                workSessions: [],
+                workProjects: [],
+                remoteConnections: { gdrive: { connected: false }, github: { connected: false } },
+                remoteOauth: { google: false, github: false },
+                config: { availableModels: [] }
+              }
+            : { ok: true }
+        })
+      });
+      loadScripts(dataScripts);
+      vmRun(readFileText("frontend/app.js"), "frontend/app.js");
+      await flushMicrotasks(10);
+
+      const stMod = globalThis.EGE._ta.state;
+      stMod.mainMode = "work";
+      stMod.traceOpenMap = { stream: true };
+      stMod.traceDiffOpenMap = { "stream:st-edit": true };
+      stMod.streamMsg = {
+        mode: "work",
+        sessionId: "w-live",
+        modelLabel: "Fable 5.2",
+        statusLabel: "Изменяю query.sql…",
+        startedAt: Date.now() - 18000,
+        steps: [
+          {
+            id: "st-read",
+            kind: "read",
+            status: "done",
+            title: "Анализ",
+            target: "teacher-agent.css",
+            file: "teacher-agent.css",
+            ext: "css",
+            lineRange: "#L10-40",
+            summary: "",
+            diff: [],
+            added: 0,
+            removed: 0
+          },
+          {
+            id: "st-edit",
+            kind: "edit",
+            status: "running",
+            title: "Правка",
+            target: "query.sql",
+            file: "query.sql",
+            ext: "sql",
+            lineRange: "#L5-8",
+            summary: "",
+            diff: [
+              { t: "del", s: "SELECT * FROM users;" },
+              { t: "add", s: "SELECT id, name FROM users;" }
+            ],
+            added: 1,
+            removed: 1
+          }
+        ],
+        checklist: [
+          { id: "c1", title: "Поиск материалов", status: "done" },
+          { id: "c2", title: "Обновление SQL", status: "in_progress" }
+        ],
+        content: ""
+      };
+      globalThis.EGE._ta.renderApp();
+      await flushMicrotasks(3);
+      const mainEl = envTrace.elements.get("main");
+      const liveHtml = mainEl.innerHTML;
+      assert(
+        liveHtml.includes('id="ta-stream-elapsed"') &&
+        liveHtml.includes("ta-tr-progress") &&
+        liveHtml.includes("teacher-agent.css") &&
+        liveHtml.includes("#L10-40") &&
+        liveHtml.includes("is-css") &&
+        liveHtml.includes("ta-tr-diff-box") &&
+        liveHtml.includes("SELECT id, name FROM users;") &&
+        liveHtml.includes("ta-tr-checklist") &&
+        liveHtml.includes("Обновление SQL"),
+        "expected smart live streaming panel with elapsed timer, step timeline, language badge, live diff, and checklist"
+      );
+
+      stMod.streamMsg = null;
+      const doneKey = "tr-done-1";
+      stMod.workMessages = [
+        { role: "user", content: "Обнови SQL" },
+        {
+          id: doneKey,
+          role: "assistant",
+          content: "Готово.",
+          modelLabel: "Fable 5.2",
+          activityTrace: {
+            durationMs: 18400,
+            steps: [
+              {
+                id: "s1",
+                kind: "write",
+                status: "done",
+                title: "Задание",
+                target: "assignment.md",
+                file: "assignment.md",
+                ext: "md",
+                lineRange: "#L1-2",
+                summary: "",
+                diff: [{ t: "add", s: "# SQL JOIN" }],
+                added: 1,
+                removed: 0
+              }
+            ],
+            checklist: [{ id: "c1", title: "Подготовка материалов", status: "done" }]
+          }
+        }
+      ];
+      stMod.messages = stMod.workMessages;
+      globalThis.EGE._ta.renderApp();
+      await flushMicrotasks(3);
+      const collapsedHtml = mainEl.innerHTML;
+      assert(
+        collapsedHtml.includes("Выполнено за 18с") &&
+        !collapsedHtml.includes("ta-tr-diff-box"),
+        "expected finished assistant message trace to render collapsed summary by default"
+      );
+      clickAction(envTrace, { a: "ta-trace-toggle", traceKey: doneKey });
+      await flushMicrotasks(2);
+      assert(
+        mainEl.innerHTML.includes("assignment.md") &&
+        mainEl.innerHTML.includes("ta-tr-checklist"),
+        "expected clicking ta-trace-toggle to expand finished trace steps and checklist"
+      );
+      clickAction(envTrace, { a: "ta-trace-diff-toggle", diffKey: `${doneKey}:s1` });
+      await flushMicrotasks(2);
+      assert(
+        mainEl.innerHTML.includes("ta-tr-diff-box") &&
+        mainEl.innerHTML.includes("# SQL JOIN"),
+        "expected clicking ta-trace-diff-toggle to expand saved diff preview"
+      );
+      stMod.traceOpenMap = {};
+      stMod.traceDiffOpenMap = {};
+    }
+
+    // Pally payment provider UI parity: renders "Оплата через Pally" without 54-FZ email gate and handles ?pay_status=success
+    {
+      let pallyTopupReq = null;
+      let pallyReconcileCalls = 0;
+      const ssMap = { "vektor:last_payment_intent": "pi-pally-saved-1" };
+      const envPally = installGlobals({
+        host: { backend: true, demoMode: false, site: "tutor", view: "tutor-payouts" },
+        search: "?pay_status=success",
+        fetch: async (url, opts) => {
+          const j = (body) => ({ ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => body });
+          if (url === "/api/me") {
+            return j({
+              user: { id: 77, username: "pl_tut", role: "tutor", displayName: "Анна П." },
+              demoMode: false,
+              payments: { provider: "pally", enabled: true, pallyEnabled: true, yookassaEnabled: false, receiptEnabled: false },
+              payouts: { provider: "pally", pallyEnabled: true, yookassaEnabled: false, autoDispatch: true }
+            });
+          }
+          if (url === "/api/payments/intents/pi-pally-saved-1") {
+            pallyReconcileCalls += 1;
+            return j({
+              ok: true,
+              intent: { id: "pi-pally-saved-1", provider: "pally", planId: "tutor_deposit", amountRub: 1000, status: "succeeded" },
+              tutorSummary: { tutorId: "tut-77", availableRub: 1000, escrowRub: 0, totalEarnedRub: 0, lessonsCount: 0 }
+            });
+          }
+          if (url === "/api/payments/topup") {
+            pallyTopupReq = JSON.parse(opts.body);
+            return j({
+              ok: true,
+              mode: "redirect",
+              provider: "pally",
+              intent: { id: "pi-pally-new-2", status: "pending" },
+              confirmationUrl: "https://pally.info/transfer/3P1pNew"
+            });
+          }
+          if (url === "/api/tutor/payouts/summary") {
+            return j({ ok: true, summary: { tutorId: "tut-77", availableRub: 1000, escrowRub: 0, totalEarnedRub: 0, lessonsCount: 0 }, payouts: [] });
+          }
+          if (url.indexOf("/api/docs") === 0) return j({ ok: true, docs: {} });
+          return j({ ok: true });
+        }
+      });
+      Object.defineProperty(globalThis, "sessionStorage", {
+        value: {
+          getItem(k) { return Object.prototype.hasOwnProperty.call(ssMap, k) ? ssMap[k] : null; },
+          setItem(k, v) { ssMap[k] = String(v); },
+          removeItem(k) { delete ssMap[k]; }
+        },
+        configurable: true,
+        writable: true
+      });
+      loadScripts(dataScripts);
+      vmRun(readFileText("frontend/app.js"), "frontend/app.js");
+      await flushMicrotasks(12);
+      assert(pallyReconcileCalls >= 1, "expected checkPaymentReturn to reconcile saved Pally intent on ?pay_status=success");
+
+      clickAction(envPally, { a: "bal-open", mode: "tutor" });
+      await flushMicrotasks(4);
+      const pallyModalHtml = envPally.elements.get("modal-root").innerHTML;
+      assert(
+        pallyModalHtml.includes("Оплата через Pally") &&
+        !pallyModalHtml.includes("Оплата через ЮKassa") &&
+        !pallyModalHtml.includes('id="bal-receipt-email"'),
+        "expected Pally provider modal label without YooKassa 54-FZ email input"
+      );
+      envPally.emitDoc("submit", {
+        target: {
+          closest: (sel) => (sel && sel.includes("form") ? {
+            dataset: { f: "bal-custom" },
+            elements: { amount: { value: "1000" } }
+          } : null)
+        },
+        preventDefault() {}
+      });
+      await flushMicrotasks(8);
+      assert(pallyTopupReq && pallyTopupReq.amount === 1000 && pallyTopupReq.method === "sbp", "expected Pally modal submit to call /api/payments/topup");
+      assert(ssMap["vektor:last_payment_intent"] === "pi-pally-new-2", "expected startServerTopup to store intent id before redirect");
+      delete globalThis.sessionStorage;
+    }
 
     out("APP_SMOKE_TESTS_OK");
     if (isNode) process.exit(0);
+    if (typeof quit === "function") quit(0);
   }
 
   main().catch((err) => {

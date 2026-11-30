@@ -1,13 +1,13 @@
 """Админ-аналитика, модерация репетиторов, заявки, выплаты НПД и Outbox (SQLite)."""
 
 from datetime import datetime, timezone
-import json
 import re
 import secrets
 import sqlite3
 from typing import Any
 
-from .common import StorageError, _iso_utc_now, _normalize_tz, calc_fee_split, calc_sbp_fee
+from backend import fast_json as json
+from .common import StorageError, _iso_utc_now, calc_fee_split, calc_sbp_fee
 
 
 def _split_application_contact(raw_contact: str) -> tuple[str, str]:

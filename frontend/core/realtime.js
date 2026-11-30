@@ -300,12 +300,51 @@
     emitState();
   }
 
+  const TZ_IANA_MAP = {
+    "UTC+0": "Europe/London",
+    "UTC+1": "Europe/Berlin",
+    "UTC+2": "Europe/Kaliningrad",
+    "UTC+3": "Europe/Moscow",
+    "UTC+4": "Europe/Samara",
+    "UTC+5": "Asia/Yekaterinburg",
+    "UTC+6": "Asia/Omsk",
+    "UTC+7": "Asia/Novosibirsk",
+    "UTC+8": "Asia/Irkutsk",
+    "UTC+9": "Asia/Yakutsk",
+    "UTC+10": "Asia/Vladivostok",
+    "UTC+11": "Asia/Magadan",
+    "UTC+12": "Asia/Kamchatka",
+    "UTC-1": "Atlantic/Azores",
+    "UTC-2": "Atlantic/South_Georgia",
+    "UTC-3": "America/Sao_Paulo",
+    "UTC-4": "America/Santiago",
+    "UTC-5": "America/New_York",
+    "UTC-6": "America/Chicago",
+    "UTC-7": "America/Denver",
+    "UTC-8": "America/Los_Angeles",
+    "UTC-9": "America/Anchorage",
+    "UTC-10": "Pacific/Honolulu",
+    "UTC-11": "Pacific/Pago_Pago"
+  };
+
+  function normalizeTimezone(timezone, fallback) {
+    const m = /^UTC([+-])(\d{1,2})$/i.exec(String(timezone || "").trim());
+    if (m) {
+      const val = (m[1] === "-" ? -1 : 1) * Number(m[2]);
+      if (val >= -11 && val <= 12) return "UTC" + (val >= 0 ? "+" : "-") + Math.abs(val);
+    }
+    return fallback || "UTC+9";
+  }
+
   function tzOffsetHours(timezone) {
-    return timezone === "UTC+3" ? 3 : 9;
+    const norm = normalizeTimezone(timezone, "UTC+9");
+    const m = /^UTC([+-])(\d{1,2})$/.exec(norm);
+    return m ? (m[1] === "-" ? -1 : 1) * Number(m[2]) : 9;
   }
 
   function tzIana(timezone) {
-    return timezone === "UTC+3" ? "Europe/Moscow" : "Asia/Yakutsk";
+    const norm = normalizeTimezone(timezone, "UTC+9");
+    return TZ_IANA_MAP[norm] || "Asia/Yakutsk";
   }
 
   function parseIcsTimestampToSlot(rawValue, timezone) {
@@ -369,7 +408,7 @@
   }
 
   function parseIcsBusySlots(icsText, timezone, openSlots) {
-    const tz = timezone === "UTC+3" ? "UTC+3" : "UTC+9";
+    const tz = normalizeTimezone(timezone, "UTC+9");
     const text = String(icsText || "").replace(/\r\n[ \t]/g, "").replace(/\r\n/g, "\n");
     const blocks = text.split(/BEGIN:VEVENT/i).slice(1);
     const openSet = normalizeOpenSlotSet(openSlots);
@@ -411,7 +450,7 @@
 
   function buildIcsText(payload) {
     payload = payload || {};
-    const tz = payload.timezone === "UTC+3" ? "UTC+3" : "UTC+9";
+    const tz = normalizeTimezone(payload.timezone, "UTC+9");
     const lessons = Array.isArray(payload.lessons) ? payload.lessons : [];
     const lines = [
       "BEGIN:VCALENDAR",
@@ -442,7 +481,7 @@
 
   function applyLocalCalendarMeta(payload) {
     payload = payload || {};
-    const tz = payload.timezone === "UTC+3" ? "UTC+3" : (state.calendar.timezone || "UTC+9");
+    const tz = normalizeTimezone(payload.timezone, state.calendar.timezone || "UTC+9");
     const slug = slugifyTutor(payload.tutorName, payload.tutorSlug || state.tutorSlug || state.calendar.tutorSlug);
     const lessons = Array.isArray(payload.lessons) ? payload.lessons : [];
     const openKeys = normalizeOpenSlotSet(payload.openSlots);

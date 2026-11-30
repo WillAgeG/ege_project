@@ -85,7 +85,8 @@ class PgPaymentsMixin:
                 initial_paid = bool(w["initial_paid"]) if w else False
                 cur_plan = str(w["plan_id"] or "trial5k") if w else "trial5k"
                 next_plan = (plan_id or "").strip() or cur_plan
-                min_amt = 390 if (next_plan == "ai390" and not initial_paid) else (100 if initial_paid else 490)
+                is_tutor_deposit = next_plan == "tutor_deposit"
+                min_amt = 100 if is_tutor_deposit else (390 if (next_plan == "ai390" and not initial_paid) else (100 if initial_paid else 490))
                 if amt < min_amt or amt > 200_000:
                     raise StorageError(
                         "invalid_amount",
@@ -286,53 +287,92 @@ class PgPaymentsMixin:
                         fee_rub = int(row.get("fee_rub") or 0)
                         clean_method = str(row.get("method") or "sbp")
                         next_plan = str(row.get("plan_id") or w.get("plan_id") or "trial5k")
-                        new_bal = cur_bal + amt
-                        new_initial = initial_paid or amt >= 490 or new_bal >= 490
-                        if new_bal >= 8900 and next_plan == "trial5k":
-                            next_plan = "month10k"
+                        if next_plan == "tutor_deposit":
+                            conn.execute(
+                                "UPDATE oltp.wallets SET updated_at = NOW() WHERE user_id = %s",
+                                (uid,),
+                            )
+                            conn.execute(
+                                """
+                                INSERT INTO oltp.wallet_ledger (
+                                    user_id, kind, amount_rub, balance_after_rub, fee_rub, method, ref_type, ref_id, note
+                                ) VALUES (%s, 'tutor_deposit', %s, %s, %s, %s, 'payment_intent', %s, %s)
+                                """,
+                                (
+                                    uid,
+                                    amt,
+                                    cur_bal,
+                                    fee_rub,
+                                    clean_method,
+                                    iid,
+                                    f"Внесение через ЮKassa ({'Карта +3%' if clean_method == 'card' else 'СБП'})",
+                                ),
+                            )
+                            self._insert_outbox(
+                                conn,
+                                topic="vektor.payments.ledger.v1",
+                                partition_key=str(uid),
+                                event_type="wallet.tutor_deposit",
+                                user_id=uid,
+                                role="tutor",
+                                view="cabinet",
+                                payload={
+                                    "intentId": iid,
+                                    "provider": str(row.get("provider") or "yookassa"),
+                                    "providerPaymentId": str(provider_payment_id or row.get("provider_payment_id") or ""),
+                                    "amountRub": amt,
+                                    "feeRub": fee_rub,
+                                    "method": clean_method,
+                                },
+                            )
+                        else:
+                            new_bal = cur_bal + amt
+                            new_initial = initial_paid or amt >= 490 or new_bal >= 490
+                            if new_bal >= 8900 and next_plan == "trial5k":
+                                next_plan = "month10k"
 
-                        conn.execute(
-                            """
-                            UPDATE oltp.wallets
-                            SET balance_rub = %s, initial_paid = %s, plan_id = %s, updated_at = NOW()
-                            WHERE user_id = %s
-                            """,
-                            (new_bal, new_initial, next_plan, uid),
-                        )
-                        conn.execute(
-                            """
-                            INSERT INTO oltp.wallet_ledger (
-                                user_id, kind, amount_rub, balance_after_rub, fee_rub, method, ref_type, ref_id, note
-                            ) VALUES (%s, 'topup', %s, %s, %s, %s, 'payment_intent', %s, %s)
-                            """,
-                            (
-                                uid,
-                                amt,
-                                new_bal,
-                                fee_rub,
-                                clean_method,
-                                iid,
-                                f"Пополнение через ЮKassa ({'Карта +3%' if clean_method == 'card' else 'СБП'})",
-                            ),
-                        )
-                        self._insert_outbox(
-                            conn,
-                            topic="vektor.payments.ledger.v1",
-                            partition_key=str(uid),
-                            event_type="wallet.topup",
-                            user_id=uid,
-                            role="student",
-                            view="market",
-                            payload={
-                                "intentId": iid,
-                                "provider": str(row.get("provider") or "yookassa"),
-                                "providerPaymentId": str(provider_payment_id or row.get("provider_payment_id") or ""),
-                                "amountRub": amt,
-                                "feeRub": fee_rub,
-                                "method": clean_method,
-                                "balanceAfterRub": new_bal,
-                            },
-                        )
+                            conn.execute(
+                                """
+                                UPDATE oltp.wallets
+                                SET balance_rub = %s, initial_paid = %s, plan_id = %s, updated_at = NOW()
+                                WHERE user_id = %s
+                                """,
+                                (new_bal, new_initial, next_plan, uid),
+                            )
+                            conn.execute(
+                                """
+                                INSERT INTO oltp.wallet_ledger (
+                                    user_id, kind, amount_rub, balance_after_rub, fee_rub, method, ref_type, ref_id, note
+                                ) VALUES (%s, 'topup', %s, %s, %s, %s, 'payment_intent', %s, %s)
+                                """,
+                                (
+                                    uid,
+                                    amt,
+                                    new_bal,
+                                    fee_rub,
+                                    clean_method,
+                                    iid,
+                                    f"Пополнение через ЮKassa ({'Карта +3%' if clean_method == 'card' else 'СБП'})",
+                                ),
+                            )
+                            self._insert_outbox(
+                                conn,
+                                topic="vektor.payments.ledger.v1",
+                                partition_key=str(uid),
+                                event_type="wallet.topup",
+                                user_id=uid,
+                                role="student",
+                                view="market",
+                                payload={
+                                    "intentId": iid,
+                                    "provider": str(row.get("provider") or "yookassa"),
+                                    "providerPaymentId": str(provider_payment_id or row.get("provider_payment_id") or ""),
+                                    "amountRub": amt,
+                                    "feeRub": fee_rub,
+                                    "method": clean_method,
+                                    "balanceAfterRub": new_bal,
+                                },
+                            )
                 wallet_snap = self._pg_wallet_snapshot(conn, uid)
         return {
             "intent": self.get_payment_intent(iid),
@@ -390,7 +430,7 @@ class PgPaymentsMixin:
         intents = self.list_payment_intents(user_id=int(user_id), status="succeeded", limit=100)
         return [
             p for p in intents
-            if p.get("credited") and p.get("provider") == "yookassa" and p.get("providerPaymentId") and int(p.get("refundableRub") or 0) > 0
+            if p.get("credited") and p.get("provider") == "yookassa" and p.get("providerPaymentId") and p.get("planId") != "tutor_deposit" and int(p.get("refundableRub") or 0) > 0
         ]
 
     def create_wallet_refund_request(
@@ -457,6 +497,12 @@ class PgPaymentsMixin:
                         raise StorageError("payment_not_found", "Исходный платёж для возврата не найден.", 404)
                     if str(pi_row["status"]) != "succeeded" or not bool(pi_row["credited"]):
                         raise StorageError("payment_not_refundable", "Возврат возможен только по оплаченному пополнению.", 400)
+                    if str(pi_row.get("plan_id") or "") == "tutor_deposit":
+                        raise StorageError(
+                            "payment_not_refundable",
+                            "Внесение в кабинет преподавателя не возвращается через студенческий возврат.",
+                            400,
+                        )
                     avail_pi = max(0, int(pi_row["amount_rub"]) - int(pi_row.get("refunded_rub") or 0))
                     if avail_pi < amt:
                         raise StorageError(
@@ -478,6 +524,7 @@ class PgPaymentsMixin:
                         FROM oltp.payment_intents p
                         WHERE p.user_id = %s AND p.status = 'succeeded' AND p.credited = TRUE
                           AND p.provider = 'yookassa' AND p.provider_payment_id IS NOT NULL
+                          AND COALESCE(p.plan_id, '') != 'tutor_deposit'
                         ORDER BY p.created_at DESC, p.id DESC
                         """,
                         (uid,),

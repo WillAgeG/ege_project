@@ -1,0 +1,850 @@
+"""Общие константы, Pydantic-схемы и хелперы для роутов ИИ преподавателя."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import re
+import shutil
+import subprocess
+from typing import Any
+import xml.etree.ElementTree as ET
+import zipfile
+
+from fastapi import HTTPException, Request
+from pydantic import BaseModel, Field
+
+from ..config import Settings
+from ..teacher_agent import (
+    ChunkUploadManager,
+    DEFAULT_AUTO_REVIEW_MODEL_ID,
+    DshSandboxWorker,
+    TeacherAgentConfig,
+    TeacherAgentOrchestrator,
+    TeacherAgentStore,
+    TeacherAgentTools,
+    build_quota_summary,
+    decorate_available_models,
+    ensure_demo_hw_submissions,
+    extract_course_hierarchy,
+    is_model_unlocked,
+    list_paid_plans_public,
+    load_dsh_worker_config,
+    required_plan_for_model,
+)
+from ..teacher_agent.activity_trace import sanitize_activity_trace
+from ..teacher_agent.seed import DEMO_OWNER_ID
+from .auth_docs import current_user
+
+
+_COURSE_IMG_NAME_RE = re.compile(r"^img-[a-f0-9]{14}\.(png|jpg|jpeg|webp|gif)$")
+_EXT_TO_MIME = {
+    "png": "image/png",
+    "jpg": "image/jpeg",
+    "jpeg": "image/jpeg",
+    "webp": "image/webp",
+    "gif": "image/gif",
+}
+_COURSE_FILE_NAME_RE = re.compile(r"^doc-[a-f0-9]{14}\.([a-z0-9]{1,10})$")
+_ANY_FILE_SCOPES = frozenset({"material", "homework"})
+_BLOCKED_FILE_EXTS = frozenset({
+    "exe", "bat", "cmd", "sh", "msi", "dmg", "app", "scr", "vbs", "ps1", "dll", "com", "pif", "jar"
+})
+_MAX_COURSE_FILE_BYTES = 5 * 1024 * 1024 * 1024  # 5 ГБ для любых учебных материалов
+_FILE_UPLOAD_CHUNK_BYTES = 1024 * 1024  # 1 МБ
+_FILE_EXT_MIMES = {
+    "pdf": "application/pdf",
+    "doc": "application/msword",
+    "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "xls": "application/vnd.ms-excel",
+    "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "ppt": "application/vnd.ms-powerpoint",
+    "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "txt": "text/plain; charset=utf-8",
+    "md": "text/markdown; charset=utf-8",
+    "csv": "text/csv; charset=utf-8",
+    "json": "application/json; charset=utf-8",
+    "html": "text/html; charset=utf-8",
+    "css": "text/css; charset=utf-8",
+    "xml": "application/xml; charset=utf-8",
+    "yaml": "text/yaml; charset=utf-8",
+    "yml": "text/yaml; charset=utf-8",
+    "py": "text/x-python; charset=utf-8",
+    "js": "text/javascript; charset=utf-8",
+    "ts": "text/plain; charset=utf-8",
+    "sql": "application/sql; charset=utf-8",
+    "ipynb": "application/json; charset=utf-8",
+    "zip": "application/zip",
+    "rar": "application/vnd.rar",
+    "7z": "application/x-7z-compressed",
+    "tar": "application/x-tar",
+    "gz": "application/gzip",
+    "bz2": "application/x-bzip2",
+    "rtf": "application/rtf",
+    "odt": "application/vnd.oasis.opendocument.text",
+    "ods": "application/vnd.oasis.opendocument.spreadsheet",
+    "odp": "application/vnd.oasis.opendocument.presentation",
+    "epub": "application/epub+zip",
+    "djvu": "image/vnd.djvu",
+    "mp4": "video/mp4",
+    "mov": "video/quicktime",
+    "mkv": "video/x-matroska",
+    "webm": "video/webm",
+    "avi": "video/x-msvideo",
+    "mp3": "audio/mpeg",
+    "wav": "audio/wav",
+    "ogg": "audio/ogg",
+    "svg": "image/svg+xml",
+    "png": "image/png",
+    "jpg": "image/jpeg",
+    "jpeg": "image/jpeg",
+    "webp": "image/webp",
+    "gif": "image/gif",
+}
+
+
+class ChatRequest(BaseModel):
+    message: str = Field(default="", max_length=8000)
+    history: list[dict[str, Any]] = Field(default_factory=list)
+    activeDraftId: str | None = None
+    selectedCourse: str | None = None
+    attachmentText: str | None = Field(default=None, max_length=25000)
+    attachmentFilename: str | None = Field(default=None, max_length=255)
+    forceLocal: bool = False
+    mode: str = Field(default="work", max_length=16)
+    permMode: str = Field(default="turbo", max_length=16)
+    model: str | None = Field(default=None, max_length=64)
+    reasoningEffort: str | None = Field(default=None, max_length=24)
+    sessionId: str | None = Field(default=None, max_length=64)
+
+
+class UploadInitRequest(BaseModel):
+    filename: str = Field(..., min_length=1, max_length=255)
+    sizeBytes: int = Field(..., ge=0)
+    scope: str = Field(default="material", max_length=24)
+    chunkSize: int | None = Field(default=None)
+    fingerprint: str = Field(default="", max_length=200)
+
+
+class CreateChatSessionRequest(BaseModel):
+    title: str | None = Field(default=None, max_length=120)
+    model: str = Field(default="gigachat3", max_length=64)
+    courseId: str | None = Field(default=None, max_length=64)
+
+
+class PatchChatSessionRequest(BaseModel):
+    title: str | None = Field(default=None, max_length=120)
+    model: str | None = Field(default=None, max_length=64)
+    courseId: str | None = Field(default=None, max_length=64)
+    isPinned: bool | None = None
+
+
+class CreateWorkProjectRequest(BaseModel):
+    title: str = Field(..., min_length=1, max_length=120)
+    description: str = Field(default="", max_length=1000)
+    instructions: str = Field(default="", max_length=4000)
+    courseId: str | None = Field(default=None, max_length=64)
+    color: str = Field(default="blue", max_length=24)
+    sourceMode: str = Field(default="courses", max_length=24)
+    files: list[dict[str, Any]] | None = None
+    remoteConfig: dict[str, Any] | None = None
+    isPinned: bool = False
+
+
+class PatchWorkProjectRequest(BaseModel):
+    title: str | None = Field(default=None, max_length=120)
+    description: str | None = Field(default=None, max_length=1000)
+    instructions: str | None = Field(default=None, max_length=4000)
+    courseId: str | None = Field(default=None, max_length=64)
+    clearCourse: bool = False
+    color: str | None = Field(default=None, max_length=24)
+    sourceMode: str | None = Field(default=None, max_length=24)
+    files: list[dict[str, Any]] | None = None
+    remoteConfig: dict[str, Any] | None = None
+    isPinned: bool | None = None
+
+
+class RemoteDisconnectRequest(BaseModel):
+    provider: str = Field(..., pattern="^(gdrive|github)$")
+
+
+class RemoteGDriveImportRequest(BaseModel):
+    urlOrId: str = Field(..., min_length=3, max_length=500)
+
+
+class RemoteGitHubImportRequest(BaseModel):
+    repo: str = Field(..., min_length=3, max_length=400)
+    branch: str = Field(default="", max_length=120)
+    subpath: str = Field(default="", max_length=240)
+
+
+class CreateWorkSessionRequest(BaseModel):
+    title: str | None = Field(default=None, max_length=120)
+    permMode: str = Field(default="turbo", max_length=16)
+    model: str = Field(default="gigachat3", max_length=64)
+    courseId: str | None = Field(default=None, max_length=64)
+    projectId: str | None = Field(default=None, max_length=64)
+    isPinned: bool = False
+
+
+class PatchWorkSessionRequest(BaseModel):
+    title: str | None = Field(default=None, max_length=120)
+    status: str | None = Field(default=None, max_length=32)
+    permMode: str | None = Field(default=None, max_length=16)
+    model: str | None = Field(default=None, max_length=64)
+    courseId: str | None = Field(default=None, max_length=64)
+    activeDraftId: str | None = Field(default=None, max_length=64)
+    projectId: str | None = Field(default=None, max_length=64)
+    clearProject: bool = False
+    isPinned: bool | None = None
+
+
+class ReorderItemsRequest(BaseModel):
+    orderedIds: list[str] = Field(default_factory=list, max_length=250)
+
+
+class ReorderWorkSessionsRequest(BaseModel):
+    orderedIds: list[str] = Field(default_factory=list, max_length=250)
+    movedId: str | None = Field(default=None, max_length=64)
+    projectId: str | None = Field(default=None, max_length=64)
+    clearProject: bool = False
+
+
+class DshWorkerRunRequest(BaseModel):
+    prompt: str = Field(..., min_length=1, max_length=8000)
+    sessionId: str | None = Field(default=None, max_length=64)
+    files: dict[str, str] = Field(default_factory=dict)
+    timeoutSec: float | None = Field(default=None, ge=5.0, le=180.0)
+
+
+class SessionMessageRequest(BaseModel):
+    message: str = Field(default="", max_length=8000)
+    model: str | None = Field(default=None, max_length=64)
+    modelLabel: str = Field(default="", max_length=120)
+    reasoningEffort: str | None = Field(default=None, max_length=24)
+    selectedCourse: str | None = None
+    activeDraftId: str | None = None
+    attachmentText: str | None = Field(default=None, max_length=25000)
+    attachmentFilename: str | None = Field(default=None, max_length=255)
+    forceLocal: bool = False
+    permMode: str | None = Field(default=None, max_length=16)
+    projectId: str | None = Field(default=None, max_length=64)
+    attachments: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class AppendSessionEntryRequest(BaseModel):
+    userContent: str = Field(..., min_length=1, max_length=8000)
+    assistantContent: str = Field(..., min_length=1, max_length=20000)
+    modelLabel: str = Field(default="", max_length=120)
+    attachments: list[dict[str, Any]] = Field(default_factory=list)
+    assistantMeta: dict[str, Any] = Field(default_factory=dict)
+    model: str | None = Field(default=None, max_length=64)
+    permMode: str | None = Field(default=None, max_length=16)
+    courseId: str | None = Field(default=None, max_length=64)
+    projectId: str | None = Field(default=None, max_length=64)
+
+
+class RewindSessionRequest(BaseModel):
+    messageId: str | None = Field(default=None, max_length=120)
+    messageIndex: int | None = Field(default=None, ge=0, le=5000)
+
+
+class DemoTogglesRequest(BaseModel):
+    pdfConflict: bool | None = None
+    promptInjection: bool | None = None
+    scheduleOutage: bool | None = None
+
+
+class CreateCourseRequest(BaseModel):
+    courseId: str | None = Field(default=None, max_length=64)
+    code: str = Field(default="", max_length=32)
+    title: str = Field(..., min_length=1, max_length=160)
+    description: str = Field(default="", max_length=2000)
+    subject: str = Field(default="", max_length=120)
+    categoryPath: str = Field(default="", max_length=320)
+    isPublished: bool = True
+    groups: list[str] = Field(default_factory=list)
+    templateSteps: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class UpdateCourseRequest(BaseModel):
+    code: str | None = Field(default=None, max_length=32)
+    title: str | None = Field(default=None, min_length=1, max_length=160)
+    description: str | None = Field(default=None, max_length=2000)
+    subject: str | None = Field(default=None, max_length=120)
+    categoryPath: str | None = Field(default=None, max_length=320)
+    isPublished: bool | None = None
+    groups: list[str] | None = None
+
+
+class UpdateCourseStepsRequest(BaseModel):
+    steps: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class ExportCoursePptxRequest(BaseModel):
+    scopeType: str = Field(..., pattern="^(topic|module)$")
+    moduleId: str = Field(default="", max_length=120)
+    topicId: str = Field(default="", max_length=120)
+    moduleNumber: int = Field(default=1, ge=1, le=999)
+    moduleTitle: str = Field(default="", max_length=240)
+    moduleSubtitle: str = Field(default="", max_length=320)
+    topicTitle: str = Field(default="", max_length=240)
+    courseTitle: str = Field(default="", max_length=200)
+    courseSubject: str = Field(default="", max_length=160)
+    courseTone: str = Field(default="blue", max_length=32)
+    topics: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class ExportCoursePdfRequest(ExportCoursePptxRequest):
+    includeAnswers: bool = False
+
+
+class AddMaterialRequest(BaseModel):
+    docTitle: str = Field(default="Материалы курса", max_length=200)
+    section: str = Field(default="Общие материалы", max_length=120)
+    title: str = Field(..., min_length=1, max_length=200)
+    contentMd: str = Field(default="", max_length=12000)
+    deliverableFormat: str = Field(default="", max_length=240)
+    deadline: str | None = Field(default=None, max_length=64)
+    rubric: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class CreateLessonRequest(BaseModel):
+    courseId: str = Field(..., min_length=1, max_length=64)
+    groupName: str = Field(..., min_length=1, max_length=64)
+    dateIso: str = Field(..., min_length=10, max_length=10)
+    startTime: str = Field(..., min_length=4, max_length=8)
+    endTime: str = Field(..., min_length=4, max_length=8)
+    topic: str = Field(..., min_length=1, max_length=200)
+    kind: str = Field(default="практика", max_length=64)
+    room: str = Field(default="", max_length=120)
+
+
+class RescheduleLessonRequest(BaseModel):
+    dateIso: str = Field(..., min_length=10, max_length=10)
+    startTime: str = Field(..., min_length=4, max_length=8)
+    endTime: str = Field(..., min_length=4, max_length=8)
+    room: str | None = Field(default=None, max_length=120)
+    note: str = Field(default="", max_length=500)
+    createAnnouncementDraft: bool = False
+
+
+class CancelLessonRequest(BaseModel):
+    note: str = Field(default="", max_length=500)
+    createAnnouncementDraft: bool = False
+
+
+class PatchDraftRequest(BaseModel):
+    title: str | None = Field(default=None, max_length=240)
+    contentMd: str | None = Field(default=None, max_length=20000)
+    groupName: str | None = Field(default=None, max_length=64)
+    plan: list[dict[str, Any]] | None = None
+    criteria: list[dict[str, Any]] | None = None
+    deadline: str | None = Field(default=None, max_length=64)
+    clearDeadline: bool = False
+
+
+class PublishDraftRequest(BaseModel):
+    previewToken: str = Field(..., min_length=1, max_length=256)
+    expectedVersion: int = Field(..., ge=1)
+
+
+class GroupMessageRequest(BaseModel):
+    body: str = Field(..., min_length=1, max_length=4000)
+    senderRole: str = Field(default="teacher", max_length=32)
+    senderName: str = Field(default="Преподаватель (демо)", max_length=120)
+
+
+class SpeechRequest(BaseModel):
+    input: str = Field(..., min_length=1, max_length=2500)
+    voice: str | None = Field(default=None, max_length=64)
+    response_format: str = Field(default="wav", max_length=16)
+    model: str | None = Field(default=None, max_length=120)
+
+
+class EmbeddingsRequest(BaseModel):
+    input: str | list[str]
+    model: str | None = Field(default=None, max_length=120)
+
+
+class RagSearchRequest(BaseModel):
+    query: str = Field(..., min_length=1, max_length=600)
+    limit: int = Field(default=8, ge=1, le=20)
+    scope: str = Field(default="all", max_length=24)
+    includeProposal: bool = False
+
+
+class TaskProposalRequest(BaseModel):
+    query: str = Field(..., min_length=1, max_length=1200)
+    courseQuery: str = Field(default="", max_length=240)
+
+
+class ApplyPublishAssignmentRequest(BaseModel):
+    courseId: str = Field(..., min_length=1, max_length=64)
+    moduleId: str = Field(default="", max_length=120)
+    topicId: str = Field(default="", max_length=120)
+    scope: str = Field(default="topic", pattern="^(topic|module)$")
+    groupName: str = Field(default="", max_length=64)
+    sessionId: str = Field(default="", max_length=120)
+    sessionMode: str = Field(default="chat", max_length=16)
+    messageId: str = Field(default="", max_length=120)
+
+
+class SendAnnouncementChatRequest(BaseModel):
+    courseId: str = Field(..., min_length=1, max_length=64)
+    groupName: str = Field(..., min_length=1, max_length=64)
+    topic: str = Field(default="", max_length=240)
+    eventDate: str = Field(default="", max_length=120)
+    deadline: str = Field(default="", max_length=120)
+    body: str = Field(..., min_length=1, max_length=4000)
+    sessionId: str = Field(default="", max_length=120)
+    sessionMode: str = Field(default="chat", max_length=16)
+    messageId: str = Field(default="", max_length=120)
+
+
+class ApplyCourseProposalRequest(BaseModel):
+    proposalKind: str = Field(default="assignment", max_length=32)
+    action: str = Field(..., pattern="^(create_new_course|supplement_existing)$")
+    courseId: str = Field(default="", max_length=64)
+    moduleId: str = Field(default="", max_length=120)
+    placementMode: str = Field(default="new_topic", pattern="^(new_topic|extend_topic|materials_only)$")
+    topicId: str = Field(default="", max_length=120)
+    newCourseTitle: str = Field(default="", max_length=160)
+    subject: str = Field(default="", max_length=120)
+    categoryPath: str = Field(default="", max_length=320)
+    groupName: str = Field(default="", max_length=64)
+    moduleTitle: str = Field(default="", max_length=240)
+    topicTitle: str = Field(default="", max_length=240)
+    stepTitle: str = Field(default="", max_length=240)
+    materialTitle: str = Field(default="", max_length=240)
+    contentMd: str = Field(default="", max_length=12000)
+    rubricText: str = Field(default="", max_length=1200)
+    rubric: list[dict[str, Any]] = Field(default_factory=list)
+    topicsPlan: list[dict[str, Any]] = Field(default_factory=list)
+    deliverableFormat: str = Field(default="Любой файл", max_length=160)
+    checkMode: str = Field(default="manual", max_length=16)
+    docTitle: str = Field(default="Материалы курса", max_length=200)
+    section: str = Field(default="", max_length=120)
+    sessionId: str = Field(default="", max_length=64)
+    sessionMode: str = Field(default="chat", max_length=16)
+    messageId: str = Field(default="", max_length=64)
+
+
+class CreateHwSubmissionRequest(BaseModel):
+    courseId: str = Field(default="", max_length=64)
+    courseTitle: str = Field(default="", max_length=200)
+    subject: str = Field(default="", max_length=200)
+    assignmentTitle: str = Field(..., min_length=1, max_length=240)
+    assignmentPrompt: str = Field(default="", max_length=6000)
+    deliverableFormat: str = Field(default="Любой файл", max_length=160)
+    deadline: str | None = Field(default=None, max_length=64)
+    maxScore: int = Field(default=10, ge=1, le=100)
+    rubricText: str = Field(default="", max_length=1200)
+    rubric: list[dict[str, Any]] = Field(default_factory=list)
+    studentName: str = Field(..., min_length=1, max_length=120)
+    groupName: str = Field(default="", max_length=80)
+    submissionText: str = Field(default="", max_length=24000)
+    files: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class AutoCheckHwRequest(BaseModel):
+    modelId: str = Field(default=DEFAULT_AUTO_REVIEW_MODEL_ID, max_length=64)
+    instructions: str = Field(default="", max_length=1200)
+
+
+class SubscriptionCheckoutRequest(BaseModel):
+    planId: str = Field(..., min_length=1, max_length=24)
+    method: str = Field(default="sbp", max_length=16)
+    receiptEmail: str = Field(default="", max_length=254)
+    returnPath: str = Field(default="/teacher", max_length=256)
+
+
+class GradeHwSubmissionRequest(BaseModel):
+    status: str | None = Field(default=None, max_length=24)
+    grade: str | None = Field(default=None, max_length=32)
+    score: int | None = Field(default=None, ge=0, le=100)
+    teacherComment: str = Field(default="", max_length=4000)
+    criteriaScores: list[dict[str, Any]] = Field(default_factory=list)
+
+
+def _resolve_context(request: Request, settings: Settings) -> tuple[str, str, dict[str, Any] | None]:
+    requested_scope = (
+        request.query_params.get("scope")
+        or request.headers.get("x-teacher-agent-scope")
+        or ""
+    ).strip().lower()
+    user = current_user(request, settings)
+    if user is None:
+        if requested_scope == "workspace":
+            raise HTTPException(
+                status_code=401,
+                detail="Войдите в аккаунт преподавателя, чтобы открыть личный кабинет.",
+            )
+        return DEMO_OWNER_ID, "demo", None
+
+    user_display = str(getattr(user, "display_name", "") or getattr(user, "username", "") or "Преподаватель").strip()
+    user_info = {"id": user.id, "name": user_display, "role": user.role}
+    if requested_scope == "demo":
+        return DEMO_OWNER_ID, "demo", user_info
+    return f"user-{user.id}", "workspace", user_info
+
+
+def _components(
+    request: Request,
+) -> tuple[TeacherAgentStore, TeacherAgentTools, TeacherAgentOrchestrator, TeacherAgentConfig]:
+    st = request.app.state
+    store: TeacherAgentStore | None = getattr(st, "teacher_agent_store", None)
+    tools: TeacherAgentTools | None = getattr(st, "teacher_agent_tools", None)
+    orch: TeacherAgentOrchestrator | None = getattr(st, "teacher_agent", None)
+    cfg: TeacherAgentConfig | None = getattr(st, "teacher_agent_config", None)
+    if store is None or tools is None or orch is None or cfg is None:
+        raise HTTPException(status_code=503, detail="Модуль ИИ-помощника преподавателя не инициализирован.")
+    return store, tools, orch, cfg
+
+
+def _dsh_worker(request: Request, settings: Settings | None = None) -> DshSandboxWorker:
+    st = request.app.state
+    worker: DshSandboxWorker | None = getattr(st, "dsh_worker", None)
+    cfg: TeacherAgentConfig | None = getattr(st, "teacher_agent_config", None)
+    tools: TeacherAgentTools | None = getattr(st, "teacher_agent_tools", None)
+    orch: TeacherAgentOrchestrator | None = getattr(st, "teacher_agent", None)
+    if worker is None:
+        if cfg is None:
+            raise HTTPException(status_code=503, detail="Модуль ИИ-помощника преподавателя не инициализирован.")
+        eff_settings = settings if settings is not None else getattr(st, "settings", None)
+        worker = DshSandboxWorker(load_dsh_worker_config(cfg, eff_settings))
+        st.dsh_worker = worker
+    if orch is not None:
+        if getattr(orch, "dsh_worker", None) is None:
+            orch.dsh_worker = worker
+        if tools is not None and worker._mcp_bridge is None:
+            worker.attach_vektor_mcp(tools, orch)
+    return worker
+
+
+def _assert_model_subscription_allowed(
+    store: TeacherAgentStore,
+    cfg: TeacherAgentConfig,
+    owner_id: str,
+    model_id: str | None,
+) -> None:
+    if not getattr(cfg, "enforce_subscriptions", False):
+        return
+    clean_model = str(model_id or "").strip()
+    if not clean_model:
+        return
+    sub = store.get_subscription(owner_id)
+    if is_model_unlocked(clean_model, sub.get("planId")):
+        return
+    req = required_plan_for_model(clean_model)
+    raise HTTPException(
+        status_code=402,
+        detail={
+            "code": "subscription_required",
+            "message": (
+                f"Модель доступна на тарифе «{req['name']}» ({req['priceFormatted']}/мес). "
+                "Бесплатно работает GigaChat 3."
+            ),
+            "requiredPlan": req["id"],
+            "requiredPlanName": req["name"],
+            "requiredPriceRub": int(req["priceRub"]),
+        },
+    )
+
+
+def _is_subscription_demo_allowed(settings: Settings | None) -> bool:
+    if settings is None:
+        return True
+    if getattr(settings, "dev_demo_mode", False):
+        return True
+    payments = getattr(settings, "payments", None)
+    return not bool(payments and payments.active_provider in ("yookassa", "pally"))
+
+
+def _build_state_payload(
+    store: TeacherAgentStore,
+    cfg: TeacherAgentConfig,
+    owner_id: str,
+    scope: str,
+    user_info: dict[str, Any] | None,
+    *,
+    dsh_worker: DshSandboxWorker | None = None,
+    settings: Settings | None = None,
+) -> dict[str, Any]:
+    if scope == "demo":
+        ensure_demo_hw_submissions(store, owner_id)
+    chat_sessions = store.list_chat_sessions(owner_id=owner_id)
+    work_sessions = store.list_work_sessions(owner_id=owner_id)
+    if dsh_worker is not None and hasattr(dsh_worker, "list_session_workspace_files"):
+        for ws in work_sessions:
+            try:
+                ws["workspaceFiles"] = dsh_worker.list_session_workspace_files(owner_id, ws["id"])
+            except Exception:
+                ws["workspaceFiles"] = []
+    active_chat_id = chat_sessions[0]["id"] if chat_sessions else None
+    active_work_id = work_sessions[0]["id"] if work_sessions else None
+    dsh_status = dsh_worker.status() if dsh_worker is not None else None
+    dsh_ready = bool((dsh_status or {}).get("ready"))
+    sub = store.get_subscription(owner_id)
+    usage_5h = store.summarize_usage(owner_id, window_hours=5.0)
+    usage_7d = store.summarize_usage(owner_id, window_hours=168.0)
+    quota = build_quota_summary(sub["planId"], usage_5h, usage_7d)
+    raw_models = cfg.available_models_public(dsh_ready=dsh_ready)
+    available_models = decorate_available_models(raw_models, sub["planId"])
+    plans_public = list_paid_plans_public(sub["planId"], available_models)
+    return {
+        "ok": True,
+        "ownerId": owner_id,
+        "scope": scope,
+        "authenticated": bool(user_info),
+        "user": user_info,
+        "standState": store.get_stand_state() if scope == "demo" else {},
+        "courses": store.list_courses(owner_id=owner_id),
+        "schedule": store.list_schedule(include_cancelled=True, owner_id=owner_id),
+        "materials": store.list_materials(owner_id=owner_id),
+        "drafts": store.list_drafts(owner_id=owner_id),
+        "publications": store.list_publications(owner_id=owner_id),
+        "presentations": store.list_presentations(owner_id=owner_id),
+        "groupMessages": store.list_group_messages(owner_id=owner_id),
+        "traces": store.list_traces(limit=50, owner_id=owner_id),
+        "pendingHomeworkCount": store.count_pending_hw_submissions(owner_id),
+        "chatSessions": chat_sessions,
+        "workProjects": store.list_work_projects(owner_id=owner_id),
+        "remoteConnections": store.list_remote_connections(owner_id),
+        "remoteOauth": {
+            "google": bool(settings and settings.google.enabled),
+            "github": bool(settings and settings.github.enabled),
+        },
+        "workSessions": work_sessions,
+        "activeChatSessionId": active_chat_id,
+        "activeChatMessages": store.list_chat_messages(active_chat_id, owner_id=owner_id) if active_chat_id else [],
+        "activeWorkSessionId": active_work_id,
+        "activeWorkMessages": store.list_work_messages(active_work_id, owner_id=owner_id) if active_work_id else [],
+        "subscription": {**sub, "quota": quota},
+        "subscriptionPlans": plans_public,
+        "config": {
+            "model": cfg.model,
+            "baseUrl": cfg.base_url,
+            "gigachatEnabled": cfg.enabled,
+            "tzName": cfg.tz_name,
+            "asrModel": cfg.asr_model,
+            "ttsModel": cfg.tts_model,
+            "ttsVoice": cfg.tts_voice,
+            "embeddingsModel": cfg.embeddings_model,
+            "realtimeUrl": f"{cfg.base_url}/realtime",
+            "defaultModelId": cfg.default_model_id,
+            "harnessEngine": "deepseek-harness" if dsh_ready else "direct",
+            "availableModels": available_models,
+            "dshWorker": dsh_status,
+            "subscriptionDemoEnabled": _is_subscription_demo_allowed(settings),
+            "enforceSubscriptions": bool(getattr(cfg, "enforce_subscriptions", False)),
+        },
+    }
+
+
+def _safe_att_list(items: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for item in (items or [])[:6]:
+        if not isinstance(item, dict):
+            continue
+        out.append(
+            {
+                "name": str(item.get("name") or "")[:120],
+                "kind": str(item.get("kind") or "file")[:24],
+            }
+        )
+    return out
+
+
+def _build_assistant_meta(res: dict[str, Any], orig_query: str, *, force_local: bool = False) -> dict[str, Any]:
+    reply_txt = str(res.get("reply") or res.get("error") or "")
+    is_err = (not bool(res.get("ok", True))) or ("таймаут" in reply_txt.lower() and "повторите запрос" in reply_txt.lower())
+    return {
+        "origQuery": str(orig_query or "")[:2000],
+        "traceId": res.get("traceId") or "",
+        "needsClarification": bool(res.get("needsClarification")),
+        "courseChoices": res.get("courseChoices") or [],
+        "presentation": res.get("presentation") or None,
+        "hasDraft": bool(res.get("draft") or res.get("preview")),
+        "readOnlyBlocked": bool(res.get("readOnlyBlocked")),
+        "suggestedMode": res.get("suggestedMode") or None,
+        "triggeredCommand": res.get("triggeredCommand") or res.get("autoCommand") or None,
+        "triggeredAuto": bool(res.get("autoTriggered")),
+        "toolRouter": res.get("toolRouter") or "",
+        "routerDecision": res.get("routerDecision") or None,
+        "toolsCalled": res.get("toolsCalled") or [],
+        "scheduleCard": res.get("scheduleCard") or None,
+        "searchCard": res.get("searchCard") or None,
+        "requirementsCard": res.get("requirementsCard") or None,
+        "courseProposal": res.get("courseProposal") or None,
+        "publishProposal": res.get("publishProposal") or None,
+        "announcementProposal": res.get("announcementProposal") or None,
+        "dshWorker": res.get("dshWorker") or None,
+        "activityTrace": sanitize_activity_trace(res.get("activityTrace")),
+        "canRetryLocal": bool(is_err and not force_local),
+    }
+
+
+def _translate_store_err(exc: Exception) -> HTTPException:
+    if isinstance(exc, LookupError):
+        return HTTPException(status_code=404, detail=str(exc))
+    if isinstance(exc, PermissionError):
+        return HTTPException(status_code=403, detail=str(exc))
+    return HTTPException(status_code=400, detail=str(exc))
+
+
+def _resolve_export_course_scope(
+    store: TeacherAgentStore,
+    owner_id: str,
+    course_id: str,
+    body: ExportCoursePptxRequest,
+) -> tuple[bool, dict[str, Any], int, str, str, list[dict[str, Any]]]:
+    is_draft = course_id == "__draft__"
+    if not is_draft:
+        course_obj = store.get_course(course_id)
+        if not course_obj:
+            raise HTTPException(status_code=404, detail="Курс не найден.")
+        if course_obj["ownerId"] != owner_id:
+            raise HTTPException(status_code=403, detail="Нет прав доступа к курсу.")
+    else:
+        course_obj = {
+            "id": "__draft__",
+            "title": body.courseTitle or "Новый курс",
+            "subject": body.courseSubject,
+            "tone": body.courseTone,
+            "groups": [],
+            "templateSteps": [],
+        }
+
+    course_meta = {
+        "id": course_obj["id"],
+        "title": body.courseTitle or course_obj.get("title") or "Учебный курс",
+        "subject": body.courseSubject or course_obj.get("subject") or "",
+        "tone": body.courseTone or course_obj.get("tone") or "blue",
+        "groups": course_obj.get("groups") or [],
+    }
+
+    mod_num = body.moduleNumber
+    mod_title = body.moduleTitle
+    mod_sub = body.moduleSubtitle
+    topics_payload = [t for t in body.topics if isinstance(t, dict)]
+
+    if topics_payload:
+        if body.scopeType == "topic":
+            picked = next(
+                (t for t in topics_payload if body.topicId and t.get("id") == body.topicId),
+                topics_payload[0],
+            )
+            topics_payload = [picked]
+    else:
+        mods = extract_course_hierarchy(course_obj.get("templateSteps") or [])
+        if body.scopeType == "module":
+            mod = next((m for m in mods if body.moduleId and m["id"] == body.moduleId), None)
+            if mod is None and not body.moduleId and mods:
+                mod = mods[0]
+            if mod is None:
+                raise HTTPException(status_code=404, detail="Модуль не найден в программе курса.")
+            mod_num = mod["number"]
+            mod_title = mod_title or mod["title"]
+            mod_sub = mod_sub or mod["subtitle"]
+            topics_payload = mod["topics"]
+        else:
+            found_mod: dict[str, Any] | None = None
+            found_topic: dict[str, Any] | None = None
+            for m in mods:
+                for t in m["topics"]:
+                    if body.topicId and t["id"] == body.topicId:
+                        found_mod = m
+                        found_topic = t
+                        break
+                if found_topic is not None:
+                    break
+            if found_topic is None and not body.topicId and mods and mods[0]["topics"]:
+                found_mod = mods[0]
+                found_topic = mods[0]["topics"][0]
+            if found_topic is None or found_mod is None:
+                raise HTTPException(status_code=404, detail="Тема не найдена в программе курса.")
+            mod_num = found_mod["number"]
+            mod_title = mod_title or found_mod["title"]
+            mod_sub = mod_sub or found_mod["subtitle"]
+            topics_payload = [found_topic]
+
+    return is_draft, course_meta, mod_num, mod_title, mod_sub, topics_payload
+
+
+def _extract_docx_blocks(file_path: Path) -> list[dict[str, Any]]:
+    w_ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    blocks: list[dict[str, Any]] = []
+    with zipfile.ZipFile(file_path, "r") as zf:
+        if "word/document.xml" not in zf.namelist():
+            return blocks
+        with zf.open("word/document.xml") as doc_stream:
+            raw_xml = doc_stream.read(2 * 1024 * 1024)
+    root = ET.fromstring(raw_xml)
+    body = root.find(f"{w_ns}body")
+    if body is None:
+        return blocks
+
+    def _para_text(p_el: ET.Element) -> str:
+        parts: list[str] = []
+        for t_el in p_el.iter(f"{w_ns}t"):
+            if t_el.text:
+                parts.append(t_el.text)
+        return "".join(parts).strip()
+
+    for child in body:
+        if len(blocks) >= 300:
+            break
+        if child.tag == f"{w_ns}p":
+            txt = _para_text(child)
+            if not txt:
+                continue
+            is_heading = False
+            p_pr = child.find(f"{w_ns}pPr")
+            if p_pr is not None:
+                p_style = p_pr.find(f"{w_ns}pStyle")
+                if p_style is not None:
+                    val = str(p_style.attrib.get(f"{w_ns}val") or "").lower()
+                    if "heading" in val or "title" in val or val.startswith("h"):
+                        is_heading = True
+            blocks.append({"type": "heading" if is_heading else "paragraph", "text": txt})
+        elif child.tag == f"{w_ns}tbl":
+            rows_data: list[list[str]] = []
+            for tr in child.findall(f"{w_ns}tr"):
+                cells: list[str] = []
+                for tc in tr.findall(f"{w_ns}tc"):
+                    cell_txt = " ".join(
+                        t for p in tc.findall(f"{w_ns}p") if (t := _para_text(p))
+                    ).strip()
+                    cells.append(cell_txt)
+                if any(cells):
+                    rows_data.append(cells)
+            if rows_data:
+                blocks.append({"type": "table", "rows": rows_data})
+    return blocks
+
+
+def _render_pdf_preview_pages(file_path: Path, cache_dir: Path, max_pages: int = 6) -> list[int]:
+    pdftoppm = shutil.which("pdftoppm")
+    if not pdftoppm:
+        return []
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    stem = file_path.stem
+    first_page = cache_dir / f"{stem}-1.png"
+    if not first_page.is_file():
+        subprocess.run(
+            [pdftoppm, "-png", "-r", "220", "-f", "1", "-l", str(max_pages), str(file_path), str(cache_dir / stem)],
+            check=False,
+            timeout=15,
+            capture_output=True,
+        )
+    pages: list[int] = []
+    for idx in range(1, max_pages + 1):
+        p = cache_dir / f"{stem}-{idx}.png"
+        if p.is_file() and p.stat().st_size > 0:
+            pages.append(idx)
+    return pages
+
+
+def _upload_mgr(request: Request) -> ChunkUploadManager:
+    store, _, _, _ = _components(request)
+    return ChunkUploadManager(store.db_path.parent / "course_files")

@@ -81,7 +81,8 @@
         return out;
       })();
       curMonthlyProj = Math.max(totalPayout, (acceptedList.length + 3) * 4 * sp.payout);
-      periodEarned = curMonthlyProj;
+      const demoWeeklyProj = Math.max(1, Math.round(curMonthlyProj / 4));
+      periodEarned = is30 ? curMonthlyProj : demoWeeklyProj;
     } else {
       const confirmedReqs = allReqs.filter((r) => r.status === "accepted" || r.status === "completed");
       reqCnt = allReqs.length;
@@ -131,7 +132,7 @@
           <div class="tile"><span class="tile-label">Просмотры анкеты</span><span class="tile-value num">${views.toLocaleString("ru-RU")}</span><span class="tile-note">${st.autoBump24h ? "+38% от авто-24ч" : "включите авто-24ч"}</span></div>
           <div class="tile"><span class="tile-label">Открыли контакты</span><span class="tile-value num">${clicks.toLocaleString("ru-RU")}</span><span class="tile-note">CTR ${Math.round((clicks / Math.max(1, views)) * 100)}%</span></div>
           <div class="tile"><span class="tile-label">Конверсия в урок</span><span class="tile-value num" style="color:var(--confirm)">${conv}%</span><span class="tile-note">${reqCnt} откликов</span></div>
-          <div class="tile"><span class="tile-label">На руки (94%)</span><span class="tile-value num savings-gold-txt">${curMonthlyProj.toLocaleString("ru-RU")} ₽</span><span class="tile-note">прогноз за ${is30 ? "месяц" : "неделю"}</span></div>
+          <div class="tile"><span class="tile-label">На руки (94%)</span><span class="tile-value num savings-gold-txt">${periodEarned.toLocaleString("ru-RU")} ₽</span><span class="tile-note">прогноз за ${is30 ? "месяц" : "неделю"}</span></div>
         </div>`
       : `<div class="tiles tc-kpi-tiles">
           <div class="tile"><span class="tile-label">Всего заявок</span><span class="tile-value num">${reqCnt}</span><span class="tile-note">с витрины и по торгу</span></div>
@@ -163,7 +164,7 @@
         <div class="row between" style="gap:8px;flex-wrap:wrap">
           <div>
             <div class="eyebrow">Аналитика анкеты и откликов</div>
-            <h2 class="h2">Статистика преподавателя</h2>
+            <h2 class="h2">Статистика</h2>
           </div>
           <div class="hh-seg tc-period-seg" role="group" aria-label="Период статистики">
             <button type="button" data-a="tc-stats-period" data-v="7d" aria-pressed="${!is30}">7 дней</button>
@@ -219,6 +220,7 @@
         availableRub: Math.max(0, Number(srv.availableRub) || 0),
         escrowRub: Math.max(0, Number(srv.frozenNetRub) || 0),
         earnedTotal: Math.max(0, Number(srv.earnedNetRub) || 0),
+        depositedTotal: Math.max(0, Number(srv.depositedRub) || 0),
         withdrawnTotal: Math.max(0, Number(srv.withdrawnRub) || 0),
         minPayout: Number(srv.minPayoutRub) || MIN_PAYOUT_RUB,
         settings,
@@ -231,6 +233,7 @@
         availableRub: 0,
         escrowRub: 0,
         earnedTotal: 0,
+        depositedTotal: 0,
         withdrawnTotal: 0,
         minPayout: MIN_PAYOUT_RUB,
         settings,
@@ -254,17 +257,19 @@
         : (TDATA && typeof TDATA.commissionSplit === "function" ? TDATA.commissionSplit(reqRate) : { payout: Math.max(0, reqRate - Math.round(reqRate * 0.05) - Math.round(reqRate * 0.01)) });
       return sum + (Number(sp && sp.payout) || 0);
     }, 0);
+    const depositedTotal = Math.max(0, Math.round(Number(st.depositedRub) || 0));
     const withdrawnTotal = payouts.reduce((sum, item) => {
       if (!item) return sum;
       const status = String(item.status || "succeeded");
       if (status !== "succeeded" && status !== "processing") return sum;
       return sum + Math.max(0, Number(item.amount) || 0);
     }, 0);
-    const availableRub = Math.max(0, earnedTotal - withdrawnTotal);
+    const availableRub = Math.max(0, earnedTotal + depositedTotal - withdrawnTotal);
     return {
       availableRub,
       escrowRub,
       earnedTotal,
+      depositedTotal,
       withdrawnTotal,
       minPayout: MIN_PAYOUT_RUB,
       settings,
@@ -273,21 +278,99 @@
     };
   }
 
+  function recordDeposit(opts) {
+    const o = opts && typeof opts === "object" ? opts : {};
+    const amt = Math.max(0, Math.round(Number(o.amount) || 0));
+    if (!amt) return getWalletSummary();
+    const st = tState();
+    const method = o.method === "card" ? "card" : "sbp";
+    const fee = Math.max(0, Math.round(Number(o.fee) || 0));
+    const cardLabel = o.cardLabel ? String(o.cardLabel) : "";
+    const now = new Date();
+    const months = ["янв.", "февр.", "мар.", "апр.", "мая", "июн.", "июл.", "авг.", "сент.", "окт.", "нояб.", "дек."];
+    const hh = String(now.getHours()).padStart(2, "0");
+    const mm = String(now.getMinutes()).padStart(2, "0");
+    const createdAtLabel = `${now.getDate()} ${months[now.getMonth()]}, ${hh}:${mm}`;
+    st.depositedRub = Math.max(0, Math.round(Number(st.depositedRub) || 0)) + amt;
+    if (!Array.isArray(st.deposits)) st.deposits = [];
+    const depId = "dep-" + Date.now() + "-" + Math.random().toString(36).slice(2, 6);
+    st.deposits.unshift({
+      id: depId,
+      createdAtLabel,
+      amount: amt,
+      method,
+      methodLabel: method === "card" ? (cardLabel ? `Карта · ${cardLabel}` : "Карта РФ") : "СБП",
+      fee,
+      status: "succeeded"
+    });
+    if (st.deposits.length > 50) st.deposits.length = 50;
+    if (st.serverSummary && typeof st.serverSummary === "object") {
+      st.serverSummary.depositedRub = Math.max(0, (Number(st.serverSummary.depositedRub) || 0) + amt);
+      st.serverSummary.availableRub = Math.max(0, (Number(st.serverSummary.availableRub) || 0) + amt);
+    }
+    saveState();
+    return Object.assign(getWalletSummary(), { depositId: depId });
+  }
+
+  function rollbackDeposit(depositId, amount) {
+    const amt = Math.max(0, Math.round(Number(amount) || 0));
+    const st = tState();
+    if (Array.isArray(st.deposits) && depositId) {
+      st.deposits = st.deposits.filter((row) => row && row.id !== depositId);
+    }
+    if (amt > 0) {
+      st.depositedRub = Math.max(0, Math.round(Number(st.depositedRub) || 0) - amt);
+      if (st.serverSummary && typeof st.serverSummary === "object") {
+        st.serverSummary.depositedRub = Math.max(0, (Number(st.serverSummary.depositedRub) || 0) - amt);
+        st.serverSummary.availableRub = Math.max(0, (Number(st.serverSummary.availableRub) || 0) - amt);
+      }
+    }
+    saveState();
+    return getWalletSummary();
+  }
+
+  function applyServerSummary(sumRes) {
+    if (!sumRes || typeof sumRes !== "object") return getWalletSummary();
+    const st = tState();
+    const prev = (st.serverSummary && typeof st.serverSummary === "object") ? st.serverSummary : {};
+    st.serverSummary = Object.assign({}, prev, {
+      tutorId: sumRes.tutorId !== undefined ? sumRes.tutorId : (prev.tutorId || null),
+      tutorInn: sumRes.tutorInn !== undefined ? String(sumRes.tutorInn || "") : String(prev.tutorInn || ""),
+      npdVerified: sumRes.npdVerified !== undefined ? !!sumRes.npdVerified : !!prev.npdVerified,
+      earnedNetRub: sumRes.earnedNetRub !== undefined ? (Number(sumRes.earnedNetRub) || 0) : (Number(prev.earnedNetRub) || 0),
+      earned30dNetRub: sumRes.earned30dNetRub !== undefined ? (Number(sumRes.earned30dNetRub) || 0) : (Number(prev.earned30dNetRub) || 0),
+      frozenNetRub: sumRes.frozenNetRub !== undefined ? (Number(sumRes.frozenNetRub) || 0) : (Number(prev.frozenNetRub) || 0),
+      depositedRub: sumRes.depositedRub !== undefined ? (Number(sumRes.depositedRub) || 0) : (Number(prev.depositedRub) || 0),
+      withdrawnRub: sumRes.withdrawnRub !== undefined ? (Number(sumRes.withdrawnRub) || 0) : (Number(prev.withdrawnRub) || 0),
+      availableRub: sumRes.availableRub !== undefined ? (Number(sumRes.availableRub) || 0) : (Number(prev.availableRub) || 0),
+      completedLessonsCount: sumRes.completedLessonsCount !== undefined ? (Number(sumRes.completedLessonsCount) || 0) : (Number(prev.completedLessonsCount) || 0),
+      completedLessons30dCount: sumRes.completedLessons30dCount !== undefined ? (Number(sumRes.completedLessons30dCount) || 0) : (Number(prev.completedLessons30dCount) || 0),
+      minPayoutRub: sumRes.minPayoutRub !== undefined ? (Number(sumRes.minPayoutRub) || MIN_PAYOUT_RUB) : (Number(prev.minPayoutRub) || MIN_PAYOUT_RUB)
+    });
+    saveState();
+    return getWalletSummary();
+  }
+
   function sideBalanceWidgetHTML() {
     const summary = getWalletSummary();
     if (EGE.kit && typeof EGE.kit.sideTutorBalanceHTML === "function") {
       return EGE.kit.sideTutorBalanceHTML({
         availableRub: summary.availableRub,
         escrowRub: summary.escrowRub,
-        action: "tc-payout-open"
+        action: "tc-payout-open",
+        btnAction: "tc-fees-open",
+        btnAriaLabel: "Выплаты"
       });
     }
     return `<div class="side-tutor-bal">
-      <div class="top-bal-wrap is-compact" role="region" aria-label="Баланс преподавателя">
-        <button type="button" class="top-bal-pill is-funded is-tutor" data-a="tc-payout-open" title="Баланс преподавателя">${icon("wallet")}<b class="num">${summary.availableRub.toLocaleString("ru-RU")} ₽</b></button>
-        <button type="button" class="btn sm confirm" data-a="tc-payout-open">Вывести</button>
+      <div class="top-bal-wrap is-tutor-dual is-compact" role="region" aria-label="Баланс">
+        <button type="button" class="top-bal-pill is-funded is-tutor" data-a="tc-payout-open" title="Баланс">${icon("wallet")}<b class="num">${summary.availableRub.toLocaleString("ru-RU")} ₽</b></button>
+        <div class="top-bal-actions">
+          <button type="button" class="top-bal-btn is-deposit" data-a="tc-deposit-open" aria-label="Внести средства" title="Внести средства">${icon("plus")}<span>Внести</span></button>
+          <button type="button" class="top-bal-btn is-payout" data-a="tc-fees-open" aria-label="Выплаты" title="Выплаты">${icon("upload")}<span>Вывести</span></button>
+        </div>
       </div>
-      <div class="small muted num" style="padding:2px 4px 0">В резерве: ${summary.escrowRub.toLocaleString("ru-RU")} ₽</div>
+      <div class="small muted num side-tutor-escrow" style="padding:2px 4px 0">В резерве: ${summary.escrowRub.toLocaleString("ru-RU")} ₽</div>
     </div>`;
   }
 
@@ -300,16 +383,19 @@
         action: "tc-payout-open"
       });
     }
-    return `<div class="tutor-bal-dock" role="region" aria-label="Баланс преподавателя">
+    return `<div class="tutor-bal-dock" role="region" aria-label="Баланс">
       <span class="tutor-bal-ico" aria-hidden="true">${icon("wallet")}</span>
       <div class="tutor-bal-meta">
-        <span class="tutor-bal-lbl">Баланс преподавателя</span>
+        <span class="tutor-bal-lbl">Баланс</span>
         <div class="tutor-bal-val">
           <b class="num">${summary.availableRub.toLocaleString("ru-RU")} ₽</b>
           <span class="tutor-bal-escrow num">в резерве ${summary.escrowRub.toLocaleString("ru-RU")} ₽</span>
         </div>
       </div>
-      <button type="button" class="btn sm confirm" data-a="tc-payout-open">Вывести</button>
+      <div class="tutor-bal-actions">
+        <button type="button" class="btn sm" data-a="tc-deposit-open">Внести</button>
+        <button type="button" class="btn sm confirm" data-a="tc-payout-open">Вывести</button>
+      </div>
     </div>`;
   }
 
@@ -320,12 +406,16 @@
         role: "tutor",
         amountRub: summary.availableRub,
         pillAction: "tc-payout-open",
-        btnAction: "tc-payout-open"
+        btnAction: "tc-fees-open",
+        btnAriaLabel: "Выплаты"
       });
     }
-    return `<div class="top-bal-wrap">
+    return `<div class="top-bal-wrap is-tutor-dual">
       <button type="button" class="top-bal-pill is-funded is-tutor" data-a="tc-payout-open" title="Баланс и вывод средств">${icon("wallet")}<b class="num">${summary.availableRub.toLocaleString("ru-RU")} ₽</b></button>
-      <button type="button" class="top-bal-btn is-payout" data-a="tc-payout-open" aria-label="Вывести средства" title="Вывести средства">${icon("upload")}<span>Вывести</span></button>
+      <div class="top-bal-actions">
+        <button type="button" class="top-bal-btn is-deposit" data-a="tc-deposit-open" aria-label="Внести средства" title="Внести средства">${icon("plus")}<span>Внести</span></button>
+        <button type="button" class="top-bal-btn is-payout" data-a="tc-fees-open" aria-label="Выплаты" title="Выплаты">${icon("upload")}<span>Вывести</span></button>
+      </div>
     </div>`;
   }
 
@@ -371,7 +461,7 @@
           <span class="sheet-grabber"></span>
         </div>
         <div class="sheet-head is-booking-head">
-          <div class="row" style="gap:8px">${icon("upload")}<b id="tc-payout-title">Вывод средств преподавателя</b></div>
+          <div class="row" style="gap:8px">${icon("upload")}<b id="tc-payout-title">Вывод средств</b></div>
           <button type="button" class="icon-btn sm sheet-close-btn" data-a="tc-payout-close" aria-label="Закрыть вывод средств">${icon("x")}</button>
         </div>
         <div class="sheet-body">
@@ -410,16 +500,16 @@
           <form data-f="tc-payout" class="stack" style="gap:12px" novalidate>
             ${method === "sbp"
               ? `<div class="tc-payout-grid">
-                  <div class="field">
-                    <label class="label" for="tc-payout-bank">Банк СБП</label>
-                    <select class="input" id="tc-payout-bank" name="bank" data-tc-payout="bank">
+                  <fieldset class="stu-notch-field">
+                    <legend><label for="tc-payout-bank">Банк СБП</label></legend>
+                    <select class="stu-notch-select" id="tc-payout-bank" name="bank" data-tc-payout="bank">
                       ${bankList.map((b) => `<option value="${esc(b)}"${bank === b ? " selected" : ""}>${esc(b)}</option>`).join("")}
                     </select>
-                  </div>
-                  <div class="field">
-                    <label class="label" for="tc-payout-phone">Телефон для СБП</label>
-                    <input class="input num" id="tc-payout-phone" name="phone" type="tel" inputmode="tel" autocomplete="tel" placeholder="${isDevDemoMode() ? "+7 (914) 210-01-99" : "+7 (XXX) XXX-XX-XX"}" value="${esc(phone || "+7 ")}" data-tc-payout="phone">
-                  </div>
+                  </fieldset>
+                  <fieldset class="stu-notch-field">
+                    <legend><label for="tc-payout-phone">Телефон для СБП</label></legend>
+                    <input class="stu-notch-input num" id="tc-payout-phone" name="phone" type="tel" inputmode="tel" autocomplete="tel" placeholder="${isDevDemoMode() ? "+7 (914) 210-01-99" : "+7 (XXX) XXX-XX-XX"}" value="${esc(phone || "+7 ")}" data-tc-payout="phone">
+                  </fieldset>
                 </div>`
               : `<div class="ygo-bank-card" id="tc-payout-card-box" data-bank="${esc(cardMeta.bankTheme || "default")}">
                   <div class="ygo-card-top">
@@ -461,9 +551,11 @@
               </label>
               ${npdEnabled
                 ? `<div class="tc-payout-inn-sec">
-                    <label class="label" for="tc-payout-inn">ИНН самозанятого (12 цифр)</label>
                     <div class="tc-payout-inn-row">
-                      <input class="input num tc-payout-inn-inp" id="tc-payout-inn" name="tutorInn" type="text" inputmode="numeric" maxlength="12" placeholder="143512345678" value="${esc(String(raw.inn !== undefined ? raw.inn : (s.inn || "")).replace(/\D+/g, "").slice(0, 12))}" data-tc-payout="inn">
+                      <fieldset class="stu-notch-field" style="flex:1 1 auto;min-width:0">
+                        <legend><label for="tc-payout-inn">ИНН самозанятого (12 цифр)</label></legend>
+                        <input class="stu-notch-input num tc-payout-inn-inp" id="tc-payout-inn" name="tutorInn" type="text" inputmode="numeric" maxlength="12" placeholder="143512345678" value="${esc(String(raw.inn !== undefined ? raw.inn : (s.inn || "")).replace(/\D+/g, "").slice(0, 12))}" data-tc-payout="inn">
+                      </fieldset>
                       <button type="button" class="btn soft tc-payout-inn-btn" data-a="tc-payout-check-inn"${raw.innCheck && raw.innCheck.loading ? " disabled" : ""}>${raw.innCheck && raw.innCheck.loading ? "Проверяем..." : "Проверить ИНН"}</button>
                     </div>
                     ${raw.innCheck && raw.innCheck.message
@@ -679,7 +771,7 @@
         : (isDemo ? `СБП · ${s.bank || "АЭБ (Алмазэргиэнбанк)"} (+7 (914) 210-01-99)` : `СБП · ${s.bank || "выберите банк при выводе"}`));
     return `<section class="card stack tc-wallet-card" aria-label="Баланс и вывод средств">
       <div class="tc-wallet-top">
-        <div class="eyebrow">Кошелёк преподавателя</div>
+        <div class="eyebrow">Кошелёк</div>
         <span class="chip good">СБП · Мир · чек НПД</span>
       </div>
       <div class="tc-wallet-hero">
@@ -697,7 +789,10 @@
         </div>
       </div>
       <div class="tc-wallet-req">${icon("wallet")}<span class="muted">${esc(reqLabel)}</span></div>
-      <button type="button" class="btn confirm tc-wallet-submit" data-a="tc-payout-open"${wallet.availableRub < wallet.minPayout ? " disabled" : ""}>${icon("wallet")}<span>Вывести средства</span></button>
+      <div class="tc-wallet-actions">
+        <button type="button" class="btn tc-wallet-submit tc-wallet-deposit" data-a="tc-deposit-open">${icon("plus")}<span>Внести средства</span></button>
+        <button type="button" class="btn confirm tc-wallet-submit" data-a="tc-payout-open"${wallet.availableRub < wallet.minPayout ? " disabled" : ""}>${icon("upload")}<span>Вывести средства</span></button>
+      </div>
     </section>`;
   }
 
@@ -760,7 +855,7 @@
     if (isProd && !isAuthed) {
       return `
         <div class="empty" id="tc-payouts-auth-empty">
-          <b>Войдите в аккаунт преподавателя</b>
+          <b>Войдите в аккаунт</b>
           <span>Авторизуйтесь, чтобы видеть реальные начисления, статистику уроков и выводить средства по СБП или на карту Мир.</span>
           <button type="button" class="btn sm" data-a="auth-modal-open">Войти или зарегистрироваться</button>
         </div>`;
@@ -871,8 +966,8 @@
           </div>
           <button type="button" class="btn soft sm" data-a="tc-fee-details-toggle" aria-expanded="${!!st.feeDetailsOpen}">${st.feeDetailsOpen ? "Скрыть" : "Подробнее"}</button>
         </div>
-        ${st.feeDetailsOpen ? `<div class="bid-fee-row">${feeSplitHTML(p.price, TDATA)}</div>
-        <p class="small muted">Средства ученика замораживаются до урока и переводятся преподавателю сразу после проведения занятия (94% на руки: 5% — сервис и поддержка расписания, 1% — шлюз СБП).</p>
+        ${st.feeDetailsOpen ? `<div class="bid-fee-row">${feeSplitHTML(p.price, TDATA, { payoutLabel: "Вам на руки" })}</div>
+        <p class="small muted">Средства ученика замораживаются до урока и поступают на ваш счёт сразу после проведения занятия (94% на руки: 5% — сервис и поддержка расписания, 1% — шлюз СБП).</p>
         <p class="small muted">Для своих учеников, добавленных вручную в «Ученики», действует льготная схема: <b>1%</b> сервис + <b>1%</b> СБП (98% на руки).</p>` : ""}
       </section>
 
@@ -883,6 +978,9 @@
   Object.assign(TC, {
     renderPayoutStatsBlocks,
     getWalletSummary,
+    recordDeposit,
+    rollbackDeposit,
+    applyServerSummary,
     sideBalanceWidgetHTML,
     desktopDockHTML,
     mobileTopWidgetHTML,

@@ -1483,6 +1483,28 @@ def test_telemost_update_notifies_counterpart_with_join_link(tmp_path: Path) -> 
         assert c_stu.get(f"/api/chats/{thread_id}/messages").json()["messages"] == []
 
 
+def test_chat_notification_target_direct_tutor_no_booking(tmp_path: Path) -> None:
+    app = create_app(_make_settings(tmp_path, "chat_direct_notif.db"))
+    with TestClient(app) as c_tut, TestClient(app) as c_stu:
+        assert c_tut.post("/api/auth/register", json={"username": "tut_dir", "password": "secret123", "displayName": "Анна", "role": "tutor"}).status_code == 200
+        r_prof = c_tut.put("/api/tutor/profile", json={"name": "Анна", "subject": "bio", "subjects": ["bio"], "city": "Якутск", "price": 1200})
+        assert r_prof.status_code == 200
+        tid = r_prof.json()["tutor"]["id"]
+
+        assert c_stu.post("/api/auth/register", json={"username": "stu_dir", "password": "secret123", "displayName": "Олег"}).status_code == 200
+        stu_uid = c_stu.get("/api/me").json()["user"]["id"]
+        direct_tid = f"tutor:{tid}:u:{stu_uid}"
+        r_dir = c_stu.post(f"/api/chats/{direct_tid}/messages", json={"body": "Вопрос до заявки", "tutorId": tid})
+        assert r_dir.status_code == 200
+
+        target = app.state.db.get_chat_thread_notification_target(direct_tid, user_id=stu_uid, role="student")
+        assert target["threadId"] == direct_tid
+        assert target["tutorId"] == tid
+        assert target["tutorName"] == "Анна"
+        assert target["studentName"] == "Олег"
+        assert target["subjectName"] in ("bio", "Биология")
+
+
 
 
 

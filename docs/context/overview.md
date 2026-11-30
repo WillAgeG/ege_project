@@ -34,12 +34,10 @@
 
 ## 4. Команды проверки и запуска
 ```bash
-# Полная проверка Preparation (macOS jsc + pytest + CRLF + поисковый движок):
-/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/Helpers/jsc tests/check_app.js \
-  && .venv/bin/pytest -q \
-  && python3 -c 'b=open("frontend/app.js","rb").read(); assert b.count(b"\n")==b.count(b"\r\n"); print("CRLF_OK")'
+# Полная проверка (UI-Kit + macOS jsc + pytest):
+bash scripts/sync_and_check.sh
 
-# Живой сервер Preparation с PostgreSQL 17 Dual-Write:
+# Живой сервер с PostgreSQL 17 Dual-Write на Granian:
 DATABASE_URL="postgresql://postgres@127.0.0.1:5432/vektor_ege" DB_MODE="dual" \
-  .venv/bin/uvicorn backend.main:app --host 127.0.0.1 --port 8770 --workers 1
+  .venv/bin/python -m granian --interface asgi --host 127.0.0.1 --port 8770 --workers 1 --http auto --ws backend.main:app
 ```

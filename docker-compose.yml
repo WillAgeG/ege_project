@@ -132,6 +132,8 @@ services:
       SCHEDULER_ADVISORY_LOCK_ENABLED: ${SCHEDULER_ADVISORY_LOCK_ENABLED:-1}
       REALTIME_PG_NOTIFY_ENABLED: ${REALTIME_PG_NOTIFY_ENABLED:-1}
       BACKUP_ENABLED: ${BACKUP_ENABLED:-1}
+      BACKUP_ENGINE: ${BACKUP_ENGINE:-auto}
+      BACKUP_RUSTIC_REPO: ${BACKUP_RUSTIC_REPO:-}
       BACKUP_INTERVAL_HOURS: ${BACKUP_INTERVAL_HOURS:-24}
       BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-14}
       BACKUP_DIR: ${BACKUP_DIR:-/data/backups}
@@ -171,6 +173,11 @@ services:
       MEDIA_AVATAR_WEBP_QUALITY: ${MEDIA_AVATAR_WEBP_QUALITY:-82}
       MEDIA_PUBLIC_REDIRECT: ${MEDIA_PUBLIC_REDIRECT:-0}
       MEDIA_PRIVATE_PRESIGN_REDIRECT: ${MEDIA_PRIVATE_PRESIGN_REDIRECT:-0}
+      RUSTUS_PUBLIC_URL: ${RUSTUS_PUBLIC_URL:-}
+      RUSTUS_INTERNAL_URL: ${RUSTUS_INTERNAL_URL:-http://rustus:1081}
+      RUSTUS_HOOK_SECRET: ${RUSTUS_HOOK_SECRET:-}
+      RUSTUS_DATA_DIR: ${RUSTUS_DATA_DIR:-/data/course_files/.tus}
+      RUSTUS_S3_PUBLIC_BASE_URL: ${RUSTUS_S3_PUBLIC_BASE_URL:-}
       PAYMENTS_PROVIDER: ${PAYMENTS_PROVIDER:-auto}
       YOOKASSA_SHOP_ID: ${YOOKASSA_SHOP_ID:-}
       YOOKASSA_SECRET_KEY: ${YOOKASSA_SECRET_KEY:-}
@@ -258,6 +265,47 @@ services:
       - caddy_config:/config
     networks:
       - edge
+    logging: *default-logging
+
+  # Опциональный Rust-сервер TUS 1.0.0 (s3rius/rustus) для приёма файлов до 5 ГБ напрямую на диск или в S3 без нагрузки на Python
+  rustus:
+    profiles:
+      - rustus
+    image: ghcr.io/s3rius/rustus:1.1.4
+    restart: unless-stopped
+    depends_on:
+      app:
+        condition: service_healthy
+    environment:
+      RUSTUS_SERVER_HOST: 0.0.0.0
+      RUSTUS_SERVER_PORT: "1081"
+      RUSTUS_URL: /tus
+      RUSTUS_STORAGE: ${RUSTUS_STORAGE:-file-storage}
+      RUSTUS_DATA_DIR: ${RUSTUS_DATA_DIR:-/data/course_files/.tus}
+      RUSTUS_MAX_FILE_SIZE: "5368709120"
+      RUSTUS_ALLOW_EMPTY: "false"
+      RUSTUS_S3_URL: ${S3_ENDPOINT_URL:-}
+      RUSTUS_S3_BUCKET: ${RUSTUS_S3_BUCKET:-}
+      RUSTUS_S3_REGION: ${S3_REGION:-ru-central1}
+      RUSTUS_S3_ACCESS_KEY: ${S3_ACCESS_KEY_ID:-}
+      RUSTUS_S3_SECRET_KEY: ${S3_SECRET_ACCESS_KEY:-}
+      RUSTUS_S3_FORCE_PATH_STYLE: "true"
+      RUSTUS_HOOKS: http
+      RUSTUS_HOOKS_HTTP_URLS: http://app:8000/api/teacher-agent/uploads/rustus-hook
+      RUSTUS_HOOKS_HTTP_FORWARD_HEADERS: Cookie,Authorization,X-Rustus-Secret
+      RUSTUS_HOOKS_ENABLED_HOOKS: pre-create,post-finish,post-terminate
+      TZ: ${TZ:-Europe/Moscow}
+    volumes:
+      - app_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:1081/health >/dev/null 2>&1 || curl -sf http://127.0.0.1:1081/health >/dev/null 2>&1"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    networks:
+      - edge
+      - backend_internal
     logging: *default-logging
 
   # Запасной polling-режим Telegram-бота (если не используется HTTPS webhook /api/telegram/webhook)

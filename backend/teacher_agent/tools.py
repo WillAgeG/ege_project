@@ -2,140 +2,49 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
-import json
+import calendar
+from datetime import date, datetime, timedelta
 import time
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
+from .. import fast_json as json
+from ..config import load_google_oauth_config
+
 from .config import TeacherAgentConfig
-from .pptx_export import build_presentation_pptx
+from .course_advisor import (
+    build_announcement_proposal,
+    build_assignment_proposal,
+    build_publish_assignment_proposal,
+    build_schedule_card_payload,
+    build_search_enrichment_proposal,
+    extract_group_from_query,
+    extract_requirements_for_query,
+)
+from .mcp_registry import (
+    LLM_ALLOWED_TOOL_NAMES,
+    READ_ONLY_TOOL_NAMES as READ_ONLY_TOOL_NAMES,
+    build_openai_tool_schemas,
+)
+from .pptx_export import build_course_pptx, build_presentation_pptx, extract_course_hierarchy
+from .remote_sources import (
+    RemoteSourceError,
+    gdrive_list_files as _remote_gdrive_list_files,
+    gdrive_read_file as _remote_gdrive_read_file,
+    github_list_files as _remote_github_list_files,
+    github_read_file as _remote_github_read_file,
+    refresh_gdrive_access_token_if_needed,
+)
 from .sql_review import analyze_submission
 from .store import TeacherAgentStore
+from .temporal import classify_horizon, format_date_ru
 
 # ВАЖНО (защита от prompt injection, Сценарий 8 ТЗ):
-# В схеме инструментов для LLM намеренно ОТСУТСТВУЕТ confirm_publish / publish!
-# Модель может только подготовить черновик и предпросмотр.
-OPENAI_TOOL_SCHEMAS: list[dict[str, Any]] = [
-    {
-        "type": "function",
-        "function": {
-            "name": "get_schedule",
-            "description": (
-                "Получить расписание занятий преподавателя. Все фильтры опциональны: при вопросах "
-                "«Что у меня сегодня?» или «Какие пары?» сразу вызывай get_schedule(period='today') без уточнения курса и группы."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "period": {
-                        "type": "string",
-                        "enum": ["today", "tomorrow", "week", "next", "all"],
-                        "description": "Период расписания: today (сегодня), tomorrow (завтра), week (неделя), next (ближайшее), all.",
-                    },
-                    "date_iso": {
-                        "type": "string",
-                        "description": "Опциональная точная дата YYYY-MM-DD.",
-                    },
-                    "course": {
-                        "type": "string",
-                        "description": "Фильтр по названию или ID курса.",
-                    },
-                    "group": {
-                        "type": "string",
-                        "description": "Фильтр по учебной группе (например ИС-21, ПИ-22).",
-                    },
-                },
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "search_course",
-            "description": "Поиск по методическим материалам доступных курсов со ссылками на документ и раздел.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "query": {"type": "string", "description": "Поисковый запрос (тема, JOIN, Практика 4 и т.п.)."},
-                    "course": {"type": "string", "description": "ID или название курса (если уже уточнён)."},
-                },
-                "required": ["query"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "save_draft",
-            "description": "Создать или обновить редактируемый черновик плана занятия, домашнего задания или объявления (НЕ публикует).",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "draft_id": {"type": "string"},
-                    "kind": {"type": "string", "enum": ["lesson_plan", "homework", "announcement", "review"]},
-                    "course_id": {"type": "string"},
-                    "group_name": {"type": "string"},
-                    "title": {"type": "string"},
-                    "content_md": {"type": "string"},
-                    "deadline": {"type": "string"},
-                },
-                "required": ["kind", "course_id", "group_name", "title", "content_md"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "prepare_publish_preview",
-            "description": "Сформировать предпросмотр публикации (курс, группа, текст, срок) и токен подтверждения для преподавателя.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "draft_id": {"type": "string"},
-                },
-                "required": ["draft_id"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "export_presentation",
-            "description": "Собрать редактируемую презентацию PPTX по плану и материалам курса со ссылками на источники.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "course_id": {"type": "string"},
-                    "group_name": {"type": "string"},
-                    "topic": {"type": "string"},
-                    "draft_id": {"type": "string"},
-                },
-                "required": ["course_id", "group_name", "topic"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "review_submission",
-            "description": "Проверить сданную работу студента (текст или .sql) по критериям курса и сохранить черновик отзыва.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "course_id": {"type": "string"},
-                    "assignment_query": {"type": "string"},
-                    "submission_text": {"type": "string"},
-                    "filename": {"type": "string"},
-                    "group_name": {"type": "string"},
-                },
-                "required": ["course_id", "assignment_query", "submission_text"],
-            },
-        },
-    },
-]
-
-_LLM_ALLOWED_TOOL_NAMES = frozenset(t["function"]["name"] for t in OPENAI_TOOL_SCHEMAS)
+# В схеме инструментов для LLM намеренно ОТСУТСТВУЮТ confirm_publish / apply_course_proposal!
+# Схемы строятся централизованно из mcp_registry.MCP_TOOL_DEFINITIONS.
+OPENAI_TOOL_SCHEMAS: list[dict[str, Any]] = build_openai_tool_schemas(agent_mode="work")
+_LLM_ALLOWED_TOOL_NAMES = LLM_ALLOWED_TOOL_NAMES
+OPENAI_CHAT_TOOL_SCHEMAS: list[dict[str, Any]] = build_openai_tool_schemas(agent_mode="chat")
 
 
 class TeacherAgentTools:
@@ -144,6 +53,7 @@ class TeacherAgentTools:
     def __init__(self, store: TeacherAgentStore, config: TeacherAgentConfig) -> None:
         self.store = store
         self.config = config
+        self._remote_http_transport: Any = None
 
     def _stand_now(self) -> datetime:
         state = self.store.get_stand_state()
@@ -181,6 +91,7 @@ class TeacherAgentTools:
     def _traced(
         self,
         *,
+        owner_id: str = "demo-teacher",
         tool_name: str,
         request_id: str,
         trace_id: str,
@@ -192,6 +103,7 @@ class TeacherAgentTools:
         except Exception as exc:
             ms = max(1, int(round((time.monotonic() - t0) * 1000)))
             self.store.record_trace(
+                owner_id=owner_id,
                 request_id=request_id,
                 trace_id=trace_id,
                 tool_name=tool_name,
@@ -201,6 +113,7 @@ class TeacherAgentTools:
             return {"ok": False, "error": str(exc)}
         ms = max(1, int(round((time.monotonic() - t0) * 1000)))
         self.store.record_trace(
+            owner_id=owner_id,
             request_id=request_id,
             trace_id=trace_id,
             tool_name=tool_name,
@@ -210,53 +123,107 @@ class TeacherAgentTools:
         )
         return payload
 
+    @staticmethod
+    def _mirror_slice_lessons(
+        ws: date,
+        we: date,
+        raw_lessons: list[dict[str, Any]],
+        tpl_lessons: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Дополняет срез недели регулярными парами из шаблонной недели текущего семестра."""
+        ws_iso, we_iso = ws.isoformat(), we.isoformat()
+        w_lessons = [dict(l) for l in raw_lessons if ws_iso <= str(l.get("dateIso") or "") <= we_iso]
+        existing_sigs: set[tuple[str, str, str, str, int]] = set()
+        for l in w_lessons:
+            try:
+                wd = date.fromisoformat(str(l.get("dateIso") or "")[:10]).weekday()
+            except ValueError:
+                continue
+            existing_sigs.add((str(l.get("courseId") or ""), str(l.get("groupName") or ""), str(l.get("startTime") or ""), str(l.get("topic") or ""), wd))
+        for tpl in tpl_lessons:
+            try:
+                d0 = date.fromisoformat(str(tpl.get("dateIso") or "")[:10])
+            except ValueError:
+                continue
+            wd = d0.weekday()
+            td = ws + timedelta(days=(wd - ws.weekday()) % 7)
+            if td > we:
+                continue
+            sig = (str(tpl.get("courseId") or ""), str(tpl.get("groupName") or ""), str(tpl.get("startTime") or ""), str(tpl.get("topic") or ""), wd)
+            if sig in existing_sigs:
+                continue
+            existing_sigs.add(sig)
+            mirrored = dict(tpl)
+            mirrored["dateIso"] = td.isoformat()
+            mirrored["isWeeklyMirror"] = True
+            w_lessons.append(mirrored)
+        w_lessons.sort(key=lambda x: (str(x.get("dateIso") or ""), str(x.get("startTime") or "")))
+        return w_lessons
+
+    def _template_week_lessons(
+        self,
+        *,
+        now_date: date,
+        owned_ids: set[str],
+        course_id: str | None,
+        group: str | None,
+        owner_id: str,
+    ) -> list[dict[str, Any]]:
+        tpl_w0_s = now_date - timedelta(days=now_date.weekday())
+        tpl_w0_e = tpl_w0_s + timedelta(days=6)
+        return [
+            l
+            for l in self.store.list_schedule(
+                date_from=tpl_w0_s.isoformat(),
+                date_to=tpl_w0_e.isoformat(),
+                course_id=course_id,
+                group_name=group,
+                include_cancelled=False,
+                owner_id=owner_id,
+            )
+            if l["courseId"] in owned_ids
+        ]
+
     def get_schedule(
         self,
         *,
         owner_id: str,
         period: str = "today",
         date_iso: str | None = None,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        range_label: str | None = None,
+        label: str | None = None,
+        horizon: str | None = None,
+        empty_message: str | None = None,
+        allow_weekly_mirror: bool | None = None,
+        out_of_range: bool = False,
+        ranges: list[dict[str, Any]] | None = None,
         course: str | None = None,
         group: str | None = None,
         request_id: str = "req-local",
         trace_id: str = "trace-local",
     ) -> dict[str, Any]:
         def _run() -> tuple[dict[str, Any], str, list[str]]:
-            state = self.store.get_stand_state()
-            if state.get("schedule_outage") == "1":
-                return (
-                    {
-                        "ok": False,
-                        "outage": True,
-                        "error": "Источник расписания временно недоступен. Попробуйте повторить запрос позже.",
-                    },
-                    "outage",
-                    [],
-                )
+            if owner_id == "demo-teacher":
+                state = self.store.get_stand_state()
+                if state.get("schedule_outage") == "1":
+                    return (
+                        {
+                            "ok": False,
+                            "outage": True,
+                            "error": "Источник расписания временно недоступен. Попробуйте повторить запрос позже.",
+                        },
+                        "outage",
+                        [],
+                    )
 
-            now_dt = self._stand_now()
-            today_iso = now_dt.date().isoformat()
-            d_from: str | None = None
-            d_to: str | None = None
+            now_dt = self._stand_now() if owner_id == "demo-teacher" else datetime.now(ZoneInfo(self.config.tz_name))
+            today_date = now_dt.date()
+            today_iso = today_date.isoformat()
             per = (period or "today").strip().lower()
-
-            if date_iso:
-                d_from = date_iso.strip()
-                d_to = date_iso.strip()
-            elif per == "today":
-                d_from = today_iso
-                d_to = today_iso
-            elif per == "tomorrow":
-                tmr = (now_dt.date() + timedelta(days=1)).isoformat()
-                d_from = tmr
-                d_to = tmr
-            elif per == "week":
-                d_from = today_iso
-                d_to = (now_dt.date() + timedelta(days=6)).isoformat()
-            elif per == "next":
-                d_from = today_iso
-
             owned_ids = {c["id"] for c in self.store.list_courses(owner_id=owner_id)}
+
             course_id = None
             if course:
                 resolved = self._resolve_course(owner_id, course)
@@ -275,14 +242,318 @@ class TeacherAgentTools:
                     )
                 course_id = resolved["id"]
 
+            owned_courses = self.store.list_courses(owner_id=owner_id)
+            drafts = self.store.list_drafts(owner_id=owner_id)
+            hw_stats = self.store.get_hw_submissions_stats(owner_id)
+            workspace_summary = {
+                "coursesCount": len(owned_courses),
+                "draftsCount": len(drafts),
+                "pendingReviewsCount": int(hw_stats.get("pending") or 0),
+                "needsRevisionCount": int(hw_stats.get("needsRevision") or 0),
+            }
+
+            if ranges:
+                custom_sections: list[dict[str, Any]] = []
+                combined_lessons: list[dict[str, Any]] = []
+                seen_lesson_keys: set[tuple[str, str, str, str]] = set()
+                tpl_cache: list[dict[str, Any]] | None = None
+                summary_parts: list[str] = []
+
+                for idx, item in enumerate(ranges[:8]):
+                    if not isinstance(item, dict):
+                        continue
+                    s_df = str(item.get("date_from") or item.get("date_iso") or "").strip() or None
+                    s_dt = str(item.get("date_to") or item.get("date_iso") or s_df or "").strip() or None
+                    s_label = str(item.get("label") or item.get("range_label") or f"Период {idx + 1}").strip()
+                    s_rlabel = str(item.get("range_label") or "").strip()
+                    s_out = bool(item.get("out_of_range"))
+                    d0_obj = date.fromisoformat(s_df[:10]) if s_df else None
+                    d1_obj = date.fromisoformat(s_dt[:10]) if s_dt else None
+                    s_horizon = str(item.get("horizon") or "").strip() or classify_horizon(
+                        d0_obj, d1_obj, today_date, out_of_range_future=s_out
+                    )
+                    s_empty_msg = str(item.get("empty_message") or "").strip()
+                    if not s_empty_msg:
+                        if s_horizon == "past":
+                            s_empty_msg = f"За период «{s_label}» ({s_rlabel or s_df or ''}) занятий в расписании не было."
+                        elif s_horizon == "far_future":
+                            s_empty_msg = f"На период «{s_label}» ({s_rlabel or s_df or ''}) занятий в расписании пока не запланировано."
+                        else:
+                            s_empty_msg = f"На период «{s_label}» ({s_rlabel or s_df or ''}) занятий не запланировано."
+                    can_mirror = bool(item.get("allow_weekly_mirror")) and s_horizon == "current_semester"
+
+                    sec_lessons: list[dict[str, Any]] = []
+                    if not s_out and s_df and s_dt:
+                        raw_sec = self.store.list_schedule(
+                            date_from=s_df,
+                            date_to=s_dt,
+                            course_id=course_id,
+                            group_name=group,
+                            include_cancelled=True,
+                            owner_id=owner_id,
+                        )
+                        sec_lessons = [l for l in raw_sec if l["courseId"] in owned_ids]
+                        if can_mirror and d0_obj is not None and d1_obj is not None and (d1_obj - d0_obj).days >= 1:
+                            if tpl_cache is None:
+                                tpl_cache = self._template_week_lessons(
+                                    now_date=today_date, owned_ids=owned_ids, course_id=course_id, group=group, owner_id=owner_id
+                                )
+                            cur_s = d0_obj
+                            mirrored_all: list[dict[str, Any]] = []
+                            while cur_s <= d1_obj:
+                                cur_e = min(d1_obj, cur_s + timedelta(days=6 - cur_s.weekday()))
+                                mirrored_all.extend(self._mirror_slice_lessons(cur_s, cur_e, sec_lessons, tpl_cache))
+                                cur_s = cur_e + timedelta(days=1)
+                            sec_lessons = mirrored_all
+
+                    custom_sections.append(
+                        {
+                            "key": f"mcp-multi-{idx}",
+                            "label": s_label,
+                            "rangeLabel": s_rlabel,
+                            "lessons": sec_lessons,
+                            "emptyMessage": s_empty_msg,
+                        }
+                    )
+                    if sec_lessons:
+                        for l in sec_lessons:
+                            lk = (str(l.get("id") or ""), str(l.get("dateIso") or ""), str(l.get("startTime") or ""), str(l.get("groupName") or ""))
+                            if lk not in seen_lesson_keys:
+                                seen_lesson_keys.add(lk)
+                                combined_lessons.append(l)
+                        preview_txt = "; ".join(
+                            f"{l['dateIso']} {l['startTime']}–{l['endTime']} {l['courseTitle']} ({l['groupName']}, {l['room']})"
+                            for l in sec_lessons
+                        )
+                        summary_parts.append(f"{s_label} ({s_rlabel or s_df}): {preview_txt}.")
+                    else:
+                        summary_parts.append(f"{s_label} ({s_rlabel or ''}): {s_empty_msg}")
+
+                sched_card = build_schedule_card_payload(
+                    lessons=combined_lessons,
+                    period="custom",
+                    stand_now_iso=now_dt.isoformat(),
+                    custom_sections=custom_sections,
+                    period_label_override=str(range_label or "Выбранные даты"),
+                )
+                refs = [f"schedule:{l['id']}" for l in combined_lessons]
+                out_multi: dict[str, Any] = {
+                    "ok": True,
+                    "standNowIso": now_dt.isoformat(),
+                    "period": "custom",
+                    "horizon": "mixed",
+                    "dateFrom": custom_sections[0].get("rangeLabel") if custom_sections else None,
+                    "dateTo": custom_sections[-1].get("rangeLabel") if custom_sections else None,
+                    "lessons": combined_lessons,
+                    "empty": len(combined_lessons) == 0,
+                    "scheduleCard": sched_card,
+                    "workspaceSummary": workspace_summary,
+                    "triggeredCommand": "@расписание",
+                    "message": " ".join(summary_parts) if summary_parts else "За выбранные периоды занятий не найдено.",
+                }
+                return (out_multi, "empty" if not combined_lessons else "ok", refs)
+
+            d_from: str | None = None
+            d_to: str | None = None
+            week0_lessons: list[dict[str, Any]] | None = None
+            week1_lessons: list[dict[str, Any]] | None = None
+            week0_range = ""
+            week1_range = ""
+            month_weeks: list[dict[str, Any]] | None = None
+            period_label_override = str(label or "").strip()
+            range_label_override = str(range_label or label or "").strip()
+            empty_message_override = str(empty_message or "").strip()
+            m_slices: list[tuple[date, date]] = []
+
+            _MON_RU = (
+                "", "янв.", "февр.", "мар.", "апр.", "мая", "июн.",
+                "июл.", "авг.", "сент.", "окт.", "нояб.", "дек.",
+            )
+            _MONTH_NOM_RU = (
+                "", "Январь", "Февраль", "Март", "Апрель", "Май", "Июнь",
+                "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь",
+            )
+
+            def _fmt_wk_range(s_d: date, e_d: date) -> str:
+                if s_d.month == e_d.month:
+                    return f"{s_d.day}–{e_d.day} {_MON_RU[e_d.month]}"
+                return f"{s_d.day} {_MON_RU[s_d.month]} – {e_d.day} {_MON_RU[e_d.month]}"
+
+            if out_of_range:
+                eff_horizon = horizon or "far_future"
+                period_label_override = range_label_override or "Выбранный период"
+                if not empty_message_override:
+                    empty_message_override = (
+                        f"За «{period_label_override}» занятий в расписании не было."
+                        if eff_horizon == "past"
+                        else f"На «{period_label_override}» занятий в расписании пока не запланировано."
+                    )
+                sched_card = build_schedule_card_payload(
+                    lessons=[],
+                    period="custom",
+                    stand_now_iso=now_dt.isoformat(),
+                    period_label_override=period_label_override,
+                    range_label_override=range_label_override,
+                    empty_message_override=empty_message_override,
+                )
+                return (
+                    {
+                        "ok": True,
+                        "standNowIso": now_dt.isoformat(),
+                        "period": "custom",
+                        "horizon": eff_horizon,
+                        "dateFrom": None,
+                        "dateTo": None,
+                        "lessons": [],
+                        "empty": True,
+                        "scheduleCard": sched_card,
+                        "workspaceSummary": workspace_summary,
+                        "triggeredCommand": "@расписание",
+                        "message": empty_message_override,
+                    },
+                    "empty",
+                    [],
+                )
+
+            if date_from or date_to:
+                d_from = (date_from or date_to or today_iso).strip()[:10]
+                d_to = (date_to or date_from or today_iso).strip()[:10]
+                if not period_label_override and range_label_override:
+                    period_label_override = range_label_override
+            elif date_iso:
+                d_from = date_iso.strip()[:10]
+                d_to = date_iso.strip()[:10]
+            elif per == "today":
+                d_from = today_iso
+                d_to = today_iso
+                if not range_label_override:
+                    range_label_override = format_date_ru(today_date)
+            elif per == "tomorrow":
+                tmr_date = today_date + timedelta(days=1)
+                tmr = tmr_date.isoformat()
+                d_from = tmr
+                d_to = tmr
+                if not range_label_override:
+                    range_label_override = format_date_ru(tmr_date)
+                if not empty_message_override:
+                    empty_message_override = f"На завтра ({range_label_override}) занятий не запланировано."
+            elif per == "week":
+                d_from = today_iso
+                d_to = (today_date + timedelta(days=6)).isoformat()
+            elif per == "two_weeks":
+                w0_s = today_date - timedelta(days=today_date.weekday())
+                w0_e = w0_s + timedelta(days=6)
+                w1_s = w0_s + timedelta(days=7)
+                w1_e = w1_s + timedelta(days=6)
+                d_from = w0_s.isoformat()
+                d_to = w1_e.isoformat()
+                week0_range = _fmt_wk_range(w0_s, w0_e)
+                week1_range = _fmt_wk_range(w1_s, w1_e)
+            elif per in ("month", "next_month"):
+                if per == "next_month":
+                    ty, tm = (now_dt.year + 1, 1) if now_dt.month == 12 else (now_dt.year, now_dt.month + 1)
+                else:
+                    ty, tm = now_dt.year, now_dt.month
+                m_start = date(ty, tm, 1)
+                m_end = date(ty, tm, calendar.monthrange(ty, tm)[1])
+                d_from = m_start.isoformat()
+                d_to = m_end.isoformat()
+                period_label_override = f"{_MONTH_NOM_RU[tm]} {ty}"
+                cur_s = m_start
+                while cur_s <= m_end:
+                    days_to_sun = 6 - cur_s.weekday()
+                    cur_e = min(m_end, cur_s + timedelta(days=days_to_sun))
+                    m_slices.append((cur_s, cur_e))
+                    cur_s = cur_e + timedelta(days=1)
+            elif per == "next":
+                d_from = today_iso
+
+            try:
+                d_from_obj = date.fromisoformat(d_from[:10]) if d_from else None
+            except ValueError:
+                d_from_obj = None
+            try:
+                d_to_obj = date.fromisoformat(d_to[:10]) if d_to else None
+            except ValueError:
+                d_to_obj = None
+
+            eff_horizon = horizon or classify_horizon(d_from_obj, d_to_obj, today_date)
+
             lessons = self.store.list_schedule(
                 date_from=d_from,
                 date_to=d_to,
                 course_id=course_id,
                 group_name=group,
                 include_cancelled=True,
+                owner_id=owner_id,
             )
             lessons = [l for l in lessons if l["courseId"] in owned_ids]
+
+            if per == "two_weeks" and eff_horizon == "current_semester":
+                w0_end_iso = (today_date - timedelta(days=today_date.weekday()) + timedelta(days=6)).isoformat()
+                week0_lessons = [l for l in lessons if str(l.get("dateIso") or "") <= w0_end_iso]
+                week1_lessons = [l for l in lessons if str(l.get("dateIso") or "") > w0_end_iso]
+                existing_w1_sigs: set[tuple[str, str, str, str, int]] = set()
+                for l in week1_lessons:
+                    try:
+                        wd = date.fromisoformat(str(l.get("dateIso") or "")[:10]).weekday()
+                    except ValueError:
+                        continue
+                    existing_w1_sigs.add((str(l.get("courseId") or ""), str(l.get("groupName") or ""), str(l.get("startTime") or ""), str(l.get("topic") or ""), wd))
+                for l in week0_lessons:
+                    if l.get("status") == "cancelled":
+                        continue
+                    try:
+                        d0 = date.fromisoformat(str(l.get("dateIso") or "")[:10])
+                    except ValueError:
+                        continue
+                    sig = (str(l.get("courseId") or ""), str(l.get("groupName") or ""), str(l.get("startTime") or ""), str(l.get("topic") or ""), d0.weekday())
+                    if sig in existing_w1_sigs:
+                        continue
+                    existing_w1_sigs.add(sig)
+                    mirrored = dict(l)
+                    mirrored["dateIso"] = (d0 + timedelta(days=7)).isoformat()
+                    mirrored["isWeeklyMirror"] = True
+                    week1_lessons.append(mirrored)
+                week0_lessons.sort(key=lambda x: (str(x.get("dateIso") or ""), str(x.get("startTime") or "")))
+                week1_lessons.sort(key=lambda x: (str(x.get("dateIso") or ""), str(x.get("startTime") or "")))
+                lessons = week0_lessons + week1_lessons
+
+            elif per in ("month", "next_month") and m_slices and eff_horizon == "current_semester":
+                tpl_lessons = self._template_week_lessons(
+                    now_date=today_date, owned_ids=owned_ids, course_id=course_id, group=group, owner_id=owner_id
+                )
+                month_weeks = []
+                expanded_lessons: list[dict[str, Any]] = []
+                for wi, (ws, we) in enumerate(m_slices):
+                    w_lessons = self._mirror_slice_lessons(ws, we, lessons, tpl_lessons)
+                    month_weeks.append({
+                        "key": f"mcp-m-{wi}",
+                        "label": f"Неделя {wi + 1}",
+                        "rangeLabel": _fmt_wk_range(ws, we),
+                        "lessons": w_lessons,
+                    })
+                    expanded_lessons.extend(w_lessons)
+                lessons = expanded_lessons
+
+            elif (
+                per == "custom"
+                and eff_horizon == "current_semester"
+                and bool(allow_weekly_mirror)
+                and d_from_obj is not None
+                and d_to_obj is not None
+                and (d_to_obj - d_from_obj).days >= 1
+            ):
+                tpl_lessons = self._template_week_lessons(
+                    now_date=today_date, owned_ids=owned_ids, course_id=course_id, group=group, owner_id=owner_id
+                )
+                cur_s = d_from_obj
+                mirrored_custom: list[dict[str, Any]] = []
+                while cur_s <= d_to_obj:
+                    cur_e = min(d_to_obj, cur_s + timedelta(days=6 - cur_s.weekday()))
+                    mirrored_custom.extend(self._mirror_slice_lessons(cur_s, cur_e, lessons, tpl_lessons))
+                    cur_s = cur_e + timedelta(days=1)
+                lessons = mirrored_custom
 
             if per == "next" and lessons:
                 now_hhmm = now_dt.strftime("%H:%M")
@@ -293,35 +564,73 @@ class TeacherAgentTools:
                 ]
                 lessons = upcoming[:1] if upcoming else lessons[:1]
 
-            refs = [f"schedule:{l['id']}" for l in lessons]
-            if not lessons:
-                return (
-                    {
-                        "ok": True,
-                        "standNowIso": now_dt.isoformat(),
-                        "period": per,
-                        "lessons": [],
-                        "empty": True,
-                        "message": "В расписании на выбранный период и фильтры занятий не найдено.",
-                    },
-                    "empty",
-                    refs,
-                )
+            if per == "custom" and not range_label_override and d_from_obj is not None:
+                range_label_override = format_date_ru(d_from_obj) if d_from == d_to else f"{d_from_obj.isoformat()} – {(d_to_obj or d_from_obj).isoformat()}"
+            if not empty_message_override:
+                lbl_hint = range_label_override or period_label_override or d_from or "выбранный период"
+                if eff_horizon == "past":
+                    empty_message_override = f"За {lbl_hint} занятий в расписании не было."
+                elif eff_horizon == "far_future":
+                    empty_message_override = f"На {lbl_hint} занятий в расписании пока не запланировано."
 
-            return (
-                {
+            refs = [f"schedule:{l['id']}" for l in lessons]
+            sched_card = build_schedule_card_payload(
+                lessons=lessons,
+                period=per,
+                stand_now_iso=now_dt.isoformat(),
+                week0_lessons=week0_lessons,
+                week1_lessons=week1_lessons,
+                week0_range=week0_range,
+                week1_range=week1_range,
+                month_weeks=month_weeks,
+                period_label_override=period_label_override,
+                range_label_override=range_label_override,
+                empty_message_override=empty_message_override,
+            )
+            if not lessons:
+                out_empty: dict[str, Any] = {
                     "ok": True,
                     "standNowIso": now_dt.isoformat(),
                     "period": per,
-                    "lessons": lessons,
-                    "empty": False,
-                    "message": f"Найдено занятий: {len(lessons)}.",
-                },
-                "ok",
-                refs,
-            )
+                    "horizon": eff_horizon,
+                    "dateFrom": d_from,
+                    "dateTo": d_to,
+                    "lessons": [],
+                    "empty": True,
+                    "scheduleCard": sched_card,
+                    "workspaceSummary": workspace_summary,
+                    "triggeredCommand": "@расписание",
+                    "message": empty_message_override or "В расписании на выбранный период и фильтры занятий не найдено.",
+                }
+                if per == "two_weeks":
+                    out_empty["thisWeekLessons"] = []
+                    out_empty["nextWeekLessons"] = []
+                    out_empty["thisWeekRange"] = week0_range
+                    out_empty["nextWeekRange"] = week1_range
+                return (out_empty, "empty", refs)
 
-        return self._traced(tool_name="get_schedule", request_id=request_id, trace_id=trace_id, fn=_run)
+            out_ok: dict[str, Any] = {
+                "ok": True,
+                "standNowIso": now_dt.isoformat(),
+                "period": per,
+                "horizon": eff_horizon,
+                "dateFrom": d_from,
+                "dateTo": d_to,
+                "lessons": lessons,
+                "empty": False,
+                "scheduleCard": sched_card,
+                "workspaceSummary": workspace_summary,
+                "triggeredCommand": "@расписание",
+                "message": f"Найдено занятий: {len(lessons)}.",
+            }
+            if per == "two_weeks":
+                out_ok["thisWeekLessons"] = week0_lessons or []
+                out_ok["nextWeekLessons"] = week1_lessons or []
+                out_ok["thisWeekRange"] = week0_range
+                out_ok["nextWeekRange"] = week1_range
+            return (out_ok, "ok", refs)
+
+        return self._traced(owner_id=owner_id, tool_name="get_schedule", request_id=request_id, trace_id=trace_id, fn=_run)
 
     def search_course(
         self,
@@ -329,6 +638,8 @@ class TeacherAgentTools:
         owner_id: str,
         query: str,
         course: str | None = None,
+        scope: str | None = None,
+        include_proposal: bool = False,
         request_id: str = "req-local",
         trace_id: str = "trace-local",
     ) -> dict[str, Any]:
@@ -353,6 +664,21 @@ class TeacherAgentTools:
             )
             injections = [m for m in raw_matches if m.get("isInjectionDoc")]
             clean_matches = [m for m in raw_matches if not m.get("isInjectionDoc")]
+
+            # Если курс не указан, но в запросе явно названа группа (например ИС-21), сужаем до курсов этой группы
+            if course_id is None and len({m["courseId"] for m in clean_matches}) >= 2:
+                known_groups = [g for c in owned_courses for g in (c.get("groups") or [])]
+                q_group = extract_group_from_query(query, known_groups)
+                if q_group:
+                    q_low = q_group.strip().lower()
+                    grp_course_ids = {
+                        c["id"]
+                        for c in owned_courses
+                        if any(str(g or "").strip().lower() == q_low for g in (c.get("groups") or []))
+                    }
+                    grp_matches = [m for m in clean_matches if m["courseId"] in grp_course_ids]
+                    if grp_matches:
+                        clean_matches = grp_matches
 
             refs = [f"{m['docId']}#{m['section']}" for m in clean_matches]
             distinct_courses = []
@@ -414,7 +740,118 @@ class TeacherAgentTools:
                 for m in clean_matches
             ]
 
-            status = "conflict" if has_conflict else ("empty" if not formatted else "ok")
+            eff_scope = str(scope or "").strip().lower()
+            requirements: list[dict[str, Any]] = []
+            search_scope_label = "Свои курсы и кафедра"
+            search_card: dict[str, Any] | None = None
+            proposal: dict[str, Any] | None = None
+            proposal_decision: dict[str, Any] | None = None
+
+            if (eff_scope or include_proposal) and not needs_clarification and not has_conflict:
+                scope_arg = eff_scope if eff_scope in {"own", "department", "all"} else "department"
+                requirements, search_scope_label = extract_requirements_for_query(
+                    store=self.store,
+                    owner_id=owner_id,
+                    query=query,
+                    scope=scope_arg,
+                    limit=3,
+                )
+                rag_results: list[dict[str, Any]] = []
+                corpus_count = len(owned_courses)
+                try:
+                    from .rag_search import _build_fts_query, _detect_intent_kinds, _get_rag_index
+
+                    rag_idx = _get_rag_index(self.store)
+                    rag_idx.ensure_synced(self.store, None)
+                    corpus_count = rag_idx.count_accessible(owner_id)
+                    fts_q = _build_fts_query(query)
+                    intent_kinds = _detect_intent_kinds(query)
+                    engine_name, raw_rag = rag_idx.query_hybrid(
+                        owner_id=owner_id,
+                        fts_q=fts_q,
+                        q_vec=None,
+                        intent_kinds=intent_kinds,
+                        limit=8,
+                    )
+                    for it in raw_rag[:8]:
+                        row = it["row"]
+                        rag_results.append({
+                            "id": row["id"],
+                            "kind": row["kind"],
+                            "kindLabel": row["kindLabel"],
+                            "title": row["title"],
+                            "source": row["source"],
+                            "snippet": row["snippet"],
+                            "courseId": row["courseId"],
+                            "topicId": row["topicId"],
+                            "tab": row["tab"],
+                            "downloadUrl": row["downloadUrl"],
+                            "courseScope": "own" if row.get("owner_id") == owner_id else "department",
+                            "scopeLabel": "Мой курс" if row.get("owner_id") == owner_id else "Кафедра",
+                            "score": round(float(it.get("final") or 0.0), 3),
+                        })
+                except Exception:
+                    engine_name = "materials"
+
+                if not rag_results and requirements:
+                    for rq in requirements:
+                        rag_results.append({
+                            "id": f"material:{rq['id']}",
+                            "kind": "material",
+                            "kindLabel": "Методичка",
+                            "title": rq["title"],
+                            "source": f"{rq['courseTitle']} · {rq['section']}",
+                            "snippet": str(rq.get("excerpt") or "")[:150],
+                            "courseId": rq["courseId"],
+                            "topicId": "",
+                            "tab": "materials",
+                            "downloadUrl": "",
+                            "courseScope": rq.get("courseScope", "own"),
+                            "scopeLabel": rq.get("scopeLabel", "Мой курс"),
+                            "score": rq.get("score", 1.0),
+                        })
+
+                if include_proposal:
+                    proposal, proposal_decision = build_search_enrichment_proposal(
+                        store=self.store,
+                        owner_id=owner_id,
+                        query=query,
+                        requirements=requirements,
+                        rag_results=rag_results,
+                    )
+
+                if not formatted and requirements:
+                    for rq in requirements:
+                        ref_key = f"{rq['docId']}#{rq['section']}"
+                        if ref_key not in refs:
+                            refs.append(ref_key)
+                        formatted.append({
+                            "id": rq["id"],
+                            "courseId": rq["courseId"],
+                            "courseTitle": rq["courseTitle"],
+                            "docId": rq["docId"],
+                            "docTitle": rq["docTitle"],
+                            "section": rq["section"],
+                            "title": rq["title"],
+                            "excerpt": rq["excerpt"],
+                            "deliverableFormat": rq["deliverableFormat"],
+                            "deadline": rq["deadline"],
+                            "rubric": rq["rubric"],
+                            "isConflictDoc": False,
+                            "sourceRef": rq["sourceRef"],
+                        })
+
+                search_card = {
+                    "query": query,
+                    "engine": engine_name,
+                    "embeddingsModel": "",
+                    "corpusCount": corpus_count,
+                    "searchScopeLabel": search_scope_label,
+                    "requirements": requirements,
+                    "results": rag_results,
+                }
+
+            status = "conflict" if has_conflict else ("empty" if not formatted and not requirements else "ok")
             return (
                 {
                     "ok": True,
@@ -425,12 +862,185 @@ class TeacherAgentTools:
                     "conflictSources": conflict_sources,
                     "missingFields": missing_fields,
                     "quarantinedInjectionsCount": len(injections),
+                    "requirements": requirements,
+                    "searchScopeLabel": search_scope_label,
+                    "searchCard": search_card,
+                    "courseProposal": proposal,
+                    "proposalDecision": proposal_decision,
+                    "triggeredCommand": "@поиск",
                 },
                 status,
                 refs,
             )
 
-        return self._traced(tool_name="search_course", request_id=request_id, trace_id=trace_id, fn=_run)
+        return self._traced(owner_id=owner_id, tool_name="search_course", request_id=request_id, trace_id=trace_id, fn=_run)
+
+    def prepare_assignment_proposal(
+        self,
+        *,
+        owner_id: str,
+        query: str,
+        topic: str | None = None,
+        group_name: str | None = None,
+        course_query: str = "",
+        request_id: str = "req-local",
+        trace_id: str = "trace-local",
+    ) -> dict[str, Any]:
+        """Подготавливает практику/задание и интерактивное предложение размещения (новый курс или только свой курс)."""
+        def _run() -> tuple[dict[str, Any], str, list[str]]:
+            parts = [str(query or "").strip()]
+            if topic and topic.lower() not in (query or "").lower():
+                parts.append(str(topic).strip())
+            if group_name and group_name.lower() not in (query or "").lower():
+                parts.append(f"для {group_name.strip()}")
+            eff_query = " ".join(p for p in parts if p).strip() or "Подготовь практику"
+
+            out = build_assignment_proposal(
+                store=self.store,
+                owner_id=owner_id,
+                query=eff_query,
+                course_query=str(course_query or "").strip(),
+            )
+            reqs = out.get("requirements") or []
+            sources = [
+                {
+                    "docId": str(r.get("docId") or ""),
+                    "docTitle": str(r.get("docTitle") or ""),
+                    "section": str(r.get("section") or ""),
+                    "title": str(r.get("title") or ""),
+                }
+                for r in reqs
+            ]
+            refs = [f"{s['docId']}#{s['section']}" for s in sources if s["docId"] or s["section"]]
+            prop_obj = out.get("proposal") or {}
+            dc = prop_obj.get("draftContent") if isinstance(prop_obj, dict) else {}
+            tp_list = dc.get("topicsPlan") if isinstance(dc, dict) and isinstance(dc.get("topicsPlan"), list) else []
+            plan_summary = None
+            if tp_list:
+                plan_summary = {
+                    "totalMinutes": int(dc.get("totalPlanMinutes") or 90),
+                    "planTopicsCount": int(dc.get("planTopicsCount") or sum(1 for t in tp_list if not t.get("isHomeworkDraft"))),
+                    "hasHomeworkDraftTopic": bool(dc.get("hasHomeworkDraftTopic", True)),
+                    "homeworkRubric": str(dc.get("rubricText") or ""),
+                    "deliverableFormat": str(dc.get("deliverableFormat") or ""),
+                    "topics": [
+                        {
+                            "title": str(t.get("title") or ""),
+                            "minutes": int(t.get("minutes") or 0),
+                            "isHomeworkDraft": bool(t.get("isHomeworkDraft")),
+                            "hidden": bool(t.get("hidden")),
+                            "stepsCount": len(t.get("steps") or []),
+                        }
+                        for t in tp_list
+                    ],
+                }
+            return (
+                {
+                    "ok": True,
+                    "summary": out.get("summary") or "",
+                    "requirements": reqs,
+                    "searchScopeLabel": out.get("searchScopeLabel") or "Свои курсы и кафедра",
+                    "courseProposal": prop_obj,
+                    "planSummary": plan_summary,
+                    "sources": sources,
+                    "triggeredCommand": "@задание",
+                },
+                "ok",
+                refs,
+            )
+
+        return self._traced(
+            owner_id=owner_id,
+            tool_name="prepare_assignment_proposal",
+            request_id=request_id,
+            trace_id=trace_id,
+            fn=_run,
+        )
+
+    def prepare_publish_assignment(
+        self,
+        *,
+        owner_id: str,
+        query: str = "",
+        group_name: str | None = None,
+        course_id: str | None = None,
+        module_id: str | None = None,
+        topic_id: str | None = None,
+        session_memory: dict[str, Any] | None = None,
+        request_id: str = "req-local",
+        trace_id: str = "trace-local",
+    ) -> dict[str, Any]:
+        """Ищет задание в памяти чата или собирает выбор курса, модуля и скрытых тем для публикации."""
+        def _run() -> tuple[dict[str, Any], str, list[str]]:
+            out = build_publish_assignment_proposal(
+                self.store,
+                owner_id,
+                query=query,
+                group_name=group_name,
+                course_id=course_id,
+                module_id=module_id,
+                topic_id=topic_id,
+                session_memory=session_memory,
+            )
+            pp = out.get("publishProposal") or {}
+            refs: list[str] = []
+            mt = pp.get("memoryTarget")
+            if isinstance(mt, dict) and mt.get("courseId"):
+                refs.append(f"course:{mt['courseId']}#{mt.get('topicTitle') or mt.get('moduleTitle') or ''}")
+            elif pp.get("recommendedCourseId"):
+                refs.append(f"course:{pp['recommendedCourseId']}#hidden")
+            return (out, "ok", refs)
+
+        return self._traced(
+            owner_id=owner_id,
+            tool_name="prepare_publish_assignment",
+            request_id=request_id,
+            trace_id=trace_id,
+            fn=_run,
+        )
+
+    def prepare_announcement(
+        self,
+        *,
+        owner_id: str,
+        query: str = "",
+        group_name: str | None = None,
+        course_id: str | None = None,
+        topic: str | None = None,
+        event_date: str | None = None,
+        deadline: str | None = None,
+        session_memory: dict[str, Any] | None = None,
+        request_id: str = "req-local",
+        trace_id: str = "trace-local",
+    ) -> dict[str, Any]:
+        """Проверяет группу, подбирает дату/срок из подтверждённых источников и готовит объявление с 3 каналами."""
+        def _run() -> tuple[dict[str, Any], str, list[str]]:
+            out = build_announcement_proposal(
+                self.store,
+                owner_id,
+                query=query,
+                group_name=group_name,
+                course_id=course_id,
+                topic=topic,
+                event_date=event_date,
+                deadline=deadline,
+                stand_now_iso=self.config.stand_now_iso,
+                session_memory=session_memory,
+            )
+            refs = [
+                f"{s.get('docId', '')}#{s.get('section', '')}"
+                for s in (out.get("sources") or [])
+                if isinstance(s, dict)
+            ]
+            return (out, "ok", refs)
+
+        return self._traced(
+            owner_id=owner_id,
+            tool_name="prepare_announcement",
+            request_id=request_id,
+            trace_id=trace_id,
+            fn=_run,
+        )
 
     def save_draft(
         self,
@@ -497,7 +1107,7 @@ class TeacherAgentTools:
                 refs,
             )
 
-        return self._traced(tool_name="save_draft", request_id=request_id, trace_id=trace_id, fn=_run)
+        return self._traced(owner_id=owner_id, tool_name="save_draft", request_id=request_id, trace_id=trace_id, fn=_run)
 
     def prepare_publish_preview(
         self,
@@ -525,15 +1135,18 @@ class TeacherAgentTools:
                 [f"draft:{draft_id}@v{preview['version']}"],
             )
 
-        return self._traced(tool_name="prepare_publish_preview", request_id=request_id, trace_id=trace_id, fn=_run)
+        return self._traced(owner_id=owner_id, tool_name="prepare_publish_preview", request_id=request_id, trace_id=trace_id, fn=_run)
 
     def export_presentation(
         self,
         *,
         owner_id: str,
         course_id: str,
-        group_name: str,
+        group_name: str = "",
         topic: str,
+        topic_id: str | None = None,
+        module_id: str | None = None,
+        scope_type: str | None = None,
         draft_id: str | None = None,
         slides_spec: list[dict[str, Any]] | None = None,
         request_id: str = "req-local",
@@ -542,29 +1155,142 @@ class TeacherAgentTools:
         def _run() -> tuple[dict[str, Any], str, list[str]]:
             course = self._require_resolved_course(owner_id, course_id)
             cid = course["id"]
+            eff_group = str(group_name or "").strip() or ((course.get("groups") or [""])[0] or "Общий поток")
+            clean_tid = str(topic_id or "").strip()
+            clean_mid = str(module_id or "").strip()
+            eff_scope = str(scope_type or "").strip().lower()
+            if eff_scope not in {"topic", "module"}:
+                if clean_mid and not clean_tid:
+                    eff_scope = "module"
+                elif clean_tid:
+                    eff_scope = "topic"
+                else:
+                    eff_scope = ""
+
+            if not draft_id and not slides_spec and eff_scope in {"topic", "module"} and course.get("templateSteps"):
+                mods = extract_course_hierarchy(course.get("templateSteps") or [])
+                topic_low = str(topic or "").strip().lower()
+                if eff_scope == "module" and mods:
+                    target_mod = (
+                        next((m for m in mods if clean_mid and m["id"] == clean_mid), None)
+                        or next((m for m in mods if topic_low and topic_low in str(m.get("title") or "").lower()), None)
+                        or mods[-1]
+                    )
+                    pres = build_course_pptx(
+                        store=self.store,
+                        presentations_dir=self.config.presentations_dir,
+                        course=course,
+                        scope_type="module",
+                        module_number=int(target_mod.get("number") or 1),
+                        module_title=str(target_mod.get("title") or ""),
+                        module_subtitle=str(target_mod.get("subtitle") or ""),
+                        topics=list(target_mod.get("topics") or []),
+                        persist=True,
+                    )
+                    section_lbl = f"Модуль {target_mod.get('number') or 1} · {target_mod.get('title') or ''}".strip()
+                    pres["courseId"] = cid
+                    pres["courseTitle"] = course["title"]
+                    pres["groupName"] = eff_group
+                    pres["topic"] = pres.get("title") or topic
+                    pres["sources"] = [
+                        {
+                            "docId": f"course:{cid}",
+                            "docTitle": course["title"],
+                            "section": section_lbl,
+                            "title": pres.get("title") or section_lbl,
+                        }
+                    ]
+                    return (
+                        {"ok": True, "presentation": pres},
+                        "ok",
+                        [f"course:{cid}#{section_lbl}", f"presentation:{pres['presentationId']}"],
+                    )
+
+                if eff_scope == "topic" and mods:
+                    found_mod: dict[str, Any] | None = None
+                    found_topic: dict[str, Any] | None = None
+                    for m in mods:
+                        for t in m.get("topics") or []:
+                            if clean_tid and t.get("id") == clean_tid:
+                                found_mod = m
+                                found_topic = t
+                                break
+                        if found_topic is not None:
+                            break
+                    if found_topic is None and topic_low:
+                        for m in mods:
+                            for t in m.get("topics") or []:
+                                t_hay = " ".join(
+                                    [str(t.get("title") or "")]
+                                    + [str(st.get("title") or "") for st in (t.get("steps") or []) if isinstance(st, dict)]
+                                ).lower()
+                                if topic_low in t_hay:
+                                    found_mod = m
+                                    found_topic = t
+                                    break
+                            if found_topic is not None:
+                                break
+                    if found_topic is None and clean_mid:
+                        cand_mod = next((m for m in mods if m["id"] == clean_mid), None)
+                        if cand_mod and cand_mod.get("topics"):
+                            found_mod = cand_mod
+                            found_topic = cand_mod["topics"][-1]
+                    if found_topic is not None and found_mod is not None:
+                        pres = build_course_pptx(
+                            store=self.store,
+                            presentations_dir=self.config.presentations_dir,
+                            course=course,
+                            scope_type="topic",
+                            module_number=int(found_mod.get("number") or 1),
+                            module_title=str(found_mod.get("title") or ""),
+                            module_subtitle=str(found_mod.get("subtitle") or ""),
+                            topics=[found_topic],
+                            persist=True,
+                        )
+                        section_lbl = str(found_topic.get("title") or topic or "Тема курса")
+                        pres["courseId"] = cid
+                        pres["courseTitle"] = course["title"]
+                        pres["groupName"] = eff_group
+                        pres["topic"] = pres.get("title") or section_lbl
+                        pres["sources"] = [
+                            {
+                                "docId": f"course:{cid}",
+                                "docTitle": course["title"],
+                                "section": section_lbl,
+                                "title": pres.get("title") or section_lbl,
+                            }
+                        ]
+                        return (
+                            {"ok": True, "presentation": pres},
+                            "ok",
+                            [f"course:{cid}#{section_lbl}", f"presentation:{pres['presentationId']}"],
+                        )
+
             materials = self.store.search_materials(topic, course_id=cid, allowed_course_ids={cid})
             if not materials:
                 materials = self.store.list_materials(course_id=cid)
             draft = self.store.get_draft(draft_id) if draft_id else None
-            lessons = self.store.list_schedule(course_id=cid, group_name=group_name)
+            lessons = self.store.list_schedule(course_id=cid, group_name=eff_group)
             lesson = lessons[0] if lessons else None
 
             pres = build_presentation_pptx(
                 store=self.store,
                 presentations_dir=self.config.presentations_dir,
                 course=course,
-                group_name=group_name,
+                group_name=eff_group,
                 topic=topic,
                 lesson=lesson,
                 materials=materials,
                 draft=draft,
                 slides_spec=slides_spec,
             )
+            pres["courseId"] = cid
+            pres["courseTitle"] = course["title"]
             refs = [f"{s['docId']}#{s['section']}" for s in pres["sources"]]
             refs.append(f"presentation:{pres['presentationId']}")
             return ({"ok": True, "presentation": pres}, "ok", refs)
 
-        return self._traced(tool_name="export_presentation", request_id=request_id, trace_id=trace_id, fn=_run)
+        return self._traced(owner_id=owner_id, tool_name="export_presentation", request_id=request_id, trace_id=trace_id, fn=_run)
 
     def review_submission(
         self,
@@ -627,7 +1353,7 @@ class TeacherAgentTools:
                 refs,
             )
 
-        return self._traced(tool_name="review_submission", request_id=request_id, trace_id=trace_id, fn=_run)
+        return self._traced(owner_id=owner_id, tool_name="review_submission", request_id=request_id, trace_id=trace_id, fn=_run)
 
     def confirm_publish_with_course_sync(
         self,
@@ -679,7 +1405,7 @@ class TeacherAgentTools:
                 [f"publication:{pub['id']}", f"draft:{draft_id}@v{expected_version}"],
             )
 
-        return self._traced(tool_name="publish_confirmed", request_id=request_id, trace_id=trace_id, fn=_run)
+        return self._traced(owner_id=owner_id, tool_name="publish_confirmed", request_id=request_id, trace_id=trace_id, fn=_run)
 
     def draft_schedule_change_announcement(
         self,
@@ -733,6 +1459,7 @@ class TeacherAgentTools:
         """Единая безопасная точка вызова инструментов из LLM loop."""
         if name not in _LLM_ALLOWED_TOOL_NAMES:
             self.store.record_trace(
+                owner_id=owner_id,
                 request_id=request_id,
                 trace_id=trace_id,
                 tool_name=str(name),
@@ -750,10 +1477,28 @@ class TeacherAgentTools:
             args = dict(arguments or {})
 
         if name == "get_schedule":
+            raw_date = str(args.get("date") or "").strip()
+            period_val = str(
+                args.get("period")
+                or (raw_date if raw_date in {"two_weeks", "today", "tomorrow", "week", "month", "next_month", "next", "all", "custom"} else "")
+                or "today"
+            )
+            date_iso_val = args.get("date_iso") or (
+                raw_date if len(raw_date) == 10 and raw_date[4] == "-" else None
+            )
             return self.get_schedule(
                 owner_id=owner_id,
-                period=str(args.get("period") or "today"),
-                date_iso=args.get("date_iso"),
+                period=period_val,
+                date_iso=date_iso_val,
+                date_from=args.get("date_from"),
+                date_to=args.get("date_to"),
+                range_label=args.get("range_label"),
+                label=args.get("label"),
+                horizon=args.get("horizon"),
+                empty_message=args.get("empty_message"),
+                allow_weekly_mirror=args.get("allow_weekly_mirror"),
+                out_of_range=bool(args.get("out_of_range", False)),
+                ranges=args.get("ranges") if isinstance(args.get("ranges"), list) else None,
                 course=args.get("course"),
                 group=args.get("group"),
                 request_id=request_id,
@@ -764,6 +1509,43 @@ class TeacherAgentTools:
                 owner_id=owner_id,
                 query=str(args.get("query") or ""),
                 course=args.get("course"),
+                scope=args.get("scope") or "department",
+                include_proposal=bool(args["include_proposal"]) if args.get("include_proposal") is not None else True,
+                request_id=request_id,
+                trace_id=trace_id,
+            )
+        if name == "prepare_assignment_proposal":
+            return self.prepare_assignment_proposal(
+                owner_id=owner_id,
+                query=str(args.get("query") or ""),
+                topic=args.get("topic"),
+                group_name=args.get("group_name"),
+                course_query=str(args.get("course_query") or ""),
+                request_id=request_id,
+                trace_id=trace_id,
+            )
+        if name == "prepare_publish_assignment":
+            return self.prepare_publish_assignment(
+                owner_id=owner_id,
+                query=str(args.get("query") or ""),
+                group_name=args.get("group_name"),
+                course_id=args.get("course_id"),
+                module_id=args.get("module_id"),
+                topic_id=args.get("topic_id"),
+                session_memory=args.get("session_memory") if isinstance(args.get("session_memory"), dict) else None,
+                request_id=request_id,
+                trace_id=trace_id,
+            )
+        if name == "prepare_announcement":
+            return self.prepare_announcement(
+                owner_id=owner_id,
+                query=str(args.get("query") or ""),
+                group_name=args.get("group_name"),
+                course_id=args.get("course_id"),
+                topic=args.get("topic"),
+                event_date=args.get("event_date"),
+                deadline=args.get("deadline"),
+                session_memory=args.get("session_memory") if isinstance(args.get("session_memory"), dict) else None,
                 request_id=request_id,
                 trace_id=trace_id,
             )
@@ -793,7 +1575,48 @@ class TeacherAgentTools:
                 course_id=str(args.get("course_id") or ""),
                 group_name=str(args.get("group_name") or ""),
                 topic=str(args.get("topic") or ""),
+                topic_id=args.get("topic_id"),
+                module_id=args.get("module_id"),
+                scope_type=args.get("scope_type"),
                 draft_id=args.get("draft_id"),
+                request_id=request_id,
+                trace_id=trace_id,
+            )
+        if name == "gdrive_list_files":
+            return self.gdrive_list_files(
+                owner_id=owner_id,
+                folder_id=str(args.get("folder_id") or ""),
+                query=str(args.get("query") or ""),
+                limit=int(args.get("limit") or 20),
+                project_context=args.get("_project_context") if isinstance(args.get("_project_context"), dict) else None,
+                request_id=request_id,
+                trace_id=trace_id,
+            )
+        if name == "gdrive_read_file":
+            return self.gdrive_read_file(
+                owner_id=owner_id,
+                ref=str(args.get("url") or args.get("file_id") or args.get("file_id_or_url") or args.get("ref") or ""),
+                project_context=args.get("_project_context") if isinstance(args.get("_project_context"), dict) else None,
+                request_id=request_id,
+                trace_id=trace_id,
+            )
+        if name == "github_list_files":
+            return self.github_list_files(
+                owner_id=owner_id,
+                repo=str(args.get("repo") or ""),
+                path=str(args.get("path") or ""),
+                branch=str(args.get("branch") or ""),
+                project_context=args.get("_project_context") if isinstance(args.get("_project_context"), dict) else None,
+                request_id=request_id,
+                trace_id=trace_id,
+            )
+        if name == "github_read_file":
+            return self.github_read_file(
+                owner_id=owner_id,
+                repo=str(args.get("repo") or ""),
+                path=str(args.get("path") or ""),
+                branch=str(args.get("branch") or ""),
+                project_context=args.get("_project_context") if isinstance(args.get("_project_context"), dict) else None,
                 request_id=request_id,
                 trace_id=trace_id,
             )
@@ -807,3 +1630,215 @@ class TeacherAgentTools:
             request_id=request_id,
             trace_id=trace_id,
         )
+
+    def _effective_gdrive_token(self, owner_id: str) -> str:
+        conn = self.store.get_remote_connection(owner_id, "gdrive", include_tokens=True)
+        if not conn:
+            return ""
+        g_cfg = load_google_oauth_config()
+        return refresh_gdrive_access_token_if_needed(
+            conn,
+            client_id=g_cfg.client_id,
+            client_secret=g_cfg.client_secret,
+            store=self.store,
+            owner_id=owner_id,
+            transport=self._remote_http_transport,
+        )
+
+    def _effective_github_token(self, owner_id: str) -> str:
+        conn = self.store.get_remote_connection(owner_id, "github", include_tokens=True)
+        return str((conn or {}).get("accessToken") or "")
+
+    def gdrive_list_files(
+        self,
+        *,
+        owner_id: str,
+        folder_id: str = "",
+        query: str = "",
+        limit: int = 20,
+        project_context: dict[str, Any] | None = None,
+        request_id: str = "req-local",
+        trace_id: str = "tr-local",
+    ) -> dict[str, Any]:
+        t0 = time.monotonic()
+        eff_folder = str(folder_id or "").strip()
+        if not eff_folder and isinstance(project_context, dict):
+            gd_rc = (project_context.get("remoteConfig") or {}).get("gdrive")
+            if isinstance(gd_rc, dict) and gd_rc.get("kind") == "folder" and gd_rc.get("id"):
+                eff_folder = str(gd_rc["id"])
+        token = self._effective_gdrive_token(owner_id)
+        try:
+            res = _remote_gdrive_list_files(
+                access_token=token,
+                folder_id=eff_folder,
+                query=query,
+                limit=limit,
+                transport=self._remote_http_transport,
+            )
+            self.store.record_trace(
+                owner_id=owner_id,
+                request_id=request_id,
+                trace_id=trace_id,
+                tool_name="gdrive_list_files",
+                status="ok",
+                duration_ms=max(1, int((time.monotonic() - t0) * 1000)),
+            )
+            return res
+        except RemoteSourceError as exc:
+            self.store.record_trace(
+                owner_id=owner_id,
+                request_id=request_id,
+                trace_id=trace_id,
+                tool_name="gdrive_list_files",
+                status="error",
+                duration_ms=max(1, int((time.monotonic() - t0) * 1000)),
+            )
+            return {"ok": False, "error": str(exc)}
+
+    def gdrive_read_file(
+        self,
+        *,
+        owner_id: str,
+        ref: str = "",
+        project_context: dict[str, Any] | None = None,
+        request_id: str = "req-local",
+        trace_id: str = "tr-local",
+    ) -> dict[str, Any]:
+        t0 = time.monotonic()
+        eff_ref = str(ref or "").strip()
+        if not eff_ref and isinstance(project_context, dict):
+            gd_rc = (project_context.get("remoteConfig") or {}).get("gdrive")
+            if isinstance(gd_rc, dict):
+                eff_ref = str(gd_rc.get("url") or gd_rc.get("id") or "").strip()
+        token = self._effective_gdrive_token(owner_id)
+        try:
+            res = _remote_gdrive_read_file(
+                ref=eff_ref,
+                access_token=token,
+                transport=self._remote_http_transport,
+            )
+            self.store.record_trace(
+                owner_id=owner_id,
+                request_id=request_id,
+                trace_id=trace_id,
+                tool_name="gdrive_read_file",
+                status="ok",
+                duration_ms=max(1, int((time.monotonic() - t0) * 1000)),
+            )
+            return {
+                **res,
+                "sources": [{"docId": f"gdrive:{res['id']}", "docTitle": res["name"], "section": "Google Drive"}],
+            }
+        except RemoteSourceError as exc:
+            self.store.record_trace(
+                owner_id=owner_id,
+                request_id=request_id,
+                trace_id=trace_id,
+                tool_name="gdrive_read_file",
+                status="error",
+                duration_ms=max(1, int((time.monotonic() - t0) * 1000)),
+            )
+            return {"ok": False, "error": str(exc)}
+
+    def github_list_files(
+        self,
+        *,
+        owner_id: str,
+        repo: str = "",
+        path: str = "",
+        branch: str = "",
+        project_context: dict[str, Any] | None = None,
+        request_id: str = "req-local",
+        trace_id: str = "tr-local",
+    ) -> dict[str, Any]:
+        t0 = time.monotonic()
+        eff_repo = str(repo or "").strip()
+        eff_branch = str(branch or "").strip()
+        if isinstance(project_context, dict):
+            gh_rc = (project_context.get("remoteConfig") or {}).get("github")
+            if isinstance(gh_rc, dict):
+                if not eff_repo and gh_rc.get("repo"):
+                    eff_repo = str(gh_rc["repo"])
+                if not eff_branch and gh_rc.get("branch"):
+                    eff_branch = str(gh_rc["branch"])
+        token = self._effective_github_token(owner_id)
+        try:
+            res = _remote_github_list_files(
+                repo_ref=eff_repo,
+                path=path,
+                branch=eff_branch,
+                access_token=token,
+                transport=self._remote_http_transport,
+            )
+            self.store.record_trace(
+                owner_id=owner_id,
+                request_id=request_id,
+                trace_id=trace_id,
+                tool_name="github_list_files",
+                status="ok",
+                duration_ms=max(1, int((time.monotonic() - t0) * 1000)),
+            )
+            return res
+        except RemoteSourceError as exc:
+            self.store.record_trace(
+                owner_id=owner_id,
+                request_id=request_id,
+                trace_id=trace_id,
+                tool_name="github_list_files",
+                status="error",
+                duration_ms=max(1, int((time.monotonic() - t0) * 1000)),
+            )
+            return {"ok": False, "error": str(exc)}
+
+    def github_read_file(
+        self,
+        *,
+        owner_id: str,
+        repo: str = "",
+        path: str = "",
+        branch: str = "",
+        project_context: dict[str, Any] | None = None,
+        request_id: str = "req-local",
+        trace_id: str = "tr-local",
+    ) -> dict[str, Any]:
+        t0 = time.monotonic()
+        eff_repo = str(repo or "").strip()
+        eff_branch = str(branch or "").strip()
+        if isinstance(project_context, dict):
+            gh_rc = (project_context.get("remoteConfig") or {}).get("github")
+            if isinstance(gh_rc, dict):
+                if not eff_repo and gh_rc.get("repo"):
+                    eff_repo = str(gh_rc["repo"])
+                if not eff_branch and gh_rc.get("branch"):
+                    eff_branch = str(gh_rc["branch"])
+        token = self._effective_github_token(owner_id)
+        try:
+            res = _remote_github_read_file(
+                repo_ref=eff_repo,
+                path=path,
+                branch=eff_branch,
+                access_token=token,
+                transport=self._remote_http_transport,
+            )
+            self.store.record_trace(
+                owner_id=owner_id,
+                request_id=request_id,
+                trace_id=trace_id,
+                tool_name="github_read_file",
+                status="ok",
+                duration_ms=max(1, int((time.monotonic() - t0) * 1000)),
+            )
+            return {
+                **res,
+                "sources": [{"docId": f"github:{res['repo']}:{res['path']}", "docTitle": f"{res['repo']}/{res['path']}", "section": res.get("branch") or "main"}],
+            }
+        except RemoteSourceError as exc:
+            self.store.record_trace(
+                owner_id=owner_id,
+                request_id=request_id,
+                trace_id=trace_id,
+                tool_name="github_read_file",
+                status="error",
+                duration_ms=max(1, int((time.monotonic() - t0) * 1000)),
+            )
+            return {"ok": False, "error": str(exc)}

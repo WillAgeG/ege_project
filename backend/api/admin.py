@@ -16,6 +16,7 @@ from ..media_storage import create_media_storage
 from ..npd_fns import FnsNpdClient
 from ..observability import MetricsRegistry
 from ..otp_delivery import OtpDeliveryService
+from ..pally import PallyClient
 from ..payouts import YooKassaPayoutsClient
 from ..yookassa import YooKassaClient
 from .auth_docs import require_user
@@ -408,9 +409,18 @@ def create_admin_router(settings: Settings) -> APIRouter:
             settings.payments,
             http_getter=lambda: getattr(request.app.state, "http", None),
         )
-        payout_gw = getattr(request.app.state, "payout_gateway", None) or YooKassaPayoutsClient(
-            settings.payouts,
+        pally = getattr(request.app.state, "pally", None) or PallyClient(
+            settings.payments,
+            payouts_cfg=settings.payouts,
             http_getter=lambda: getattr(request.app.state, "http", None),
+        )
+        payout_gw = getattr(request.app.state, "payout_gateway", None) or (
+            pally
+            if settings.payouts.active_provider == "pally"
+            else YooKassaPayoutsClient(
+                settings.payouts,
+                http_getter=lambda: getattr(request.app.state, "http", None),
+            )
         )
         npd_client = getattr(request.app.state, "npd_client", None) or FnsNpdClient(
             settings.payouts,
@@ -423,13 +433,31 @@ def create_admin_router(settings: Settings) -> APIRouter:
             settings.otp,
             http_getter=lambda: getattr(request.app.state, "http", None),
         )
+        payments_st = dict(yookassa.status())
+        pally_st = pally.status()
+        payments_st.update(
+            {
+                "pallyConfigured": bool(pally_st.get("pallyConfigured")),
+                "pallyShopIdMasked": pally_st.get("pallyShopIdMasked"),
+                "pallyApiUrl": pally_st.get("pallyApiUrl"),
+                "pallyPayerPaysCommission": bool(pally_st.get("pallyPayerPaysCommission")),
+            }
+        )
+        payouts_st = (
+            dict(pally.payout_status())
+            if settings.payouts.active_provider == "pally"
+            else {
+                **payout_gw.status(),
+                "pallyConfigured": bool(settings.payouts.pally_payouts_configured),
+            }
+        )
         return {
             "ok": True,
             "migrations": get_migration_status(settings),
             "backups": backups.status(),
             "media": media_storage.status(),
-            "payments": yookassa.status(),
-            "payouts": payout_gw.status(),
+            "payments": payments_st,
+            "payouts": payouts_st,
             "npd": npd_client.status(),
             "otpDelivery": otp_delivery.status(),
             "security": {
@@ -511,6 +539,21 @@ def create_admin_router(settings: Settings) -> APIRouter:
             request.app.state.backups = backups
         result = await asyncio.to_thread(backups.run_backup)
         return {"ok": True, "backup": result, "backups": backups.status()}
+
+    @router.get("/api/admin/backups/snapshots")
+    async def admin_backups_snapshots(request: Request) -> dict[str, Any]:
+        _require_admin(request, settings)
+        backups = getattr(request.app.state, "backups", None)
+        if backups is None:
+            backups = BackupManager(settings)
+            request.app.state.backups = backups
+        snapshots = await asyncio.to_thread(backups.list_snapshots)
+        st = backups.status()
+        return {
+            "ok": True,
+            "backupEngine": st.get("backupEngine"),
+            "snapshots": snapshots,
+        }
 
     @router.post("/api/admin/monitoring/test-alert")
     async def admin_monitoring_test_alert(request: Request) -> dict[str, Any]:

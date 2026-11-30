@@ -1891,9 +1891,15 @@
     return "Заявка на " + exam + " (" + subj + "), " + fmt + ", " + dayText + " в " + hour + ". " + priceLine + " Как только преподаватель ответит — пришлём уведомление.";
   }
 
-  function buildWeekDays(weekOffset) {
-    var now = new Date();
-    now.setHours(12, 0, 0, 0);
+  function buildWeekDays(weekOffset, anchorIso) {
+    var now;
+    var m = typeof anchorIso === "string" && anchorIso.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (m) {
+      now = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 12, 0, 0, 0);
+    } else {
+      now = new Date();
+      now.setHours(12, 0, 0, 0);
+    }
     var dow = now.getDay();
     var mondayDelta = dow === 0 ? -6 : 1 - dow;
     var monday = new Date(now.getTime() + (mondayDelta + (Number(weekOffset) || 0) * 7) * 86400000);

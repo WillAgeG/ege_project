@@ -7,9 +7,9 @@ from pathlib import Path
 import time
 
 from fastapi.testclient import TestClient
-import httpx
 from PIL import Image
 import pytest
+from starlette.websockets import WebSocketDisconnect
 
 from backend.api import create_api_app
 from backend.config import AIConfig, Settings, TelegramAuthConfig, load_media_config
@@ -228,79 +228,103 @@ def test_avatar_webp_resize_exif_strip_and_cdn_presign_redirects(
         assert max(decoded.size) == 256
         assert len(decoded.getexif()) == 0
 
-    # Проверка CDN / presigned 307 redirect на S3 (через MockTransport)
+    # Проверка CDN / presigned 307 redirect на S3 (через loopback OpenDAL S3 stub)
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
     s3_store: dict[str, tuple[bytes, str]] = {}
 
-    def _s3_handler(request: httpx.Request) -> httpx.Response:
-        path = request.url.path
-        if request.method == "PUT":
-            s3_store[path] = (request.content, request.headers.get("content-type", "application/octet-stream"))
-            return httpx.Response(200)
-        if request.method == "GET":
-            item = s3_store.get(path)
+    class _S3RedirectStub(BaseHTTPRequestHandler):
+        def log_message(self, *args: object) -> None:
+            return
+
+        def do_PUT(self) -> None:
+            clen = int(self.headers.get("Content-Length") or "0")
+            body = self.rfile.read(clen) if clen else b""
+            s3_store[self.path] = (body, self.headers.get("Content-Type", "application/octet-stream"))
+            self.send_response(200)
+            self.send_header("ETag", '"r1"')
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            item = s3_store.get(self.path)
             if not item:
-                return httpx.Response(404)
-            return httpx.Response(200, content=item[0], headers={"Content-Type": item[1]})
-        return httpx.Response(204)
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", item[1])
+            self.send_header("Content-Length", str(len(item[0])))
+            self.end_headers()
+            self.wfile.write(item[0])
 
-    real_async_client = httpx.AsyncClient
-    mock_transport = httpx.MockTransport(_s3_handler)
-    monkeypatch.setattr(
-        httpx,
-        "AsyncClient",
-        lambda *a, **kw: real_async_client(*a, **{**kw, "transport": mock_transport}),
-    )
-    monkeypatch.setenv("MEDIA_STORAGE", "s3")
-    monkeypatch.setenv("S3_ENDPOINT_URL", "https://s3.ru-1.storage.selcloud.ru")
-    monkeypatch.setenv("S3_REGION", "ru-1")
-    monkeypatch.setenv("S3_ACCESS_KEY_ID", "ak_cdn")
-    monkeypatch.setenv("S3_SECRET_ACCESS_KEY", "sk_cdn")
-    monkeypatch.setenv("S3_PUBLIC_BASE_URL", "https://cdn.vektor-ege.ru")
-    monkeypatch.setenv("MEDIA_PUBLIC_REDIRECT", "1")
-    monkeypatch.setenv("MEDIA_PRIVATE_PRESIGN_REDIRECT", "1")
+        def do_HEAD(self) -> None:
+            item = s3_store.get(self.path)
+            self.send_response(200 if item else 404)
+            self.end_headers()
 
-    app_s3 = create_api_app(Settings(db_path=tmp_path / "s3_redir.db", media=load_media_config()))
-    with TestClient(app_s3) as c_tut, TestClient(app_s3) as c_other:
-        assert (
-            c_tut.post(
-                "/api/auth/register",
-                json={"username": "s3_tut", "password": "secret123", "displayName": "Ольга", "role": "tutor"},
-            ).status_code
-            == 200
-        )
-        assert (
-            c_other.post(
-                "/api/auth/register",
-                json={"username": "s3_other", "password": "secret123", "displayName": "Гость"},
-            ).status_code
-            == 200
-        )
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _S3RedirectStub)
+    srv_port = srv.server_address[1]
+    srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    srv_thread.start()
 
-        av_res = c_tut.post("/api/media/avatar", files={"file": ("ava.jpg", exif_jpeg, "image/jpeg")}).json()
-        aid = av_res["asset"]["id"]
-        assert av_res["url"].startswith("https://cdn.vektor-ege.ru/avatars-public/")
+    try:
+        monkeypatch.setenv("MEDIA_STORAGE", "s3")
+        monkeypatch.setenv("S3_ENDPOINT_URL", f"http://127.0.0.1:{srv_port}")
+        monkeypatch.setenv("S3_REGION", "ru-1")
+        monkeypatch.setenv("S3_ACCESS_KEY_ID", "ak_cdn")
+        monkeypatch.setenv("S3_SECRET_ACCESS_KEY", "sk_cdn")
+        monkeypatch.setenv("S3_PUBLIC_BASE_URL", "https://cdn.vektor-ege.ru")
+        monkeypatch.setenv("MEDIA_PUBLIC_REDIRECT", "1")
+        monkeypatch.setenv("MEDIA_PRIVATE_PRESIGN_REDIRECT", "1")
 
-        r_pub_307 = c_other.get(f"/api/media/public/{aid}", follow_redirects=False)
-        assert r_pub_307.status_code == 307
-        assert r_pub_307.headers["location"].startswith("https://cdn.vektor-ege.ru/avatars-public/")
+        app_s3 = create_api_app(Settings(db_path=tmp_path / "s3_redir.db", media=load_media_config()))
+        with TestClient(app_s3) as c_tut, TestClient(app_s3) as c_other:
+            assert (
+                c_tut.post(
+                    "/api/auth/register",
+                    json={"username": "s3_tut", "password": "secret123", "displayName": "Ольга", "role": "tutor"},
+                ).status_code
+                == 200
+            )
+            assert (
+                c_other.post(
+                    "/api/auth/register",
+                    json={"username": "s3_other", "password": "secret123", "displayName": "Гость"},
+                ).status_code
+                == 200
+            )
 
-        r_pub_proxy = c_other.get(f"/api/media/public/{aid}?redirect=0")
-        assert r_pub_proxy.status_code == 200
-        assert r_pub_proxy.headers.get("content-type", "").startswith("image/webp")
+            av_res = c_tut.post("/api/media/avatar", files={"file": ("ava.jpg", exif_jpeg, "image/jpeg")}).json()
+            aid = av_res["asset"]["id"]
+            assert av_res["url"].startswith("https://cdn.vektor-ege.ru/avatars-public/")
 
-        pdf_sample = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n"
-        ver_res = c_tut.post(
-            "/api/tutor/verifications",
-            data={"doc_type": "diploma", "title": "Диплом"},
-            files={"file": ("d.pdf", pdf_sample, "application/pdf")},
-        ).json()
-        priv_url = ver_res["verification"]["fileUrl"]
-        assert c_other.get(priv_url, follow_redirects=False).status_code == 403
+            r_pub_307 = c_other.get(f"/api/media/public/{aid}", follow_redirects=False)
+            assert r_pub_307.status_code == 307
+            assert r_pub_307.headers["location"].startswith("https://cdn.vektor-ege.ru/avatars-public/")
 
-        r_priv_307 = c_tut.get(priv_url, follow_redirects=False)
-        assert r_priv_307.status_code == 307
-        assert "X-Amz-Signature=" in r_priv_307.headers["location"]
-        assert "no-store" in r_priv_307.headers.get("cache-control", "")
+            r_pub_proxy = c_other.get(f"/api/media/public/{aid}?redirect=0")
+            assert r_pub_proxy.status_code == 200
+            assert r_pub_proxy.headers.get("content-type", "").startswith("image/webp")
+
+            pdf_sample = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n"
+            ver_res = c_tut.post(
+                "/api/tutor/verifications",
+                data={"doc_type": "diploma", "title": "Диплом"},
+                files={"file": ("d.pdf", pdf_sample, "application/pdf")},
+            ).json()
+            priv_url = ver_res["verification"]["fileUrl"]
+            assert c_other.get(priv_url, follow_redirects=False).status_code == 403
+
+            r_priv_307 = c_tut.get(priv_url, follow_redirects=False)
+            assert r_priv_307.status_code == 307
+            assert "X-Amz-Signature=" in r_priv_307.headers["location"]
+            assert "no-store" in r_priv_307.headers.get("cache-control", "")
+    finally:
+        srv.shutdown()
+        srv.server_close()
 
 
 def test_dev_demo_mode_zero_disables_seed_and_serves_real_tutors_with_slots(tmp_path: Path) -> None:
@@ -415,7 +439,7 @@ def test_realtime_and_calendar_auth_and_idor_protection(tmp_path: Path) -> None:
         assert c_anon.get("/api/realtime/recent").status_code == 401
         assert c_anon.post("/api/realtime/publish", json={"eventType": "notice", "title": "x"}).status_code == 401
         assert c_anon.get("/api/realtime/stream?once=1").status_code == 401
-        with pytest.raises(Exception):
+        with pytest.raises(WebSocketDisconnect):
             with c_anon.websocket_connect("/api/realtime/ws"):
                 pass
 
@@ -427,10 +451,13 @@ def test_realtime_and_calendar_auth_and_idor_protection(tmp_path: Path) -> None:
         assert c_stu.put("/api/calendar/sync", json={"tutorSlug": "tut-1"}).status_code == 403
         assert c_stu.post("/api/calendar/import-ics", json={"tutorSlug": "tut-1", "icsText": "x"}).status_code == 403
 
-        # Tutor1 создаёт профиль/календарь -> Tutor2 не может читать/перезаписывать его (403 IDOR)
+        # Tutor1 создаёт профиль -> ещё до первого /calendar/sync Tutor2 не может захватить его календарь (403 pre-sync IDOR)
         t1_prof = c_tut1.put("/api/tutor/profile", json={"name": "Репетитор 1", "subject": "bio", "subjectName": "Биология", "price": 1200})
         assert t1_prof.status_code == 200
         t1_slug = t1_prof.json()["tutor"]["id"]
+        assert c_tut2.get("/api/calendar/state", params={"tutor_slug": t1_slug}).status_code == 403
+        assert c_tut2.put("/api/calendar/sync", json={"tutorSlug": t1_slug, "tutorName": "PreSyncHijack"}).status_code == 403
+        assert c_tut2.post("/api/calendar/import-ics", json={"tutorSlug": t1_slug, "icsText": "BEGIN:VCALENDAR\r\nEND:VCALENDAR"}).status_code == 403
         assert c_tut1.put("/api/calendar/sync", json={"tutorSlug": t1_slug, "tutorName": "Репетитор 1"}).status_code == 200
 
         assert c_tut2.get("/api/calendar/state", params={"tutor_slug": t1_slug}).status_code == 403
@@ -799,5 +826,36 @@ def test_p1_scheduler_prunes_expired_sessions_oauth_telegram_and_old_realtime(tm
         assert "ev-old" not in rt_ids and "ev-fresh" in rt_ids
     finally:
         db.close()
+
+
+def test_prod_blocks_anonymous_ai_media_and_homework_submit(tmp_path: Path) -> None:
+    from backend.main import create_app
+
+    app = create_app(Settings(db_path=tmp_path / "prod_ai_guard.db", env="production", dev_demo_mode=False))
+    with TestClient(app) as client:
+        r_asr = client.post(
+            "/api/teacher-agent/audio/transcriptions",
+            files={"file": ("speech.wav", b"RIFF0000WAVE", "audio/wav")},
+        )
+        assert r_asr.status_code == 401
+
+        r_tts = client.post(
+            "/api/teacher-agent/audio/speech",
+            json={"input": "Привет"},
+        )
+        assert r_tts.status_code == 401
+
+        r_emb = client.post(
+            "/api/teacher-agent/embeddings",
+            json={"input": ["Текст"]},
+        )
+        assert r_emb.status_code == 401
+
+        r_hw = client.post(
+            "/api/courses/homework/submit",
+            json={"courseId": "ta-demo", "assignmentTitle": "ДЗ", "submissionText": "Ответ"},
+        )
+        assert r_hw.status_code == 401
+
 
 

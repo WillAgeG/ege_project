@@ -11,7 +11,7 @@
 7. UI Kit: `ux-ui/components/{icons,hh-components,charts,tables,kit}.js` → `ux-ui/brandbook/brandbook.js`
 8. `core/market-bb-actions.js` (`EGE.marketBb`, `EGE.registerMarketBbActions`) — обработчики `land-*`, `mkt-*`, `bal-*`, `book-*`, `bb-*`, `fees-*` и экспорт токенов брендбука
 9. `views/{trainer,essay-guide,progress,marketplace,landing}.js` + кабинет репетитора (`views/tutor-{state,schedule,payouts,cabinet}.js`) + `views/admin.js`
-10. `app.js` (подключается **последним**, строго с окончаниями строк **CRLF** `bare_lf == 0`!)
+10. `app.js` (подключается **последним**)
 
 ## 2. Ключевые модули и таблицы
 - **`frontend/core/api.js` (`window.EGE.api`)**:
@@ -40,4 +40,4 @@
   - Компактное ядро (~2 790 строк): хранилище/синхронизация, `HOST_SITE` (`resolveHostSite()`), маршрутизатор `VIEWS`, `renderChrome()`, `authCard()`, модалки, `FORMS`, глобальные слушатели и сборка `appCtx` для модулей.
 
 ## 3. Проверка Frontend
-Для поиска обработчиков используйте `python3 tools/ctx.py actions <подстрока>` или `python3 tools/ctx.py outline <файл>`. Перед коммитом обязательны `jsc tests/check_app.js` (`APP_SMOKE_TESTS_OK`) и `CRLF_OK`.
+Для поиска обработчиков используйте `python3 tools/ctx.py actions <подстрока>` или `python3 tools/ctx.py outline <файл>`. Перед коммитом обязательны `jsc tests/check_app.js` (`APP_SMOKE_TESTS_OK`) или `bash scripts/sync_and_check.sh`.

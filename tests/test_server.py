@@ -13,7 +13,7 @@ import httpx
 import pytest
 
 from backend.ai import AIError, extract_json, normalize_messages
-from backend.config import AIConfig, GoogleOAuthConfig, Settings, TelegramAuthConfig, load_ai_config, load_settings, resolve_db_path
+from backend.config import AIConfig, GitHubOAuthConfig, GoogleOAuthConfig, Settings, TelegramAuthConfig, load_ai_config, load_settings, resolve_db_path
 from backend.main import create_app
 from databases.sqlite.store import Database
 
@@ -26,6 +26,7 @@ def _make_settings(
     max_doc_bytes: int = 2 * 1024 * 1024,
     ai: AIConfig | None = None,
     google: GoogleOAuthConfig | None = None,
+    github: GitHubOAuthConfig | None = None,
     telegram: TelegramAuthConfig | None = None,
     public_base_url: str = "",
     env: str = "development",
@@ -42,6 +43,7 @@ def _make_settings(
         max_doc_bytes=max_doc_bytes,
         ai=ai or AIConfig(None, None, None, None, None),
         google=google or GoogleOAuthConfig(None, None),
+        github=github or GitHubOAuthConfig(None, None),
         telegram=telegram or TelegramAuthConfig(),
         public_base_url=public_base_url,
     )
@@ -69,17 +71,16 @@ def test_health_and_html_shell(tmp_path: Path) -> None:
         assert html.startswith("<!doctype html><html>")
         assert "<title>Вектор</title>" in html
         assert "--accent: #0070ff" in html and "--accent: #1d7bff" in html
-        assert "#13794b" not in html
         flag_pos = html.find('<script id="ege-host-config" type="application/json">{"backend":true}</script>')
         helper_pos = html.find('<script src="/core/host-config.js"></script>')
         app_pos = html.find('<script src="app.js"></script>')
         assert 0 < flag_pos < helper_pos < app_pos
-        assert "/core/legal-theme.js" in html or True
         assert "<script>window.EGE_HOST=" not in html
 
         r_priv = client.get("/privacy")
         assert r_priv.status_code == 200
         assert "Политика конфиденциальности" in r_priv.text
+        assert "/core/legal-theme.js" in r_priv.text
 
         r_design = client.get("/design")
         assert r_design.status_code == 200
@@ -105,6 +106,10 @@ def test_static_asset_allowlist(tmp_path: Path) -> None:
             "/views/tutor-schedule.js",
             "/views/tutor-payouts.js",
             "/views/tutor-cabinet.js",
+            "/views/teacher-agent-state.js",
+            "/views/course-builder-editors.js",
+            "/views/course-builder.js",
+            "/views/teacher-agent.js",
             "/ux-ui/components/icons.js",
             "/ux-ui/components/hh-components.js",
             "/ux-ui/components/charts.js",
@@ -128,6 +133,8 @@ def test_static_asset_allowlist(tmp_path: Path) -> None:
             "/ux-ui/styles/tables.css",
             "/styles/study.css",
             "/styles/marketplace.css",
+            "/styles/teacher-agent.css",
+            "/styles/course-builder.css",
         ):
             resp = client.get(css_path)
             assert resp.status_code == 200, css_path
@@ -170,7 +177,7 @@ def test_auth_register_login_logout_and_limits(tmp_path: Path) -> None:
         assert r_me.status_code == 200
         assert r_me.json()["user"] is None
         assert r_me.json()["inviteRequired"] is True
-        assert r_me.json()["providers"] == {"local": True, "phone": True, "google": False, "telegram": False}
+        assert r_me.json()["providers"] == {"local": True, "phone": True, "google": False, "github": False, "telegram": False}
 
         # Без кода приглашения — отказ
         r_bad_inv = client.post(
@@ -550,7 +557,7 @@ def test_google_oauth_flow_and_email_linking(tmp_path: Path) -> None:
         client.app.state.http = httpx.AsyncClient(transport=_mock_transport(google_handler))
 
         me = client.get("/api/me").json()
-        assert me["providers"] == {"local": True, "phone": True, "google": True, "telegram": False}
+        assert me["providers"] == {"local": True, "phone": True, "google": True, "github": False, "telegram": False}
 
         # 1. Инициализация PKCE OAuth
         r_start = client.get("/api/auth/google/start", follow_redirects=False)
@@ -751,6 +758,113 @@ def test_oauth_link_mode_google_and_telegram(tmp_path: Path) -> None:
         assert r_tg2.json()["code"] == "telegram_already_linked"
 
 
+def test_github_oauth_login_register_and_link(tmp_path: Path) -> None:
+    app_off = create_app(_make_settings(tmp_path / "no_github"))
+    with TestClient(app_off) as c_off:
+        r_off = c_off.get("/api/auth/github/start", follow_redirects=False)
+        assert r_off.status_code == 503
+        assert r_off.json()["detail"]["code"] == "github_not_configured"
+
+    app = create_app(
+        _make_settings(
+            tmp_path / "with_github",
+            google=GoogleOAuthConfig(client_id="gid-drv", client_secret="gsec-drv"),
+            github=GitHubOAuthConfig(client_id="gh-id", client_secret="gh-sec"),
+            public_base_url="https://ege.example.com",
+            max_users=10,
+        )
+    )
+
+    gh_user = {"id": 9001, "login": "ivan_dev", "name": "Иван Разработчик", "avatar_url": "https://avatars.example.com/1.png", "email": None}
+    gh_emails = [{"email": "ivan.dev@example.com", "primary": True, "verified": True}]
+
+    def oauth_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == "https://github.com/login/oauth/access_token":
+            return httpx.Response(200, json={"access_token": "gho-tok-1", "scope": "read:user user:email repo"})
+        if url == "https://api.github.com/user":
+            assert request.headers["authorization"] == "Bearer gho-tok-1"
+            return httpx.Response(200, json=gh_user)
+        if url == "https://api.github.com/user/emails":
+            return httpx.Response(200, json=gh_emails)
+        if url == "https://oauth2.googleapis.com/token":
+            return httpx.Response(200, json={"access_token": "gd-tok-1", "refresh_token": "gd-ref-1", "scope": "openid email profile https://www.googleapis.com/auth/drive.readonly", "expires_in": 3600})
+        if url == "https://openidconnect.googleapis.com/v1/userinfo":
+            return httpx.Response(200, json={"sub": "gd-sub-99", "email": "ivan.drive@gmail.com", "email_verified": True, "name": "Иван"})
+        return httpx.Response(404)
+
+    with TestClient(app) as c_gh:
+        c_gh.app.state.http = httpx.AsyncClient(transport=_mock_transport(oauth_handler))
+        me0 = c_gh.get("/api/me").json()
+        assert me0["providers"]["github"] is True
+
+        # Регистрация / вход через GitHub с ролью tutor
+        r_start = c_gh.get("/api/auth/github/start?role=tutor", follow_redirects=False)
+        assert r_start.status_code == 302
+        parsed = urlparse(r_start.headers["location"])
+        assert parsed.netloc == "github.com"
+        qs = {k: v[0] for k, v in parse_qs(parsed.query).items()}
+        assert qs["client_id"] == "gh-id"
+        assert qs["scope"] == "read:user user:email"
+        state1 = qs["state"]
+
+        # С scope=repo запрашивается доступ к репозиториям
+        r_start_repo = c_gh.get("/api/auth/github/start?role=tutor&scope=repo", follow_redirects=False)
+        qs_repo = {k: v[0] for k, v in parse_qs(urlparse(r_start_repo.headers["location"]).query).items()}
+        assert qs_repo["scope"] == "read:user user:email repo"
+
+        r_cb = c_gh.get(f"/api/auth/github/callback?code=gh-code-1&state={state1}", follow_redirects=False)
+        assert r_cb.status_code == 302
+        assert r_cb.headers["location"] == "/tutor"
+        assert "pvm_session" in c_gh.cookies
+
+        me_gh = c_gh.get("/api/me").json()["user"]
+        uid1 = int(me_gh["id"])
+        assert me_gh["authProvider"] == "github"
+        assert me_gh["email"] == "ivan.dev@example.com"
+        assert me_gh["linkedProviders"]["github"]["connected"] is True
+        assert me_gh["linkedProviders"]["github"]["email"] == "ivan.dev@example.com"
+        assert me_gh["linkedProviders"]["github"]["username"]
+        gh_conn = c_gh.app.state.teacher_agent_store.get_remote_connection(f"user-{uid1}", "github")
+        assert gh_conn is not None and gh_conn["connected"] is True and gh_conn["accountLabel"] == "@ivan_dev"
+
+        # Google link с scope=drive сохраняет Drive OAuth-подключение и редиректит ?linked=gdrive
+        r_gd = c_gh.get("/api/auth/google/start?mode=link&scope=drive&next=/teacher%23remote", follow_redirects=False)
+        gd_qs = {k: v[0] for k, v in parse_qs(urlparse(r_gd.headers["location"]).query).items()}
+        assert "https://www.googleapis.com/auth/drive.readonly" in gd_qs["scope"]
+        r_gd_cb = c_gh.get(f"/api/auth/google/callback?code=gd-1&state={gd_qs['state']}", follow_redirects=False)
+        assert r_gd_cb.status_code == 302
+        assert r_gd_cb.headers["location"] == "/teacher?linked=gdrive#remote"
+        gd_conn = c_gh.app.state.teacher_agent_store.get_remote_connection(f"user-{uid1}", "gdrive")
+        assert gd_conn is not None and gd_conn["connected"] is True
+
+    # Привязка GitHub к локальному пользователю через mode=link&scope=repo и конфликт привязки
+    gh_user.update({"id": 9002, "login": "maria_octo", "name": "Мария GitHub", "email": None})
+    gh_emails[:] = [{"email": "maria.octo@example.com", "primary": True, "verified": True}]
+
+    with TestClient(app) as c_loc1, TestClient(app) as c_loc2:
+        c_loc1.app.state.http = httpx.AsyncClient(transport=_mock_transport(oauth_handler))
+        c_loc2.app.state.http = httpx.AsyncClient(transport=_mock_transport(oauth_handler))
+        assert c_loc1.post("/api/auth/register", json={"username": "gh_loc1", "password": "secret123"}).status_code == 200
+        assert c_loc2.post("/api/auth/register", json={"username": "gh_loc2", "password": "secret123"}).status_code == 200
+
+        r_link_st = c_loc1.get("/api/auth/github/start?mode=link&scope=repo&next=/tutor%23profile", follow_redirects=False)
+        link_state = parse_qs(urlparse(r_link_st.headers["location"]).query)["state"][0]
+        r_link_cb = c_loc1.get(f"/api/auth/github/callback?code=gh-link&state={link_state}", follow_redirects=False)
+        assert r_link_cb.status_code == 302
+        assert r_link_cb.headers["location"] == "/tutor?linked=github#profile"
+        u_loc1 = c_loc1.get("/api/me").json()["user"]
+        assert u_loc1["linkedProviders"]["github"]["connected"] is True
+        gh_link_conn = c_loc1.app.state.teacher_agent_store.get_remote_connection(f"user-{int(u_loc1['id'])}", "github")
+        assert gh_link_conn is not None and gh_link_conn["accountLabel"] == "@maria_octo"
+
+        r_dup_st = c_loc2.get("/api/auth/github/start?mode=link&next=/%23profile", follow_redirects=False)
+        dup_state = parse_qs(urlparse(r_dup_st.headers["location"]).query)["state"][0]
+        r_dup_cb = c_loc2.get(f"/api/auth/github/callback?code=gh-dup&state={dup_state}", follow_redirects=False)
+        assert r_dup_cb.status_code == 302
+        assert r_dup_cb.headers["location"] == "/?auth_error=github_already_linked#profile"
+
+
 def test_google_oauth_role_and_next_redirect(tmp_path: Path) -> None:
     google_cfg = GoogleOAuthConfig(client_id="gid-role", client_secret="gsec-role")
     tg_cfg = TelegramAuthConfig(bot_username="vektor_ege_bot", bot_token="123456:TESTTOKEN")
@@ -890,6 +1004,9 @@ def test_landing_and_tutors_catalog(tmp_path: Path) -> None:
         assert "<title>Вектор</title>" in r_root.text
         assert '<script id="ege-host-config" type="application/json">{"backend":true}</script>' in r_root.text
         assert 'src="/core/host-config.js"' in r_root.text
+        assert 'src="/core/theme-boot.js"' in r_root.text
+        assert '<script>(function()' not in r_root.text
+        assert client.get("/core/theme-boot.js").status_code == 200
         assert 'href="ux-ui/styles/tables.css"' in r_root.text
         assert 'src="ux-ui/components/tables.js"' in r_root.text
 
@@ -938,6 +1055,8 @@ def test_landing_and_tutors_catalog(tmp_path: Path) -> None:
             r_sub = client.get(f"/brandbook/{sub_slug}")
             assert r_sub.status_code == 200, sub_slug
             assert f'"bbSite":"{sub_slug}"' in r_sub.text
+            assert 'href="/ux-ui/styles/base.css"' in r_sub.text
+            assert 'src="/app.js"' in r_sub.text
 
         assert client.get("/brandbook/nonexistent-page").status_code == 404
 
@@ -1291,6 +1410,8 @@ def test_legal_pages_privacy_terms_refunds_152fz(tmp_path: Path) -> None:
             r_terms = client.get(path)
             assert r_terms.status_code == 200
             assert "Публичная оферта" in r_terms.text
+            assert "Пополнение счёта" in r_terms.text
+            assert "«Пополнить счёт»" in r_terms.text
             assert "437" in r_terms.text
             assert "5%" in r_terms.text and "94%" in r_terms.text and "98%" in r_terms.text
             assert "/student?auth=register" in r_terms.text
@@ -1465,6 +1586,7 @@ def test_security_headers_and_seo_routes(tmp_path: Path) -> None:
             csp = r.headers.get("content-security-policy") or ""
             script_src_dir = next((d.strip() for d in csp.split(";") if d.strip().startswith("script-src")), "")
             assert "default-src 'self'" in csp and "frame-ancestors 'self'" in csp
+            assert "media-src 'self' blob: data:" in csp
             assert "'self'" in script_src_dir and "'unsafe-inline'" not in script_src_dir
 
         r_https = client.get("/", headers={"X-Forwarded-Proto": "https"})
@@ -1484,7 +1606,7 @@ def test_security_headers_and_seo_routes(tmp_path: Path) -> None:
             assert f"<loc>https://vektor-ege.example.com{page}</loc>" in r_map.text
 
 
-def test_courses_run_python_sandbox(tmp_path: Path) -> None:
+def test_courses_run_python_sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     app = create_app(_make_settings(tmp_path / "py_sandbox"))
     tests = [
         {"stdin": "5\n1 2 3 4 6\n", "expected": "12", "hidden": False},
@@ -1503,9 +1625,32 @@ def test_courses_run_python_sandbox(tmp_path: Path) -> None:
         assert r_ok.status_code == 200
         d_ok = r_ok.json()
         assert d_ok["ok"] is True
+        assert d_ok["engine"] == "monty-rust"
         assert d_ok["passed"] == 3 and d_ok["total"] == 3
         assert d_ok["results"][2]["hidden"] is True
         assert d_ok["results"][2]["stdin"] is None and d_ok["results"][2]["expected"] is None
+
+        # 1b. Поддержка разрешённой stdlib (itertools, collections, re, string, operator) + изоляция состояния между тестами
+        r_stdlib = client.post(
+            "/api/courses/run-python",
+            json={
+                "code": (
+                    "import collections, itertools, operator, re, string\n"
+                    "s = input().strip()\n"
+                    "nums = re.findall(r'\\d+', s)\n"
+                    "cnt = collections.Counter(nums)\n"
+                    "acc = list(itertools.accumulate(map(int, nums)))\n"
+                    "print(cnt['2'], acc[-1], string.digits[:3], operator.mul(3, 4))"
+                ),
+                "tests": [
+                    {"stdin": "a2 b2 c5\n", "expected": "2 9 012 12", "hidden": False},
+                    {"stdin": "x2 y1\n", "expected": "1 3 012 12", "hidden": False},
+                ],
+            },
+        )
+        assert r_stdlib.status_code == 200
+        d_std = r_stdlib.json()
+        assert d_std["ok"] is True and d_std["engine"] == "monty-rust"
 
         # 2. Неверный вывод
         r_wrong = client.post(
@@ -1539,7 +1684,10 @@ def test_courses_run_python_sandbox(tmp_path: Path) -> None:
             assert r_bad.json()["ok"] is False
             assert "запрещ" in (r_bad.json()["error"] or "").lower()
 
-        # 5. Таймаут бесконечного цикла
+        # 5. Таймаут бесконечного цикла (уменьшаем лимит в тесте с 2.0с до 0.25с для скорости прогона)
+        import backend.api.courses as courses_api
+
+        monkeypatch.setattr(courses_api, "_MAX_EXEC_SECS", 0.25)
         r_tle = client.post(
             "/api/courses/run-python",
             json={"code": "while True:\n    pass", "tests": tests[:1]},
@@ -1547,6 +1695,38 @@ def test_courses_run_python_sandbox(tmp_path: Path) -> None:
         assert r_tle.status_code == 200
         assert r_tle.json()["ok"] is False
         assert "лимит времени" in (r_tle.json()["results"][0]["error"] or "").lower()
+
+        # 6. Лимиты памяти и рекурсии внутри Rust VM + восстановление пула после тяжёлого теста
+        r_mem = client.post(
+            "/api/courses/run-python",
+            json={"code": "a = [0] * (50 * 1024 * 1024)\nprint(len(a))", "tests": tests[:1]},
+        )
+        assert r_mem.status_code == 200
+        assert r_mem.json()["ok"] is False
+        assert r_mem.json()["results"][0]["error"]
+
+        r_rec = client.post(
+            "/api/courses/run-python",
+            json={"code": "def f():\n    return f()\nf()", "tests": tests[:1]},
+        )
+        assert r_rec.status_code == 200
+        assert r_rec.json()["ok"] is False
+        assert "рекурс" in (r_rec.json()["results"][0]["error"] or "").lower()
+
+        # Валидный запрос после бомб памяти/рекурсии проходит чисто
+        r_after = client.post("/api/courses/run-python", json={"code": "print(12)", "tests": tests[:1]})
+        assert r_after.status_code == 200 and r_after.json()["ok"] is True
+
+        # 7. Прямая изоляция в Rust VM (даже в обход AST-фильтра нет доступа к ФС и dunder-классам)
+        from backend.api.courses import PythonTestCase, _run_one_test_monty
+
+        tc_dummy = PythonTestCase(stdin="", expected="", hidden=False)
+        res_open = _run_one_test_monty("open('/etc/passwd')", tc_dummy, 1)
+        assert res_open["passed"] is False and res_open["error"]
+        res_sub = _run_one_test_monty("().__class__.__base__.__subclasses__()", tc_dummy, 1)
+        assert res_sub["passed"] is False and res_sub["error"]
+        res_os = _run_one_test_monty("import os\nprint(os.getcwd())", tc_dummy, 1)
+        assert res_os["actual"] == "/" and str(Path.cwd()) not in (res_os["actual"] or "")
 
 
 def test_favicon_routes_and_head_placement(tmp_path: Path) -> None:

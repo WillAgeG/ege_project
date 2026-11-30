@@ -280,7 +280,7 @@ def create_chat_router(settings: Settings) -> APIRouter:
         storage = _storage_from(request, settings)
         want_redirect = settings.media.private_presign_redirect if redirect is None else bool(redirect)
         if want_redirect:
-            presigned = storage.presign_get_url(asset["bucket"], asset["objectKey"])
+            presigned = await storage.presign_get_url_async(asset["bucket"], asset["objectKey"])
             if isinstance(presigned, str) and presigned.startswith(("http://", "https://")):
                 return RedirectResponse(
                     url=presigned,

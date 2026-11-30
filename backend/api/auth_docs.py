@@ -7,7 +7,6 @@ from collections import deque
 import hashlib
 import hmac
 import ipaddress
-import json
 import re
 import secrets
 import threading
@@ -16,9 +15,12 @@ from typing import Any, Callable
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from fastapi import APIRouter, Body, HTTPException, Request, Response
-from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import RedirectResponse, StreamingResponse
 import httpx
 from pydantic import BaseModel, Field
+
+from .. import fast_json as json
+from ..fast_json import FastORJSONResponse
 
 from ..ai import AIError, complete_ai_json, stream_ai_text
 from ..config import Settings
@@ -342,6 +344,7 @@ _DEFAULT_TRUSTED_PROXIES = (
     "127.0.0.1/32",
     "::1/128",
     "10.0.0.0/8",
+    "100.64.0.0/10",
     "172.16.0.0/12",
     "192.168.0.0/16",
 )
@@ -460,6 +463,11 @@ def serialize_user(user: User, db: Any | None = None) -> dict[str, Any]:
             "local": {"connected": auth_prov == "local"},
             "phone": {"connected": auth_prov == "phone"},
             "google": {"connected": auth_prov == "google", "email": (user.email or "") if auth_prov == "google" else ""},
+            "github": {
+                "connected": auth_prov == "github",
+                "email": (user.email or "") if auth_prov == "github" else "",
+                "username": user.username if auth_prov == "github" else "",
+            },
             "telegram": {"connected": auth_prov == "telegram", "username": "", "botLinked": False},
         }
     return {
@@ -492,6 +500,10 @@ def public_base_url(request: Request, settings: Settings) -> str:
 
 def google_redirect_uri(request: Request, settings: Settings) -> str:
     return f"{public_base_url(request, settings)}/api/auth/google/callback"
+
+
+def github_redirect_uri(request: Request, settings: Settings) -> str:
+    return f"{public_base_url(request, settings)}/api/auth/github/callback"
 
 
 def pkce_challenge(verifier: str) -> str:
@@ -614,13 +626,26 @@ def create_auth_docs_router(settings: Settings) -> APIRouter:
             "telegramBotId": _telegram_bot_id(settings),
             "payments": {
                 "provider": settings.payments.active_provider,
+                "enabled": bool(
+                    (settings.payments.active_provider == "pally" and settings.payments.pally_configured)
+                    or (settings.payments.active_provider == "yookassa" and settings.payments.yookassa_configured)
+                ),
+                "pallyEnabled": bool(
+                    settings.payments.active_provider == "pally" and settings.payments.pally_configured
+                ),
                 "yookassaEnabled": bool(
                     settings.payments.active_provider == "yookassa" and settings.payments.yookassa_configured
                 ),
-                "receiptEnabled": bool(settings.payments.yookassa_receipt_enabled),
+                "receiptEnabled": bool(
+                    settings.payments.yookassa_receipt_enabled
+                    and settings.payments.active_provider == "yookassa"
+                ),
             },
             "payouts": {
                 "provider": settings.payouts.active_provider,
+                "pallyEnabled": bool(
+                    settings.payouts.active_provider == "pally" and settings.payouts.pally_payouts_configured
+                ),
                 "yookassaEnabled": bool(
                     settings.payouts.active_provider == "yookassa" and settings.payouts.yookassa_payouts_configured
                 ),
@@ -632,6 +657,7 @@ def create_auth_docs_router(settings: Settings) -> APIRouter:
                 "local": True,
                 "phone": True,
                 "google": settings.google.enabled,
+                "github": settings.github.enabled,
                 "telegram": settings.telegram.enabled,
             },
             "otpChannels": {
@@ -647,10 +673,10 @@ def create_auth_docs_router(settings: Settings) -> APIRouter:
         }
 
     @router.get("/api/me/export")
-    async def export_me(request: Request) -> JSONResponse:
+    async def export_me(request: Request) -> FastORJSONResponse:
         user = require_user(request, settings)
         data = request.app.state.db.export_user_data(user.id)
-        return JSONResponse(
+        return FastORJSONResponse(
             content=data,
             headers={
                 "Cache-Control": "no-store",
@@ -844,7 +870,13 @@ def create_auth_docs_router(settings: Settings) -> APIRouter:
         return {"ok": True}
 
     @router.get("/api/auth/google/start")
-    async def google_start(request: Request, role: str = "", next: str = "", mode: str = "") -> RedirectResponse:
+    async def google_start(
+        request: Request,
+        role: str = "",
+        next: str = "",
+        mode: str = "",
+        scope: str = "",
+    ) -> RedirectResponse:
         if not settings.google.enabled:
             raise HTTPException(
                 status_code=503,
@@ -874,18 +906,24 @@ def create_auth_docs_router(settings: Settings) -> APIRouter:
             next_url=clean_next,
             link_user_id=link_user_id,
         )
-        params = urlencode(
-            {
-                "client_id": settings.google.client_id,
-                "redirect_uri": redirect_uri,
-                "response_type": "code",
-                "scope": "openid email profile",
-                "state": state,
-                "code_challenge": pkce_challenge(code_verifier),
-                "code_challenge_method": "S256",
-                "prompt": "select_account",
-            }
-        )
+        want_drive = str(scope or "").strip().lower() == "drive"
+        query_params: dict[str, str] = {
+            "client_id": settings.google.client_id or "",
+            "redirect_uri": redirect_uri,
+            "response_type": "code",
+            "scope": (
+                "openid email profile https://www.googleapis.com/auth/drive.readonly"
+                if want_drive
+                else "openid email profile"
+            ),
+            "state": state,
+            "code_challenge": pkce_challenge(code_verifier),
+            "code_challenge_method": "S256",
+            "prompt": "consent select_account" if want_drive else "select_account",
+        }
+        if want_drive:
+            query_params["access_type"] = "offline"
+        params = urlencode(query_params)
         return RedirectResponse(url=f"https://accounts.google.com/o/oauth2/v2/auth?{params}", status_code=302)
 
     @router.get("/api/auth/google/callback")
@@ -931,7 +969,8 @@ def create_auth_docs_router(settings: Settings) -> APIRouter:
             )
             if token_resp.status_code != 200:
                 return RedirectResponse(url=append_auth_error(next_url, "oauth_exchange"), status_code=302)
-            access_token = (token_resp.json() or {}).get("access_token")
+            token_json = token_resp.json() or {}
+            access_token = token_json.get("access_token")
             if not access_token:
                 return RedirectResponse(url=append_auth_error(next_url, "oauth_exchange"), status_code=302)
 
@@ -945,6 +984,23 @@ def create_auth_docs_router(settings: Settings) -> APIRouter:
             sub = str(info.get("sub") or "").strip()
             if not sub:
                 return RedirectResponse(url=append_auth_error(next_url, "oauth_profile"), status_code=302)
+            granted_scope = str(token_json.get("scope") or "")
+            has_drive_scope = "drive" in granted_scope.lower()
+
+            def _save_gdrive_remote(uid_val: int) -> None:
+                ta_store = getattr(request.app.state, "teacher_agent_store", None)
+                if has_drive_scope and ta_store is not None and hasattr(ta_store, "upsert_remote_connection"):
+                    ta_store.upsert_remote_connection(
+                        owner_id=f"user-{int(uid_val)}",
+                        provider="gdrive",
+                        access_token=str(access_token),
+                        refresh_token=str(token_json.get("refresh_token") or ""),
+                        account_label=str(info.get("email") or info.get("name") or "Google Drive"),
+                        account_email=str(info.get("email") or ""),
+                        scope=granted_scope,
+                        expires_at=int(time.time()) + int(token_json.get("expires_in") or 3600),
+                    )
+
             if link_user_id is not None:
                 request.app.state.db.link_oauth_identity(
                     int(link_user_id),
@@ -954,7 +1010,9 @@ def create_auth_docs_router(settings: Settings) -> APIRouter:
                     email_verified=bool(info.get("email_verified")),
                     avatar_url=info.get("picture"),
                 )
-                return RedirectResponse(url=append_query_param(next_url, "linked", "google"), status_code=302)
+                _save_gdrive_remote(int(link_user_id))
+                linked_tag = "gdrive" if has_drive_scope else "google"
+                return RedirectResponse(url=append_query_param(next_url, "linked", linked_tag), status_code=302)
             user = request.app.state.db.upsert_oauth_user(
                 "google",
                 sub,
@@ -965,9 +1023,189 @@ def create_auth_docs_router(settings: Settings) -> APIRouter:
                 role=clean_role,
                 max_users=settings.max_users,
             )
+            _save_gdrive_remote(user.id)
         except Exception as exc:
             err_code = getattr(exc, "code", None)
             if err_code in ("user_limit", "invalid_email", "google_already_linked", "not_found"):
+                return RedirectResponse(url=append_auth_error(next_url, str(err_code)), status_code=302)
+            if isinstance(exc, httpx.HTTPError):
+                return RedirectResponse(url=append_auth_error(next_url, "oauth_failed"), status_code=302)
+            raise
+
+        token = request.app.state.db.create_session(user.id, settings.session_ttl_sec)
+        resp = RedirectResponse(url=next_url, status_code=302)
+        set_session_cookie(resp, request, settings, token)
+        return resp
+
+    @router.get("/api/auth/github/start")
+    async def github_start(
+        request: Request,
+        role: str = "",
+        next: str = "",
+        mode: str = "",
+        scope: str = "",
+    ) -> RedirectResponse:
+        if not settings.github.enabled:
+            raise HTTPException(
+                status_code=503,
+                detail={"code": "github_not_configured", "message": "Вход через GitHub не настроен на сервере."},
+            )
+        request.app.state.limiter.check(
+            f"auth:{client_ip(request)}",
+            settings.auth_rate_limit,
+            settings.auth_rate_window_sec,
+        )
+        clean_role = normalize_oauth_role(role)
+        default_next = "/tutor" if clean_role == "tutor" else "/"
+        clean_next = sanitize_next_url(next, default_url=default_next)
+        link_user_id: int | None = None
+        if str(mode or "").strip().lower() == "link":
+            cur = current_user(request, settings)
+            if not cur:
+                return RedirectResponse(url=append_auth_error(clean_next, "oauth_link_auth"), status_code=302)
+            link_user_id = cur.id
+        code_verifier = secrets.token_urlsafe(32)
+        redirect_uri = github_redirect_uri(request, settings)
+        state = request.app.state.db.create_oauth_state(
+            "github",
+            code_verifier,
+            redirect_uri,
+            role=clean_role,
+            next_url=clean_next,
+            link_user_id=link_user_id,
+        )
+        want_repo = str(scope or "").strip().lower() == "repo"
+        params = urlencode(
+            {
+                "client_id": settings.github.client_id or "",
+                "redirect_uri": redirect_uri,
+                "scope": "read:user user:email repo" if want_repo else "read:user user:email",
+                "state": state,
+            }
+        )
+        return RedirectResponse(url=f"https://github.com/login/oauth/authorize?{params}", status_code=302)
+
+    @router.get("/api/auth/github/callback")
+    async def github_callback(
+        request: Request,
+        code: str = "",
+        state: str = "",
+        error: str = "",
+    ) -> RedirectResponse:
+        if not settings.github.enabled or error or not code or not state:
+            err_next = "/"
+            if state:
+                consumed_err = request.app.state.db.consume_oauth_state_data(state, "github")
+                if consumed_err:
+                    err_next = sanitize_next_url(consumed_err.get("nextUrl"), default_url="/")
+            return RedirectResponse(url=append_auth_error(err_next, "github_denied"), status_code=302)
+
+        consumed = request.app.state.db.consume_oauth_state_data(state, "github")
+        if not consumed:
+            return RedirectResponse(url="/?auth_error=oauth_state", status_code=302)
+        redirect_uri = str(consumed["redirectUri"])
+        clean_role = normalize_oauth_role(consumed.get("role"))
+        next_url = sanitize_next_url(consumed.get("nextUrl"), default_url="/tutor" if clean_role == "tutor" else "/")
+        link_user_id = consumed.get("linkUserId")
+
+        if link_user_id is not None:
+            cur = current_user(request, settings)
+            if not cur or int(cur.id) != int(link_user_id):
+                return RedirectResponse(url=append_auth_error(next_url, "oauth_state"), status_code=302)
+
+        try:
+            token_resp = await request.app.state.http.post(
+                "https://github.com/login/oauth/access_token",
+                headers={"Accept": "application/json"},
+                data={
+                    "client_id": settings.github.client_id or "",
+                    "client_secret": settings.github.client_secret or "",
+                    "code": code,
+                    "redirect_uri": redirect_uri,
+                },
+            )
+            if token_resp.status_code != 200:
+                return RedirectResponse(url=append_auth_error(next_url, "oauth_exchange"), status_code=302)
+            token_json = token_resp.json() or {}
+            access_token = str(token_json.get("access_token") or "").strip()
+            if not access_token:
+                return RedirectResponse(url=append_auth_error(next_url, "oauth_exchange"), status_code=302)
+
+            gh_headers = {
+                "Authorization": f"Bearer {access_token}",
+                "Accept": "application/vnd.github+json",
+                "User-Agent": "Vektor-EGE",
+            }
+            info_resp = await request.app.state.http.get("https://api.github.com/user", headers=gh_headers)
+            if info_resp.status_code != 200:
+                return RedirectResponse(url=append_auth_error(next_url, "oauth_profile"), status_code=302)
+            info = info_resp.json() or {}
+            gh_id = str(info.get("id") or "").strip()
+            if not gh_id:
+                return RedirectResponse(url=append_auth_error(next_url, "oauth_profile"), status_code=302)
+            gh_login = str(info.get("login") or "").strip()
+            gh_name = str(info.get("name") or gh_login or "GitHub User").strip()
+            gh_avatar = str(info.get("avatar_url") or "").strip() or None
+
+            gh_email = str(info.get("email") or "").strip() or None
+            email_verified = False
+            try:
+                emails_resp = await request.app.state.http.get("https://api.github.com/user/emails", headers=gh_headers)
+                if emails_resp.status_code == 200:
+                    emails_list = emails_resp.json()
+                    if isinstance(emails_list, list):
+                        verified_primary = next(
+                            (e for e in emails_list if isinstance(e, dict) and e.get("verified") and e.get("primary") and e.get("email")),
+                            None,
+                        )
+                        verified_any = verified_primary or next(
+                            (e for e in emails_list if isinstance(e, dict) and e.get("verified") and e.get("email")),
+                            None,
+                        )
+                        if verified_any:
+                            gh_email = str(verified_any["email"]).strip()
+                            email_verified = True
+            except httpx.HTTPError:
+                pass
+
+            def _save_gh_remote(uid_val: int) -> None:
+                ta_store = getattr(request.app.state, "teacher_agent_store", None)
+                if ta_store is not None and hasattr(ta_store, "upsert_remote_connection"):
+                    ta_store.upsert_remote_connection(
+                        owner_id=f"user-{int(uid_val)}",
+                        provider="github",
+                        access_token=access_token,
+                        account_label=f"@{gh_login}" if gh_login else (gh_email or "GitHub"),
+                        account_email=gh_email or "",
+                        scope=str(token_json.get("scope") or ""),
+                    )
+
+            if link_user_id is not None:
+                request.app.state.db.link_oauth_identity(
+                    int(link_user_id),
+                    "github",
+                    gh_id,
+                    email=gh_email,
+                    email_verified=email_verified,
+                    avatar_url=gh_avatar,
+                )
+                _save_gh_remote(int(link_user_id))
+                return RedirectResponse(url=append_query_param(next_url, "linked", "github"), status_code=302)
+
+            user = request.app.state.db.upsert_oauth_user(
+                "github",
+                gh_id,
+                email=gh_email,
+                email_verified=email_verified,
+                display_name=gh_name,
+                avatar_url=gh_avatar,
+                role=clean_role,
+                max_users=settings.max_users,
+            )
+            _save_gh_remote(user.id)
+        except Exception as exc:
+            err_code = getattr(exc, "code", None)
+            if err_code in ("user_limit", "invalid_email", "github_already_linked", "not_found"):
                 return RedirectResponse(url=append_auth_error(next_url, str(err_code)), status_code=302)
             if isinstance(exc, httpx.HTTPError):
                 return RedirectResponse(url=append_auth_error(next_url, "oauth_failed"), status_code=302)

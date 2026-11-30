@@ -81,7 +81,8 @@ class SqlitePaymentsMixin:
             initial_paid = bool(w["initial_paid"]) if w else False
             cur_plan = str(w["plan_id"] or "trial5k") if w else "trial5k"
             next_plan = (plan_id or "").strip() or cur_plan
-            min_amt = 390 if (next_plan == "ai390" and not initial_paid) else (100 if initial_paid else 490)
+            is_tutor_deposit = next_plan == "tutor_deposit"
+            min_amt = 100 if is_tutor_deposit else (390 if (next_plan == "ai390" and not initial_paid) else (100 if initial_paid else 490))
             if amt < min_amt or amt > 200_000:
                 raise StorageError(
                     "invalid_amount",
@@ -294,6 +295,48 @@ class SqlitePaymentsMixin:
             fee_rub = int(row["fee_rub"] or 0)
             clean_method = str(row["method"] or "sbp")
             next_plan = str(row["plan_id"] or w["plan_id"] or "trial5k")
+            if next_plan == "tutor_deposit":
+                self._conn.execute(
+                    "UPDATE wallets SET updated_at = ? WHERE user_id = ?",
+                    (now_iso, uid),
+                )
+                self._conn.execute(
+                    """
+                    INSERT INTO wallet_ledger (
+                        user_id, kind, amount_rub, balance_after_rub, fee_rub, method, ref_type, ref_id, note, created_at
+                    ) VALUES (?, 'tutor_deposit', ?, ?, ?, ?, 'payment_intent', ?, ?, ?)
+                    """,
+                    (
+                        uid,
+                        amt,
+                        cur_bal,
+                        fee_rub,
+                        clean_method,
+                        iid,
+                        f"Внесение через ЮKassa ({'Карта +3%' if clean_method == 'card' else 'СБП'})",
+                        now_iso,
+                    ),
+                )
+                self._record_mkt_outbox(
+                    "vektor.payments.ledger.v1",
+                    str(uid),
+                    "wallet.tutor_deposit",
+                    {
+                        "intentId": iid,
+                        "provider": str(row["provider"] or "yookassa"),
+                        "providerPaymentId": str(provider_payment_id or row["provider_payment_id"] or ""),
+                        "userId": uid,
+                        "amountRub": amt,
+                        "feeRub": fee_rub,
+                        "method": clean_method,
+                    },
+                )
+                self._conn.commit()
+                return {
+                    "intent": self.get_payment_intent(iid),
+                    "wallet": self._wallet_snapshot(uid),
+                    "creditedNow": True,
+                }
             new_bal = cur_bal + amt
             new_initial = 1 if (initial_paid or amt >= 490 or new_bal >= 490) else 0
             if new_bal >= 8900 and next_plan == "trial5k":
@@ -402,7 +445,7 @@ class SqlitePaymentsMixin:
         intents = self.list_payment_intents(user_id=int(user_id), status="succeeded", limit=100)
         return [
             p for p in intents
-            if p.get("credited") and p.get("provider") == "yookassa" and p.get("providerPaymentId") and int(p.get("refundableRub") or 0) > 0
+            if p.get("credited") and p.get("provider") == "yookassa" and p.get("providerPaymentId") and p.get("planId") != "tutor_deposit" and int(p.get("refundableRub") or 0) > 0
         ]
 
     def create_wallet_refund_request(
@@ -464,6 +507,12 @@ class SqlitePaymentsMixin:
                     raise StorageError("payment_not_found", "Исходный платёж для возврата не найден.", 404)
                 if str(pi_row["status"]) != "succeeded" or not int(pi_row["credited"] or 0):
                     raise StorageError("payment_not_refundable", "Возврат возможен только по оплаченному пополнению.", 400)
+                if str(pi_row["plan_id"] or "") == "tutor_deposit":
+                    raise StorageError(
+                        "payment_not_refundable",
+                        "Внесение в кабинет преподавателя не возвращается через студенческий возврат.",
+                        400,
+                    )
                 avail_pi = max(0, int(pi_row["amount_rub"]) - int(pi_row["refunded_rub"] or 0))
                 if avail_pi < amt:
                     raise StorageError(
@@ -485,6 +534,7 @@ class SqlitePaymentsMixin:
                     FROM payment_intents p
                     WHERE p.user_id = ? AND p.status = 'succeeded' AND p.credited = 1
                       AND p.provider = 'yookassa' AND p.provider_payment_id IS NOT NULL
+                      AND COALESCE(p.plan_id, '') != 'tutor_deposit'
                     ORDER BY p.created_at DESC, p.id DESC
                     """,
                     (uid,),

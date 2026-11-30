@@ -504,13 +504,32 @@
     const funded = isTutor ? true : (opts.funded !== undefined ? !!opts.funded : amount >= 5000);
     const pillAction = opts.pillAction || (isTutor ? "tc-payout-open" : "bal-open");
     const btnAction = opts.btnAction || pillAction;
-    const ariaLabel = opts.ariaLabel || (isTutor ? "Баланс преподавателя" : "Баланс ученика");
+    const ariaLabel = opts.ariaLabel || (isTutor ? "Баланс" : "Баланс ученика");
     const pillTitle = opts.pillTitle || (isTutor ? "Баланс и вывод средств" : "Баланс и тарифы");
     const btnLabel = opts.btnLabel || (isTutor ? "Вывести" : "Пополнить");
     const btnAria = opts.btnAriaLabel || (isTutor ? "Вывести средства" : "Пополнить баланс");
+    const btnTitle = opts.btnTitle || btnAria;
     const pillCls = "top-bal-pill" + (funded ? " is-funded" : "") + (isTutor ? " is-tutor" : "");
     const btnCls = "top-bal-btn" + (isTutor ? " is-payout" : "");
     const lblHTML = (!isTutor && !opts.compact) ? `<span class="top-bal-lbl muted">Баланс:</span>` : "";
+
+    if (isTutor && !opts.hideDeposit) {
+      const depositAction = opts.depositAction || "tc-deposit-open";
+      const depositLabel = opts.depositLabel || "Внести";
+      const depositAria = opts.depositAriaLabel || "Внести средства";
+      const depositTitle = opts.depositTitle || "Внести средства на баланс";
+      return `<div class="top-bal-wrap is-tutor-dual" aria-label="${esc(ariaLabel)}">
+      <button type="button" class="${pillCls}" data-a="${esc(pillAction)}" title="${esc(pillTitle)}">
+        ${icon("wallet")}
+        ${lblHTML}
+        <b class="num">${amount.toLocaleString("ru-RU")} ₽</b>
+      </button>
+      <div class="top-bal-actions">
+        <button type="button" class="top-bal-btn is-deposit" data-a="${esc(depositAction)}" aria-label="${esc(depositAria)}" title="${esc(depositTitle)}">${icon("plus")}<span>${esc(depositLabel)}</span></button>
+        <button type="button" class="${btnCls}" data-a="${esc(btnAction)}" aria-label="${esc(btnAria)}" title="${esc(btnTitle)}">${icon("upload")}<span>${esc(btnLabel)}</span></button>
+      </div>
+    </div>`;
+    }
 
     return `<div class="top-bal-wrap" aria-label="${esc(ariaLabel)}">
       <button type="button" class="${pillCls}" data-a="${esc(pillAction)}" title="${esc(pillTitle)}">
@@ -518,7 +537,7 @@
         ${lblHTML}
         <b class="num">${amount.toLocaleString("ru-RU")} ₽</b>
       </button>
-      <button type="button" class="${btnCls}" data-a="${esc(btnAction)}" aria-label="${esc(btnAria)}" title="${esc(btnAria)}">${icon(isTutor ? "upload" : "plus")}<span>${esc(btnLabel)}</span></button>
+      <button type="button" class="${btnCls}" data-a="${esc(btnAction)}" aria-label="${esc(btnAria)}" title="${esc(btnTitle)}">${icon(isTutor ? "upload" : "plus")}<span>${esc(btnLabel)}</span></button>
     </div>`;
   }
 
@@ -527,7 +546,9 @@
     const available = Math.max(0, Math.round(Number(opts.availableRub != null ? opts.availableRub : opts.available) || 0));
     const escrow = Math.max(0, Math.round(Number(opts.escrowRub != null ? opts.escrowRub : opts.escrow) || 0));
     const action = opts.action || "tc-payout-open";
-    const label = opts.label || "Баланс преподавателя";
+    const depositAction = opts.depositAction || "tc-deposit-open";
+    const depositLabel = opts.depositLabel || "Внести";
+    const label = opts.label || "Баланс";
     const btnLabel = opts.btnLabel || "Вывести";
     const cls = "tutor-bal-dock" + (opts.inlinePreview ? " is-inline-preview" : "");
     return `<div class="${cls}" role="region" aria-label="${esc(label)}">
@@ -539,7 +560,10 @@
           <span class="tutor-bal-escrow num">в резерве ${escrow.toLocaleString("ru-RU")} ₽</span>
         </div>
       </div>
-      <button type="button" class="btn sm confirm" data-a="${esc(action)}">${esc(btnLabel)}</button>
+      <div class="tutor-bal-actions">
+        <button type="button" class="btn sm" data-a="${esc(depositAction)}">${esc(depositLabel)}</button>
+        <button type="button" class="btn sm confirm" data-a="${esc(action)}">${esc(btnLabel)}</button>
+      </div>
     </div>`;
   }
 
@@ -553,11 +577,17 @@
       amountRub: available,
       compact: true,
       pillAction: action,
-      btnAction: action,
-      btnLabel: "Вывести",
-      ariaLabel: opts.ariaLabel || "Баланс преподавателя"
+      depositAction: opts.depositAction || "tc-deposit-open",
+      depositLabel: opts.depositLabel || "Внести",
+      depositAriaLabel: opts.depositAriaLabel || "Внести средства",
+      depositTitle: opts.depositTitle || `Внести средства на баланс · Доступно ${available.toLocaleString("ru-RU")} ₽`,
+      btnAction: opts.btnAction || action,
+      btnLabel: opts.btnLabel || "Вывести",
+      btnAriaLabel: opts.btnAriaLabel || "Вывести средства",
+      btnTitle: `Вывести средства · Доступно ${available.toLocaleString("ru-RU")} ₽ · В резерве ${escrow.toLocaleString("ru-RU")} ₽`,
+      ariaLabel: opts.ariaLabel || "Баланс"
     });
-    return `<div class="side-tutor-bal">${widget}<div class="small muted num" style="padding:2px 4px 0">В резерве: ${escrow.toLocaleString("ru-RU")} ₽</div></div>`;
+    return `<div class="side-tutor-bal">${widget}<div class="small muted num side-tutor-escrow" style="padding:2px 4px 0">В резерве: ${escrow.toLocaleString("ru-RU")} ₽</div></div>`;
   }
 
   function walletSummaryBarHTML(opts) {

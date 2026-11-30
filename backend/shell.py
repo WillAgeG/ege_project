@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
-import json
+import re
 from pathlib import Path
+from typing import Any
 from xml.sax.saxutils import escape as xml_escape
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, Response
+
+from . import fast_json as json
 
 from .api.auth_docs import public_base_url
 from .config import ROOT_DIR, Settings, load_settings
@@ -110,6 +113,13 @@ def render_index_html(
             break
     else:
         raw = raw + "\n" + flag_script
+
+    if bb_site:
+        raw = re.sub(
+            r'((?:href|src)=")(?!(?:https?:|/|#|data:|mailto:|tel:))',
+            r'\1/',
+            raw,
+        )
 
     for body_marker in ('<svg aria-hidden="true"', '<div class="site-boot-loader"'):
         if body_marker in raw:

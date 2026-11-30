@@ -16,16 +16,18 @@
 - [`etl.md`](docs/context/etl.md) — `etl/`, `Polars M4 Pro`, Airflow, Grafana, 5 Kafka-топиков
 - [`token-economy.md`](docs/context/token-economy.md) — `tools/ctx.py` и MCP [`tools/ctx_mcp.py`](tools/ctx_mcp.py)
 - [`REPOSITORIES.md`](REPOSITORIES.md) / [`ROADMAP_UNCONNECTED.md`](ROADMAP_UNCONNECTED.md)
-- План запуска и СБП (`docs/business/`): [`vektor_ege_pitch_300k_yakutsk.pdf`](docs/business/vektor_ege_pitch_300k_yakutsk.pdf) (старт `30.11.2026`, Якутск), [`vektor_ege_unit_economics_v2_sbp_low_fee.docx`](docs/business/vektor_ege_unit_economics_v2_sbp_low_fee.docx), [`vektor_ege_unit_economics_yakutsk.docx`](docs/business/vektor_ege_unit_economics_yakutsk.docx) — тарифы `390 / 990 / 2 190 / 4 590 / 8 900 ₽`, `PRO 1 490 ₽/мес`.
+- СБП (`docs/business/`): `390 / 990 / 2 190 / 4 590 / 8 900 ₽`, `PRO 1 490 ₽/мес`.
+
+## Выбор готовых библиотек
+Перед нетривиальной функцией проверь готовый аналог (PyPI/CLI/Docker): **Rust** (`arm64`+`x86_64`) — внедряй сразу; **не Rust**, если ускорит разработку — сначала спроси пользователя.
 
 ## Жёсткие инварианты
 1. В `ux-ui/` запрещены `fetch(`, `EventSource`, `WebSocket`, `EGE.api`, `EGE.tutors`.
-2. `frontend/app.js` — строго CRLF (`bare_lf == 0`); единая формула `95%/5%`.
-3. Нет `#13794b`, `"Вывести 95%"`, `"5%:"` на `/brandbook`.
-4. `GET /api/health` строго `{"ok": True, "db": "ok", "ai": ...}`; uvicorn `--workers 1`.
-5. Allowlist статики: `backend/shell.py` + `tests/test_server.py`.
+2. Единая формула: `95%/5%`.
+3. `GET /api/health` строго `{"ok": True, "db": "ok", "ai": ...}`; сервер `granian` (`--workers 1` SQLite / `${WEB_CONCURRENCY:-2}` PG).
+4. Allowlist статики: `backend/shell.py` + `tests/test_server.py`.
 
 ## Проверка
 ```bash
-/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/Helpers/jsc tests/check_app.js && .venv/bin/pytest -q && python3 -c 'b=open("frontend/app.js","rb").read(); assert b.count(b"\n")==b.count(b"\r\n"); print("CRLF_OK")'
+bash scripts/sync_and_check.sh
 ```

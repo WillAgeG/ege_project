@@ -27,7 +27,7 @@ _OFFSET_TZ_RE = re.compile(r"^(?:UTC|GMT)?\s*([+-])\s*(\d{1,2})(?::?(\d{2}))?$",
 
 
 def resolve_timezone_info(raw_tz: str | None, city: str | None = None) -> tuple[str, str, timezone, str]:
-    """Нормализует часовой пояс в пару Якутск (UTC+9) / Москва (UTC+3)."""
+    """Нормализует часовой пояс (UTC-11 .. UTC+12) и возвращает параметры смещения для .ics."""
     text = (raw_tz or "").strip().lower()
     city_l = (city or "").strip().lower()
     if text in {"utc+3", "europe/moscow", "москва", "moscow", "msk", "+0300", "+03:00"} or (
@@ -38,6 +38,18 @@ def resolve_timezone_info(raw_tz: str | None, city: str | None = None) -> tuple[
         "yakutsk" in text or "якут" in text
     ):
         return TZ_PRESETS["UTC+9"]
+    m = _OFFSET_TZ_RE.match(text)
+    if m:
+        sign = -1 if m.group(1) == "-" else 1
+        hrs = int(m.group(2))
+        mins = int(m.group(3) or "0")
+        if mins == 0 and -11 <= sign * hrs <= 12:
+            off_hrs = sign * hrs
+            code = f"UTC{'+' if off_hrs >= 0 else '-'}{abs(off_hrs)}"
+            if code in TZ_PRESETS:
+                return TZ_PRESETS[code]
+            offset_str = f"{'+' if off_hrs >= 0 else '-'}{abs(off_hrs):02d}00"
+            return (code, code, timezone(timedelta(hours=off_hrs), name=code), offset_str)
     if "моск" in city_l or "moscow" in city_l:
         return TZ_PRESETS["UTC+3"]
     return TZ_PRESETS["UTC+9"]

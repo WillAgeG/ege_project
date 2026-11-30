@@ -42,6 +42,26 @@ class TelegramLoginPayload(BaseModel):
     mode: str = Field(default="", max_length=16)
 
 
+async def send_telegram_to_user(
+    db: Any,
+    telegram: Any | None,
+    user_id: int | None,
+    text: str,
+) -> bool:
+    """Отправляет Telegram-уведомление пользователю по user_id, если привязка активна и уведомления включены."""
+    if telegram is None or not user_id or db is None:
+        return False
+    try:
+        binding = db.get_telegram_binding_by_user(int(user_id))
+        chat_id = binding.get("chatId") if binding else None
+        if not chat_id or not binding.get("notificationsEnabled", True):
+            return False
+        await telegram._safe_send(chat_id, text)
+        return True
+    except Exception:
+        return False
+
+
 def create_telegram_router(settings: Settings) -> APIRouter:
     router = APIRouter()
 

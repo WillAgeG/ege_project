@@ -6,12 +6,13 @@ import asyncio
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
-import json
 import logging
 import os
 import threading
 from typing import Any, AsyncIterator, Callable
 import uuid
+
+from . import fast_json as json
 
 logger = logging.getLogger("vektor.realtime")
 

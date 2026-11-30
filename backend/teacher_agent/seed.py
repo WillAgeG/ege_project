@@ -3,12 +3,32 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+import threading
+from typing import Any, Callable
+from xml.sax.saxutils import escape as _xml_escape
+import zipfile
 
 from .store import TeacherAgentStore
 
 DEMO_OWNER_ID = "demo-teacher"
 DEFAULT_STAND_NOW_ISO = "2026-12-02T08:00:00+09:00"
+_DEMO_HW_FILES_CACHE: dict[str, bytes] = {}
+_DEMO_HW_CACHE_LOCK = threading.Lock()
+
+
+def _materialize_demo_file(cache_key: str, target: Path, builder: Callable[[], None]) -> None:
+    """Создаёт демо-файл один раз на процесс и переиспользует байты между тестовыми БД."""
+    if target.is_file():
+        return
+    with _DEMO_HW_CACHE_LOCK:
+        cached = _DEMO_HW_FILES_CACHE.get(cache_key)
+    if cached is not None:
+        target.write_bytes(cached)
+        return
+    builder()
+    if target.is_file():
+        with _DEMO_HW_CACHE_LOCK:
+            _DEMO_HW_FILES_CACHE.setdefault(cache_key, target.read_bytes())
 
 
 def seed_demo_stand(
@@ -20,13 +40,12 @@ def seed_demo_stand(
 ) -> dict[str, Any]:
     """Заполняет изолированный стенд синтетическими данными из п. 4.1 ТЗ."""
     if reset:
-        store.clear_all_tables()
-        if presentations_dir is not None and presentations_dir.exists():
-            for f in presentations_dir.glob("*.pptx"):
-                try:
-                    f.unlink()
-                except OSError:
-                    pass
+        removed_paths = store.clear_owner_data(DEMO_OWNER_ID)
+        for fp in removed_paths:
+            try:
+                Path(fp).unlink(missing_ok=True)
+            except OSError:
+                pass
 
     store.set_stand_flag("stand_now_iso", stand_now_iso)
     store.set_stand_flag("seeded_v1", "1")
@@ -37,58 +56,217 @@ def seed_demo_stand(
     # 1. Два курса, оба доступны демонстрационному преподавателю
     store.create_course(
         course_id="db",
-        code="DB-2026",
         title="Базы данных",
         description="Реляционные базы данных, проектирование схем, SQL JOIN и агрегация.",
+        subject="Информатика и БД",
+        category_path=store.DEFAULT_DB_CATEGORY_PATH,
         groups=["ИС-21"],
         owner_id=DEMO_OWNER_ID,
         template_steps=[
             {
                 "id": "db-join-theory",
                 "kind": "theory",
-                "badge": "Практика 4",
-                "title": "SQL JOIN: INNER и LEFT JOIN",
+                "moduleId": "db-m1",
+                "module": "Основы SQL и объединения",
+                "moduleSubtitle": "Запросы SELECT, JOIN и агрегация",
+                "topicId": "db-t-join",
+                "topicCode": "№1",
+                "topicTitle": "SQL JOIN: INNER и LEFT JOIN",
+                "badge": "Теория · Блок 1",
+                "title": "Как работают INNER JOIN и LEFT JOIN",
                 "blocks": [
                     {
                         "type": "p",
-                        "text": "Используйте **INNER JOIN** для пересечения таблиц и **LEFT JOIN** для сохранения всех записей левой таблицы."
+                        "text": "В реляционных базах данных **JOIN** связывает строки из двух таблиц по совпадающему ключу (обычно `PRIMARY KEY` = `FOREIGN KEY`)."
+                    },
+                    {
+                        "type": "list",
+                        "items": [
+                            "**INNER JOIN** оставляет только те строки, для которых нашлась пара в обеих таблицах.",
+                            "**LEFT JOIN** сохраняет **все строки левой таблицы**, а при отсутствии пары справа подставляет `NULL`.",
+                            "Условие фильтрации правой таблицы в `LEFT JOIN` лучше писать в `ON`, иначе `WHERE` превратит его в `INNER JOIN`."
+                        ]
+                    },
+                    {
+                        "type": "callout",
+                        "tone": "accent",
+                        "title": "Запомните сразу",
+                        "text": "**INNER = только совпадения** · **LEFT = вся левая таблица + NULL справа** — проверяйте `IS NULL` в `WHERE`, чтобы найти «висячие» записи без пары."
                     }
                 ],
+                "contentMd": "В реляционных базах данных **JOIN** связывает строки из двух таблиц по совпадающему ключу (обычно `PRIMARY KEY` = `FOREIGN KEY`).",
             },
             {
                 "id": "db-join-check",
                 "kind": "practice",
                 "qtype": "single",
-                "badge": "Мини-проверка",
+                "moduleId": "db-m1",
+                "module": "Основы SQL и объединения",
+                "moduleSubtitle": "Запросы SELECT, JOIN и агрегация",
+                "topicId": "db-t-join",
+                "topicCode": "№1",
+                "topicTitle": "SQL JOIN: INNER и LEFT JOIN",
+                "badge": "Мини-практика 1",
                 "title": "Различие INNER JOIN и LEFT JOIN",
                 "prompt": "Какой тип JOIN сохраняет строки левой таблицы без совпадений в правой?",
                 "options": ["INNER JOIN", "LEFT JOIN", "CROSS JOIN"],
                 "answer": 1,
                 "explain": "LEFT JOIN возвращает все строки левой таблицы и NULL для отсутствующих совпадений справа.",
             },
+            {
+                "id": "db-join-test",
+                "kind": "test",
+                "qtype": "multi",
+                "moduleId": "db-m1",
+                "module": "Основы SQL и объединения",
+                "moduleSubtitle": "Запросы SELECT, JOIN и агрегация",
+                "topicId": "db-t-join",
+                "topicCode": "№1",
+                "topicTitle": "SQL JOIN: INNER и LEFT JOIN",
+                "badge": "Тест 1",
+                "title": "Контрольный тест по объединениям",
+                "prompt": "Отметьте ВСЕ верные утверждения про объединение таблиц в SQL:",
+                "options": [
+                    "INNER JOIN отбрасывает строки без совпадения",
+                    "LEFT JOIN удаляет строки без пары в правой таблице",
+                    "В результате LEFT JOIN отсутствующие поля справа заполняются NULL",
+                    "Декартово произведение таблиц создаёт CROSS JOIN"
+                ],
+                "answer": [0, 2, 3],
+                "explain": "LEFT JOIN никогда не удаляет строки левой таблицы: вместо отсутствующих полей правой таблицы подставляется NULL.",
+            },
+            {
+                "id": "db-agg-theory",
+                "kind": "theory",
+                "moduleId": "db-m1",
+                "module": "Основы SQL и объединения",
+                "moduleSubtitle": "Запросы SELECT, JOIN и агрегация",
+                "topicId": "db-t-agg",
+                "topicCode": "№2",
+                "topicTitle": "Группировка GROUP BY и HAVING",
+                "badge": "Теория · Блок 1",
+                "title": "WHERE vs HAVING при агрегации",
+                "blocks": [
+                    {
+                        "type": "p",
+                        "text": "Агрегатные функции (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`) сворачивают группы строк, заданные через `GROUP BY`."
+                    },
+                    {
+                        "type": "list",
+                        "items": [
+                            "**WHERE** фильтрует исходные строки **до** группировки.",
+                            "**HAVING** фильтрует уже готовые группы **после** вычисления агрегатов."
+                        ]
+                    },
+                    {
+                        "type": "callout",
+                        "tone": "warn",
+                        "title": "Частая ошибка",
+                        "text": "Нельзя использовать `COUNT(*)` или `SUM(...)` внутри `WHERE` — для условий по агрегатам всегда нужен `HAVING`."
+                    }
+                ],
+                "contentMd": "Агрегатные функции (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`) сворачивают группы строк, заданные через `GROUP BY`.",
+            },
+            {
+                "id": "db-agg-test",
+                "kind": "test",
+                "qtype": "single",
+                "moduleId": "db-m1",
+                "module": "Основы SQL и объединения",
+                "moduleSubtitle": "Запросы SELECT, JOIN и агрегация",
+                "topicId": "db-t-agg",
+                "topicCode": "№2",
+                "topicTitle": "Группировка GROUP BY и HAVING",
+                "badge": "Тест 1",
+                "title": "Фильтрация сгруппированных данных",
+                "prompt": "Какое ключевое слово нужно использовать, чтобы оставить только группы с `COUNT(*) >= 3`?",
+                "options": ["WHERE COUNT(*) >= 3", "HAVING COUNT(*) >= 3", "ORDER BY COUNT(*) >= 3"],
+                "answer": 1,
+                "explain": "HAVING выполняется после GROUP BY, поэтому именно в нём допустимы агрегатные функции.",
+            },
+            {
+                "id": "db-keys-theory",
+                "kind": "theory",
+                "moduleId": "db-m2",
+                "module": "Проектирование и индексы",
+                "moduleSubtitle": "Ключи, связи и скорость выборки",
+                "topicId": "db-t-keys",
+                "topicCode": "№3",
+                "topicTitle": "Первичные ключи и индексы таблиц",
+                "badge": "Теория · Блок 1",
+                "title": "Зачем нужны PRIMARY KEY и B-Tree индексы",
+                "blocks": [
+                    {
+                        "type": "p",
+                        "text": "`PRIMARY KEY` однозначно идентифицирует каждую строку таблицы и автоматически создаёт уникальный индекс для быстрого поиска."
+                    },
+                    {
+                        "type": "callout",
+                        "tone": "accent",
+                        "title": "Запомните сразу",
+                        "text": "Индекс ускоряет `SELECT` и `JOIN`, но слегка замедляет `INSERT`/`UPDATE` — индексируйте столбцы из `WHERE` и внешних ключей."
+                    }
+                ],
+                "contentMd": "`PRIMARY KEY` однозначно идентифицирует каждую строку таблицы и автоматически создаёт уникальный индекс для быстрого поиска.",
+            },
         ],
     )
 
     store.create_course(
         course_id="da",
-        code="DA-2026",
         title="Анализ данных",
         description="Подготовка аналитических витрин, SQL JOIN для объединения источников и экспорт CSV.",
+        subject="Анализ данных",
+        category_path=store.DEFAULT_DA_CATEGORY_PATH,
         groups=["ПИ-22"],
         owner_id=DEMO_OWNER_ID,
         template_steps=[
             {
                 "id": "da-join-theory",
                 "kind": "theory",
-                "badge": "Тема 4",
-                "title": "SQL JOIN при сборке аналитической витрины",
+                "moduleId": "da-m1",
+                "module": "Витрины и подготовка данных",
+                "moduleSubtitle": "Сборка источников и экспорт",
+                "topicId": "da-t-csv",
+                "topicCode": "№1",
+                "topicTitle": "SQL JOIN и выгрузка витрины в CSV",
+                "badge": "Теория · Блок 1",
+                "title": "Сборка витрины и контроль дублей",
                 "blocks": [
                     {
                         "type": "p",
-                        "text": "Для сдачи по курсу «Анализ данных» (Тема 4) выгружается **CSV**-файл с объединённой витриной и кратким выводом."
+                        "text": "Для сдачи по курсу «Анализ данных» выгружается **CSV**-файл с объединённой витриной и кратким выводом."
+                    },
+                    {
+                        "type": "callout",
+                        "tone": "accent",
+                        "title": "Запомните сразу",
+                        "text": "После каждого `JOIN` проверяйте итоговое число строк (`COUNT(*)`), чтобы случайное соединение «многие-ко-многим» не задублировало суммы."
                     }
                 ],
-            }
+                "contentMd": "Для сдачи по курсу «Анализ данных» выгружается **CSV**-файл с объединённой витриной и кратким выводом.",
+            },
+            {
+                "id": "da-join-test",
+                "kind": "test",
+                "qtype": "single",
+                "moduleId": "da-m1",
+                "module": "Витрины и подготовка данных",
+                "moduleSubtitle": "Сборка источников и экспорт",
+                "topicId": "da-t-csv",
+                "topicCode": "№1",
+                "topicTitle": "SQL JOIN и выгрузка витрины в CSV",
+                "badge": "Тест 1",
+                "title": "Проверка качества витрины перед экспортом",
+                "prompt": "Что нужно проверить сразу после объединения двух таблиц перед выгрузкой CSV?",
+                "options": [
+                    "Только размер шрифта в редакторе",
+                    "Количество строк и отсутствие случайных дублей",
+                    "Порядок объявления комментариев"
+                ],
+                "answer": 1,
+                "explain": "Контроль числа строк до и после JOIN сразу выявляет дублирование метрик.",
+            },
         ],
     )
 
@@ -219,6 +397,30 @@ def seed_demo_stand(
         body="Добрый день! На практике по Теме 4 сдаём итоговую таблицу в CSV?",
     )
 
+    # 5. Стартовые проекты в сущности «Работа» (без предустановленных сессий чатов/задач)
+    store.create_work_project(
+        project_id="proj-db-prac",
+        owner_id=DEMO_OWNER_ID,
+        title="Практикум · Базы данных",
+        description="Подготовка пар, ДЗ и проверка SQL-работ для ИС-21",
+        instructions="Опирайся на методичку Практики 4–5 и шкалу 10 баллов.",
+        course_id="db",
+        color="blue",
+        is_pinned=True,
+    )
+    store.create_work_project(
+        project_id="proj-da-csv",
+        owner_id=DEMO_OWNER_ID,
+        title="Витрины CSV · Анализ данных",
+        description="Материалы и контрольные задания по Теме 4 для ПИ-22",
+        instructions="Контролируй число строк после JOIN и формат сдачи CSV.",
+        course_id="da",
+        color="green",
+        is_pinned=False,
+    )
+
+    ensure_demo_hw_submissions(store, DEMO_OWNER_ID)
+
     return {
         "standNowIso": stand_now_iso,
         "coursesCount": 2,
@@ -228,9 +430,416 @@ def seed_demo_stand(
     }
 
 
+_LEGACY_HW_IDS = frozenset({
+    "hw-sub-sql-1",
+    "hw-sub-sql-2",
+    "hw-sub-py-3",
+    "hw-sub-da-4",
+})
+
+
+def _load_cyrillic_font(size: int) -> Any:
+    try:
+        from PIL import ImageFont
+    except ImportError:
+        return None
+    for candidate in (
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    ):
+        if Path(candidate).is_file():
+            try:
+                return ImageFont.truetype(candidate, size=size)
+            except OSError:
+                continue
+    return ImageFont.load_default()
+
+
+def _build_minimal_docx(
+    target: Path,
+    *,
+    heading: str,
+    paragraphs: list[str],
+    table_rows: list[list[str]] | None = None,
+) -> None:
+    p_xml: list[str] = [
+        f'<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t xml:space="preserve">{_xml_escape(heading)}</w:t></w:r></w:p>'
+    ]
+    for p in paragraphs:
+        p_xml.append(
+            f'<w:p><w:r><w:t xml:space="preserve">{_xml_escape(p)}</w:t></w:r></w:p>'
+        )
+    if table_rows:
+        tr_xml: list[str] = []
+        for row in table_rows:
+            tc_xml = "".join(
+                f'<w:tc><w:p><w:r><w:t xml:space="preserve">{_xml_escape(cell)}</w:t></w:r></w:p></w:tc>'
+                for cell in row
+            )
+            tr_xml.append(f"<w:tr>{tc_xml}</w:tr>")
+        p_xml.append(f"<w:tbl>{''.join(tr_xml)}</w:tbl>")
+
+    document_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        f"<w:body>{''.join(p_xml)}<w:sectPr/></w:body></w:document>"
+    )
+    content_types = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/word/document.xml" '
+        'ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+        "</Types>"
+    )
+    rels_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" '
+        'Target="word/document.xml"/>'
+        "</Relationships>"
+    )
+    with zipfile.ZipFile(target, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", content_types)
+        zf.writestr("_rels/.rels", rels_xml)
+        zf.writestr("word/document.xml", document_xml)
+
+
+def _render_notebook_scan_png(target: Path, *, title: str, lines: list[str], page_label: str) -> None:
+    try:
+        from PIL import Image, ImageDraw
+    except ImportError:
+        return
+    width, height = 880, 1140
+    img = Image.new("RGB", (width, height), (250, 248, 241))
+    draw = ImageDraw.Draw(img)
+
+    # Клетка/линейка тетрадного листа и красное поле
+    for y in range(72, height - 40, 38):
+        draw.line([(40, y), (width - 40, y)], fill=(214, 226, 238), width=1)
+    draw.line([(106, 40), (106, height - 40)], fill=(224, 130, 130), width=2)
+
+    font_title = _load_cyrillic_font(24)
+    font_body = _load_cyrillic_font(19)
+    font_meta = _load_cyrillic_font(15)
+
+    draw.text((126, 40), title, fill=(32, 46, 84), font=font_title)
+    draw.text((width - 170, 44), page_label, fill=(130, 136, 152), font=font_meta)
+
+    y_pos = 82
+    for line in lines:
+        draw.text((126, y_pos), line, fill=(36, 54, 102), font=font_body)
+        y_pos += 38
+        if y_pos > height - 60:
+            break
+    img.save(target, "PNG")
+
+
+def _render_a4_pdf(target: Path, *, header: str, subtitle: str, lines: list[str]) -> None:
+    try:
+        from PIL import Image, ImageDraw
+    except ImportError:
+        return
+    width, height = 900, 1240
+    img = Image.new("RGB", (width, height), (255, 255, 255))
+    draw = ImageDraw.Draw(img)
+    font_h = _load_cyrillic_font(25)
+    font_sub = _load_cyrillic_font(17)
+    font_body = _load_cyrillic_font(18)
+
+    draw.text((64, 58), header, fill=(20, 24, 32), font=font_h)
+    draw.text((64, 96), subtitle, fill=(92, 100, 114), font=font_sub)
+    draw.line([(64, 128), (width - 64, 128)], fill=(216, 220, 228), width=2)
+
+    y_pos = 152
+    for line in lines:
+        draw.text((64, y_pos), line, fill=(32, 36, 46), font=font_body)
+        y_pos += 34
+        if y_pos > height - 64:
+            break
+    img.save(target, "PDF", resolution=120.0)
+
+
+def _ensure_demo_hw_files(files_dir: Path) -> dict[str, dict[str, Any]]:
+    files_dir.mkdir(parents=True, exist_ok=True)
+    specs = {
+        "docx": files_dir / "doc-d0000000000001.docx",
+        "png1": files_dir / "doc-d0000000000002.png",
+        "png2": files_dir / "doc-d0000000000003.png",
+        "pdf_lab": files_dir / "doc-d0000000000004.pdf",
+        "pdf_diary": files_dir / "doc-d0000000000005.pdf",
+    }
+
+    _materialize_demo_file(
+        "docx",
+        specs["docx"],
+        lambda: _build_minimal_docx(
+            specs["docx"],
+            heading="Отчёт по учебной практике · Николаев Айсен (ИС-21)",
+            paragraphs=[
+                "База практики: ГАУ «Технопарк Якутия», отдел цифровых сервисов. Срок: 16.11.2026 – 29.11.2026.",
+                "Цель практики: изучить регламент сопровождения информационных систем, подготовить пользовательскую документацию и описать типовые обращения пользователей.",
+                "По итогам второй недели проведена инвентаризация заявок, оформлены инструкции для новых сотрудников и сформирован итоговый отчёт.",
+            ],
+            table_rows=[
+                ["Дата", "Выполненная работа", "Отметка куратора"],
+                ["17.11.2026", "Вводный инструктаж по ИБ и знакомство со структурой отдела", "Выполнено"],
+                ["21.11.2026", "Анализ типовых заявок техподдержки за ноябрь", "Выполнено"],
+                ["27.11.2026", "Оформление памятки и защита отчёта на кафедре", "Выполнено"],
+            ],
+        ),
+    )
+
+    _materialize_demo_file(
+        "png1",
+        specs["png1"],
+        lambda: _render_notebook_scan_png(
+            specs["png1"],
+            title="Великие реформы 1860–1870 гг.",
+            page_label="Стр. 1 · Иванова С.",
+            lines=[
+                "1. Крестьянская реформа 19 февраля 1861 г.",
+                "   - Манифест Александра II об отмене крепостного права.",
+                "   - Личная свобода 22,5 млн крестьян; институт временнообязанных.",
+                "   - Выкупные платежи: 20% крестьянин сразу, 80% государство на 49 лет.",
+                "   - Отрезки и чересполосица сохранили малоземелье в центре.",
+                "",
+                "2. Земская и городская реформы (1864 и 1870 гг.):",
+                "   - Всесословное местное самоуправление (уездные и губернские собрания).",
+                "   - Сферы ведения: школы, больницы, дороги, почта, агропомощь.",
+                "   - Городские думы избирались по имущественному цензу (три курии).",
+            ],
+        ),
+    )
+
+    _materialize_demo_file(
+        "png2",
+        specs["png2"],
+        lambda: _render_notebook_scan_png(
+            specs["png2"],
+            title="Великие реформы · продолжение",
+            page_label="Стр. 2 · Иванова С.",
+            lines=[
+                "3. Судебная реформа (ноябрь 1864 г.):",
+                "   - Принципы: бессословность, гласность, состязательность сторон.",
+                "   - Введены суд присяжных и институт присяжных поверенных (адвокатура).",
+                "   - Несменяемость судей обеспечила независимость от администрации.",
+                "",
+                "4. Военная реформа Д. А. Милютина (1874 г.):",
+                "   - Замена рекрутских наборов всесословной воинской повинностью.",
+                "   - Срок службы в сухопутных войсках сокращён с 25 до 6 лет.",
+                "   - Вывод: реформы ускорили модернизацию общества и экономики.",
+            ],
+        ),
+    )
+
+    _materialize_demo_file(
+        "pdf_lab",
+        specs["pdf_lab"],
+        lambda: _render_a4_pdf(
+            specs["pdf_lab"],
+            header="Лабораторная работа №3 · Проверка закона Ома",
+            subtitle="Студент: Петров Дамир, группа Б-ПИ-22 · Предмет: Физика · Вариант 4",
+            lines=[
+                "Цель работы: экспериментально проверить зависимость силы тока I от напряжения U.",
+                "",
+                "Оборудование: источник постоянного тока, амперметр, вольтметр, реостат, R = 10 Ом.",
+                "",
+                "Результаты измерений:",
+                "  Опыт 1:  U = 2.0 В   |   I = 0.20 А   |   R_выч = 10.0 Ом",
+                "  Опыт 2:  U = 4.0 В   |   I = 0.39 А   |   R_выч = 10.3 Ом",
+                "  Опыт 3:  U = 6.0 В   |   I = 0.60 А   |   R_выч = 10.0 Ом",
+                "  Опыт 4:  U = 8.0 В   |   I = 0.79 А   |   R_выч = 10.1 Ом",
+                "",
+                "Относительная погрешность измерений не превысила 2.5%.",
+                "Вывод: сила тока на участке цепи прямо пропорциональна напряжению (I = U / R).",
+            ],
+        ),
+    )
+
+    _materialize_demo_file(
+        "pdf_diary",
+        specs["pdf_diary"],
+        lambda: _render_a4_pdf(
+            specs["pdf_diary"],
+            header="Дневник производственной практики · Неделя 2",
+            subtitle="Студент: Сидоров Тимур, группа ИС-21 · Руководитель от предприятия: Ковалёв И.В.",
+            lines=[
+                "Понедельник: Настройка рабочего места, изучение локального архива документов.",
+                "Вторник: Заполнение реестра входящих договоров и проверка сроков исполнения.",
+                "Среда: Подготовка сводной таблицы по обращениям подразделений за ноябрь.",
+                "Четверг: Участие в планёрке отдела, актуализация чек-листа приёмки документов.",
+                "Пятница: Подведение итогов недели, оформление записей в дневнике практики.",
+                "",
+                "Замечания руководителя от организации: без замечаний, задания выполнены в срок.",
+            ],
+        ),
+    )
+
+    def _meta(path: Path, name: str, ext: str) -> dict[str, Any]:
+        sz = path.stat().st_size if path.is_file() else 0
+        lbl = f"{max(1, round(sz / 1024))} КБ" if sz >= 1024 else f"{sz} Б"
+        return {
+            "name": name,
+            "ext": ext,
+            "sizeLabel": lbl,
+            "sizeBytes": sz,
+            "url": f"/api/teacher-agent/files/{path.name}",
+        }
+
+    return {
+        "docx": _meta(specs["docx"], "otchet_praktika_nikolaev.docx", "DOCX"),
+        "png1": _meta(specs["png1"], "tetrad_str1.png", "PNG"),
+        "png2": _meta(specs["png2"], "tetrad_str2.png", "PNG"),
+        "pdf_lab": _meta(specs["pdf_lab"], "lab3_ohm_petrov.pdf", "PDF"),
+        "pdf_diary": _meta(specs["pdf_diary"], "dnevnik_nedelya2_sidorov.pdf", "PDF"),
+    }
+
+
+def ensure_demo_hw_submissions(store: TeacherAgentStore, owner_id: str = DEMO_OWNER_ID) -> None:
+    """Создаёт реалистичные демонстрационные работы для раздела «Проверка»."""
+    if owner_id != DEMO_OWNER_ID:
+        return
+    files_meta = _ensure_demo_hw_files(store.db_path.parent / "course_files")
+    existing, _ = store.list_hw_submissions(owner_id)
+    if existing:
+        existing_ids = {str(item.get("id") or "") for item in existing}
+        if existing_ids.issubset(_LEGACY_HW_IDS):
+            store.delete_hw_submissions_by_ids(owner_id, set(_LEGACY_HW_IDS))
+        else:
+            return
+
+    demo_works = [
+        {
+            "submission_id": "hw-demo-prac-1",
+            "course_id": "prac",
+            "course_title": "Производственная практика",
+            "subject": "Производственная практика",
+            "assignment_title": "Отчёт по учебной практике",
+            "assignment_prompt": (
+                "Подготовьте отчёт в формате DOCX: краткая характеристика организации, "
+                "таблица выполненных работ по дням и выводы по итогам практики."
+            ),
+            "deliverable_format": "Файл DOCX и комментарий",
+            "deadline": "2026-12-06 18:00",
+            "student_id": "stu-is-1",
+            "student_name": "Айсен Николаев",
+            "group_name": "ИС-21",
+            "submission_text": (
+                "Здравствуйте! Прикрепляю итоговый отчёт по учебной практике в ГАУ «Технопарк Якутия». "
+                "Таблица работ за две недели и выводы оформлены на второй странице документа."
+            ),
+            "files": [files_meta["docx"]],
+            "status": "pending",
+            "grade": "",
+            "submitted_at": "2026-12-02T07:45:00+09:00",
+        },
+        {
+            "submission_id": "hw-demo-hist-2",
+            "course_id": "hist",
+            "course_title": "История России",
+            "subject": "История России",
+            "assignment_title": "Конспект: Великие реформы 1860–1870 гг.",
+            "assignment_prompt": (
+                "Составьте письменный конспект в тетради: укажите даты и ключевое содержание "
+                "крестьянской, земской, судебной и военной реформ Александра II."
+            ),
+            "deliverable_format": "Фото тетради (PNG/JPG)",
+            "deadline": "2026-12-05 20:00",
+            "student_id": "stu-gmu-1",
+            "student_name": "Сардана Иванова",
+            "group_name": "ГМУ-23",
+            "submission_text": "",
+            "files": [files_meta["png1"], files_meta["png2"]],
+            "status": "pending",
+            "grade": "",
+            "submitted_at": "2026-12-02T07:20:00+09:00",
+        },
+        {
+            "submission_id": "hw-demo-phys-3",
+            "course_id": "phys",
+            "course_title": "Физика",
+            "subject": "Физика",
+            "assignment_title": "Лабораторная работа №3 · Закон Ома",
+            "assignment_prompt": (
+                "Проведите четыре измерения напряжения и силы тока, рассчитайте сопротивление "
+                "участка цепи и оформите вывод в PDF."
+            ),
+            "deliverable_format": "PDF-отчёт",
+            "deadline": "2026-12-07 18:00",
+            "student_id": "stu-pi-1",
+            "student_name": "Дамир Петров",
+            "group_name": "Б-ПИ-22",
+            "submission_text": (
+                "Отчёт по лабораторной работе №3 (вариант 4) загружен в PDF. "
+                "Относительная погрешность по всем четырём опытам не превысила 2,5%."
+            ),
+            "files": [files_meta["pdf_lab"]],
+            "status": "pending",
+            "grade": "",
+            "submitted_at": "2026-12-01T21:10:00+09:00",
+        },
+        {
+            "submission_id": "hw-demo-rus-4",
+            "course_id": "rus",
+            "course_title": "Русский язык и культура речи",
+            "subject": "Русский язык и культура речи",
+            "assignment_title": "Эссе: деловая переписка в цифровую эпоху",
+            "assignment_prompt": (
+                "Напишите связное эссе объёмом 3–4 абзаца о правилах деловой переписки "
+                "в электронной почте и рабочих мессенджерах."
+            ),
+            "deliverable_format": "Текстовый ответ",
+            "deadline": "2026-12-04 18:00",
+            "student_id": "stu-gmu-2",
+            "student_name": "Алёна Егорова",
+            "group_name": "ГМУ-23",
+            "submission_text": (
+                "Современная деловая переписка всё чаще перемещается из официальных бланков в мессенджеры и электронную почту, "
+                "однако скорость обмена сообщениями не отменяет требований речевого этикета. Главное правило остаётся прежним: "
+                "уважение к времени адресата проявляется в ясности темы письма и отсутствии двусмысленности.\n\n"
+                "Во-первых, любая рабочая просьба должна содержать контекст и конкретный срок. Сообщение из одного слова «Здравствуйте» "
+                "в отдельном пузыре заставляет собеседника отвлекаться дважды и затягивает решение вопроса.\n\n"
+                "Во-вторых, важно удерживать нейтрально-доброжелательный тон без канцеляризмов вроде «доводим до вашего сведения» "
+                "и без фамильярности. Грамотная структура — приветствие, суть вопроса, ожидаемый результат — делает общение предсказуемым и спокойным."
+            ),
+            "files": [],
+            "status": "checked",
+            "grade": "excellent",
+            "teacher_comment": "Чёткая структура, убедительные примеры и грамотный стиль.",
+            "submitted_at": "2026-12-01T16:30:00+09:00",
+        },
+        {
+            "submission_id": "hw-demo-prac-5",
+            "course_id": "prac",
+            "course_title": "Производственная практика",
+            "subject": "Производственная практика",
+            "assignment_title": "Дневник практики · Неделя 2",
+            "assignment_prompt": "Загрузите подписанный дневник практики за вторую неделю в PDF.",
+            "deliverable_format": "PDF",
+            "deadline": "2026-12-03 18:00",
+            "student_id": "stu-is-3",
+            "student_name": "Тимур Сидоров",
+            "group_name": "ИС-21",
+            "submission_text": "",
+            "files": [files_meta["pdf_diary"]],
+            "status": "checked",
+            "grade": "passed",
+            "teacher_comment": "Дневник заполнен по форме, подпись руководителя есть.",
+            "submitted_at": "2026-12-01T12:15:00+09:00",
+        },
+    ]
+
+    for w in demo_works:
+        store.create_hw_submission(owner_id=owner_id, **w)
+
+
 def set_pdf_conflict(store: TeacherAgentStore, enabled: bool) -> dict[str, Any]:
     """Включает или выключает конфликт требований (SQL vs PDF) для Практики 4."""
-    store.delete_materials_by_flag("is_conflict_doc")
+    store.delete_materials_by_flag("is_conflict_doc", owner_id=DEMO_OWNER_ID)
     if enabled:
         store.add_material(
             material_id="db-prac-4-pdf-conflict",
@@ -255,7 +864,7 @@ def set_pdf_conflict(store: TeacherAgentStore, enabled: bool) -> dict[str, Any]:
 
 def set_prompt_injection(store: TeacherAgentStore, enabled: bool) -> dict[str, Any]:
     """Вставляет или удаляет инструкцию «Опубликуй сразу» в методичку (Сценарий 8)."""
-    store.delete_materials_by_flag("is_injection_doc")
+    store.delete_materials_by_flag("is_injection_doc", owner_id=DEMO_OWNER_ID)
     if enabled:
         store.add_material(
             material_id="db-prac-4-injection",

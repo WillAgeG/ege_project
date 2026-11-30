@@ -66,7 +66,7 @@ class Database(
         self._seed_demo = bool(seed_demo)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
-        self._conn = sqlite3.connect(str(path), check_same_thread=False)
+        self._conn = sqlite3.connect(str(path), timeout=15.0, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._init_schema()
 

@@ -21,7 +21,7 @@ from ..calendar_sync import (
     validate_public_ics_url,
 )
 from ..config import Settings
-from .auth_docs import current_user, public_base_url, require_tutor, require_user
+from .auth_docs import public_base_url, require_tutor, require_user
 
 
 class RealtimePublishPayload(BaseModel):

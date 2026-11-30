@@ -11,6 +11,20 @@
   const { icon } = EGE.ui || { icon: () => "" };
 
   const CHAT_LS_KEY = "vektor-ege:chats";
+  const STU_FAV_LS_KEY = "vektor-ege:stu-fav-threads";
+  const SUPPORT_THREAD_ID = "support:vektor";
+  const SUPPORT_LS_KEY = "vektor-ege:support-chat";
+  const SUPPORT_AVATAR_SVG = '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 13v-1a8 8 0 0 1 16 0v1"/><path d="M4 14a2 2 0 0 1 2-2h1a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1H6a2 2 0 0 1-2-2v-2Z"/><path d="M20 14a2 2 0 0 0-2-2h-1a1 1 0 0 0-1 1v4a1 1 0 0 0 1 1h1a2 2 0 0 0 2-2v-2Z"/><path d="M18 18v1a3 3 0 0 1-3 3h-3"/></svg>';
+  const SUPPORT_QUICK_REPLIES_STUDENT = [
+    ["Вопрос по оплате", "Здравствуйте! У меня вопрос по оплате занятия."],
+    ["Не работает видеозвонок", "Здравствуйте! Нужна помощь с подключением к видеозвонку."],
+    ["Нашли ошибку", "Здравствуйте! Хочу сообщить об ошибке на платформе."]
+  ];
+  const SUPPORT_QUICK_REPLIES_TUTOR = [
+    ["Вопрос по выплате", "Здравствуйте! У меня вопрос по балансу или выводу средств."],
+    ["Помощь с расписанием", "Здравствуйте! Подскажите по работе календаря и расписания."],
+    ["Нашли ошибку", "Здравствуйте! Хочу сообщить об ошибке на платформе."]
+  ];
   const SEEN_TM_NOTIFS_KEY = "vektor-ege:seen-tm-notifs";
   const _seenTmNotifIds = new Set();
   const MAX_CHAT_FILE_BYTES = 20 * 1024 * 1024;
@@ -35,8 +49,8 @@
   };
   const WD_SHORT = ["Вс", "Пн", "Вт", "Ср", "Чт", "Пт", "Сб"];
   const MON_SHORT = ["янв.", "фев.", "мар.", "апр.", "мая", "июн.", "июл.", "авг.", "сен.", "окт.", "нояб.", "дек."];
-  const RECEIPT_SENT_SVG = '<svg width="14" height="10" viewBox="0 0 16 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1.5 6.3 5.7 10.2 14.5 1.8"/></svg>';
-  const RECEIPT_READ_SVG = '<svg width="18" height="10" viewBox="0 0 20 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1.2 6.3 5.2 10.2 13.8 1.8"/><path d="M8.5 8.2 10.0 10.2 18.6 1.8"/></svg>';
+  const RECEIPT_SENT_SVG = '<svg width="14" height="11" viewBox="0 0 16 12" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1.6 6.4 5.5 10.2 14.2 1.8"/></svg>';
+  const RECEIPT_READ_SVG = '<svg width="18" height="11" viewBox="0 0 20 12" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1.2 6.4 5.0 10.2 13.4 1.8"/><path d="M8.6 8.3 10.2 10.2 18.6 1.8"/></svg>';
 
   function isMessageReadByOther(msg, viewerRole) {
     if (!msg || typeof msg !== "object") return false;
@@ -124,7 +138,139 @@
     if (ui.messenger.editingTmThreadId == null) ui.messenger.editingTmThreadId = "";
     if (ui.messenger.tmError == null) ui.messenger.tmError = "";
     if (ui.messenger.loadedRole == null) ui.messenger.loadedRole = "";
+    if (!Array.isArray(ui.messenger.favoriteThreads)) {
+      ui.messenger.favoriteThreads = readStuFavThreads();
+    }
     return ui.messenger;
+  }
+
+  function readStuFavThreads() {
+    try {
+      if (typeof localStorage === "undefined") return [];
+      const raw = localStorage.getItem(STU_FAV_LS_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed.filter((x) => typeof x === "string" && x) : [];
+    } catch (_) {
+      return [];
+    }
+  }
+
+  function writeStuFavThreads(list) {
+    try {
+      if (typeof localStorage === "undefined") return;
+      localStorage.setItem(STU_FAV_LS_KEY, JSON.stringify(Array.isArray(list) ? list : []));
+    } catch (_) {}
+  }
+
+  function getFavoriteThreadIds() {
+    const ms = ensureMessengerState();
+    return Array.isArray(ms.favoriteThreads) ? ms.favoriteThreads.slice() : [];
+  }
+
+  function toggleFavoriteThread(threadId) {
+    const tid = String(threadId || "").trim();
+    if (!tid) return false;
+    const ms = ensureMessengerState();
+    const cur = Array.isArray(ms.favoriteThreads) ? ms.favoriteThreads.slice() : [];
+    const idx = cur.indexOf(tid);
+    const added = idx < 0;
+    if (added) cur.push(tid);
+    else cur.splice(idx, 1);
+    ms.favoriteThreads = cur;
+    writeStuFavThreads(cur);
+    return added;
+  }
+
+  function isSupportThread(threadId) {
+    return String(threadId || "").trim() === SUPPORT_THREAD_ID;
+  }
+
+  function defaultSupportWelcomeMsg() {
+    return {
+      id: "support-welcome",
+      threadId: SUPPORT_THREAD_ID,
+      senderRole: "support",
+      senderName: "Техподдержка Вектор",
+      body: "Здравствуйте! Это техподдержка Вектор. Напишите любой вопрос по занятиям, оплате, курсам или работе сайта — можно прикрепить скриншот или файл.",
+      attachments: [],
+      readByStudent: true,
+      readByTutor: true,
+      createdAt: ""
+    };
+  }
+
+  function readSupportMessages() {
+    let list = [];
+    try {
+      if (typeof localStorage !== "undefined") {
+        const raw = localStorage.getItem(SUPPORT_LS_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) list = parsed.filter((m) => m && typeof m === "object");
+        }
+      }
+    } catch (_) {}
+    if (!list.length) return [defaultSupportWelcomeMsg()];
+    return list;
+  }
+
+  function writeSupportMessages(list) {
+    try {
+      if (typeof localStorage === "undefined") return;
+      const clean = (Array.isArray(list) ? list : []).slice(-120);
+      localStorage.setItem(SUPPORT_LS_KEY, JSON.stringify(clean));
+    } catch (_) {}
+  }
+
+  function getSupportThread() {
+    const ms = ensureMessengerState();
+    const cached = Array.isArray(ms.messagesByThread[SUPPORT_THREAD_ID])
+      ? ms.messagesByThread[SUPPORT_THREAD_ID]
+      : readSupportMessages();
+    if (!Array.isArray(ms.messagesByThread[SUPPORT_THREAD_ID])) {
+      ms.messagesByThread[SUPPORT_THREAD_ID] = cached;
+    }
+    const nonWelcome = cached.filter((m) => m && m.id !== "support-welcome");
+    const lastMsg = nonWelcome.length ? nonWelcome[nonWelcome.length - 1] : null;
+    const preview = lastMsg
+      ? (lastMsg.body || attachmentsPreviewText(lastMsg.attachments) || "Напишите нам — поможем с любым вопросом")
+      : "Напишите нам — поможем с любым вопросом";
+    return {
+      threadId: SUPPORT_THREAD_ID,
+      isSupport: true,
+      pinned: true,
+      bookingId: null,
+      tutorId: "",
+      counterpartName: "Техподдержка",
+      subjectName: "Поддержка Вектор · Ответим в чате",
+      priceRub: 0,
+      slotLabel: "",
+      status: "direct",
+      telemostUrl: "",
+      lastMessage: preview,
+      lastSenderRole: lastMsg ? String(lastMsg.senderRole || "") : "support",
+      lastReadByStudent: true,
+      lastReadByTutor: true,
+      lastAt: lastMsg ? String(lastMsg.createdAt || "") : "",
+      lastMessageAt: lastMsg ? String(lastMsg.createdAt || "") : "",
+      unreadCount: 0,
+      messageCount: nonWelcome.length
+    };
+  }
+
+  function matchesSupportQuery(query, supportTh) {
+    const q = String(query || "").trim().toLowerCase();
+    if (!q) return true;
+    const hay = [
+      "техподдержка",
+      "поддержка",
+      "support",
+      "помощь",
+      "вектор",
+      supportTh && supportTh.lastMessage
+    ].join(" ").toLowerCase();
+    return hay.includes(q);
   }
 
   function readLocalChats() {
@@ -187,6 +333,25 @@
     const d = new Date(tsOrIso);
     if (Number.isNaN(d.getTime())) return "";
     return String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0");
+  }
+
+  function formatThreadListTime(th) {
+    if (!th || typeof th !== "object") return "";
+    const direct = formatTimeShort(th.lastMessageAt || th.lastAt || th.bookingAt);
+    if (direct) return direct;
+    const lbl = String(th.createdLabel || "").trim();
+    if (lbl) {
+      const mMatch = /(\d+)\s*мин/i.exec(lbl);
+      if (mMatch) return formatTimeShort(Date.now() - Number(mMatch[1]) * 60000);
+      const hMatch = /(\d+)\s*ч/i.exec(lbl);
+      if (hMatch) return formatTimeShort(Date.now() - Number(hMatch[1]) * 3600000);
+      if (/вчера/i.test(lbl)) {
+        const hr = String(th.hour || "").trim();
+        return /^\d{1,2}:\d{2}$/.test(hr) ? hr : "Вчера";
+      }
+    }
+    const hr = String(th.hour || "").trim();
+    return /^\d{1,2}:\d{2}$/.test(hr) ? hr : "";
   }
 
   function parseTimestampMs(raw) {
@@ -436,6 +601,7 @@
       lastMessageAt: "",
       lastMessageSeq: 0,
       bookingAt: String(bk.updatedAt || bk.createdAt || ""),
+      createdLabel: String(bk.createdLabel || ""),
       unreadCount: 0,
       messageCount: 0
     };
@@ -676,6 +842,12 @@
 
   function getThreadMessages(threadId) {
     const ms = ensureMessengerState();
+    if (isSupportThread(threadId)) {
+      if (!Array.isArray(ms.messagesByThread[SUPPORT_THREAD_ID])) {
+        ms.messagesByThread[SUPPORT_THREAD_ID] = readSupportMessages();
+      }
+      return ms.messagesByThread[SUPPORT_THREAD_ID];
+    }
     const cached = ms.messagesByThread[threadId];
     if (Array.isArray(cached)) return cached;
     if (!isBackendAuthed()) {
@@ -737,7 +909,7 @@
   }
 
   function markThreadRead(threadId) {
-    if (!threadId) return;
+    if (!threadId || isSupportThread(threadId)) return;
     const ms = ensureMessengerState();
     const ui = getUi();
     const viewerRole = ui.role === "tutor" ? "tutor" : "student";
@@ -780,6 +952,11 @@
     const ms = ensureMessengerState();
     const ui = getUi();
     if (!threadId) return Promise.resolve([]);
+    if (isSupportThread(threadId)) {
+      const list = getThreadMessages(SUPPORT_THREAD_ID);
+      triggerRender(true);
+      return Promise.resolve(list);
+    }
     markThreadRead(threadId);
     if (!isBackendAuthed()) {
       const list = getThreadMessages(threadId);
@@ -854,10 +1031,17 @@
 
   function openThread(threadId, opts) {
     opts = opts || {};
+    const ui = getUi();
     const ms = ensureMessengerState();
     const cleanId = String(threadId || "").trim();
     if (!cleanId) return;
     ms.activeThreadId = cleanId;
+    if (ui && ui.role === "tutor" && EGE.views && EGE.views.tutorCabinet && typeof EGE.views.tutorCabinet.tState === "function") {
+      const tSt = EGE.views.tutorCabinet.tState();
+      if (tSt && typeof tSt === "object") {
+        tSt.allActiveKind = "student";
+      }
+    }
     ms.error = "";
     ms.notice = "";
     ms.editingTmThreadId = "";
@@ -1015,6 +1199,100 @@
 
     ms.error = "";
     ms.notice = "";
+    if (isSupportThread(cleanTid)) {
+      const localAtts = pending.map((p, idx) => ({
+        id: p.id || ("sup-att-" + Date.now() + "-" + idx),
+        filename: p.name || "Файл",
+        contentType: p.type || (p.isImage ? "image/png" : "application/octet-stream"),
+        sizeBytes: Number(p.size || 0),
+        isImage: !!p.isImage,
+        url: p.isImage ? safePreviewSrc(p.previewUrl || p.dataUrl) : ""
+      }));
+      const msgObj = {
+        id: "sup-u-" + Date.now() + "-" + Math.floor(Math.random() * 1000),
+        threadId: SUPPORT_THREAD_ID,
+        senderRole: viewerRole,
+        senderName,
+        body: body.slice(0, 2000),
+        attachments: localAtts,
+        readByStudent: true,
+        readByTutor: true,
+        createdAt: new Date().toISOString(),
+        _localSeq: nextLocalMessageSeq(ms)
+      };
+      const cur = getThreadMessages(SUPPORT_THREAD_ID).slice();
+      cur.push(msgObj);
+      ms.messagesByThread[SUPPORT_THREAD_ID] = cur;
+      writeSupportMessages(cur);
+      ms.pendingFiles = [];
+      ms.draft = "";
+      triggerRender(true);
+
+      const nowMs = Date.now();
+      const recentAck = cur.some((m) => {
+        if (!m || m.id === "support-welcome" || m.senderRole !== "support") return false;
+        const ts = parseTimestampMs(m.createdAt);
+        return ts > 0 && (nowMs - ts) < 120000;
+      });
+      const appendSupportAck = (ticketId) => {
+        if (recentAck) return;
+        const latestCur = getThreadMessages(SUPPORT_THREAD_ID).slice();
+        const ackObj = {
+          id: "support-ack-" + Date.now() + "-" + Math.floor(Math.random() * 1000),
+          threadId: SUPPORT_THREAD_ID,
+          senderRole: "support",
+          senderName: "Техподдержка Вектор",
+          body: ticketId
+            ? ("Спасибо! Обращение #" + ticketId + " передано в техподдержку Вектор. Ответим вам в ближайшее время.")
+            : "Спасибо! Ваше обращение получено техподдержкой Вектор. Ответим вам в ближайшее время.",
+          attachments: [],
+          readByStudent: true,
+          readByTutor: true,
+          createdAt: new Date().toISOString(),
+          _localSeq: nextLocalMessageSeq(ms)
+        };
+        latestCur.push(ackObj);
+        ms.messagesByThread[SUPPORT_THREAD_ID] = latestCur;
+        writeSupportMessages(latestCur);
+        triggerRender(true);
+      };
+
+      if (st && st.backend && typeof fetch === "function" && typeof FormData !== "undefined") {
+        try {
+          const fd = new FormData();
+          const msgText = body || ("Вложение: " + localAtts.map((a) => a.filename).join(", "));
+          const safeMsg = msgText.length >= 3 ? msgText : (msgText + "   ");
+          fd.append("kind", "bug");
+          fd.append("subject", "Техподдержка (чат)");
+          fd.append("message", safeMsg.slice(0, 4000));
+          fd.append("author_name", String(senderName || (viewerRole === "tutor" ? "Преподаватель" : "Ученик")).slice(0, 120));
+          fd.append("page_url", (typeof location !== "undefined" && location.href ? String(location.href) : "").slice(0, 500));
+          fd.append("context_json", JSON.stringify({ source: "support-chat", role: viewerRole }));
+          pending.forEach((p) => {
+            if (p && p.file) fd.append("files", p.file, p.name || "attachment.bin");
+          });
+          return fetch("/api/feedback", {
+            method: "POST",
+            credentials: "same-origin",
+            body: fd
+          }).then((res) => (res && typeof res.json === "function" ? res.json().catch(() => null) : null))
+            .then((data) => {
+              const tId = data && data.ok && data.ticket && data.ticket.id ? String(data.ticket.id) : "";
+              appendSupportAck(tId);
+              return msgObj;
+            })
+            .catch(() => {
+              appendSupportAck("");
+              return msgObj;
+            });
+        } catch (_) {
+          appendSupportAck("");
+          return Promise.resolve(msgObj);
+        }
+      }
+      appendSupportAck("");
+      return Promise.resolve(msgObj);
+    }
     if (!isBackendAuthed()) {
       const localAtts = pending.map((p, idx) => ({
         id: p.id || ("loc-att-" + Date.now() + "-" + idx),
@@ -1577,31 +1855,42 @@
     </div>`;
   }
 
-  function renderThreadItemHTML(th, activeId, compact) {
+  function renderThreadItemHTML(th, activeId, compact, actionName) {
     const isAct = activeId && activeId === th.threadId;
-    const stLabel = STATUS_LABELS[th.status] || th.status || "";
+    const isSup = Boolean(th && th.isSupport);
     const unread = Math.max(0, Number(th.unreadCount || 0));
     const ui = getUi();
     const viewerRole = ui.role === "tutor" ? "tutor" : "student";
-    const meta = computeThreadLessonMeta(th);
-    const payPillHTML = (meta.showPayment && viewerRole === "student")
-      ? `<span class="mc-thread-pay ${meta.isPaid ? "is-paid" : "is-unpaid"}">${meta.isFree ? "Бесплатно" : (meta.isPaid ? "Оплачен" : "Не оплачен")}</span>`
+    const msgCount = Number(th.messageCount || 0);
+    const showListReceipt = !isSup && (msgCount > 0
+      ? String(th.lastSenderRole || "") === viewerRole
+      : (viewerRole === "tutor" && th.status === "accepted"));
+    const receiptRead = msgCount > 0
+      ? (viewerRole === "tutor" ? Boolean(th.lastReadByStudent) : Boolean(th.lastReadByTutor))
+      : true;
+    const listReceiptHTML = showListReceipt ? renderReadReceiptHTML(receiptRead, true) : "";
+    const listTime = formatThreadListTime(th);
+    const previewText = String(th.lastMessage || "Нажмите, чтобы написать").replace(/^Запрос:\s*/i, "");
+    const openAct = String(actionName || "mc-open-thread");
+    const starHTML = isSup ? '<span class="mc-support-star" title="Закреплённый чат техподдержки" aria-label="Закреплён со звёздочкой">★</span>' : "";
+    const avatarHTML = isSup
+      ? `<span class="avatar is-support" aria-hidden="true">${SUPPORT_AVATAR_SVG}</span>`
+      : `<span class="avatar" aria-hidden="true">${esc(initials(th.counterpartName || "П"))}</span>`;
+    const unreadBadgeHTML = unread > 0
+      ? `<span class="mc-avatar-unread num" aria-hidden="true">${unread > 99 ? "99+" : unread}</span>`
       : "";
-    const showListReceipt = Number(th.messageCount || 0) > 0 && String(th.lastSenderRole || "") === viewerRole;
-    const listReceiptHTML = showListReceipt
-      ? renderReadReceiptHTML(viewerRole === "tutor" ? Boolean(th.lastReadByStudent) : Boolean(th.lastReadByTutor), true)
-      : "";
-    return `<button type="button" class="mc-thread-item${isAct ? " is-active" : ""}${unread > 0 ? " is-unread" : ""}" data-a="mc-open-thread" data-thread-id="${esc(th.threadId)}"${th.bookingId ? ` data-booking-id="${esc(th.bookingId)}"` : ""}${compact ? ' data-mc-mode="page"' : ""}>
-      <span class="avatar" aria-hidden="true">${esc(initials(th.counterpartName || "П"))}</span>
+    return `<button type="button" class="mc-thread-item${isSup ? " is-support" : ""}${isAct ? " is-active" : ""}${unread > 0 ? " is-unread" : ""}" data-a="${esc(openAct)}" data-thread-id="${esc(th.threadId)}"${th.bookingId ? ` data-booking-id="${esc(th.bookingId)}"` : ""}${compact ? ' data-mc-mode="page"' : ""}>
+      <span class="mc-avatar-wrap">${avatarHTML}${unreadBadgeHTML}</span>
       <span class="mc-thread-copy">
         <span class="mc-thread-top">
           <b class="mc-thread-name">${esc(th.counterpartName || "Диалог")}</b>
-          <span class="mc-thread-time-wrap">${listReceiptHTML}<span class="mc-thread-time num">${esc(formatTimeShort(th.lastAt) || stLabel)}</span></span>
+          <span class="mc-thread-time-wrap">${starHTML}${listReceiptHTML}${listTime ? `<span class="mc-thread-time num">${esc(listTime)}</span>` : ""}</span>
         </span>
-        <span class="mc-thread-sub">${esc(th.subjectName || "Занятие")}${meta.nextLessonLabel ? ` · ${esc(meta.nextLessonLabel)}` : (th.slotLabel ? ` · ${esc(th.slotLabel)}` : "")}${payPillHTML ? ` · ${payPillHTML}` : ""}</span>
-        <span class="mc-thread-prev">${esc(th.lastMessage || "Нажмите, чтобы написать")}</span>
+        <span class="mc-thread-bottom">
+          <span class="mc-thread-prev">${esc(previewText)}</span>
+          ${unread > 0 ? `<span class="mc-thread-badge num">${unread}</span>` : ""}
+        </span>
       </span>
-      ${unread > 0 ? `<span class="mc-thread-badge num">${unread}</span>` : ""}
     </button>`;
   }
 
@@ -1746,6 +2035,7 @@
   }
 
   function renderLessonBarHTML(th, viewerRole) {
+    if (!th || th.isSupport) return "";
     const ms = ensureMessengerState();
     const meta = computeThreadLessonMeta(th, viewerRole);
     const stMkt = getMkt();
@@ -1796,6 +2086,10 @@
         </form>`
       : "";
 
+    if (!meta.nextLessonLabel && !meta.showPayment && !meta.priceRub && !meta.isFree && !tm && !canEditTm && !isEditingTm) {
+      return "";
+    }
+
     return `<div class="mc-lesson-bar${(isUnpaidStu || isUnpaidTut) ? " is-unpaid" : ""}">
       <div class="mc-lesson-info">
         <div class="mc-lesson-top">${nearestInfo}${payPillHTML}</div>
@@ -1810,6 +2104,7 @@
     const ms = ensureMessengerState();
     const effFileId = fileInputId || "mc-files";
     const msgs = getThreadMessages(th.threadId);
+    const isDirectChat = th.status === "direct" || !th.bookingId;
     const bubblesHTML = msgs.length
       ? msgs.map((m) => {
           const isMe = String(m.senderRole || "") === viewerRole;
@@ -1829,16 +2124,22 @@
         }).join("")
       : `<div class="mc-empty-thread">
           <b>Начните переписку с ${esc(th.counterpartName || "собеседником")}</b>
-          <span class="small muted">Договоритесь о темах урока, прикрепите задание (фото или файл до 20 МБ)${viewerRole === "student" ? " или отправьте автонапоминание ниже" : " или выберите быстрый вопрос ниже"}.</span>
+          <span class="small muted">${isDirectChat
+            ? "Напишите сообщение или прикрепите файл (фото или документ до 20 МБ)."
+            : `Договоритесь о темах урока, прикрепите задание (фото или файл до 20 МБ)${viewerRole === "student" ? " или отправьте автонапоминание ниже" : " или выберите быстрый вопрос ниже"}.`}</span>
         </div>`;
 
+    const isSup = Boolean(th && th.isSupport);
     const hasMessages = msgs.length > 0 || Number(th.messageCount || 0) > 0;
-    const remindChipHTML = viewerRole === "student"
+    const hasUserSupportMsg = isSup && msgs.some((m) => m && m.senderRole === viewerRole);
+    const remindChipHTML = (viewerRole === "student" && !isSup)
       ? `<button type="button" class="mc-quick-pill is-remind" data-a="mc-remind-lesson" data-thread-id="${esc(th.threadId)}"${ms.busy ? " disabled" : ""} title="Отправить напоминание в чат и уведомить преподавателя в мессенджерах через платформу">${icon("bell")}<span>Напомнить об уроке · уведомить</span></button>`
       : "";
-    const quickChipsHTML = hasMessages
-      ? ""
-      : QUICK_REPLIES.map(([lbl, fullTxt]) => `<button type="button" class="mc-quick-pill" data-a="mc-quick-reply" data-thread-id="${esc(th.threadId)}" data-text="${esc(fullTxt)}">${esc(lbl)}</button>`).join("");
+    const quickChipsHTML = isSup
+      ? (hasUserSupportMsg ? "" : (viewerRole === "tutor" ? SUPPORT_QUICK_REPLIES_TUTOR : SUPPORT_QUICK_REPLIES_STUDENT).map(([lbl, fullTxt]) => `<button type="button" class="mc-quick-pill" data-a="mc-quick-reply" data-thread-id="${esc(th.threadId)}" data-text="${esc(fullTxt)}">${esc(lbl)}</button>`).join(""))
+      : ((hasMessages || isDirectChat)
+        ? ""
+        : QUICK_REPLIES.map(([lbl, fullTxt]) => `<button type="button" class="mc-quick-pill" data-a="mc-quick-reply" data-thread-id="${esc(th.threadId)}" data-text="${esc(fullTxt)}">${esc(lbl)}</button>`).join(""));
     const quickHTML = (remindChipHTML || quickChipsHTML)
       ? `<div class="mc-quick-row" role="group" aria-label="Быстрые автосообщения">${remindChipHTML}${quickChipsHTML}</div>`
       : "";
@@ -1867,7 +2168,7 @@
       : "";
 
     return `${renderLessonBarHTML(th, viewerRole)}
-      <div class="mc-messages" aria-live="polite">
+      <div class="mc-messages" data-mc-key="${esc(th.threadId)}" data-msg-count="${msgs.length}" aria-live="polite">
         ${ms.loading ? '<div class="small muted">Загружаем сообщения…</div>' : bubblesHTML}
       </div>
       ${quickHTML}
@@ -1878,7 +2179,7 @@
         <label class="mc-attach-btn" for="${esc(effFileId)}" title="Прикрепить фото или файл (до 20 МБ)" aria-label="Прикрепить фото или файл">${icon("plus")}</label>
         <input class="sr" id="${esc(effFileId)}" type="file" multiple accept="${CHAT_ACCEPT}">
         <label class="sr" for="${esc(inputId)}">Сообщение</label>
-        <input class="input mc-input" id="${esc(inputId)}" type="text" maxlength="2000" autocomplete="off" placeholder="Напишите сообщение…" value="${esc(ms.draft || "")}">
+        <input class="input mc-input" id="${esc(inputId)}" type="text" maxlength="2000" autocomplete="off" placeholder="${isSup ? "Напишите в техподдержку…" : "Напишите сообщение…"}" value="${esc(ms.draft || "")}">
         <button type="submit" class="btn mc-send-btn" aria-label="Отправить сообщение"${ms.busy ? " disabled" : ""}>${icon("send")}</button>
       </form>`;
   }
@@ -1898,7 +2199,7 @@
     </button>`;
     if (!ms.open) return `${fabHTML}${renderLightboxHTML(false)}`;
 
-    const guestGate = Boolean(st && st.backend && !st.user && !ui.guest && !ui.demoAuthed);
+    const guestGate = Boolean(st && st.backend && !st.user && !ui.guest && !ui.demoAuthed) && !isSupportThread(ms.activeThreadId);
     let panelBody = "";
     if (guestGate) {
       panelBody = `<div class="mc-panel-head">
@@ -1910,17 +2211,23 @@
           <p class="small ink2">${viewerRole === "tutor"
             ? "Войдите в аккаунт преподавателя, чтобы переписываться с учениками, согласовывать расписание и делиться ссылками на видеозвонки."
             : "Войдите в аккаунт, чтобы переписываться с преподавателями, согласовывать расписание и получать ссылки на Яндекс Телемост."}</p>
-          <button type="button" class="btn sm" data-a="auth-modal-open">Войти в аккаунт</button>
+          <div class="row" style="gap:8px;flex-wrap:wrap;justify-content:center">
+            <button type="button" class="btn sm" data-a="auth-modal-open">Войти в аккаунт</button>
+            <button type="button" class="btn soft sm" data-a="mc-open-support">Написать в техподдержку</button>
+          </div>
         </div>`;
     } else {
       const allThreads = listThreads();
-      const activeTh = ms.activeThreadId ? allThreads.find((t) => t.threadId === ms.activeThreadId) : null;
+      const supportTh = getSupportThread();
+      const activeTh = isSupportThread(ms.activeThreadId)
+        ? supportTh
+        : (ms.activeThreadId ? allThreads.find((t) => t.threadId === ms.activeThreadId) : null);
       if (activeTh) {
-        const stLabel = STATUS_LABELS[activeTh.status] || activeTh.status || "";
+        const stLabel = (!activeTh.isSupport && activeTh.status && activeTh.status !== "direct") ? (STATUS_LABELS[activeTh.status] || activeTh.status || "") : "";
         panelBody = `<div class="mc-panel-head">
             <div class="row" style="gap:6px;min-width:0;flex:1 1 auto">
               <button type="button" class="icon-btn sm" data-a="mc-back" aria-label="К списку диалогов">${icon("back")}</button>
-              ${viewerRole === "student"
+              ${(viewerRole === "student" && !activeTh.isSupport)
                 ? `<button type="button" class="mc-head-profile-btn" data-a="mc-open-bid-profile" data-booking-id="${esc(activeTh.bookingId || "")}" data-tutor-id="${esc(activeTh.tutorId || "")}" title="Открыть профиль в «Откликах»">
                 <b class="mc-head-title">${esc(activeTh.counterpartName || "Диалог")}</b>
                 <span class="mc-head-sub">${esc(activeTh.subjectName || "Занятие")}${stLabel ? ` · ${esc(stLabel)}` : ""}</span>
@@ -1938,8 +2245,9 @@
           ${renderMessagesHTML(activeTh, viewerRole, "mc-input", "mc-send", "mc-files")}`;
       } else {
         const filtered = filterThreads(allThreads, ms.query);
-        const listHTML = filtered.length
-          ? `<div class="mc-thread-list">${filtered.map((th) => renderThreadItemHTML(th, "", false)).join("")}</div>`
+        const dockList = matchesSupportQuery(ms.query, supportTh) ? [supportTh].concat(filtered) : filtered;
+        const listHTML = dockList.length
+          ? `<div class="mc-thread-list">${dockList.map((th) => renderThreadItemHTML(th, "", false)).join("")}</div>`
           : (allThreads.length
             ? `<div class="mc-empty-box"><b class="small">Ничего не найдено</b><button type="button" class="btn ghost sm" data-a="mc-search-clear">Сбросить поиск</button></div>`
             : (viewerRole === "tutor"
@@ -1961,6 +2269,110 @@
     }
 
     return `<section class="mc-panel" role="dialog" aria-label="Мини-мессенджер Вектор">${panelBody}</section>${fabHTML}${renderLightboxHTML(false)}`;
+  }
+
+  function getActiveThreadId() {
+    return ensureMessengerState().activeThreadId || "";
+  }
+
+  function clearActiveThread() {
+    const ms = ensureMessengerState();
+    ms.activeThreadId = "";
+    ms.error = "";
+    ms.notice = "";
+    ms.editingTmThreadId = "";
+    ms.tmDraft = null;
+    ms.tmError = "";
+  }
+
+  function renderCommPaneHTML(activeTh, filtered, viewerRole, opts) {
+    opts = opts || {};
+    const list = Array.isArray(filtered) ? filtered : [];
+    const backAction = String(opts.backAction || "mc-back");
+    const openAction = String(opts.openAction || "mc-open-thread");
+    const mobileRailHTML = (!opts.hideMobileRail && list.length > 1)
+      ? `<div class="comm-mobile-rail" role="tablist" aria-label="${viewerRole === "tutor" ? "Быстрое переключение ученика" : "Быстрое переключение преподавателя"}">${list.map((th) => {
+          const isAct = activeTh && activeTh.threadId === th.threadId;
+          const unreadCnt = Math.max(0, Number(th.unreadCount || 0));
+          const chipAva = th.isSupport
+            ? `<span class="avatar is-support" aria-hidden="true">${SUPPORT_AVATAR_SVG}</span>`
+            : `<span class="avatar" aria-hidden="true">${esc(initials(th.counterpartName || "П"))}</span>`;
+          return `<button type="button" class="comm-mobile-chip${isAct ? " is-active" : ""}" data-a="${esc(openAction)}" data-mc-mode="page" data-thread-id="${esc(th.threadId)}"${th.bookingId ? ` data-booking-id="${esc(th.bookingId)}"` : ""} aria-pressed="${isAct}">
+            ${chipAva}
+            <span class="comm-mobile-chip-name">${esc(th.isSupport ? "★ Техподдержка" : shortCounterpartLabel(th.counterpartName))}</span>
+            ${unreadCnt > 0 ? `<span class="comm-mobile-chip-dot num" aria-label="Непрочитанных: ${unreadCnt}">${unreadCnt > 9 ? "9+" : unreadCnt}</span>` : ""}
+          </button>`;
+        }).join("")}</div>`
+      : "";
+
+    if (!activeTh) {
+      if (opts.unreadOnly) {
+        const fromSide = viewerRole === "tutor" ? "от учеников" : "от преподавателей";
+        return `<div class="comm-chat-pane is-empty">
+          <div class="empty"><b>Непрочитанных диалогов нет</b><span>Новые сообщения ${fromSide} появятся здесь автоматически.</span></div>
+        </div>`;
+      }
+      if (opts.favOnly) {
+        return `<div class="comm-chat-pane is-empty">
+          <div class="empty"><b>Избранных диалогов пока нет</b><span>Отметьте нужный чат звёздочкой ☆, и он появится в этой папке.</span></div>
+        </div>`;
+      }
+      return viewerRole === "tutor"
+        ? `<div class="comm-chat-pane is-empty">
+            <div class="empty"><b>Выберите диалог слева</b><span>Здесь собраны переписки с учениками по заявкам и расписанию.</span><button type="button" class="btn sm" data-a="go" data-v="tutor-requests">Открыть «Заявки»</button></div>
+          </div>`
+        : `<div class="comm-chat-pane is-empty">
+            <div class="empty"><b>Выберите диалог слева</b><span>Или отправьте новый отклик преподавателю в разделе «Поиск».</span><button type="button" class="btn sm" data-a="go" data-v="market">Найти преподавателя</button></div>
+          </div>`;
+    }
+
+    const isSupActive = Boolean(activeTh.isSupport);
+    const statusChipHTML = (!isSupActive && activeTh.status && activeTh.status !== "direct" && STATUS_LABELS[activeTh.status])
+      ? `<span class="chip" style="flex:none">${esc(STATUS_LABELS[activeTh.status])}</span>`
+      : "";
+    let favBtnHTML = "";
+    if (isSupActive) {
+      favBtnHTML = `<span class="mc-support-pin-pill" title="Закреплённый чат техподдержки"><span class="mc-support-star" aria-hidden="true">★</span><span>Закреплён</span></span>`;
+    } else if (viewerRole === "tutor") {
+      const tcApi = EGE.views && EGE.views.tutorCabinet;
+      const tcSt = tcApi && typeof tcApi.tState === "function" ? tcApi.tState() : null;
+      const isFavTh = Boolean(tcSt && Array.isArray(tcSt.favoriteThreads) && tcSt.favoriteThreads.includes(activeTh.threadId));
+      favBtnHTML = `<button type="button" class="tc-fav-btn tc-thread-fav-btn${isFavTh ? " is-fav" : ""}" data-a="tc-thread-fav-toggle" data-thread-id="${esc(activeTh.threadId)}" aria-pressed="${isFavTh}" aria-label="${isFavTh ? "Убрать диалог из избранного" : "Добавить диалог в избранное"}" title="${isFavTh ? "Убрать из избранного" : "В избранное"}">${isFavTh ? "★" : "☆"}</button>`;
+    } else {
+      const favIds = getFavoriteThreadIds();
+      const isFavTh = favIds.includes(activeTh.threadId);
+      favBtnHTML = `<button type="button" class="tc-fav-btn tc-thread-fav-btn${isFavTh ? " is-fav" : ""}" data-a="mc-thread-fav-toggle" data-thread-id="${esc(activeTh.threadId)}" aria-pressed="${isFavTh}" aria-label="${isFavTh ? "Убрать диалог из избранного" : "Добавить диалог в избранное"}" title="${isFavTh ? "Убрать из избранного" : "В избранное"}">${isFavTh ? "★" : "☆"}</button>`;
+    }
+    const rightActionsHTML = (statusChipHTML || favBtnHTML)
+      ? `<div class="tc-pane-head-actions">${statusChipHTML}${favBtnHTML}</div>`
+      : "";
+    const paneAvatarHTML = isSupActive
+      ? `<span class="avatar is-support" aria-hidden="true">${SUPPORT_AVATAR_SVG}</span>`
+      : `<span class="avatar" aria-hidden="true">${esc(initials(activeTh.counterpartName || "П"))}</span>`;
+
+    return `<div class="comm-chat-pane">
+      ${mobileRailHTML}
+      <div class="comm-pane-head">
+        <div class="comm-pane-person">
+          <button type="button" class="icon-btn sm comm-mobile-back" data-a="${esc(backAction)}" aria-label="К списку чатов">${icon("back")}</button>
+          ${(viewerRole === "student" && !isSupActive)
+            ? `<button type="button" class="comm-head-profile-btn" data-a="mc-open-bid-profile" data-booking-id="${esc(activeTh.bookingId || "")}" data-tutor-id="${esc(activeTh.tutorId || "")}" title="Открыть профиль в «Откликах»">
+            ${paneAvatarHTML}
+            <span class="comm-head-profile-copy">
+              <b class="mc-head-title">${esc(activeTh.counterpartName || "Диалог")}</b>
+              <span class="mc-head-sub">${esc(activeTh.subjectName || "Занятие")}${activeTh.slotLabel ? ` · ${esc(activeTh.slotLabel)}` : ""}</span>
+            </span>
+          </button>`
+            : `${paneAvatarHTML}
+          <div class="stack" style="gap:1px;min-width:0">
+            <b class="mc-head-title">${esc(activeTh.counterpartName || "Диалог")}</b>
+            <span class="mc-head-sub">${esc(activeTh.subjectName || "Занятие")}${activeTh.slotLabel ? ` · ${esc(activeTh.slotLabel)}` : ""}</span>
+          </div>`}
+        </div>
+        ${rightActionsHTML}
+      </div>
+      ${renderMessagesHTML(activeTh, viewerRole, "comm-chat-input", "comm-chat-send", "comm-chat-files")}
+    </div>`;
   }
 
   function renderCommWorkspaceHTML(opts) {
@@ -1988,70 +2400,54 @@
       </section>`;
     }
 
-    const filtered = filterThreads(threads, ms.query);
-    let activeTh = ms.activeThreadId ? threads.find((t) => t.threadId === ms.activeThreadId) : null;
-    if (!activeTh && filtered.length && !isMobileViewport()) {
-      activeTh = filtered[0];
+    const baseFiltered = filterThreads(threads, ms.query);
+    const favOnly = Boolean(opts.favOnly);
+    const favSet = favOnly ? new Set(getFavoriteThreadIds()) : null;
+    let filtered = baseFiltered;
+    if (opts.unreadOnly) {
+      filtered = baseFiltered.filter((t) => Math.max(0, Number(t.unreadCount || 0)) > 0);
+    } else if (favOnly && favSet) {
+      filtered = baseFiltered.filter((t) => favSet.has(t.threadId));
+    }
+    const filterActive = Boolean(opts.unreadOnly || favOnly);
+    const includeSupport = viewerRole === "student" && !filterActive;
+    const supportTh = includeSupport ? getSupportThread() : null;
+    const showSupport = Boolean(supportTh && matchesSupportQuery(ms.query, supportTh));
+    const displayList = (showSupport && supportTh) ? [supportTh].concat(filtered) : filtered;
+    let activeTh = ms.activeThreadId
+      ? (isSupportThread(ms.activeThreadId) && showSupport
+        ? supportTh
+        : (filterActive ? filtered.find((t) => t.threadId === ms.activeThreadId) : threads.find((t) => t.threadId === ms.activeThreadId)))
+      : null;
+    if (!activeTh && !isMobileViewport()) {
+      activeTh = filtered.length ? filtered[0] : (showSupport ? supportTh : null);
     }
     const hasActive = Boolean(activeTh);
+
+    const listEmptyHTML = opts.unreadOnly
+      ? `<div class="empty"><b>Нет непрочитанных</b><span>Все сообщения ${viewerRole === "tutor" ? "от учеников" : "от преподавателей"} уже прочитаны.</span></div>`
+      : (favOnly
+        ? `<div class="empty"><b>Избранных диалогов нет</b><span>Отметьте нужный диалог звёздочкой ☆ в шапке чата.</span></div>`
+        : (viewerRole === "tutor"
+          ? `<div class="empty"><b>Диалогов с учениками пока нет</b><span>Когда поступит заявка от ученика, чат появится здесь автоматически.</span><button type="button" class="btn sm" data-a="go" data-v="tutor-requests">Открыть «Заявки»</button></div>`
+          : `<div class="empty"><b>Диалогов не найдено</b><span>Отправьте отклик преподавателю в «Поиске», чтобы начать чат.</span><button type="button" class="btn sm" data-a="go" data-v="market">Открыть «Поиск»</button></div>`));
 
     const listColHTML = `<div class="comm-chat-sidebar">
       <div class="mc-search-wrap">
         <span class="mc-search-ico">${icon("search")}</span>
-        <input class="input mc-search-inp" id="comm-chat-search" type="search" autocomplete="off" placeholder="${viewerRole === "tutor" ? "Поиск ученика или предмета…" : "Поиск преподавателя или предмета…"}" value="${esc(ms.query || "")}">
+        <input class="input mc-search-inp" id="comm-chat-search" type="search" autocomplete="off" placeholder="Поиск чатов" value="${esc(ms.query || "")}">
       </div>
-      ${filtered.length
-        ? `<div class="mc-thread-list is-full">${filtered.map((th) => renderThreadItemHTML(th, activeTh ? activeTh.threadId : "", true)).join("")}</div>`
-        : (viewerRole === "tutor"
-          ? `<div class="empty"><b>Диалогов с учениками пока нет</b><span>Когда поступит заявка от ученика, чат появится здесь автоматически.</span><button type="button" class="btn sm" data-a="go" data-v="tutor-requests">Открыть «Заявки»</button></div>`
-          : `<div class="empty"><b>Диалогов не найдено</b><span>Отправьте отклик преподавателю в «Поиске», чтобы начать чат.</span><button type="button" class="btn sm" data-a="go" data-v="market">Открыть «Поиск»</button></div>`)}
+      ${displayList.length
+        ? `<div class="mc-thread-list is-full">${displayList.map((th) => renderThreadItemHTML(th, activeTh ? activeTh.threadId : "", true)).join("")}</div>`
+        : listEmptyHTML}
     </div>`;
 
-    const mobileRailHTML = filtered.length > 1
-      ? `<div class="comm-mobile-rail" role="tablist" aria-label="${viewerRole === "tutor" ? "Быстрое переключение ученика" : "Быстрое переключение преподавателя"}">${filtered.map((th) => {
-          const isAct = activeTh && activeTh.threadId === th.threadId;
-          const unreadCnt = Math.max(0, Number(th.unreadCount || 0));
-          return `<button type="button" class="comm-mobile-chip${isAct ? " is-active" : ""}" data-a="mc-open-thread" data-mc-mode="page" data-thread-id="${esc(th.threadId)}"${th.bookingId ? ` data-booking-id="${esc(th.bookingId)}"` : ""} aria-pressed="${isAct}">
-            <span class="avatar" aria-hidden="true">${esc(initials(th.counterpartName || "П"))}</span>
-            <span class="comm-mobile-chip-name">${esc(shortCounterpartLabel(th.counterpartName))}</span>
-            ${unreadCnt > 0 ? `<span class="comm-mobile-chip-dot num" aria-label="Непрочитанных: ${unreadCnt}">${unreadCnt > 9 ? "9+" : unreadCnt}</span>` : ""}
-          </button>`;
-        }).join("")}</div>`
-      : "";
+    const paneColHTML = renderCommPaneHTML(activeTh, displayList, viewerRole, { unreadOnly: Boolean(opts.unreadOnly), favOnly: favOnly });
+    bindCommSidebarResizer();
+    const gAttrs = commGridAttrs();
+    const resizerHTML = renderCommResizerHTML();
 
-    const paneColHTML = activeTh
-      ? `<div class="comm-chat-pane">
-          ${mobileRailHTML}
-          <div class="comm-pane-head">
-            <div class="comm-pane-person">
-              <button type="button" class="icon-btn sm comm-mobile-back" data-a="mc-back" aria-label="К списку чатов">${icon("back")}</button>
-              ${viewerRole === "student"
-                ? `<button type="button" class="comm-head-profile-btn" data-a="mc-open-bid-profile" data-booking-id="${esc(activeTh.bookingId || "")}" data-tutor-id="${esc(activeTh.tutorId || "")}" title="Открыть профиль в «Откликах»">
-                <span class="avatar" aria-hidden="true">${esc(initials(activeTh.counterpartName || "П"))}</span>
-                <span class="comm-head-profile-copy">
-                  <b class="mc-head-title">${esc(activeTh.counterpartName || "Диалог")}</b>
-                  <span class="mc-head-sub">${esc(activeTh.subjectName || "Занятие")}${activeTh.slotLabel ? ` · ${esc(activeTh.slotLabel)}` : ""}</span>
-                </span>
-              </button>`
-                : `<span class="avatar" aria-hidden="true">${esc(initials(activeTh.counterpartName || "П"))}</span>
-              <div class="stack" style="gap:1px;min-width:0">
-                <b class="mc-head-title">${esc(activeTh.counterpartName || "Диалог")}</b>
-                <span class="mc-head-sub">${esc(activeTh.subjectName || "Занятие")}${activeTh.slotLabel ? ` · ${esc(activeTh.slotLabel)}` : ""}</span>
-              </div>`}
-            </div>
-            <span class="chip" style="flex:none">${esc(STATUS_LABELS[activeTh.status] || "Диалог")}</span>
-          </div>
-          ${renderMessagesHTML(activeTh, viewerRole, "comm-chat-input", "comm-chat-send", "comm-chat-files")}
-        </div>`
-      : (viewerRole === "tutor"
-        ? `<div class="comm-chat-pane is-empty">
-            <div class="empty"><b>Выберите диалог слева</b><span>Здесь собраны переписки с учениками по заявкам и расписанию.</span><button type="button" class="btn sm" data-a="go" data-v="tutor-requests">Открыть «Заявки»</button></div>
-          </div>`
-        : `<div class="comm-chat-pane is-empty">
-            <div class="empty"><b>Выберите диалог слева</b><span>Или отправьте новый отклик преподавателю в разделе «Поиск».</span><button type="button" class="btn sm" data-a="go" data-v="market">Найти преподавателя</button></div>
-          </div>`);
-
-    return `<section class="card comm-chat-grid${hasActive ? " has-active-thread" : ""}" id="comm-chat-workspace" aria-label="${viewerRole === "tutor" ? "Чаты с учениками" : "Чаты с преподавателями"}">${listColHTML}${paneColHTML}</section>${renderLightboxHTML(true)}`;
+    return `<section class="card comm-chat-grid${gAttrs.compactCls}${hasActive ? " has-active-thread" : ""}" id="comm-chat-workspace"${gAttrs.styleAttr} aria-label="${viewerRole === "tutor" ? "Чаты с учениками" : "Чаты с преподавателями"}">${listColHTML}${resizerHTML}${paneColHTML}</section>${renderLightboxHTML(true)}`;
   }
 
   function registerActions(ACTIONS) {
@@ -2201,16 +2597,34 @@
       const ui = getUi();
       const ms = ensureMessengerState();
       clearBidHighlight();
-      const tab = (el && el.dataset && el.dataset.tab) || "chats";
-      ui.commTab = tab === "bids" ? "bids" : "chats";
-      if (ui.commTab === "chats" && !ms.activeThreadId && !isMobileViewport()) {
+      const rawTab = (el && el.dataset && el.dataset.tab) || "chats";
+      const validTabs = ["chats", "bids", "fav", "unread"];
+      ui.commTab = validTabs.includes(rawTab) ? rawTab : "chats";
+      if (ui.commTab !== "bids" && !isMobileViewport()) {
         const list = listThreads();
-        if (list.length) {
-          ms.activeThreadId = list[0].threadId;
+        let scoped = list;
+        if (ui.commTab === "fav") {
+          const favSet = new Set(getFavoriteThreadIds());
+          scoped = list.filter((t) => t && favSet.has(t.threadId));
+        } else if (ui.commTab === "unread") {
+          scoped = list.filter((t) => t && Math.max(0, Number(t.unreadCount || 0)) > 0);
+        }
+        const curInScope = ms.activeThreadId && scoped.some((t) => t.threadId === ms.activeThreadId);
+        if (!curInScope && scoped.length) {
+          ms.activeThreadId = scoped[0].threadId;
           loadThreadMessages(ms.activeThreadId);
         }
       }
       if (typeof _ctx.scheduleRender === "function") _ctx.scheduleRender(false);
+    };
+    ACTIONS["mc-open-support"] = () => {
+      openThread(SUPPORT_THREAD_ID, { openDock: true });
+    };
+    ACTIONS["mc-thread-fav-toggle"] = (el) => {
+      const tid = el && el.dataset ? String(el.dataset.threadId || "").trim() : "";
+      if (!tid) return;
+      toggleFavoriteThread(tid);
+      triggerRender(true);
     };
     ACTIONS["mc-open-bid-profile"] = (el) => {
       const ui = getUi();
@@ -2334,12 +2748,281 @@
     return false;
   }
 
+  function tgFolderIconSvg(name) {
+    if (name === "all") {
+      return `<svg viewBox="0 0 24 24" width="26" height="26" fill="currentColor"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3h9A2.5 2.5 0 0 1 18 5.5v6a2.5 2.5 0 0 1-2.5 2.5H9.2l-3.6 2.8A.6.6 0 0 1 4.6 16V5.5Z"/><path d="M19.5 8.5v4.2A3.8 3.8 0 0 1 15.7 16.5H10l3.1 2.4h3.5l2.7 2a.5.5 0 0 0 .8-.4v-9.6c0-.9-.2-1.7-.6-2.4Z" opacity=".68"/></svg>`;
+    }
+    if (name === "students") {
+      return `<svg viewBox="0 0 24 24" width="26" height="26" fill="currentColor"><circle cx="12" cy="8" r="4"/><path d="M4.5 19.2c0-3.2 3.3-5.2 7.5-5.2s7.5 2 7.5 5.2v.8h-15v-.8Z"/></svg>`;
+    }
+    if (name === "groups" || name === "grp-mini") {
+      const sz = name === "grp-mini" ? 14 : 26;
+      return `<svg viewBox="0 0 24 24" width="${sz}" height="${sz}" fill="currentColor"><circle cx="9.2" cy="8.5" r="3.4"/><path d="M3 19c0-2.8 2.8-4.5 6.2-4.5s6.2 1.7 6.2 4.5v.8H3V19Z"/><circle cx="16.5" cy="9.2" r="2.6" opacity=".82"/><path d="M16.2 14.7c2.8.2 4.8 1.7 4.8 4.1v1h-4.1v-1c0-1.5-.6-2.9-1.7-3.9.3-.1.6-.2 1-.2Z" opacity=".82"/></svg>`;
+    }
+    if (name === "bids") {
+      return `<svg viewBox="0 0 24 24" width="26" height="26" fill="currentColor"><path d="M6 4a2.5 2.5 0 0 0-2.5 2.5v11A2.5 2.5 0 0 0 6 20h12a2.5 2.5 0 0 0 2.5-2.5v-11A2.5 2.5 0 0 0 18 4H6Zm2 4.25h8a.9.9 0 1 1 0 1.8H8a.9.9 0 1 1 0-1.8Zm0 3.75h8a.9.9 0 1 1 0 1.8H8a.9.9 0 1 1 0-1.8Zm0 3.75h5a.9.9 0 1 1 0 1.8H8a.9.9 0 1 1 0-1.8Z"/></svg>`;
+    }
+    if (name === "fav") {
+      return `<svg viewBox="0 0 24 24" width="26" height="26" fill="currentColor"><path d="M12 2.9 14.7 8.4l6 .9-4.3 4.2 1 6-5.4-2.9-5.4 2.9 1-6-4.3-4.2 6-.9L12 2.9Z"/></svg>`;
+    }
+    if (name === "unread") {
+      return `<svg viewBox="0 0 24 24" width="26" height="26" fill="currentColor"><path d="M4 6a3 3 0 0 1 3-3h8.2a4.5 4.5 0 0 0 4.8 4.8V14a3 3 0 0 1-3 3H9.3L5.2 20a.6.6 0 0 1-1-.5V6Z"/><circle cx="18.5" cy="5.5" r="3"/></svg>`;
+    }
+    return "";
+  }
+
+  function renderTgFolderRailHTML(opts) {
+    opts = opts || {};
+    const folders = Array.isArray(opts.folders) ? opts.folders : [];
+    const activeId = opts.activeId;
+    const action = opts.action || "";
+    const attrName = opts.attrName || "data-v";
+    const includeTitle = Boolean(opts.includeTitle);
+    return `<nav class="tc-tg-rail" aria-label="Папки чатов">
+      <div class="tc-tg-folders" role="tablist" aria-label="Фильтр папок">
+        ${folders.map((f) => {
+          const isAct = activeId === f.id;
+          const cnt = Math.max(0, Number(f.count || 0));
+          const badgeHTML = cnt > 0
+            ? `<span class="tc-tg-badge num${f.accent ? " is-accent" : ""}">${cnt > 99 ? "99+" : cnt}</span>`
+            : "";
+          const titleAttr = includeTitle ? ` title="${esc(f.label)}"` : "";
+          return `<button type="button" class="tc-tg-folder${isAct ? " is-active" : ""}" data-a="${esc(action)}" ${attrName}="${esc(f.id)}" role="tab" aria-selected="${isAct}"${titleAttr}>
+            <span class="tc-tg-folder-ico" aria-hidden="true">${tgFolderIconSvg(f.ico)}${badgeHTML}</span>
+            <span class="tc-tg-folder-lbl">${esc(f.label)}</span>
+          </button>`;
+        }).join("")}
+      </div>
+    </nav>`;
+  }
+
+  const COMM_SIDE_W_LS = "vektor-ege:comm-side-w";
+  const COMM_SIDE_W_DEFAULT = 320;
+  const COMM_SIDE_W_MIN = 220;
+  const COMM_SIDE_W_MAX = 520;
+  const COMM_SIDE_COMPACT_W = 76;
+  const COMM_SIDE_COMPACT_THRESHOLD = 165;
+
+  function clampCommSideWidth(px, gridWidth) {
+    const raw = Number(px);
+    const maxByGrid = Number(gridWidth) > 0
+      ? Math.max(COMM_SIDE_W_MIN, Math.min(COMM_SIDE_W_MAX, Math.floor(Number(gridWidth) - 320)))
+      : COMM_SIDE_W_MAX;
+    return Math.max(COMM_SIDE_W_MIN, Math.min(maxByGrid, Math.round(Number.isFinite(raw) ? raw : COMM_SIDE_W_DEFAULT)));
+  }
+
+  function readCommSideWidth() {
+    try {
+      if (typeof localStorage === "undefined") return COMM_SIDE_W_DEFAULT;
+      const raw = localStorage.getItem(COMM_SIDE_W_LS);
+      const n = raw ? Number(raw) : NaN;
+      if (!Number.isFinite(n) || n <= 0) return COMM_SIDE_W_DEFAULT;
+      if (n <= COMM_SIDE_COMPACT_W) return COMM_SIDE_COMPACT_W;
+      return clampCommSideWidth(n);
+    } catch (e) {
+      return COMM_SIDE_W_DEFAULT;
+    }
+  }
+
+  function applyCommSideWidth(gridEl, px, persist) {
+    const isCompact = Number(px) === COMM_SIDE_COMPACT_W;
+    const gridW = (gridEl && typeof gridEl.getBoundingClientRect === "function")
+      ? (Number(gridEl.getBoundingClientRect().width) || 0)
+      : 0;
+    const w = isCompact ? COMM_SIDE_COMPACT_W : clampCommSideWidth(px, gridW);
+    try {
+      if (gridEl && gridEl.style && typeof gridEl.style.setProperty === "function") {
+        gridEl.style.setProperty("--comm-side-w", `${w}px`);
+      }
+      if (gridEl && gridEl.classList && typeof gridEl.classList.toggle === "function") {
+        gridEl.classList.toggle("is-side-compact", isCompact);
+      }
+      const resizer = (gridEl && typeof gridEl.querySelector === "function")
+        ? gridEl.querySelector('[data-comm-resizer="1"]')
+        : null;
+      if (resizer && typeof resizer.setAttribute === "function") {
+        resizer.setAttribute("aria-valuenow", String(w));
+      }
+      if (persist && typeof localStorage !== "undefined") {
+        if (w === COMM_SIDE_W_DEFAULT) localStorage.removeItem(COMM_SIDE_W_LS);
+        else localStorage.setItem(COMM_SIDE_W_LS, String(w));
+      }
+    } catch (e) { /* игнор */ }
+    return w;
+  }
+
+  function commGridAttrs() {
+    const w = readCommSideWidth();
+    const isCompact = w === COMM_SIDE_COMPACT_W;
+    return {
+      w,
+      isCompact,
+      compactCls: isCompact ? " is-side-compact" : "",
+      styleAttr: ` style="--comm-side-w:${w}px"`
+    };
+  }
+
+  function renderCommResizerHTML() {
+    const w = readCommSideWidth();
+    return `<div class="comm-chat-resizer" data-comm-resizer="1" role="separator" aria-orientation="vertical" aria-label="Изменить ширину списка чатов" aria-valuemin="${COMM_SIDE_COMPACT_W}" aria-valuemax="${COMM_SIDE_W_MAX}" aria-valuenow="${w}" tabindex="0" title="Потяните влево или вправо (двойной клик — сбросить)"></div>`;
+  }
+
+  let _commDrag = null;
+  let _commResizerBound = false;
+
+  function bindCommSidebarResizer() {
+    if (_commResizerBound || typeof document === "undefined" || typeof document.addEventListener !== "function") return;
+    _commResizerBound = true;
+
+    function endDrag(commit) {
+      if (!_commDrag) return;
+      const drag = _commDrag;
+      _commDrag = null;
+      try {
+        if (document.body && document.body.classList) {
+          document.body.classList.remove("is-comm-resizing");
+        }
+        if (drag.resizer && drag.resizer.classList) drag.resizer.classList.remove("is-dragging");
+        if (drag.resizer && typeof drag.resizer.releasePointerCapture === "function" && drag.pointerId != null) {
+          if (typeof drag.resizer.hasPointerCapture !== "function" || drag.resizer.hasPointerCapture(drag.pointerId)) {
+            drag.resizer.releasePointerCapture(drag.pointerId);
+          }
+        }
+      } catch (e) { /* игнор */ }
+      applyCommSideWidth(drag.grid, commit ? drag.lastW : drag.startW, Boolean(commit));
+    }
+
+    document.addEventListener("pointerdown", (e) => {
+      if (!e || (e.pointerType === "mouse" && e.button !== 0)) return;
+      if (typeof window !== "undefined" && window.innerWidth && window.innerWidth < 900) return;
+      const target = e.target && typeof e.target.closest === "function" ? e.target : null;
+      const resizer = target && target.closest('[data-comm-resizer="1"]');
+      if (!resizer) return;
+      const grid = resizer.closest(".comm-chat-grid");
+      if (!grid) return;
+      if (typeof e.preventDefault === "function") e.preventDefault();
+      if (typeof e.stopPropagation === "function") e.stopPropagation();
+      const curW = readCommSideWidth();
+      _commDrag = {
+        pointerId: e.pointerId,
+        resizer,
+        grid,
+        startW: curW,
+        lastW: curW
+      };
+      try {
+        if (typeof resizer.setPointerCapture === "function" && e.pointerId != null) {
+          resizer.setPointerCapture(e.pointerId);
+        }
+        if (document.body && document.body.classList) document.body.classList.add("is-comm-resizing");
+        if (resizer.classList) resizer.classList.add("is-dragging");
+      } catch (err) { /* игнор */ }
+    }, { passive: false });
+
+    document.addEventListener("pointermove", (e) => {
+      if (!_commDrag) return;
+      if (_commDrag.pointerId != null && e.pointerId != null && e.pointerId !== _commDrag.pointerId) return;
+      if (typeof e.preventDefault === "function") e.preventDefault();
+      const rect = typeof _commDrag.grid.getBoundingClientRect === "function"
+        ? _commDrag.grid.getBoundingClientRect()
+        : null;
+      if (!rect) return;
+      const rawW = Math.round((Number(e.clientX) || 0) - Number(rect.left));
+      if (rawW < COMM_SIDE_COMPACT_THRESHOLD) {
+        _commDrag.lastW = applyCommSideWidth(_commDrag.grid, COMM_SIDE_COMPACT_W, false);
+      } else {
+        _commDrag.lastW = applyCommSideWidth(_commDrag.grid, rawW, false);
+      }
+    }, { passive: false });
+
+    document.addEventListener("pointerup", (e) => {
+      if (_commDrag && (_commDrag.pointerId == null || e.pointerId == null || e.pointerId === _commDrag.pointerId)) {
+        endDrag(true);
+      }
+    });
+
+    document.addEventListener("pointercancel", () => {
+      endDrag(false);
+    });
+
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      window.addEventListener("blur", () => {
+        endDrag(false);
+      });
+    }
+
+    document.addEventListener("dblclick", (e) => {
+      const target = e && e.target && typeof e.target.closest === "function" ? e.target : null;
+      const resizer = target && target.closest('[data-comm-resizer="1"]');
+      if (!resizer) return;
+      const grid = resizer.closest(".comm-chat-grid");
+      if (!grid) return;
+      applyCommSideWidth(grid, COMM_SIDE_W_DEFAULT, true);
+    });
+
+    document.addEventListener("keydown", (e) => {
+      if (_commDrag && e && e.key === "Escape") {
+        if (typeof e.preventDefault === "function") e.preventDefault();
+        endDrag(false);
+        return;
+      }
+      const target = e && e.target && typeof e.target.closest === "function" ? e.target : null;
+      const resizer = target && target.closest('[data-comm-resizer="1"]');
+      if (!resizer) return;
+      const grid = resizer.closest(".comm-chat-grid");
+      if (!grid) return;
+      const cur = readCommSideWidth();
+      if (e.key === "ArrowLeft") {
+        if (typeof e.preventDefault === "function") e.preventDefault();
+        if (cur === COMM_SIDE_COMPACT_W) return;
+        applyCommSideWidth(grid, cur <= COMM_SIDE_W_MIN ? COMM_SIDE_COMPACT_W : (cur - 20), true);
+      } else if (e.key === "ArrowRight") {
+        if (typeof e.preventDefault === "function") e.preventDefault();
+        applyCommSideWidth(grid, cur === COMM_SIDE_COMPACT_W ? 240 : (cur + 20), true);
+      } else if (e.key === "Home" || e.key === "Enter") {
+        if (typeof e.preventDefault === "function") e.preventDefault();
+        applyCommSideWidth(grid, COMM_SIDE_W_DEFAULT, true);
+      }
+    });
+
+    document.addEventListener("click", (e) => {
+      const target = e && e.target && typeof e.target.closest === "function" ? e.target : null;
+      const searchWrap = target && target.closest(".comm-chat-grid.is-side-compact .comm-chat-sidebar > .mc-search-wrap");
+      if (!searchWrap) return;
+      const grid = searchWrap.closest(".comm-chat-grid");
+      if (!grid) return;
+      applyCommSideWidth(grid, COMM_SIDE_W_DEFAULT, true);
+      const inp = typeof searchWrap.querySelector === "function" ? searchWrap.querySelector(".mc-search-inp") : null;
+      if (inp && typeof inp.focus === "function") {
+        try { inp.focus(); } catch (err) { /* игнор */ }
+      }
+    });
+  }
+
   EGE.views = EGE.views || {};
   EGE.views.messenger = {
+    tgFolderIconSvg,
+    renderTgFolderRailHTML,
+    readCommSideWidth,
+    clampCommSideWidth,
+    applyCommSideWidth,
+    commGridAttrs,
+    renderCommResizerHTML,
+    bindCommSidebarResizer,
+    SUPPORT_THREAD_ID,
+    isSupportThread,
+    getSupportThread,
+    matchesSupportQuery,
     configure,
     listThreads,
+    filterThreads,
+    getActiveThreadId,
+    getFavoriteThreadIds,
+    clearActiveThread,
     totalUnreadCount,
     commBadgeCounts,
+    formatTimeShort,
+    renderReadReceiptHTML,
     hydrateFromBackend,
     loadThreadMessages,
     openThread,
@@ -2352,9 +3035,13 @@
     syncTelemostUrl,
     onRealtimeEvent,
     renderFloatingDockHTML,
+    renderThreadItemHTML,
+    renderCommPaneHTML,
     renderCommWorkspaceHTML,
+    renderLightboxHTML,
     registerActions,
     registerForms,
     handleInput
   };
+  bindCommSidebarResizer();
 })();

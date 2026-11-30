@@ -456,3 +456,120 @@ def test_antifraud_hold_admin_dispatch_cancel_refund_and_scheduler(tmp_path: Pat
         assert r_att.json()["payout"]["npdReceipt"] == "26manual77"
         assert r_att.json()["payout"]["npdReceiptUrl"] == manual_url
         assert r_att.json()["payout"]["npdStatus"] == "registered"
+
+
+def test_tutor_wallet_deposit_via_topup_and_payout(tmp_path: Path) -> None:
+    app = create_app(_payout_settings(tmp_path, "po_dep.db", antifraud_min_lessons=0, auto_max_rub=5000))
+    with TestClient(app) as c_tut:
+        assert c_tut.post("/api/auth/register", json={"username": "tut_dep", "password": "secret123", "role": "tutor", "displayName": "Анна"}).status_code == 200
+        prof = c_tut.put(
+            "/api/tutor/profile",
+            json={"name": "Анна", "subject": "bio", "subjects": ["bio"], "city": "Якутск", "price": 1200, "published": True},
+        )
+        assert prof.status_code == 200
+        tid = prof.json()["tutor"]["id"]
+
+        w0 = c_tut.get("/api/wallet").json()["wallet"]
+        assert w0["balanceRub"] == 0
+        assert w0["initialPaid"] is False
+
+        # Пополнение баланса преподавателя (planId=tutor_deposit) разрешено от 100 ₽ и не затрагивает баланс ученика
+        dep1 = c_tut.post("/api/wallet/topup", json={"amount": 100, "method": "sbp", "planId": "tutor_deposit"})
+        assert dep1.status_code == 200
+        j1 = dep1.json()
+        assert j1["wallet"]["balanceRub"] == 0
+        assert j1["wallet"]["initialPaid"] is False
+        assert j1["tutorSummary"]["depositedRub"] == 100
+        assert j1["tutorSummary"]["availableRub"] == 100
+
+        dep2 = c_tut.post("/api/wallet/topup", json={"amount": 1500, "method": "sbp", "planId": "tutor_deposit"})
+        assert dep2.status_code == 200
+        assert dep2.json()["tutorSummary"]["depositedRub"] == 1600
+        assert dep2.json()["tutorSummary"]["availableRub"] == 1600
+
+        summary = c_tut.get("/api/tutor/summary").json()
+        assert summary["depositedRub"] == 1600
+        assert summary["availableRub"] == 1600
+
+        # Вывод внесённых средств преподавателем работает штатно
+        po = c_tut.post(
+            "/api/tutor/payouts",
+            json={
+                "tutorId": tid,
+                "method": "sbp",
+                "bank": "Сбербанк",
+                "phone": "+7 (914) 210-01-99",
+                "amount": 1000,
+                "npdReceipt": False,
+            },
+        )
+        assert po.status_code == 200
+        assert po.json()["summary"]["availableRub"] == 600
+        assert po.json()["summary"]["depositedRub"] == 1600
+
+        # Чужой непривязанный (user_id IS NULL) репетитор не должен наследовать внесённые средства вызывающего
+        app.state.db._ensure_tutor_exists("tut-unclaimed-dep", tutor_name="Гость", city="Якутск", subject="Химия")
+        tut_uid = c_tut.get("/api/me").json()["user"]["id"]
+        unclaimed_sum = app.state.db.get_tutor_wallet_summary(tut_uid, tutor_id="tut-unclaimed-dep")
+        assert unclaimed_sum["depositedRub"] == 0
+        assert unclaimed_sum["availableRub"] == 0
+
+        # Студенческий возврат не может использовать payment_intent от tutor_deposit (ни явно, ни автоподбором)
+        import pytest
+
+        from backend.api.payments import reconcile_payment_intent
+        from backend.api.payouts import _notify_tutor_payout_tg
+        from databases.sqlite.common import StorageError
+
+        db = app.state.db
+        db.topup_wallet(tut_uid, amount_rub=2000, method="sbp")
+        dep_yk = db.create_payment_intent(tut_uid, amount_rub=1500, method="sbp", plan_id="tutor_deposit", provider="yookassa")
+        db.attach_provider_payment(dep_yk["id"], provider_payment_id="yk-dep-1", confirmation_url="https://pay.test/dep1")
+        db.upsert_telegram_binding("chat-tut-99", user_id=tut_uid, notifications_enabled=True)
+
+        sent_tg: list[tuple[str, str]] = []
+
+        class _StubTelegram:
+            async def _safe_send(self, chat_id: str, text: str) -> None:
+                sent_tg.append((chat_id, text))
+
+        class _StubYooKassa:
+            async def get_payment(self, provider_id: str) -> dict:
+                assert provider_id == "yk-dep-1"
+                return {
+                    "id": provider_id,
+                    "status": "succeeded",
+                    "paid": True,
+                    "amount": {"value": "1500.00", "currency": "RUB"},
+                }
+
+        rt_stub = RealtimeBroker()
+        rec_dep = asyncio.run(
+            reconcile_payment_intent(db, _StubYooKassa(), dep_yk["id"], realtime=rt_stub, telegram=_StubTelegram())  # type: ignore[arg-type]
+        )
+        assert rec_dep["creditedNow"] is True
+        assert any(cid == "chat-tut-99" and "Счёт пополнен" in txt for cid, txt in sent_tg)
+
+        with pytest.raises(StorageError) as exc_explicit:
+            db.create_wallet_refund_request(tut_uid, amount_rub=500, payment_intent_id=dep_yk["id"])
+        assert exc_explicit.value.code == "payment_not_refundable"
+
+        with pytest.raises(StorageError) as exc_auto:
+            db.create_wallet_refund_request(tut_uid, amount_rub=500)
+        assert exc_auto.value.code == "no_refundable_payment"
+
+        # Уведомление преподавателю о выплате доставляется через get_telegram_binding_by_user
+        sent_tg.clear()
+        asyncio.run(
+            _notify_tutor_payout_tg(
+                db,
+                _StubTelegram(),
+                tut_uid,
+                {"amountRub": 1000, "method": "sbp", "bank": "Сбербанк"},
+                succeeded=True,
+            )
+        )
+        assert len(sent_tg) == 1
+        assert sent_tg[0][0] == "chat-tut-99"
+        assert "Выплата исполнена" in sent_tg[0][1]
+

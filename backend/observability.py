@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextvars
 from datetime import datetime, timezone
-import json
 import logging
 import re
 import sys
@@ -12,6 +11,8 @@ import threading
 import time
 from typing import Any
 import uuid
+
+from . import fast_json as json
 
 request_id_var: contextvars.ContextVar[str] = contextvars.ContextVar("vektor_request_id", default="")
 
@@ -95,7 +96,7 @@ def configure_logging(*, json_logs: bool = False, level: str = "INFO") -> None:
             break
     if handler is None:
         handler = logging.StreamHandler(sys.stdout)
-        setattr(handler, "_vektor_managed", True)
+        handler._vektor_managed = True  # type: ignore[attr-defined]
         pkg_logger.addHandler(handler)
 
     if json_logs:

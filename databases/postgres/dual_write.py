@@ -1,7 +1,6 @@
 """Адаптер двойной записи DualWriteDatabase: SQLite (primary) + PostgreSQL 17 (mirror + outbox)."""
 
 from typing import Any
-import uuid
 
 from databases.sqlite.store import Database, StorageError, User, hash_token
 
@@ -577,6 +576,9 @@ class DualWriteDatabase:
 
     def list_tutor_profiles(self, user_id: int) -> list[dict[str, Any]]:
         return self.sqlite.list_tutor_profiles(user_id)
+
+    def get_tutor(self, tutor_id: str) -> dict[str, Any] | None:
+        return self.sqlite.get_tutor(tutor_id)
 
     def upsert_tutor_profile(
         self,

@@ -207,14 +207,12 @@ def test_streamlit_ui_helpers_formatting_and_charts_data() -> None:
     assert ch_rows[0]["Канал"] == CHANNEL_LABELS["platform"] == "Платформа"
     assert ch_rows[1]["Канал"] == "Доска Ykt"
 
-    class _Sel:
-        rows = [1]
+    from types import SimpleNamespace
 
-    class _Ev:
-        selection = _Sel()
+    ev = SimpleNamespace(selection=SimpleNamespace(rows=[1]))
 
-    assert selected_row_idx(_Ev(), 3) == 1
-    assert selected_row_idx(_Ev(), 1) == 0
+    assert selected_row_idx(ev, 3) == 1
+    assert selected_row_idx(ev, 1) == 0
     assert selected_row_idx(None, 5) == 0
 
 
