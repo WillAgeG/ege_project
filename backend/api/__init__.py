@@ -216,6 +216,8 @@ def _build_csp_policy(settings: Settings | None) -> str:
 
     if settings is not None and getattr(getattr(settings, "payments", None), "yookassa_configured", False):
         form_action.extend(["https://yookassa.ru", "https://yoomoney.ru"])
+    if settings is not None and getattr(getattr(settings, "payments", None), "pally_configured", False):
+        form_action.extend(["https://pally.info", "https://pal24.pro"])
 
     return (
         "default-src 'self'; "

@@ -397,3 +397,15 @@ def test_pally_payout_dispatch_sbp_banks_and_webhook(tmp_path: Path) -> None:
         )
         assert r_wh.status_code == 200
         assert r_wh.json()["status"] == "succeeded"
+
+
+def test_pally_post_return_redirects(tmp_path: Path) -> None:
+    app = create_app(_pally_settings(tmp_path, "pally_post_redir.db"))
+    with TestClient(app) as client:
+        r_ok = client.post("/?pay_status=success", data={"InvId": "pi-test12345"}, follow_redirects=False)
+        assert r_ok.status_code == 303
+        assert r_ok.headers["location"] == "/?pay_status=success&payment_intent=pi-test12345"
+
+        r_fail = client.post("/?pay_status=fail", follow_redirects=False)
+        assert r_fail.status_code == 303
+        assert r_fail.headers["location"] == "/?pay_status=fail"

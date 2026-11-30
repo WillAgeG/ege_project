@@ -6,10 +6,11 @@ import os
 import re
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlencode
 from xml.sax.saxutils import escape as xml_escape
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, RedirectResponse, Response
 
 from . import fast_json as json
 
@@ -231,6 +232,25 @@ def register_shell_routes(
             content=render_index_html(root_dir, landing=False, dev_demo_mode=_demo_flag(), **_analytics_kwargs()),
             headers={"Cache-Control": "no-store"},
         )
+
+    @app.post("/")
+    @app.post("/index.html")
+    async def index_post_redirect(request: Request) -> RedirectResponse:
+        params: dict[str, str] = {}
+        raw_status = str(request.query_params.get("pay_status") or "").strip().lower()
+        if raw_status in ("success", "fail"):
+            params["pay_status"] = raw_status
+        inv_id = str(request.query_params.get("payment_intent") or "").strip()
+        if not inv_id:
+            try:
+                form = await request.form()
+                inv_id = str(form.get("InvId") or form.get("order_id") or "").strip()
+            except Exception:
+                inv_id = ""
+        if inv_id and re.fullmatch(r"pi-[A-Za-z0-9_-]{3,80}", inv_id):
+            params["payment_intent"] = inv_id
+        target = f"/?{urlencode(params)}" if params else "/"
+        return RedirectResponse(url=target, status_code=303)
 
     @app.get("/student", response_class=HTMLResponse)
     async def student_page() -> HTMLResponse:
