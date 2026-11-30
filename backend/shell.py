@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 from typing import Any
@@ -173,6 +174,23 @@ def register_shell_routes(
             media_type="text/plain; charset=utf-8",
             headers={"Cache-Control": "public, max-age=3600"},
         )
+
+    @app.get("/shop-verification-{token}.txt", response_class=PlainTextResponse)
+    async def pally_shop_verification(token: str) -> PlainTextResponse:
+        clean = token.strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]{4,64}", clean):
+            raise HTTPException(status_code=404, detail="Not found")
+        expected_code = f"shop-verification-{clean}"
+        env_code = os.environ.get("PALLY_VERIFICATION_CODE", "").strip()
+        if env_code and env_code == expected_code:
+            return PlainTextResponse(content=expected_code, media_type="text/plain; charset=utf-8")
+        candidate = frontend_dir / f"{expected_code}.txt"
+        if candidate.is_file():
+            return PlainTextResponse(
+                content=candidate.read_text(encoding="utf-8").strip(),
+                media_type="text/plain; charset=utf-8",
+            )
+        raise HTTPException(status_code=404, detail="Not found")
 
     @app.get("/sitemap.xml")
     async def sitemap_xml(request: Request) -> Response:
