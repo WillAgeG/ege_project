@@ -1598,8 +1598,8 @@
         badge: "1× лимиты",
         popular: false,
         has5hLimit: true,
-        limit5hTokens: 630000,
-        limit7dTokens: 2520000,
+        limit5hTokens: 800000,
+        limit7dTokens: 3000000,
         cacheReadWeight: 0.1,
         tagline: "Для повседневных учебных и рабочих задач с 11 моделями",
         features: [
@@ -1617,8 +1617,8 @@
         badge: "Популярный · 5×",
         popular: true,
         has5hLimit: true,
-        limit5hTokens: 3150000,
-        limit7dTokens: 12600000,
+        limit5hTokens: 4000000,
+        limit7dTokens: 14000000,
         cacheReadWeight: 0.1,
         tagline: "Все передовые модели платформы и расширенные квоты",
         features: [
@@ -1638,7 +1638,7 @@
         popular: false,
         has5hLimit: false,
         limit5hTokens: 0,
-        limit7dTokens: 63000000,
+        limit7dTokens: 70000000,
         cacheReadWeight: 0.1,
         tagline: "Без 5-часовых ограничений для интенсивной работы",
         features: [

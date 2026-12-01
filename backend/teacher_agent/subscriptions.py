@@ -39,10 +39,10 @@ SUBSCRIPTION_PLANS: dict[str, dict[str, Any]] = {
         "tagline": "Для повседневных учебных и рабочих задач с 11 моделями",
         "limitsHighlight": "11 ИИ-моделей платформы · оплата по СБП и картой РФ",
         "has5hLimit": True,
-        "limit5hTokens": 630_000,
-        "limit7dTokens": 2_520_000,
-        "limit5hRub": 32.0,
-        "limit7dRub": 95.0,
+        "limit5hTokens": 800_000,
+        "limit7dTokens": 3_000_000,
+        "limit5hRub": 0.0,
+        "limit7dRub": 0.0,
         "cacheReadWeight": 0.10,
         "quotaMultiplier": "1×",
         "features": (
@@ -62,10 +62,10 @@ SUBSCRIPTION_PLANS: dict[str, dict[str, Any]] = {
         "tagline": "Все передовые модели платформы и расширенные квоты",
         "limitsHighlight": "Расширенные квоты (в 5× выше «Старта») за счёт умного кэширования контекста",
         "has5hLimit": True,
-        "limit5hTokens": 3_150_000,
-        "limit7dTokens": 12_600_000,
-        "limit5hRub": 158.0,
-        "limit7dRub": 473.0,
+        "limit5hTokens": 4_000_000,
+        "limit7dTokens": 14_000_000,
+        "limit5hRub": 0.0,
+        "limit7dRub": 0.0,
         "cacheReadWeight": 0.10,
         "quotaMultiplier": "5×",
         "features": (
@@ -87,9 +87,9 @@ SUBSCRIPTION_PLANS: dict[str, dict[str, Any]] = {
         "limitsHighlight": "Без 5-часовых лимитов · максимальный запас (в 5× выше «Про»)",
         "has5hLimit": False,
         "limit5hTokens": 0,
-        "limit7dTokens": 63_000_000,
+        "limit7dTokens": 70_000_000,
         "limit5hRub": 0.0,
-        "limit7dRub": 2363.0,
+        "limit7dRub": 0.0,
         "cacheReadWeight": 0.10,
         "quotaMultiplier": "25×",
         "features": (
@@ -153,12 +153,9 @@ def get_plan(
             merged["limit5hTokens"] = max(0, int(ov["limit5hTokens"]))
         if ov.get("limit7dTokens") is not None:
             merged["limit7dTokens"] = max(0, int(ov["limit7dTokens"]))
-        if ov.get("limit5hRub") is not None:
-            merged["limit5hRub"] = max(0.0, float(ov["limit5hRub"]))
-        if ov.get("limit7dRub") is not None:
-            merged["limit7dRub"] = max(0.0, float(ov["limit7dRub"]))
-        if ov.get("cacheReadWeight") is not None:
-            merged["cacheReadWeight"] = max(0.0, min(1.0, float(ov["cacheReadWeight"])))
+    merged["limit5hRub"] = 0.0
+    merged["limit7dRub"] = 0.0
+    merged["cacheReadWeight"] = float(base.get("cacheReadWeight") if base.get("cacheReadWeight") is not None else 0.10)
     return {
         **merged,
         "isCustom": isinstance(ov, dict) and bool(ov),
@@ -339,16 +336,15 @@ def build_quota_summary(
 
     lim5_tok = max(0, int(plan.get("limit5hTokens") or 0))
     lim7_tok = max(0, int(plan.get("limit7dTokens") or 0))
-    lim5_rub = max(0.0, float(plan.get("limit5hRub") or 0.0))
-    lim7_rub = max(0.0, float(plan.get("limit7dRub") or 0.0))
+    lim5_rub = 0.0
+    lim7_rub = 0.0
     has_5h = bool(plan.get("has5hLimit", True))
 
     if has_5h:
         rem5_tok_pct, ex5_tok = _remaining_pct(float(used5_eff), float(lim5_tok))
-        rem5_rub_pct, ex5_rub = _remaining_pct(used5_rub, lim5_rub)
-        active_5h = [p for p in (rem5_tok_pct, rem5_rub_pct) if p is not None]
-        rem5_pct = min(active_5h) if active_5h else 100
-        exceeded_5h = bool(ex5_tok or ex5_rub)
+        rem5_rub_pct = None
+        rem5_pct = rem5_tok_pct if rem5_tok_pct is not None else 100
+        exceeded_5h = bool(ex5_tok)
     else:
         rem5_tok_pct = None
         rem5_rub_pct = None
@@ -356,10 +352,9 @@ def build_quota_summary(
         exceeded_5h = False
 
     rem7_tok_pct, ex7_tok = _remaining_pct(float(used7_eff), float(lim7_tok))
-    rem7_rub_pct, ex7_rub = _remaining_pct(used7_rub, lim7_rub)
-    active_7d = [p for p in (rem7_tok_pct, rem7_rub_pct) if p is not None]
-    rem7_pct = min(active_7d) if active_7d else 100
-    exceeded_7d = bool(ex7_tok or ex7_rub)
+    rem7_rub_pct = None
+    rem7_pct = rem7_tok_pct if rem7_tok_pct is not None else 100
+    exceeded_7d = bool(ex7_tok)
 
     exceeded = bool(exceeded_5h or exceeded_7d)
     exceeded_window = "5h" if exceeded_5h else ("7d" if exceeded_7d else None)

@@ -30,18 +30,18 @@ def test_default_plan_token_limits_and_copy_invariants() -> None:
     assert SUBSCRIPTION_PLANS["free"]["has5hLimit"] is False
     assert SUBSCRIPTION_PLANS["free"]["limit5hTokens"] == 0
     assert SUBSCRIPTION_PLANS["free"]["limit7dTokens"] == 0
-    assert SUBSCRIPTION_PLANS["start"]["limit5hTokens"] == 630_000
-    assert SUBSCRIPTION_PLANS["start"]["limit7dTokens"] == 2_520_000
-    assert SUBSCRIPTION_PLANS["start"]["limit5hRub"] == pytest.approx(32.0)
-    assert SUBSCRIPTION_PLANS["start"]["limit7dRub"] == pytest.approx(95.0)
-    assert SUBSCRIPTION_PLANS["pro"]["limit5hTokens"] == 3_150_000
-    assert SUBSCRIPTION_PLANS["pro"]["limit7dTokens"] == 12_600_000
-    assert SUBSCRIPTION_PLANS["pro"]["limit5hRub"] == pytest.approx(158.0)
-    assert SUBSCRIPTION_PLANS["pro"]["limit7dRub"] == pytest.approx(473.0)
+    assert SUBSCRIPTION_PLANS["start"]["limit5hTokens"] == 800_000
+    assert SUBSCRIPTION_PLANS["start"]["limit7dTokens"] == 3_000_000
+    assert SUBSCRIPTION_PLANS["start"]["limit5hRub"] == pytest.approx(0.0)
+    assert SUBSCRIPTION_PLANS["start"]["limit7dRub"] == pytest.approx(0.0)
+    assert SUBSCRIPTION_PLANS["pro"]["limit5hTokens"] == 4_000_000
+    assert SUBSCRIPTION_PLANS["pro"]["limit7dTokens"] == 14_000_000
+    assert SUBSCRIPTION_PLANS["pro"]["limit5hRub"] == pytest.approx(0.0)
+    assert SUBSCRIPTION_PLANS["pro"]["limit7dRub"] == pytest.approx(0.0)
     assert SUBSCRIPTION_PLANS["ultra"]["has5hLimit"] is False
     assert SUBSCRIPTION_PLANS["ultra"]["limit5hTokens"] == 0
-    assert SUBSCRIPTION_PLANS["ultra"]["limit7dTokens"] == 63_000_000
-    assert SUBSCRIPTION_PLANS["ultra"]["limit7dRub"] == pytest.approx(2363.0)
+    assert SUBSCRIPTION_PLANS["ultra"]["limit7dTokens"] == 70_000_000
+    assert SUBSCRIPTION_PLANS["ultra"]["limit7dRub"] == pytest.approx(0.0)
 
     # На бесплатном тарифе открыт только GigaChat 3
     assert is_model_unlocked("gigachat3", "free") is True
@@ -89,28 +89,34 @@ def test_effective_tokens_and_dual_cap_quota_summary() -> None:
     assert q_free["remaining7dPct"] == 100
     assert q_free["exceeded"] is False
 
-    # Для Старт (630k / 5ч, 32 ₽ / 5ч): 270k дают 57% остатка, 16 ₽ дают 50% -> min = 50%
+    # Для Старт (0.8M / 5ч, без ₽-лимита): 270k из 800k дают 66% остатка
     q = build_quota_summary("start", usage, usage)
     assert q["used5hTokens"] == 270_000
     assert q["raw5hTokens"] == 1_170_000
-    assert q["remaining5hTokensPct"] == 57
-    assert q["remaining5hRubPct"] == 50
-    assert q["remaining5hPct"] == 50
+    assert q["remaining5hTokensPct"] == 66
+    assert q["remaining5hRubPct"] is None
+    assert q["remaining5hPct"] == 66
     assert q["exceeded"] is False
 
     # Порог 99.9%: remaining не округляется до 0 и не блокирует раньше достижения лимита
-    near_full = {"inputTokens": 629_500, "costRub": 1.0}
+    near_full = {"inputTokens": 799_500, "costRub": 1.0}
     q_near = build_quota_summary("start", near_full, near_full)
     assert q_near["remaining5hPct"] == 1
     assert q_near["exceeded"] is False
 
-    # Если рубли выбиты раньше токенов — срабатывает ₽-предохранитель
-    high_rub = {"inputTokens": 10_000, "costRub": 35.0}
+    # Большой costRub НЕ должен блокировать, так как рублёвая себестоимость отключена
+    high_rub = {"inputTokens": 10_000, "costRub": 9999.0}
     q_rub = build_quota_summary("start", high_rub, high_rub)
-    assert q_rub["remaining5hRubPct"] == 0
-    assert q_rub["remaining5hPct"] == 0
-    assert q_rub["exceeded"] is True
-    assert q_rub["exceededWindow"] == "5h"
+    assert q_rub["remaining5hRubPct"] is None
+    assert q_rub["exceeded"] is False
+
+    # Превышение по токенам корректно блокирует квоту 5h
+    over_tok = {"inputTokens": 800_000, "costRub": 0.0}
+    q_over = build_quota_summary("start", over_tok, over_tok)
+    assert q_over["remaining5hTokensPct"] == 0
+    assert q_over["remaining5hPct"] == 0
+    assert q_over["exceeded"] is True
+    assert q_over["exceededWindow"] == "5h"
 
     # Для Максимум has5hLimit=False -> 5ч окно не блокируется
     q_ultra = build_quota_summary("ultra", {"inputTokens": 9_000_000, "costRub": 500.0}, {"inputTokens": 9_000_000, "costRub": 500.0})
@@ -140,14 +146,16 @@ def test_store_plan_limits_persistence_and_enforcement(tmp_path: Path) -> None:
         assert updated["isCustom"] is True
         assert updated["limit5hTokens"] == 4_000_000
         assert updated["limit7dTokens"] == 15_000_000
-        assert updated["cacheReadWeight"] == pytest.approx(0.05)
+        assert updated["limit5hRub"] == pytest.approx(0.0)
+        assert updated["limit7dRub"] == pytest.approx(0.0)
+        assert updated["cacheReadWeight"] == pytest.approx(0.10)
         assert updated["updatedBy"] == "+79990001122"
 
         overrides = store.get_plan_limits_overrides()
         assert "pro" in overrides
         plan_pro = get_plan("pro", overrides=overrides)
         assert plan_pro["limit5hTokens"] == 4_000_000
-        assert plan_pro["cacheReadWeight"] == pytest.approx(0.05)
+        assert plan_pro["cacheReadWeight"] == pytest.approx(0.10)
 
         # Проверяем runtime enforcement 429 quota_exceeded на реальной записи лога
         owner_id = "user-501"
@@ -156,8 +164,8 @@ def test_store_plan_limits_persistence_and_enforcement(tmp_path: Path) -> None:
             owner_id=owner_id,
             model="claude-sonnet-5-5",
             usage={
-                "inputTokens": 540_000,
-                "cacheReadTokens": 1_000_000,  # +100k eff -> итого 650k > 630k
+                "inputTokens": 710_000,
+                "cacheReadTokens": 1_000_000,  # +100k eff -> итого 820k > 800k
                 "cacheWriteTokens": 0,
                 "outputTokens": 10_000,
             },
@@ -170,7 +178,7 @@ def test_store_plan_limits_persistence_and_enforcement(tmp_path: Path) -> None:
         detail = exc_info.value.detail
         assert detail["code"] == "quota_exceeded"
         assert detail["window"] == "5h"
-        assert detail["quota"]["used5hTokens"] == 650_000
+        assert detail["quota"]["used5hTokens"] == 820_000
 
         # Если админ повысит лимит для start — следующий запрос проходит
         store.upsert_plan_limit("start", limit_5h_tokens=1_000_000, limit_7d_tokens=5_000_000)
@@ -227,7 +235,7 @@ def test_admin_plan_limits_api_roundtrip(tmp_path: Path) -> None:
             json={
                 "has5hLimit": True,
                 "limit5hTokens": 3_200_000,
-                "limit7dTokens": 14_000_000,
+                "limit7dTokens": 15_000_000,
                 "limit5hRub": 190.0,
                 "limit7dRub": 550.0,
                 "cacheReadWeight": 0.15,
@@ -236,8 +244,10 @@ def test_admin_plan_limits_api_roundtrip(tmp_path: Path) -> None:
         assert r_upd.status_code == 200
         upd_item = r_upd.json()["item"]
         assert upd_item["limit5hTokens"] == 3_200_000
-        assert upd_item["limit7dTokens"] == 14_000_000
-        assert upd_item["cacheReadWeight"] == pytest.approx(0.15)
+        assert upd_item["limit7dTokens"] == 15_000_000
+        assert upd_item["limit5hRub"] == pytest.approx(0.0)
+        assert upd_item["limit7dRub"] == pytest.approx(0.0)
+        assert upd_item["cacheReadWeight"] == pytest.approx(0.10)
         assert upd_item["isCustom"] is True
 
         # Тариф ultra тоже можно включить/отключить 5ч окном
@@ -260,24 +270,24 @@ def test_admin_plan_limits_api_roundtrip(tmp_path: Path) -> None:
         r_usage = c_user.get("/api/teacher-agent/usage")
         assert r_usage.status_code == 200
         assert r_usage.json()["quota"]["limit5hTokens"] == 3_200_000
-        assert r_usage.json()["quota"]["limit7dTokens"] == 14_000_000
+        assert r_usage.json()["quota"]["limit7dTokens"] == 15_000_000
 
         r_sub = c_user.get("/api/teacher-agent/subscription")
         assert r_sub.status_code == 200
         assert r_sub.json()["quota"]["limit5hTokens"] == 3_200_000
         pro_pub = next(p for p in r_sub.json()["plans"] if p["id"] == "pro")
-        assert pro_pub["limit7dTokens"] == 14_000_000
+        assert pro_pub["limit7dTokens"] == 15_000_000
 
         # Сброс одного тарифа (pro)
         r_reset_one = client.post("/api/admin/plan-limits/reset", headers=hdr, json={"planId": "pro"})
         assert r_reset_one.status_code == 200
         items_after_one = {it["planId"]: it for it in r_reset_one.json()["items"]}
         assert items_after_one["pro"]["isCustom"] is False
-        assert items_after_one["pro"]["limit5hTokens"] == 3_150_000
+        assert items_after_one["pro"]["limit5hTokens"] == 4_000_000
         assert items_after_one["ultra"]["isCustom"] is True
 
-        # Пользователь снова видит дефолтный лимит 3.15M
-        assert c_user.get("/api/teacher-agent/usage").json()["quota"]["limit5hTokens"] == 3_150_000
+        # Пользователь снова видит дефолтный лимит 4M
+        assert c_user.get("/api/teacher-agent/usage").json()["quota"]["limit5hTokens"] == 4_000_000
 
         # Полный сброс
         r_reset_all = client.post("/api/admin/plan-limits/reset", headers=hdr, json={"planId": "all"})

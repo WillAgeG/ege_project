@@ -55,8 +55,8 @@ def test_alembic_upgrade_downgrade_and_status(tmp_path: Path, pg_blank_url: str,
     st_head = get_migration_status(settings)
     assert st_head["configured"] is True
     assert st_head["dialect"] == "postgresql"
-    assert st_head["headRevision"] == "20261201_0020"
-    assert st_head["currentRevision"] == "20261201_0020"
+    assert st_head["headRevision"] == "20261202_0021"
+    assert st_head["currentRevision"] == "20261202_0021"
     assert st_head["upToDate"] is True
     assert st_head["revisionsCount"] >= 20
 
@@ -167,6 +167,16 @@ def test_alembic_upgrade_downgrade_and_status(tmp_path: Path, pg_blank_url: str,
                     (tbl,),
                 ).fetchall()
             }
+
+    r_down_21 = subprocess.run(
+        [*alembic_cmd, "-x", f"url={db_url}", "downgrade", "-1"],
+        cwd=ROOT_DIR,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_down_21.returncode == 0, r_down_21.stderr
+    assert get_migration_status(settings)["currentRevision"] == "20261201_0020"
 
     r_down_20 = subprocess.run(
         [*alembic_cmd, "-x", f"url={db_url}", "downgrade", "-1"],

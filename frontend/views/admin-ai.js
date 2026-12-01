@@ -819,42 +819,55 @@
     return items.find((it) => it && it.planId === planId) || null;
   }
 
+  function tokensToMillionsNum(tokens) {
+    const tok = Math.max(0, Number(tokens) || 0);
+    return Math.round((tok / 1e6) * 1000) / 1000;
+  }
+
+  function formatMillions(tokens) {
+    const tok = Math.max(0, Math.round(Number(tokens) || 0));
+    if (tok <= 0) return "0M";
+    const m = Math.round((tok / 1e6) * 100) / 100;
+    return `${m}M`;
+  }
+
+  function parseMillionsToTokens(rawVal) {
+    const cleaned = String(rawVal == null ? "" : rawVal).trim().replace(",", ".");
+    if (!cleaned) return 0;
+    const m = Number(cleaned);
+    if (!Number.isFinite(m) || m < 0) return NaN;
+    return Math.round(m * 1e6);
+  }
+
   function buildMergedPlanLimitRow(item, draftsMap) {
     const d = (draftsMap && item && draftsMap[item.planId]) || null;
-    const baseCachePct = Math.round((Number(item.cacheReadWeight != null ? item.cacheReadWeight : 0.10) * 100) * 100) / 100;
     return {
       planId: item.planId,
       has5hLimit: d && d.has5hLimit !== undefined ? !!d.has5hLimit : !!item.has5hLimit,
-      limit5hTokens: d && d.limit5hTokens !== undefined ? d.limit5hTokens : item.limit5hTokens,
-      limit7dTokens: d && d.limit7dTokens !== undefined ? d.limit7dTokens : item.limit7dTokens,
-      limit5hRub: d && d.limit5hRub !== undefined ? d.limit5hRub : item.limit5hRub,
-      limit7dRub: d && d.limit7dRub !== undefined ? d.limit7dRub : item.limit7dRub,
-      cachePct: d && d.cachePct !== undefined ? d.cachePct : baseCachePct,
+      limit5hM: d && d.limit5hM !== undefined ? d.limit5hM : String(tokensToMillionsNum(item.limit5hTokens)),
+      limit7dM: d && d.limit7dM !== undefined ? d.limit7dM : String(tokensToMillionsNum(item.limit7dTokens)),
     };
   }
 
   function isPlanLimitDirty(item, cur) {
     if (!item || !cur) return false;
-    const baseCachePct = Math.round((Number(item.cacheReadWeight != null ? item.cacheReadWeight : 0.10) * 100) * 100) / 100;
+    const tok5 = parseMillionsToTokens(cur.limit5hM);
+    const tok7 = parseMillionsToTokens(cur.limit7dM);
     return (
       Boolean(cur.has5hLimit) !== Boolean(item.has5hLimit)
-      || Math.round(Number(cur.limit5hTokens) || 0) !== Math.round(Number(item.limit5hTokens) || 0)
-      || Math.round(Number(cur.limit7dTokens) || 0) !== Math.round(Number(item.limit7dTokens) || 0)
-      || Math.abs((Number(cur.limit5hRub) || 0) - (Number(item.limit5hRub) || 0)) > 0.005
-      || Math.abs((Number(cur.limit7dRub) || 0) - (Number(item.limit7dRub) || 0)) > 0.005
-      || Math.abs((Number(cur.cachePct) || 0) - baseCachePct) > 0.01
+      || !Number.isFinite(tok5)
+      || tok5 !== Math.round(Number(item.limit5hTokens) || 0)
+      || !Number.isFinite(tok7)
+      || tok7 !== Math.round(Number(item.limit7dTokens) || 0)
     );
   }
 
-  function formatLimitTokenHint(effTokens, cachePct, enabled) {
+  function formatLimitTokenHint(millionsVal, enabled) {
     if (!enabled) return "Без 5ч лимита";
-    const tok = Math.max(0, Math.round(Number(effTokens) || 0));
-    if (tok <= 0) return "Без лимита (0)";
-    const w = Math.max(0, Math.min(1, (Number(cachePct) || 0) / 100));
-    // При типичном cache hit rate ~75% один зачтённый токен даёт больший сырой объём.
-    const mult = 1 / (0.25 + 0.75 * w);
-    const rawEst = Math.round(tok * mult);
-    return `${fmtCompactNum(tok)} (≈ ${fmtCompactNum(rawEst)} с кэшем)`;
+    const tok = parseMillionsToTokens(millionsVal);
+    if (!Number.isFinite(tok) || tok <= 0) return "Без лимита (0)";
+    const rawEst = Math.round(tok / 0.325);
+    return `${formatMillions(tok)} (≈ ${formatMillions(rawEst)} с кэшем)`;
   }
 
   function renderLimitsSubtab(d, state) {
@@ -866,13 +879,13 @@
       <div class="row between" style="gap:12px;flex-wrap:wrap;align-items:flex-start">
         <div class="stack" style="gap:6px;flex:1 1 440px">
           <h2 class="h3" style="margin:0">Лимиты токенов и квот по тарифам</h2>
-          <div class="small muted">Настройка 5-часовых и недельных квот. На бесплатном тарифе работает только GigaChat 3; на платных базовые лимиты рассчитаны как +5% к ChatGPT с учётом агентских шагов DeepSeek Harness.</div>
+          <div class="small muted">Настройка 5-часовых и недельных квот в миллионах токенов (M). На бесплатном тарифе работает только GigaChat 3; значение <b>0</b> отключает лимит.</div>
         </div>
         <button type="button" class="btn ghost sm" data-a="adm-ai-plan-limit-reset-all"${anyCustom ? "" : " disabled"}>Сбросить все к рекомендуемым</button>
       </div>
       <div class="adm-lim-formula">
-        <div><b>Как считаются токены (с учётом DeepSeek Harness):</b> <span class="num">новый вход + запись кэша + (чтение кэша × % учёта) + выход</span></div>
-        <div class="small muted">DeepSeek Harness на каждом шаге перечитывает контекст и инструменты из кэша. Чтобы кэш не «съедал» лимит, его чтение считается со скидкой (по умолчанию <span class="num">10%</span> — 10 токенов кэша идут как 1 токен квоты). <b>Защита по ₽</b> ограничивает расход на дорогих моделях (<code>GPT-6 Astra</code>, <code>Fable 5.2</code>); <span class="num">0</span> отключает порог.</div>
+        <div><b>Единица настройки — миллионы токенов (M):</b> <span class="num">например 0.8M = 800 000 токенов, 14M = 14 000 000 токенов</span></div>
+        <div class="small muted">Повторное чтение кэша промптов и инструментов DeepSeek Harness учитывает автоматически, без ручной настройки кэша и потолка по ₽.</div>
       </div>
     </div>`;
 
@@ -887,11 +900,8 @@
             <tr>
               <th>Тариф</th>
               <th>5ч окно</th>
-              <th>Токены / 5 ч</th>
-              <th>₽ / 5 ч</th>
-              <th>Токены / 7 дн</th>
-              <th>₽ / 7 дн</th>
-              <th>Учёт кэша (%)</th>
+              <th>Токены / 5 ч (млн)</th>
+              <th>Токены / 7 дн (млн)</th>
               <th class="adm-col-actions">Действия</th>
             </tr>
           </thead>
@@ -900,12 +910,12 @@
               const pid = it.planId;
               const cur = buildMergedPlanLimitRow(it, draftsMap);
               const dirty = isPlanLimitDirty(it, cur);
-              const tok5Hint = formatLimitTokenHint(cur.limit5hTokens, cur.cachePct, cur.has5hLimit);
-              const tok7Hint = formatLimitTokenHint(cur.limit7dTokens, cur.cachePct, true);
+              const tok5Hint = formatLimitTokenHint(cur.limit5hM, cur.has5hLimit);
+              const tok7Hint = formatLimitTokenHint(cur.limit7dM, true);
               const def = it.defaults || {};
               const recLine = Number(def.limit7dTokens || 0) === 0
                 ? "Только GigaChat 3 · безлимит"
-                : `реком.: ${fmtCompactNum(def.limit7dTokens || 0)}/7д`;
+                : `реком.: ${formatMillions(def.limit7dTokens || 0)}/7д`;
               return `<tr>
                 <td>
                   <div class="adm-lim-plan-cell">
@@ -925,32 +935,20 @@
                 </td>
                 <td>
                   <div class="adm-lim-field">
-                    <input type="number" min="0" max="5000000000" step="10000" class="adm-lim-inp num" data-adm-input="ai-plan-limit-tok5" data-id="${esc(pid)}" value="${esc(cur.limit5hTokens)}"${cur.has5hLimit ? "" : " disabled"} aria-label="Токены за 5 часов для ${esc(it.name)}">
+                    <div class="adm-lim-inp-wrap">
+                      <input type="number" min="0" max="5000" step="any" class="adm-lim-inp has-unit num" data-adm-input="ai-plan-limit-tok5" data-id="${esc(pid)}" value="${esc(cur.limit5hM)}"${cur.has5hLimit ? "" : " disabled"} aria-label="Токены за 5 часов в млн для ${esc(it.name)}">
+                      <span class="adm-lim-unit" aria-hidden="true">M</span>
+                    </div>
                     <div class="adm-lim-hint num" id="adm-lim-hint-tok5-${esc(pid)}">${esc(tok5Hint)}</div>
                   </div>
                 </td>
                 <td>
                   <div class="adm-lim-field">
-                    <input type="number" min="0" max="1000000" step="5" class="adm-lim-inp is-narrow num" data-adm-input="ai-plan-limit-rub5" data-id="${esc(pid)}" value="${esc(cur.limit5hRub)}"${cur.has5hLimit ? "" : " disabled"} aria-label="Потолок в рублях за 5 часов для ${esc(it.name)}">
-                    <div class="adm-lim-hint">0 = без ₽</div>
-                  </div>
-                </td>
-                <td>
-                  <div class="adm-lim-field">
-                    <input type="number" min="0" max="50000000000" step="50000" class="adm-lim-inp num" data-adm-input="ai-plan-limit-tok7" data-id="${esc(pid)}" value="${esc(cur.limit7dTokens)}" aria-label="Токены за 7 дней для ${esc(it.name)}">
+                    <div class="adm-lim-inp-wrap">
+                      <input type="number" min="0" max="50000" step="any" class="adm-lim-inp has-unit num" data-adm-input="ai-plan-limit-tok7" data-id="${esc(pid)}" value="${esc(cur.limit7dM)}" aria-label="Токены за 7 дней в млн для ${esc(it.name)}">
+                      <span class="adm-lim-unit" aria-hidden="true">M</span>
+                    </div>
                     <div class="adm-lim-hint num" id="adm-lim-hint-tok7-${esc(pid)}">${esc(tok7Hint)}</div>
-                  </div>
-                </td>
-                <td>
-                  <div class="adm-lim-field">
-                    <input type="number" min="0" max="10000000" step="10" class="adm-lim-inp is-narrow num" data-adm-input="ai-plan-limit-rub7" data-id="${esc(pid)}" value="${esc(cur.limit7dRub)}" aria-label="Потолок в рублях за 7 дней для ${esc(it.name)}">
-                    <div class="adm-lim-hint">0 = без ₽</div>
-                  </div>
-                </td>
-                <td>
-                  <div class="adm-lim-field">
-                    <input type="number" min="0" max="100" step="1" class="adm-lim-inp is-pct num" data-adm-input="ai-plan-limit-cache" data-id="${esc(pid)}" value="${esc(cur.cachePct)}" aria-label="Учёт чтения кэша в % для ${esc(it.name)}">
-                    <div class="adm-lim-hint">10% = 10 к 1</div>
                   </div>
                 </td>
                 <td class="adm-col-actions">
@@ -968,25 +966,25 @@
 
     const benchCard = `<div class="adm-section-card adm-lim-bench-card">
       <div class="row between" style="gap:8px;flex-wrap:wrap">
-        <h3 class="h4" style="margin:0">Ориентиры: GigaChat Free и ChatGPT +5% (с учётом DeepSeek Harness)</h3>
-        <span class="small muted">Поправка +20% на шаги агента и скидка 90% на чтение кэша промптов</span>
+        <h3 class="h4" style="margin:0">Ориентиры по тарифам (в миллионах токенов)</h3>
+        <span class="small muted">Кэш промптов обрабатывается автоматически на стороне DeepSeek Harness</span>
       </div>
       <div class="adm-lim-bench-grid">
         <div class="adm-lim-bench-item">
           <div class="adm-lim-bench-top"><b>Бесплатный · 0 ₽</b><span class="num muted">Без лимита (0)</span></div>
-          <div class="small muted">Открыт только бесплатный <b>GigaChat 3</b>. По умолчанию безлимит (0), но здесь можно задать антиспам-лимит при необходимости.</div>
+          <div class="small muted">Открыт только бесплатный <b>GigaChat 3</b>. По умолчанию безлимит (0), но при необходимости можно задать порог в млн.</div>
         </div>
         <div class="adm-lim-bench-item">
-          <div class="adm-lim-bench-top"><b>Старт · 490 ₽ (1×)</b><span class="num muted">630K / 5ч · 2.52M / 7д · 95 ₽/7д</span></div>
-          <div class="small muted">Ровно ⅕ от «Про» (11 моделей). Потолок по ₽ гарантирует окупаемость даже при 100% нагрузке.</div>
+          <div class="adm-lim-bench-top"><b>Старт · 490 ₽ (1×)</b><span class="num muted">0.65M / 5ч · 2.6M / 7д</span></div>
+          <div class="small muted">Стартовая квота для 11 моделей (≈ 2M / 5ч и ≈ 8M / 7д с кэшем).</div>
         </div>
         <div class="adm-lim-bench-item">
-          <div class="adm-lim-bench-top"><b>Про · 1 990 ₽ (5×)</b><span class="num muted">3.15M / 5ч · 12.6M / 7д · 473 ₽/7д</span></div>
-          <div class="small muted"><b>+5% к ChatGPT Plus ($20)</b> с учётом +20% запаса на шаги DeepSeek Harness и кэша (≈ 40M сырых токенов/нед).</div>
+          <div class="adm-lim-bench-top"><b>Про · 1 990 ₽ (5×)</b><span class="num muted">3.25M / 5ч · 13M / 7д</span></div>
+          <div class="small muted">В 5× больше «Старта» и открыты все модели (≈ 10M / 5ч и ≈ 40M / 7д с кэшем).</div>
         </div>
         <div class="adm-lim-bench-item">
-          <div class="adm-lim-bench-top"><b>Максимум · 9 900 ₽ (25×)</b><span class="num muted">Без 5ч · 63M / 7д · 2 363 ₽/7д</span></div>
-          <div class="small muted"><b>+5% к ChatGPT Pro ($100)</b>, в 5× больше «Про» и без 5-часового окна (≈ 200M сырых токенов/нед с кэшем).</div>
+          <div class="adm-lim-bench-top"><b>Максимум · 9 900 ₽ (25×)</b><span class="num muted">Без 5ч · 65M / 7д</span></div>
+          <div class="small muted">В 5× больше «Про» и без 5-часового окна (≈ 200M / 7д с кэшем).</div>
         </div>
       </div>
     </div>`;
@@ -1402,24 +1400,17 @@
       if (!srv) return;
       const draftsMap = ensurePlanLimitDrafts(state);
       const cur = buildMergedPlanLimitRow(srv, draftsMap);
-      const tok5 = Number(cur.limit5hTokens);
-      const tok7 = Number(cur.limit7dTokens);
-      const rub5 = Number(cur.limit5hRub);
-      const rub7 = Number(cur.limit7dRub);
-      const cachePct = Number(cur.cachePct);
-      if (![tok5, tok7, rub5, rub7, cachePct].every((n) => Number.isFinite(n) && n >= 0)) {
-        if (deps.toast) deps.toast("Укажите корректные неотрицательные числа.", { tone: "bad" });
+      const tok5 = parseMillionsToTokens(cur.limit5hM);
+      const tok7 = parseMillionsToTokens(cur.limit7dM);
+      if (![tok5, tok7].every((n) => Number.isFinite(n) && n >= 0)) {
+        if (deps.toast) deps.toast("Укажите корректные неотрицательные значения в миллионах.", { tone: "bad" });
         return;
       }
-      const clampedPct = Math.max(0, Math.min(100, cachePct));
       try {
         const res = await api.setPlanLimit(planId, {
           has5hLimit: !!cur.has5hLimit,
-          limit5hTokens: Math.round(tok5),
-          limit7dTokens: Math.round(tok7),
-          limit5hRub: Math.round(rub5 * 100) / 100,
-          limit7dRub: Math.round(rub7 * 100) / 100,
-          cacheReadWeight: Math.round((clampedPct / 100) * 10000) / 10000
+          limit5hTokens: tok5,
+          limit7dTokens: tok7
         });
         if (res && Array.isArray(res.items)) {
           state.data.aiAnalytics = state.data.aiAnalytics || {};
@@ -1549,19 +1540,16 @@
       const draftsMap = ensurePlanLimitDrafts(state);
       const cur = draftsMap[planId] || buildMergedPlanLimitRow(srv, draftsMap);
       const rawVal = String(el.value || "");
-      if (kind === "ai-plan-limit-tok5") cur.limit5hTokens = rawVal;
-      else if (kind === "ai-plan-limit-tok7") cur.limit7dTokens = rawVal;
-      else if (kind === "ai-plan-limit-rub5") cur.limit5hRub = rawVal;
-      else if (kind === "ai-plan-limit-rub7") cur.limit7dRub = rawVal;
-      else if (kind === "ai-plan-limit-cache") cur.cachePct = rawVal;
+      if (kind === "ai-plan-limit-tok5") cur.limit5hM = rawVal;
+      else if (kind === "ai-plan-limit-tok7") cur.limit7dM = rawVal;
       draftsMap[planId] = cur;
 
       const doc = root.document;
       if (doc && typeof doc.getElementById === "function") {
         const h5 = doc.getElementById(`adm-lim-hint-tok5-${planId}`);
-        if (h5) h5.textContent = formatLimitTokenHint(cur.limit5hTokens, cur.cachePct, cur.has5hLimit);
+        if (h5) h5.textContent = formatLimitTokenHint(cur.limit5hM, cur.has5hLimit);
         const h7 = doc.getElementById(`adm-lim-hint-tok7-${planId}`);
-        if (h7) h7.textContent = formatLimitTokenHint(cur.limit7dTokens, cur.cachePct, true);
+        if (h7) h7.textContent = formatLimitTokenHint(cur.limit7dM, true);
         const saveBtn = doc.getElementById(`adm-lim-save-${planId}`);
         if (saveBtn && saveBtn.classList) {
           const dirty = isPlanLimitDirty(srv, cur);
