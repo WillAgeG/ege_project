@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-dependency MCP (Model Context Protocol) Stdio server wrapping tools/ctx.py."""
+"""MCP (Model Context Protocol) Stdio server wrapping tools/ctx.py (PostgreSQL)."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ import ctx as ctx_engine  # noqa: E402
 MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "ctx_search",
-        "description": "Search code, CSS selectors, SQL tables, FastAPI routes, SPA actions, and docs/context/*.md using FTS5 BM25 + exact path matching.",
+        "description": "Search code, CSS selectors, SQL tables, FastAPI routes, SPA actions, and docs/context/*.md using PostgreSQL FTS + exact path matching.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -84,7 +84,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "topic": {"type": "string", "description": "overview | ux-ui | frontend | backend | databases | etl | token-economy | repositories | roadmap"},
+                "topic": {"type": "string", "description": "index | overview | ux-ui | frontend | backend | marketplace | courses | teacher-agent | dsh | databases | etl | admin | deploy | token-economy | repositories | roadmap"},
                 "section": {"type": "string", "description": "Optional heading substring to return only that section"},
             },
         },
@@ -211,9 +211,9 @@ def _write_message(stream: Any, obj: dict[str, Any], framing: str) -> None:
     stream.flush()
 
 
-def serve_stdio(*, db_path: Path | None = None) -> int:
+def serve_stdio(*, db_url: str | None = None, schema: str = ctx_engine.DEFAULT_SCHEMA) -> int:
     default_all = os.environ.get("VEKTOR_ALL_REPOS", "0").strip() in {"1", "true", "yes"}
-    conn = ctx_engine.open_db(db_path)
+    conn = ctx_engine.open_db(db_url, schema=schema)
     stdin_buf = sys.stdin.buffer
     stdout_buf = sys.stdout.buffer
 
@@ -271,5 +271,6 @@ def serve_stdio(*, db_path: Path | None = None) -> int:
 
 
 if __name__ == "__main__":
-    db_arg = Path(sys.argv[1]) if len(sys.argv) > 1 else None
-    raise SystemExit(serve_stdio(db_path=db_arg))
+    schema_arg = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1].strip() else ctx_engine.DEFAULT_SCHEMA
+    db_url_arg = sys.argv[2] if len(sys.argv) > 2 and sys.argv[2].strip() else None
+    raise SystemExit(serve_stdio(db_url=db_url_arg, schema=schema_arg))

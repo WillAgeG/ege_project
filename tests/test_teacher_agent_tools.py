@@ -10,17 +10,20 @@ from backend.teacher_agent import (
     OPENAI_TOOL_SCHEMAS,
     TeacherAgentStore,
     TeacherAgentTools,
+    build_document_pdf,
     load_teacher_agent_config,
     seed_demo_stand,
     set_pdf_conflict,
     set_prompt_injection,
     set_schedule_outage,
 )
+from backend.teacher_agent.mcp_registry import READ_ONLY_TOOL_NAMES
 from backend.teacher_agent.seed import DEMO_OWNER_ID
+from tests.pg_test_utils import get_test_pg_url, track_closeable
 
 
 def _make_tools(tmp_path: Path) -> tuple[TeacherAgentStore, TeacherAgentTools]:
-    db_path = tmp_path / "ta_tools.db"
+    dsn = get_test_pg_url(tmp_path / "ta_tools")
     cfg = load_teacher_agent_config()
     cfg = cfg.__class__(
         api_key=None,
@@ -29,10 +32,12 @@ def _make_tools(tmp_path: Path) -> tuple[TeacherAgentStore, TeacherAgentTools]:
         timeout_sec=cfg.timeout_sec,
         stand_now_iso=cfg.stand_now_iso,
         tz_name=cfg.tz_name,
-        db_path=db_path,
+        database_url=dsn,
+        data_dir=tmp_path,
         presentations_dir=tmp_path / "presentations",
     )
-    store = TeacherAgentStore(db_path)
+    store = TeacherAgentStore(dsn, data_dir=tmp_path)
+    track_closeable(store)
     seed_demo_stand(store, reset=True, presentations_dir=cfg.presentations_dir)
     return store, TeacherAgentTools(store, cfg)
 
@@ -56,8 +61,12 @@ def test_get_schedule_periods_filters_and_outage(tmp_path: Path) -> None:
         week = tools.get_schedule(owner_id=DEMO_OWNER_ID, period="week", request_id="r3", trace_id="t3")
         assert len(week["lessons"]) == 3
 
+        # Data-only get_schedule не отдаёт scheduleCard, а show_schedule_card — отдаёт карточку
+        month_data = tools.get_schedule(owner_id=DEMO_OWNER_ID, period="month", request_id="r3m_d", trace_id="t3m_d")
+        assert month_data["ok"] is True and "scheduleCard" not in month_data
+
         # На месяц — Декабрь 2026 (5 недель, 14 пар с 2026-12-02 по 2026-12-30)
-        month = tools.get_schedule(owner_id=DEMO_OWNER_ID, period="month", request_id="r3m", trace_id="t3m")
+        month = tools.show_schedule_card(owner_id=DEMO_OWNER_ID, period="month", request_id="r3m", trace_id="t3m")
         assert month["ok"] is True and month["empty"] is False
         assert month["scheduleCard"]["periodLabel"] == "Декабрь 2026"
         assert len(month["scheduleCard"]["weeks"]) == 5
@@ -67,7 +76,7 @@ def test_get_schedule_periods_filters_and_outage(tmp_path: Path) -> None:
         assert month["lessons"][-1]["dateIso"] == "2026-12-30"
 
         # Следующий месяц — Январь 2027
-        next_month = tools.get_schedule(owner_id=DEMO_OWNER_ID, period="next_month", request_id="r3nm", trace_id="t3nm")
+        next_month = tools.show_schedule_card(owner_id=DEMO_OWNER_ID, period="next_month", request_id="r3nm", trace_id="t3nm")
         assert next_month["ok"] is True and next_month["empty"] is False
         assert next_month["scheduleCard"]["periodLabel"] == "Январь 2027"
         assert len(next_month["scheduleCard"]["weeks"]) >= 4
@@ -143,20 +152,31 @@ def test_draft_plan_preview_security_and_publish_to_course_and_chat(tmp_path: Pa
         # Проверяем, что среди инструментов LLM вообще нет confirm_publish / publish
         tool_names = {t["function"]["name"] for t in OPENAI_TOOL_SCHEMAS}
         assert tool_names == {
+            "get_current_time",
             "get_schedule",
+            "show_schedule_card",
             "search_course",
+            "show_course_requirements",
             "prepare_assignment_proposal",
-            "prepare_publish_assignment",
+            "prepare_publish",
             "prepare_announcement",
             "save_draft",
-            "prepare_publish_preview",
             "export_presentation",
+            "export_pdf",
             "review_submission",
             "gdrive_list_files",
             "gdrive_read_file",
             "github_list_files",
             "github_read_file",
+            "create_scheduled_task",
+            "list_scheduled_tasks",
+            "update_scheduled_task",
+            "start_background_job",
+            "list_background_jobs",
+            "get_background_job",
+            "cancel_background_job",
         }
+        assert "confirm_publish" not in tool_names and "publish" not in tool_names
         blocked = tools.dispatch_tool("confirm_publish", {"draft_id": "x"}, owner_id=DEMO_OWNER_ID, request_id="r", trace_id="t")
         assert blocked["ok"] is False
 
@@ -389,3 +409,122 @@ def test_sql_review_rust_ast_anti_spoofing_and_complex_queries() -> None:
     broken = inspect_sql_ast("SELECT FROM WHERE ??? JOIN ;;;")
     assert broken["parserEngine"] == "sqlparser-rs"
     assert broken["statementsCount"] == 0 and len(broken["syntaxErrors"]) >= 1
+
+
+def test_export_pdf_document_and_course_scope(tmp_path: Path) -> None:
+    assert "export_pdf" in READ_ONLY_TOOL_NAMES
+    store, tools = _make_tools(tmp_path)
+    try:
+        # 1. Произвольный Markdown с кириллицей, таблицей, кодом и формулой
+        direct = build_document_pdf(
+            title="Шпаргалка по SQL JOIN",
+            subtitle="Подготовлено для экзамена",
+            content_md=(
+                "## Основные типы\n\n"
+                "| Оператор | Назначение |\n"
+                "| --- | --- |\n"
+                "| `INNER JOIN` | Пересечение таблиц |\n"
+                "| `LEFT JOIN` | Все строки слева + NULL |\n\n"
+                "Формула вероятности: $P(A) = \\frac{k}{n}$.\n\n"
+                "```sql\nSELECT * FROM students s LEFT JOIN grades g ON g.sid = s.id;\n```"
+            ),
+            save_dir=tmp_path / "pdfs_direct",
+            doc_id="pdf-test1",
+        )
+        assert direct["ok"] is True
+        assert direct["engine"] == "typst-rust"
+        assert direct["filename"].endswith(".pdf")
+        assert direct["pageCount"] >= 1
+        assert Path(direct["filePath"]).read_bytes()[:4] == b"%PDF"
+
+        # 2. Через инструмент export_pdf (сохранение в SQLite и на диск без раскрытия filePath)
+        res_md = tools.export_pdf(
+            owner_id=DEMO_OWNER_ID,
+            title="Резюме преподавателя",
+            content_md="# Опыт работы\n\n- Преподаватель баз данных (5 лет)\n- Автор курса по SQL",
+            filename="resume_teacher.pdf",
+            tone="emerald",
+        )
+        assert res_md["ok"] is True
+        pdoc = res_md["pdfDocument"]
+        assert pdoc["filename"] == "resume-teacher.pdf"
+        assert pdoc["downloadUrl"] == f"/api/teacher-agent/pdfs/{pdoc['id']}/download"
+        assert "filePath" not in pdoc
+        stored = store.get_pdf_document(pdoc["id"])
+        assert stored is not None and Path(stored["filePath"]).read_bytes()[:4] == b"%PDF"
+
+        # 3. Экспорт материалов курса по course_id без передачи content_md
+        res_crs = tools.export_pdf(
+            owner_id=DEMO_OWNER_ID,
+            title="Конспект SQL JOIN",
+            course_id="db",
+            topic="JOIN",
+        )
+        assert res_crs["ok"] is True
+        cdoc = res_crs["pdfDocument"]
+        assert cdoc["courseId"] == "db"
+        assert cdoc["filename"].endswith(".pdf")
+        assert cdoc["sizeBytes"] > 1000
+    finally:
+        store.close()
+
+
+def test_prepare_assignment_proposal_adaptive_topics_and_optional_hw(tmp_path: Path) -> None:
+    store, tools = _make_tools(tmp_path)
+    try:
+        # 1. Без topics/homework -> старый 5-темный шаблон удалён
+        res_plain = tools.prepare_assignment_proposal(
+            owner_id=DEMO_OWNER_ID,
+            query="Подготовь практику по JOIN для ИС-21",
+            group_name="ИС-21",
+        )
+        assert res_plain["ok"] is True
+        assert res_plain["planSummary"] is None
+        assert res_plain["courseProposal"]["draftContent"]["topicsPlan"] == []
+
+        # 2. С topics (без явных minutes у тем, но с duration_min=60) и homework=None -> равномерное распределение 30+30, ДЗ нет
+        res_no_hw = tools.prepare_assignment_proposal(
+            owner_id=DEMO_OWNER_ID,
+            query="Интенсив по JOIN на 60 минут без ДЗ",
+            duration_min=60,
+            topics=[
+                {"title": "Разбор связей", "content_md": "Схема `students` ↔ `enrollments`"},
+                {
+                    "title": "Практика SQL",
+                    "steps": [{"kind": "practice", "title": "Запрос LEFT JOIN", "content_md": "```sql\nSELECT * FROM a LEFT JOIN b ON a.id=b.aid;\n```"}],
+                },
+            ],
+            homework=None,
+        )
+        assert res_no_hw["ok"] is True
+        ps_no_hw = res_no_hw["planSummary"]
+        assert ps_no_hw is not None
+        assert ps_no_hw["totalMinutes"] == 60
+        assert ps_no_hw["planTopicsCount"] == 2
+        assert ps_no_hw["hasHomeworkDraftTopic"] is False
+        assert [t["minutes"] for t in ps_no_hw["topics"]] == [30, 30]
+        # Открытое практическое задание без options/answer превращается в theory для корректного рендера в courses.js
+        assert res_no_hw["courseProposal"]["draftContent"]["topicsPlan"][1]["steps"][0]["kind"] == "theory"
+
+        # 3. С homework -> скрытая тема ДЗ добавлена в конец
+        res_with_hw = tools.prepare_assignment_proposal(
+            owner_id=DEMO_OWNER_ID,
+            query="Практика на 45 минут с ДЗ",
+            duration_min=45,
+            topics=[{"title": "Мини-разбор", "minutes": 45, "content_md": "Примеры INNER JOIN."}],
+            homework={
+                "title": "ДЗ 1",
+                "content_md": "Написать 2 запроса",
+                "deliverable_format": "Файл .sql",
+                "rubric": [{"name": "Корректность", "max_points": 10}],
+            },
+        )
+        ps_with = res_with_hw["planSummary"]
+        assert ps_with["totalMinutes"] == 45
+        assert ps_with["planTopicsCount"] == 1
+        assert ps_with["hasHomeworkDraftTopic"] is True
+        assert len(ps_with["topics"]) == 2
+        assert ps_with["topics"][1]["isHomeworkDraft"] is True
+        assert ps_with["topics"][1]["hidden"] is True
+    finally:
+        store.close()

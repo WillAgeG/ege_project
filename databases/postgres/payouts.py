@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 import uuid
 
-from databases.sqlite.store import StorageError
+from databases.common import StorageError
 
 from .schema import _iso_utc
 
@@ -238,6 +238,45 @@ class PgPayoutsMixin:
                 )
                 if not already_failed:
                     newly_canceled = True
+                    tut_row = conn.execute(
+                        "SELECT user_id FROM oltp.tutors WHERE id = %s",
+                        (str(row["tutor_id"]),),
+                    ).fetchone()
+                    owner_uid = int(tut_row["user_id"]) if (tut_row and tut_row.get("user_id") is not None) else None
+                    if owner_uid is not None and int(row["amount_rub"]) > 0:
+                        amt_ret = int(row["amount_rub"])
+                        conn.execute(
+                            """
+                            INSERT INTO oltp.wallets (user_id, balance_rub, initial_paid, plan_id, saved_cards)
+                            VALUES (%s, 0, FALSE, 'trial5k', '[]'::jsonb)
+                            ON CONFLICT (user_id) DO NOTHING
+                            """,
+                            (owner_uid,),
+                        )
+                        w_ret = conn.execute(
+                            "SELECT balance_rub FROM oltp.wallets WHERE user_id = %s FOR UPDATE",
+                            (owner_uid,),
+                        ).fetchone()
+                        new_bal = (int(w_ret["balance_rub"]) if w_ret else 0) + amt_ret
+                        conn.execute(
+                            "UPDATE oltp.wallets SET balance_rub = %s, updated_at = NOW() WHERE user_id = %s",
+                            (new_bal, owner_uid),
+                        )
+                        conn.execute(
+                            """
+                            INSERT INTO oltp.wallet_ledger (
+                                user_id, kind, amount_rub, balance_after_rub, fee_rub, method, ref_type, ref_id, note
+                            ) VALUES (%s, 'payout_revert', %s, %s, 0, %s, 'payout', %s, %s)
+                            """,
+                            (
+                                owner_uid,
+                                amt_ret,
+                                new_bal,
+                                str(row.get("method") or "sbp"),
+                                pid,
+                                clean_reason or f"Возврат на баланс: выплата {pid} не выполнена",
+                            ),
+                        )
                     self._insert_outbox(
                         conn,
                         topic="vektor.payments.ledger.v1",

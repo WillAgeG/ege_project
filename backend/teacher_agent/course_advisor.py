@@ -87,6 +87,44 @@ _AUTO_SEARCH_PATTERNS = (
 _DEADLINE_ONLY_RE = re.compile(r"(?:дедлайн|срок|когда\s+сда|во\s+сколько)", re.IGNORECASE)
 _REQUIREMENTS_HINT_RE = re.compile(r"(?:требует|требован|критери|шкал|формат|материал)", re.IGNORECASE)
 
+_CLOCK_TIME_QUERY_RE = re.compile(
+    r"(?:сколько\s+(?:сейчас\s+)?врем\w*"
+    r"|который\s+(?:сейчас\s+)?час"
+    r"|время\s+(?:сейчас\s+)?скаж\w*"
+    r"|скаж\w*\s+(?:сколько\s+|точное\s+|текущее\s+)?врем\w*"
+    r"|подскаж\w*\s+(?:точное\s+|текущее\s+)?врем\w*"
+    r"|какое\s+(?:сейчас\s+)?врем\w*"
+    r"|текущ\w+\s+врем\w*"
+    r"|сколько\s+на\s+часах"
+    r"|точное\s+врем\w*)",
+    re.IGNORECASE,
+)
+_LESSON_CONTEXT_FOR_TIME_RE = re.compile(
+    r"(?:\bпар[аыуе]?\b|\bпары\b|занят|урок|расписан|экзамен|семинар|лекц|сдач|дедлайн)",
+    re.IGNORECASE,
+)
+_FORBID_SCHEDULE_CARD_RE = re.compile(
+    r"(?:не\s+показыва\w*\s+(?:мне\s+)?(?:календар\w*|каледар\w*|карточк\w*|виджет\w*|расписан\w*)"
+    r"|без\s+(?:календар\w*|каледар\w*|карточк\w*|виджет\w*)"
+    r"|не\s+вывод\w*\s+(?:календар\w*|каледар\w*|карточк\w*|виджет\w*)"
+    r"|только\s+текстом)",
+    re.IGNORECASE,
+)
+
+
+def _is_clock_time_query(text: str) -> bool:
+    """Распознаёт прямой вопрос про текущее время на часах (а не про время пары/расписания)."""
+    low = _norm_low(text)
+    if not low or not _CLOCK_TIME_QUERY_RE.search(low):
+        return False
+    return not _LESSON_CONTEXT_FOR_TIME_RE.search(low)
+
+
+def _forbids_schedule_card(text: str) -> bool:
+    """Распознаёт явный запрет на вывод карточки календаря/расписания."""
+    low = _norm_low(text)
+    return bool(low and _FORBID_SCHEDULE_CARD_RE.search(low))
+
 
 def _norm(text: str) -> str:
     return re.sub(r"\s+", " ", str(text or "")).strip()
@@ -149,7 +187,12 @@ def detect_command_intent(text: str, *, has_files: bool = False) -> dict[str, An
 
     has_create_block = any(k in low for k in _SCHEDULE_CREATE_BLOCK)
     has_search_block = any(k in low for k in _SCHEDULE_SEARCH_BLOCK)
-    if not has_create_block and not has_search_block:
+    if (
+        not has_create_block
+        and not has_search_block
+        and not _forbids_schedule_card(clean)
+        and not _is_clock_time_query(clean)
+    ):
         if any(p.search(low) for p in _AUTO_SCHEDULE_PATTERNS):
             return {"command": "@расписание", "auto": True, "cleanQuery": clean}
 
@@ -366,6 +409,29 @@ def extract_requirements_for_query(
     group_tokens_low = {v.lower() for v in _group_variants(group_hint)}
     core_stems = [s for s in topic_stems if s not in group_tokens_low]
 
+    has_exact_group_course = bool(
+        group_hint
+        and any(
+            group_hint.lower() in {str(g or "").strip().lower() for g in (c.get("groups") or [])}
+            for c in accessible
+        )
+    )
+    sched_rows = store.list_schedule(owner_id=owner_id, include_cancelled=False)
+    sched_course_bonus: dict[str, float] = {}
+    for l in sched_rows:
+        l_cid = str(l.get("courseId") or "").strip()
+        if not l_cid:
+            continue
+        l_grp = str(l.get("groupName") or "").strip().lower()
+        if group_vars and l_grp not in group_vars:
+            continue
+        bonus = 4.5 if group_vars else 1.0
+        l_topic_low = _norm_low(f"{l.get('topic') or ''} {l.get('courseTitle') or ''}")
+        if core_stems and any(st in l_topic_low for st in core_stems):
+            bonus += 3.0
+        if bonus > sched_course_bonus.get(l_cid, 0.0):
+            sched_course_bonus[l_cid] = bonus
+
     candidates: list[dict[str, Any]] = []
     all_materials = store.list_materials()
     for m in all_materials:
@@ -404,9 +470,9 @@ def extract_requirements_for_query(
             if any(gv in c_groups_low for gv in group_vars):
                 group_matched = True
                 if group_hint.lower() in c_groups_low:
-                    score += 5.0
+                    score += 7.5
                 else:
-                    score += 4.2
+                    score += 1.5 if has_exact_group_course else 4.5
             elif any(gv in hay for gv in group_vars):
                 group_matched = True
                 score += 3.0
@@ -416,6 +482,9 @@ def extract_requirements_for_query(
         if core_stems and matched_stems == 0:
             # Группа совпала, но сама тема в этой методичке не упоминается — оставляем слабый вес
             score *= 0.45
+
+        if cid in sched_course_bonus and (matched_stems > 0 or group_matched):
+            score += sched_course_bonus[cid]
 
         if c_scope == "own":
             score += 1.8
@@ -604,6 +673,29 @@ def rank_own_courses_for_query(
         if filtered_courses:
             candidate_courses = filtered_courses
 
+    has_exact_group_own = bool(
+        group_hint
+        and any(
+            group_hint.lower() in {str(g or "").strip().lower() for g in (c.get("groups") or [])}
+            for c in candidate_courses
+        )
+    )
+    own_sched_rows = store.list_schedule(owner_id=owner_id, include_cancelled=False)
+    sched_bonus_by_course: dict[str, float] = {}
+    for l in own_sched_rows:
+        l_cid = str(l.get("courseId") or "").strip()
+        if not l_cid:
+            continue
+        l_grp = str(l.get("groupName") or "").strip().lower()
+        if group_vars and l_grp not in group_vars:
+            continue
+        l_bonus = 4.0 if group_vars else 0.0
+        l_topic_low = _norm_low(f"{l.get('topic') or ''} {l.get('courseTitle') or ''}")
+        if core_stems and any(st in l_topic_low for st in core_stems):
+            l_bonus += 1.5
+        if l_bonus > sched_bonus_by_course.get(l_cid, 0.0):
+            sched_bonus_by_course[l_cid] = l_bonus
+
     ranked: list[dict[str, Any]] = []
     for course in candidate_courses:
         cid = course["id"]
@@ -619,12 +711,20 @@ def rank_own_courses_for_query(
 
         # 1. Группа
         if group_vars and any(gv in c_groups_low for gv in group_vars):
-            score += 4.0 if (group_hint.lower() in c_groups_low) else 3.5
+            if group_hint.lower() in c_groups_low:
+                score += 6.5
+            else:
+                score += 2.0 if has_exact_group_own else 3.8
             reasons.append(f"Группа {group_hint}")
 
-        # 2. Есть найденные требования прямо в этом курсе
+        # 2. Есть найденные требования и/или занятие по расписанию в этом курсе
+        if cid in sched_bonus_by_course and sched_bonus_by_course[cid] > 0:
+            score += sched_bonus_by_course[cid]
+            reasons.append("Есть занятие в расписании")
         if cid in req_by_course:
             score += 3.0
+            if cid in sched_bonus_by_course:
+                score += 1.5
             reasons.append("Есть методичка по теме")
 
         # 3. Тематическая релевантность по названию, описанию, шагам и материалам
@@ -799,315 +899,390 @@ def rank_own_courses_for_query(
     return ranked
 
 
-def _build_90min_practice_bundle(
+def _plural_ru(n: int, one: str, few: str, many: str) -> str:
+    n_abs = abs(int(n))
+    n100 = n_abs % 100
+    n10 = n_abs % 10
+    if 11 <= n100 <= 14:
+        return many
+    if n10 == 1:
+        return one
+    if 2 <= n10 <= 4:
+        return few
+    return many
+
+
+def _normalize_rubric(raw_rubric: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_rubric, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for r in raw_rubric:
+        if not isinstance(r, dict):
+            continue
+        name = str(r.get("name") or r.get("criterion") or r.get("title") or "").strip()
+        if not name:
+            continue
+        raw_pts = r.get("maxPoints")
+        if raw_pts is None:
+            raw_pts = r.get("max_points")
+        if raw_pts is None:
+            raw_pts = r.get("points")
+        try:
+            pts = max(0, int(raw_pts or 0))
+        except (TypeError, ValueError):
+            pts = 0
+        out.append({"name": name, "maxPoints": pts})
+    return out
+
+
+def _format_rubric_summary(rubric: list[dict[str, Any]]) -> str:
+    if not rubric:
+        return ""
+    parts = [f"{int(r.get('maxPoints') or 0)} б. — {r.get('name') or 'Критерий'}" for r in rubric]
+    total_pts = sum(int(r.get("maxPoints") or 0) for r in rubric)
+    return "; ".join(parts) + f" (итого {total_pts})"
+
+
+def _normalize_adaptive_step(
+    raw_step: dict[str, Any],
+    *,
+    default_kind: str,
+    fallback_title: str,
+    default_badge: str,
+) -> dict[str, Any]:
+    """Приводит произвольный шаг от нейросети к валидной структуре для courses.js / course-templates.js."""
+    raw_kind = str(raw_step.get("kind") or raw_step.get("type") or default_kind or "theory").strip().lower()
+    if raw_kind == "quiz":
+        raw_kind = "test"
+    elif raw_kind in ("task", "exercise", "code", "sql"):
+        raw_kind = "practice"
+    elif raw_kind not in ("theory", "practice", "test", "homework"):
+        raw_kind = "theory"
+
+    title = str(raw_step.get("title") or fallback_title).strip() or fallback_title
+    badge = str(raw_step.get("badge") or default_badge).strip() or default_badge
+    content_md = str(
+        raw_step.get("content_md")
+        or raw_step.get("contentMd")
+        or raw_step.get("body")
+        or raw_step.get("text")
+        or ""
+    ).strip()
+    blocks = list(raw_step.get("blocks")) if isinstance(raw_step.get("blocks"), list) else []
+    prompt = str(raw_step.get("prompt") or raw_step.get("question") or "").strip()
+    options = (
+        [str(o).strip() for o in raw_step.get("options") if str(o).strip()]
+        if isinstance(raw_step.get("options"), list)
+        else []
+    )
+    raw_qtype = str(raw_step.get("qtype") or "").strip().lower()
+    if raw_qtype in ("short", "text"):
+        raw_qtype = "input"
+    answer = raw_step.get("answer") if "answer" in raw_step else raw_step.get("correct")
+    explain = str(raw_step.get("explain") or raw_step.get("explanation") or "").strip()
+
+    if raw_kind == "homework":
+        rub = _normalize_rubric(raw_step.get("rubric"))
+        rub_text = str(
+            raw_step.get("rubric_text") or raw_step.get("rubricText") or _format_rubric_summary(rub)
+        ).strip()
+        fmt = str(
+            raw_step.get("deliverable_format") or raw_step.get("deliverableFormat") or "Любой файл"
+        ).strip() or "Любой файл"
+        step_out: dict[str, Any] = {
+            "kind": "homework",
+            "badge": badge,
+            "title": title,
+            "deliverableFormat": fmt,
+            "checkMode": "auto" if str(raw_step.get("checkMode") or "manual").strip().lower() == "auto" else "manual",
+            "rubricText": rub_text,
+            "rubric": rub,
+            "contentMd": content_md or title,
+        }
+        dl = str(raw_step.get("deadline") or "").strip()
+        if dl:
+            step_out["deadline"] = dl
+        return step_out
+
+    if raw_kind in ("practice", "test"):
+        if len(options) >= 2 and (prompt or content_md or title):
+            eff_prompt = prompt or content_md or title
+            if isinstance(answer, list):
+                norm_ans: list[int] = []
+                for a in answer:
+                    if isinstance(a, bool):
+                        continue
+                    try:
+                        idx = max(0, min(len(options) - 1, int(a)))
+                    except (TypeError, ValueError):
+                        continue
+                    if idx not in norm_ans:
+                        norm_ans.append(idx)
+                return {
+                    "kind": raw_kind,
+                    "qtype": "multi",
+                    "badge": badge,
+                    "title": title,
+                    "prompt": eff_prompt,
+                    "options": options,
+                    "answer": norm_ans or [0],
+                    "explain": explain,
+                }
+            idx_single = 0
+            if isinstance(answer, bool):
+                idx_single = 0
+            elif isinstance(answer, (int, float)) or (isinstance(answer, str) and answer.strip().isdigit()):
+                try:
+                    idx_single = max(0, min(len(options) - 1, int(answer)))
+                except (TypeError, ValueError):
+                    idx_single = 0
+            elif isinstance(answer, str) and answer.strip() in options:
+                idx_single = options.index(answer.strip())
+            return {
+                "kind": raw_kind,
+                "qtype": "single",
+                "badge": badge,
+                "title": title,
+                "prompt": eff_prompt,
+                "options": options,
+                "answer": idx_single,
+                "explain": explain,
+            }
+
+        if (prompt or content_md) and isinstance(answer, str) and answer.strip():
+            return {
+                "kind": raw_kind,
+                "qtype": "input",
+                "badge": badge,
+                "title": title,
+                "prompt": prompt or content_md or title,
+                "answer": answer.strip(),
+                "explain": explain,
+            }
+
+        if raw_qtype == "self" and (prompt or content_md):
+            return {
+                "kind": raw_kind,
+                "qtype": "self",
+                "badge": badge,
+                "title": title,
+                "prompt": prompt or content_md,
+                "explain": explain,
+            }
+
+        # Открытое практическое / SQL / кодовое задание без автопроверки рендерится через theory-блоки
+        eff_text = content_md or prompt or title
+        eff_blocks = blocks if blocks else [{"type": "p", "text": eff_text}]
+        return {
+            "kind": "theory",
+            "badge": str(raw_step.get("badge") or ("Практика" if raw_kind == "practice" else badge)),
+            "title": title,
+            "blocks": eff_blocks,
+            "contentMd": eff_text,
+        }
+
+    eff_text = content_md or prompt or title
+    eff_blocks = blocks if blocks else [{"type": "p", "text": eff_text}]
+    return {
+        "kind": "theory",
+        "badge": badge,
+        "title": title,
+        "blocks": eff_blocks,
+        "contentMd": eff_text,
+    }
+
+
+def _build_adaptive_practice_bundle(
     *,
     topic_label: str,
     group_hint: str,
     requirements: list[dict[str, Any]],
-) -> dict[str, Any]:
-    """Собирает структурированный план практики на 90 минут (5 тем) + 1 скрытую тему-черновик ДЗ с критериями."""
+    duration_min: int | None,
+    topics: list[dict[str, Any]] | None,
+    homework: dict[str, Any] | bool | None,
+) -> dict[str, Any] | None:
+    """Собирает адаптивный план занятия и опциональное ДЗ строго из данных нейросети (или возвращает None)."""
+    raw_topics = [t for t in (topics or []) if isinstance(t, dict)] if isinstance(topics, list) else []
+    hw_dict = (
+        homework
+        if isinstance(homework, dict) and any(str(v or "").strip() for v in homework.values())
+        else None
+    )
+    if not raw_topics and hw_dict is None:
+        return None
+
     primary = requirements[0] if requirements else None
     doc_title = (primary.get("docTitle") or "Материалы курса и кафедры") if primary else "Материалы курса и кафедры"
     section = (primary.get("section") or topic_label) if primary else topic_label
-    rubric_list = list(primary.get("rubric") or []) if primary else []
-    if not rubric_list:
-        rubric_list = [
-            {"name": "Корректные SQL-запросы INNER JOIN и LEFT JOIN" if ("join" in topic_label.lower() or "sql" in topic_label.lower()) else f"Основное практическое решение ({topic_label})", "maxPoints": 6},
-            {"name": "Сравнение результатов и пояснение NULL / выводов", "maxPoints": 4},
-        ]
-    rubric_summary = (primary.get("rubricSummary") or "") if primary else ""
-    if not rubric_summary:
-        parts = [f"{int(r.get('maxPoints') or 0)} б. — {r.get('name') or 'Критерий'}" for r in rubric_list]
-        total_pts = sum(int(r.get("maxPoints") or 0) for r in rubric_list)
-        rubric_summary = "; ".join(parts) + f" (итого {total_pts})"
-    raw_fmt = str((primary.get("deliverableFormat") or "") if primary else "").strip()
-    is_sql_join = ("join" in topic_label.lower()) or ("sql" in topic_label.lower())
-    deliverable_format = raw_fmt or ("Файл .sql и пояснение сравнения" if is_sql_join else "Любой файл")
-    items = [str(x).strip() for x in ((primary.get("items") or []) if primary else []) if str(x).strip()]
     grp_sfx = f" ({group_hint})" if group_hint else ""
-    src_note = f"{doc_title} — раздел «{section}»"
 
-    if is_sql_join:
-        t1_steps = [
-            {
-                "kind": "theory",
-                "badge": "Этап 1 · 15 мин",
-                "title": f"Цели пары и схема таблиц для {topic_label}",
-                "blocks": [
-                    {"type": "p", "text": f"Разбор связей таблиц `students` и `enrollments` по ключам `PRIMARY KEY` / `FOREIGN KEY` на практике по теме «{topic_label}»{grp_sfx}."},
-                    {"type": "list", "items": ["Повторение ключей связи один-ко-многим.", "Постановка задачи 90-минутного занятия по методическим указаниям.", f"**Источник:** {src_note}."]},
-                ],
-            },
-            {
-                "kind": "practice",
-                "qtype": "single",
-                "badge": "Мини-проверка · 15 мин",
-                "title": "Ключ связывания таблиц перед JOIN",
-                "prompt": "Какие столбцы связывают `students` и `enrollments` при объединении?",
-                "options": ["students.id = enrollments.student_id", "students.name = enrollments.course_title", "Случайное совпадение типов"],
-                "answer": 0,
-                "explain": "Внешний ключ `enrollments.student_id` ссылается на первичный ключ `students.id`.",
-            },
-        ]
-        t2_steps = [
-            {
-                "kind": "theory",
-                "badge": "Этап 2 · 20 мин",
-                "title": "Синтаксис INNER JOIN и LEFT JOIN и появление NULL",
-                "blocks": [
-                    {"type": "p", "text": "`INNER JOIN` оставляет только пары с совпадением ключей, а `LEFT JOIN` сохраняет все строки левой таблицы `students`."},
-                    {"type": "callout", "tone": "warn", "title": "Частая ошибка", "text": "Условие фильтрации правой таблицы внутри `WHERE` после `LEFT JOIN` превращает запрос в `INNER JOIN` — проверяйте строки с `NULL` аккуратно."},
-                ],
-            },
-            {
-                "kind": "test",
-                "qtype": "multi",
-                "badge": "Контроль понимания",
-                "title": "Свойства INNER JOIN и LEFT JOIN",
-                "prompt": "Отметьте верные утверждения об объединениях:",
-                "options": [
-                    "INNER JOIN отбрасывает студентов без записей в enrollments",
-                    "LEFT JOIN сохраняет все строки левой таблицы и подставляет NULL справа",
-                    "LEFT JOIN удаляет строки без совпадения справа",
-                ],
-                "answer": [0, 1],
-                "explain": "`LEFT JOIN` сохраняет строки левой таблицы и ставит `NULL` в поля правой таблицы при отсутствии пары.",
-            },
-        ]
-        t3_steps = [
-            {
-                "kind": "theory",
-                "badge": "Этап 3 · 25 мин",
-                "title": f"Практические SQL-запросы на стенде{grp_sfx}",
-                "blocks": [
-                    {"type": "p", "text": f"Самостоятельная работа на стенде (25 мин) по требованиям источника «{src_note}»."},
-                    {"type": "list", "items": items[:3] if items else [
-                        "Напишите запрос `INNER JOIN` для списка студентов с активными записями.",
-                        "Напишите запрос `LEFT JOIN`, чтобы увидеть студентов без записей (`NULL`).",
-                        "Сохраните оба запроса в рабочий `.sql`-скрипт для последующего сравнения.",
-                    ]},
-                ],
-            },
-            {
-                "kind": "practice",
-                "qtype": "single",
-                "badge": "Проверка стенда",
-                "title": "Подсчёт строк без записей",
-                "prompt": "Как отобрать только тех студентов, у которых нет ни одной записи в `enrollments` при `LEFT JOIN`?",
-                "options": ["WHERE enrollments.student_id IS NULL", "WHERE enrollments.student_id = ''", "HAVING COUNT(*) > 1"],
-                "answer": 0,
-                "explain": "Отсутствующие строки правой таблицы при `LEFT JOIN` содержат SQL `NULL` — проверяется через `IS NULL`.",
-            },
-        ]
-        t4_steps = [
-            {
-                "kind": "theory",
-                "badge": "Этап 4 · 20 мин",
-                "title": "Сравнение числа строк, NULL и разбор ошибок",
-                "blocks": [
-                    {"type": "p", "text": "Сопоставьте количество строк `COUNT(*)` до и после объединения, объясните разницу между `INNER JOIN` и `LEFT JOIN` и проверьте дубли при соединении «многие-ко-многим»."},
-                    {"type": "callout", "tone": "accent", "title": "Чек-лист проверки", "text": "1) Сравнено число строк. 2) Пояснена причина `NULL` в правых столбцах. 3) Запрос отформатирован и воспроизводим."},
-                ],
-            },
-            {
-                "kind": "test",
-                "qtype": "single",
-                "badge": "Диагностика",
-                "title": "Рост числа строк после JOIN",
-                "prompt": "Почему после `LEFT JOIN` строк может стать больше, чем в левой таблице?",
-                "options": ["В правой таблице нашлось несколько совпадений на одну строку слева", "LEFT JOIN всегда удваивает таблицу", "SQL добавил пустые строки"],
-                "answer": 0,
-                "explain": "При связи 1:N одна строка левой таблицы дублируется для каждой совпавшей строки справа.",
-            },
-        ]
+    req_rubric = _normalize_rubric(primary.get("rubric") if primary else [])
+    raw_fmt = str((primary.get("deliverableFormat") or "") if primary else "").strip()
+    deliverable_format = raw_fmt or "Любой файл"
+    rubric_list = list(req_rubric)
+    rubric_summary = str((primary.get("rubricSummary") or "") if primary else "").strip() or _format_rubric_summary(rubric_list)
+
+    topics_plan: list[dict[str, Any]] = []
+    for idx, t_raw in enumerate(raw_topics[:16]):
+        t_title = str(t_raw.get("title") or f"Тема {idx + 1}").strip() or f"Тема {idx + 1}"
+        try:
+            t_min = max(0, int(t_raw.get("minutes") or 0))
+        except (TypeError, ValueError):
+            t_min = 0
+        t_summary = str(t_raw.get("summary") or t_raw.get("goal") or "").strip()
+        t_content = str(t_raw.get("content_md") or t_raw.get("contentMd") or "").strip()
+        step_badge = f"Этап {idx + 1}" + (f" · {t_min} мин" if t_min > 0 else "")
+
+        steps_out: list[dict[str, Any]] = []
+        raw_steps = t_raw.get("steps") if isinstance(t_raw.get("steps"), list) else []
+        for st_idx, st_raw in enumerate(raw_steps):
+            if isinstance(st_raw, dict):
+                steps_out.append(
+                    _normalize_adaptive_step(
+                        st_raw,
+                        default_kind="theory",
+                        fallback_title=t_title if st_idx == 0 else f"Шаг {st_idx + 1} · {t_title}",
+                        default_badge=step_badge if st_idx == 0 else "Практика",
+                    )
+                )
+
+        if t_content and not any(st.get("kind") == "theory" for st in steps_out):
+            steps_out.insert(
+                0,
+                _normalize_adaptive_step(
+                    {"kind": "theory", "title": t_title, "badge": step_badge, "content_md": t_content},
+                    default_kind="theory",
+                    fallback_title=t_title,
+                    default_badge=step_badge,
+                ),
+            )
+
+        raw_quiz = t_raw.get("quiz") if isinstance(t_raw.get("quiz"), list) else t_raw.get("tests")
+        if isinstance(raw_quiz, list):
+            for q_idx, q_raw in enumerate(raw_quiz):
+                if isinstance(q_raw, dict):
+                    steps_out.append(
+                        _normalize_adaptive_step(
+                            q_raw,
+                            default_kind="test",
+                            fallback_title=str(q_raw.get("title") or f"Проверка понимания · {t_title}"),
+                            default_badge=str(q_raw.get("badge") or f"Мини-тест {q_idx + 1}"),
+                        )
+                    )
+
+        if not steps_out:
+            steps_out.append(
+                _normalize_adaptive_step(
+                    {"kind": "theory", "title": t_title, "badge": step_badge, "content_md": t_summary or t_title},
+                    default_kind="theory",
+                    fallback_title=t_title,
+                    default_badge=step_badge,
+                )
+            )
+
+        entry: dict[str, Any] = {
+            "title": t_title,
+            "minutes": t_min,
+            "isHomeworkDraft": False,
+            "hidden": False,
+            "steps": steps_out,
+        }
+        if t_summary:
+            entry["summary"] = t_summary
+        topics_plan.append(entry)
+
+    try:
+        req_dur = max(0, int(duration_min or 0))
+    except (TypeError, ValueError):
+        req_dur = 0
+
+    sum_minutes = sum(int(t["minutes"]) for t in topics_plan)
+    if req_dur > 0 and sum_minutes == 0 and topics_plan:
+        base_m, rem_m = divmod(req_dur, len(topics_plan))
+        for i, tp in enumerate(topics_plan):
+            mins = base_m + (1 if i < rem_m else 0)
+            tp["minutes"] = mins
+            if tp.get("steps"):
+                first_st = tp["steps"][0]
+                if str(first_st.get("badge") or "") == f"Этап {i + 1}" and mins > 0:
+                    first_st["badge"] = f"Этап {i + 1} · {mins} мин"
+        total_plan_minutes = req_dur
     else:
-        t1_steps = [
-            {
-                "kind": "theory",
-                "badge": "Этап 1 · 15 мин",
-                "title": f"Цели занятия и постановка задачи: {topic_label}",
-                "blocks": [
-                    {"type": "p", "text": f"Вводный разбор темы «{topic_label}»{grp_sfx}: цели 90-минутной пары, входные данные и ориентиры из «{src_note}»."},
-                ],
-            },
-            {
-                "kind": "practice",
-                "qtype": "single",
-                "badge": "Разминка · 15 мин",
-                "title": f"Базовая проверка по теме «{topic_label}»",
-                "prompt": f"Что проверяется на первом этапе практики «{topic_label}»?",
-                "options": ["Понимание цели и структуры входных данных", "Оформление без решения", "Случайный набор шагов"],
-                "answer": 0,
-                "explain": "Сначала фиксируются цель, формат результата и схема входных данных.",
-            },
-        ]
-        t2_steps = [
-            {
-                "kind": "theory",
-                "badge": "Этап 2 · 20 мин",
-                "title": f"Ключевые приёмы и типовые примеры: {topic_label}",
-                "blocks": [
-                    {"type": "p", "text": f"Разбор основных методов решения по теме «{topic_label}» с демонстрацией на эталонном примере."},
-                    {"type": "callout", "tone": "warn", "title": "На что обратить внимание", "text": "Проверяйте граничные случаи до запуска итоговой проверки."},
-                ],
-            },
-            {
-                "kind": "test",
-                "qtype": "multi",
-                "badge": "Контроль",
-                "title": f"Проверка алгоритма · {topic_label}",
-                "prompt": "Выберите верные требования к выполнению задания:",
-                "options": ["Соблюдён заданный формат результата", "Граничные случаи учтены и пояснены", "Критерии можно игнорировать"],
-                "answer": [0, 1],
-                "explain": "Для максимального балла важны как корректное решение, так и пояснение граничных случаев.",
-            },
-        ]
-        t3_steps = [
-            {
-                "kind": "theory",
-                "badge": "Этап 3 · 25 мин",
-                "title": f"Самостоятельная практика{grp_sfx}",
-                "blocks": [
-                    {"type": "p", "text": f"Практическое выполнение заданий (25 мин) по теме «{topic_label}» (источник: {src_note})."},
-                    {"type": "list", "items": items[:3] if items else [f"Выполните основное задание по теме «{topic_label}».", "Зафиксируйте промежуточный вывод и проверьте результат."]},
-                ],
-            },
-            {
-                "kind": "practice",
-                "qtype": "single",
-                "badge": "Самопроверка",
-                "title": "Контрольная точка практики",
-                "prompt": "Что нужно подготовить перед переходом к разбору ошибок?",
-                "options": ["Рабочее решение и зафиксированный результат", "Только пустой файл", "Перенести этап на потом"],
-                "answer": 0,
-                "explain": "На следующем этапе сравниваются реальные результаты решений.",
-            },
-        ]
-        t4_steps = [
-            {
-                "kind": "theory",
-                "badge": "Этап 4 · 20 мин",
-                "title": f"Разбор типовых ошибок и проверка · {topic_label}",
-                "blocks": [
-                    {"type": "p", "text": f"Обсуждение типичных ошибок при решении задач по теме «{topic_label}» и сверка с критериями качества."},
-                ],
-            },
-            {
-                "kind": "test",
-                "qtype": "single",
-                "badge": "Анализ ошибок",
-                "title": "Качество итогового пояснения",
-                "prompt": "Что делает разбор результата убедительным?",
-                "options": ["Опора на факты проверки и пояснение причин отклонений", "Отсутствие комментариев", "Общие фразы без примеров"],
-                "answer": 0,
-                "explain": "Чёткая аргументация опирается на наблюдаемые результаты и граничные случаи.",
-            },
-        ]
+        total_plan_minutes = sum_minutes if sum_minutes > 0 else req_dur
 
-    t5_steps = [
-        {
-            "kind": "theory",
-            "badge": "Этап 5 · 10 мин",
-            "title": "Итоги 90-минутного занятия и шкала оценивания ДЗ",
-            "blocks": [
-                {"type": "p", "text": f"Подведение итогов пары (90 мин = 15 + 20 + 25 + 20 + 10 мин) и разбор критериев домашнего задания{grp_sfx}."},
-                {"type": "list", "items": [
-                    f"**Формат сдачи:** {deliverable_format}.",
-                    f"**Шкала оценивания:** {rubric_summary}.",
-                    f"**Источник:** {src_note}.",
-                ]},
-            ],
-        }
-    ]
-
-    hw_lines = [
-        f"### Домашнее задание (черновик) · {topic_label}{grp_sfx}",
-        *(
-            [f"{idx}. {it}" for idx, it in enumerate(items[:4], start=1)]
-            if items
-            else [
-                f"1. Выполните практическую задачу по теме «{topic_label}» в полном объёме.",
-                "2. Приложите сравнение результатов и пояснение ключевых случаев.",
+    has_hw = False
+    homework_content_md = ""
+    if hw_dict is not None:
+        has_hw = True
+        hw_rubric = _normalize_rubric(hw_dict.get("rubric")) or list(rubric_list)
+        hw_rubric_text = (
+            str(hw_dict.get("rubric_text") or hw_dict.get("rubricText") or "").strip()
+            or _format_rubric_summary(hw_rubric)
+            or rubric_summary
+        )
+        hw_fmt = (
+            str(hw_dict.get("deliverable_format") or hw_dict.get("deliverableFormat") or "").strip()
+            or deliverable_format
+        )
+        hw_title = str(hw_dict.get("title") or f"Домашнее задание: {topic_label}{grp_sfx}").strip()
+        hw_dl = str(hw_dict.get("deadline") or "").strip()
+        hw_hidden = bool(hw_dict.get("hidden")) if "hidden" in hw_dict else True
+        hw_content = str(hw_dict.get("content_md") or hw_dict.get("contentMd") or "").strip()
+        if not hw_content:
+            hw_lines = [
+                f"### {hw_title}",
+                "",
+                f"**Формат сдачи:** {hw_fmt}",
             ]
-        ),
-        "",
-        f"**Формат сдачи:** {deliverable_format}",
-        f"**Критерии оценивания:** {rubric_summary}",
-        f"**Источник требований:** {src_note}",
-        "**Дедлайн:** не указан в методических материалах (задайте перед публикацией).",
-    ]
-    t6_steps = [
-        {
-            "kind": "homework",
-            "badge": f"ДЗ · Черновик{f' · {group_hint}' if group_hint else ''}",
-            "title": f"Домашнее задание: {topic_label}{grp_sfx}",
-            "deliverableFormat": deliverable_format,
-            "checkMode": "manual",
-            "rubricText": rubric_summary,
-            "rubric": rubric_list,
-            "contentMd": "\n".join(hw_lines),
-        }
-    ]
+            if hw_rubric_text:
+                hw_lines.append(f"**Критерии оценивания:** {hw_rubric_text}")
+            hw_lines.append(f"**Дедлайн:** {hw_dl or 'не указан (задайте перед публикацией)'}")
+            hw_content = "\n".join(hw_lines)
 
-    topics_plan: list[dict[str, Any]] = [
-        {
-            "title": f"1. Вводный разбор и схема данных: {topic_label} (15 мин)",
-            "minutes": 15,
-            "isHomeworkDraft": False,
-            "hidden": False,
-            "steps": t1_steps,
-        },
-        {
-            "title": (f"2. Конструкции {topic_label}: INNER и LEFT JOIN (20 мин)" if is_sql_join else f"2. Ключевые конструкции и примеры: {topic_label} (20 мин)"),
-            "minutes": 20,
-            "isHomeworkDraft": False,
-            "hidden": False,
-            "steps": t2_steps,
-        },
-        {
-            "title": f"3. Самостоятельная практика на стенде: {topic_label} (25 мин)",
-            "minutes": 25,
-            "isHomeworkDraft": False,
-            "hidden": False,
-            "steps": t3_steps,
-        },
-        {
-            "title": ("4. Сравнение результатов, NULL и разбор ошибок (20 мин)" if is_sql_join else f"4. Разбор типовых ошибок и проверка решений: {topic_label} (20 мин)"),
-            "minutes": 20,
-            "isHomeworkDraft": False,
-            "hidden": False,
-            "steps": t4_steps,
-        },
-        {
-            "title": "5. Итоги занятия и разбор критериев ДЗ (10 мин)",
-            "minutes": 10,
-            "isHomeworkDraft": False,
-            "hidden": False,
-            "steps": t5_steps,
-        },
-        {
-            "title": f"Домашнее задание (черновик): {topic_label}",
-            "minutes": 0,
-            "isHomeworkDraft": True,
-            "hidden": True,
-            "deliverableFormat": deliverable_format,
-            "rubricText": rubric_summary,
-            "rubric": rubric_list,
-            "steps": t6_steps,
-        },
-    ]
+        hw_step = _normalize_adaptive_step(
+            {
+                "kind": "homework",
+                "badge": f"ДЗ · Черновик{f' · {group_hint}' if group_hint else ''}",
+                "title": hw_title,
+                "contentMd": hw_content,
+                "deliverableFormat": hw_fmt,
+                "rubricText": hw_rubric_text,
+                "rubric": hw_rubric,
+                "deadline": hw_dl,
+                "checkMode": hw_dict.get("check_mode") or hw_dict.get("checkMode") or "manual",
+            },
+            default_kind="homework",
+            fallback_title=hw_title,
+            default_badge="ДЗ",
+        )
+        topics_plan.append(
+            {
+                "title": hw_title,
+                "minutes": 0,
+                "isHomeworkDraft": True,
+                "hidden": hw_hidden,
+                "deliverableFormat": hw_fmt,
+                "rubricText": hw_rubric_text,
+                "rubric": hw_rubric,
+                "steps": [hw_step],
+            }
+        )
+        rubric_list = hw_rubric
+        rubric_summary = hw_rubric_text
+        deliverable_format = hw_fmt
+        homework_content_md = hw_content
 
     return {
-        "totalPlanMinutes": 90,
-        "planTopicsCount": 5,
-        "hasHomeworkDraftTopic": True,
+        "totalPlanMinutes": total_plan_minutes,
+        "planTopicsCount": sum(1 for t in topics_plan if not t.get("isHomeworkDraft")),
+        "hasHomeworkDraftTopic": has_hw,
         "rubric": rubric_list,
         "rubricText": rubric_summary,
         "deliverableFormat": deliverable_format,
         "docTitle": doc_title,
         "section": section,
         "topicsPlan": topics_plan,
-        "homeworkContentMd": "\n".join(hw_lines),
+        "homeworkContentMd": homework_content_md,
     }
 
 
@@ -1138,7 +1313,7 @@ def _materialize_topics_plan_steps(
         top_id = f"{id_prefix}-t-{uuid.uuid4().hex[:6]}"
         top_title = str(t_spec.get("title") or f"Тема {top_num}").strip()
         is_hw_draft = bool(t_spec.get("isHomeworkDraft"))
-        is_hidden = bool(t_spec.get("hidden") or is_hw_draft)
+        is_hidden = bool(t_spec.get("hidden")) if "hidden" in t_spec else is_hw_draft
         mins = int(t_spec.get("minutes") or 0)
         if not is_hw_draft and mins > 0:
             total_plan_minutes += mins
@@ -1191,7 +1366,7 @@ def _materialize_topics_plan_steps(
                     step_obj["contentMd"] = "\n\n".join(txt_parts).strip() or step_obj["title"]
             if st_spec.get("contentMd"):
                 step_obj["contentMd"] = str(st_spec.get("contentMd"))
-            for opt_key in ("qtype", "prompt", "options", "answer", "explain", "deliverableFormat", "checkMode", "rubricText", "rubric"):
+            for opt_key in ("qtype", "prompt", "options", "answer", "explain", "deliverableFormat", "checkMode", "rubricText", "rubric", "deadline"):
                 if opt_key in st_spec and st_spec.get(opt_key) is not None:
                     step_obj[opt_key] = st_spec[opt_key]
             built_steps.append(step_obj)
@@ -1217,40 +1392,88 @@ def _build_draft_payload(
     group_hint: str,
     requirements: list[dict[str, Any]],
     kind: str,
+    duration_min: int | None = None,
+    topics: list[dict[str, Any]] | None = None,
+    homework: dict[str, Any] | bool | None = None,
 ) -> dict[str, Any]:
     primary = requirements[0] if requirements else None
     doc_title = primary["docTitle"] if primary else "Материалы курса и кафедры"
     section = primary["section"] if primary else topic_label
-    rubric_list = list(primary.get("rubric") or []) if primary else []
-    rubric_summary = (primary.get("rubricSummary") or "") if primary else ""
-    if not rubric_summary:
-        rubric_summary = "6 баллов корректное решение + 4 балла пояснение выводов (итого 10)"
-    deliverable_format = (primary.get("deliverableFormat") or "") if primary else "Любой файл"
+    rubric_list = _normalize_rubric(primary.get("rubric") if primary else [])
+    rubric_summary = str((primary.get("rubricSummary") or "") if primary else "").strip() or _format_rubric_summary(rubric_list)
+    deliverable_format = str((primary.get("deliverableFormat") or "") if primary else "").strip() or "Любой файл"
     items = (primary.get("items") or []) if primary else []
 
     grp_suffix = f" ({group_hint})" if group_hint else ""
-    bundle_90: dict[str, Any] | None = None
+    adaptive_bundle: dict[str, Any] | None = None
     if kind == "assignment":
-        bundle_90 = _build_90min_practice_bundle(
+        adaptive_bundle = _build_adaptive_practice_bundle(
             topic_label=topic_label,
             group_hint=group_hint,
             requirements=requirements,
+            duration_min=duration_min,
+            topics=topics,
+            homework=homework,
         )
         step_title = f"Практика: {topic_label}{grp_suffix}"
-        topic_title = f"Практика (90 мин) + черновик ДЗ: {topic_label}"
-        rubric_summary = str(bundle_90["rubricText"])
-        rubric_list = list(bundle_90["rubric"])
-        deliverable_format = str(bundle_90["deliverableFormat"])
-        lines = [
-            f"### План практики на {bundle_90['totalPlanMinutes']} минут ({bundle_90['planTopicsCount']} тем) · {topic_label}",
-            *[
-                f"- {t['title']}"
-                for t in bundle_90["topicsPlan"]
-                if not t.get("isHomeworkDraft")
-            ],
-            "",
-            bundle_90["homeworkContentMd"],
-        ]
+        if adaptive_bundle is not None:
+            b_mins = int(adaptive_bundle["totalPlanMinutes"] or 0)
+            b_cnt = int(adaptive_bundle["planTopicsCount"] or 0)
+            b_has_hw = bool(adaptive_bundle["hasHomeworkDraftTopic"])
+            dur_part = f" ({b_mins} мин)" if b_mins > 0 else ""
+            hw_part = " + черновик ДЗ" if b_has_hw else ""
+            topic_title = f"Практика{dur_part}{hw_part}: {topic_label}"
+            rubric_summary = str(adaptive_bundle["rubricText"] or rubric_summary)
+            rubric_list = list(adaptive_bundle["rubric"] or rubric_list)
+            deliverable_format = str(adaptive_bundle["deliverableFormat"] or deliverable_format)
+            hdr_bits = []
+            if b_mins > 0:
+                hdr_bits.append(f"на {b_mins} мин")
+            if b_cnt > 0:
+                hdr_bits.append(f"{b_cnt} {_plural_ru(b_cnt, 'тема', 'темы', 'тем')}")
+            hdr_meta = f" ({', '.join(hdr_bits)})" if hdr_bits else ""
+            lines = [f"### План практики{hdr_meta} · {topic_label}"]
+            if primary:
+                lines.append(f"**Источник требований:** {doc_title} — раздел «{section}»")
+            if deliverable_format:
+                lines.append(f"**Формат сдачи:** {deliverable_format}")
+            if rubric_summary:
+                lines.append(f"**Шкала оценивания:** {rubric_summary}")
+            plan_num = 0
+            for t in adaptive_bundle["topicsPlan"]:
+                if t.get("isHomeworkDraft"):
+                    continue
+                plan_num += 1
+                mins_tag = f" ({t['minutes']} мин)" if int(t.get("minutes") or 0) > 0 else ""
+                lines.append(f"\n#### {plan_num}. {t['title']}{mins_tag}")
+                if t.get("summary"):
+                    lines.append(str(t["summary"]).strip())
+                for st in t.get("steps") or []:
+                    if not isinstance(st, dict):
+                        continue
+                    st_title = str(st.get("title") or "").strip()
+                    st_body = str(st.get("contentMd") or st.get("prompt") or "").strip()
+                    if st_title and st_title != t.get("title"):
+                        lines.append(f"**{st_title}**")
+                    if st_body and st_body != str(t.get("summary") or "").strip():
+                        lines.append(st_body)
+            if adaptive_bundle.get("homeworkContentMd"):
+                lines.extend(["", "---", "", adaptive_bundle["homeworkContentMd"]])
+        else:
+            topic_title = f"{topic_label}{grp_suffix}"
+            lines = [f"**Практическое задание по теме «{topic_label}»{grp_suffix}.**"]
+            if primary:
+                lines.append(f"**Источник требований:** {doc_title} — раздел «{section}».")
+            if deliverable_format:
+                lines.append(f"**Формат сдачи:** {deliverable_format}")
+            if rubric_summary:
+                lines.append(f"**Шкала оценивания:** {rubric_summary}")
+            if items:
+                lines.append("\n**Требования к выполнению:**")
+                for idx, it in enumerate(items, start=1):
+                    lines.append(f"{idx}. {it}")
+            elif primary and primary.get("excerpt"):
+                lines.append("\n" + str(primary["excerpt"]))
     else:
         step_title = f"Требования и практикум: {topic_label}{grp_suffix}"
         topic_title = f"{topic_label}: требования и практика"
@@ -1280,11 +1503,20 @@ def _build_draft_payload(
         "docTitle": doc_title,
         "section": section,
     }
-    if bundle_90 is not None:
-        payload_out["totalPlanMinutes"] = bundle_90["totalPlanMinutes"]
-        payload_out["planTopicsCount"] = bundle_90["planTopicsCount"]
-        payload_out["hasHomeworkDraftTopic"] = bundle_90["hasHomeworkDraftTopic"]
-        payload_out["topicsPlan"] = bundle_90["topicsPlan"]
+    if adaptive_bundle is not None:
+        payload_out["totalPlanMinutes"] = adaptive_bundle["totalPlanMinutes"]
+        payload_out["planTopicsCount"] = adaptive_bundle["planTopicsCount"]
+        payload_out["hasHomeworkDraftTopic"] = adaptive_bundle["hasHomeworkDraftTopic"]
+        payload_out["topicsPlan"] = adaptive_bundle["topicsPlan"]
+    elif kind == "assignment":
+        try:
+            clean_dur = max(0, int(duration_min or 0))
+        except (TypeError, ValueError):
+            clean_dur = 0
+        payload_out["totalPlanMinutes"] = clean_dur
+        payload_out["planTopicsCount"] = 0
+        payload_out["hasHomeworkDraftTopic"] = False
+        payload_out["topicsPlan"] = []
     return payload_out
 
 
@@ -1406,6 +1638,9 @@ def build_assignment_proposal(
     owner_id: str,
     query: str,
     course_query: str = "",
+    duration_min: int | None = None,
+    topics: list[dict[str, Any]] | None = None,
+    homework: dict[str, Any] | bool | None = None,
 ) -> dict[str, Any]:
     """Формирует предложение для @задание: новый курс или дополнить существующий (ТОЛЬКО свои курсы)."""
     clean_q = _norm(query)
@@ -1429,26 +1664,81 @@ def build_assignment_proposal(
         course_query=course_query,
         allow_materials_only=False,
     )
-    for item in ranked_own:
-        item["recommendedMode"] = "new_topic"
-        item["recommendedTopicId"] = ""
-        mods = item.get("modules") or []
-        rec_mod = next((m for m in mods if m.get("id") == item.get("recommendedModuleId")), mods[0] if mods else None)
-        rec_mod_title = (rec_mod.get("title") if isinstance(rec_mod, dict) else None) or "Основы курса"
-        item["recommendationReason"] = (
-            f"В модуль «{rec_mod_title}» будут добавлены 5 тем плана занятия (ровно 90 мин) "
-            "и отдельная скрытая тема-черновик ДЗ с критериями."
-        )
-
-    top_c = ranked_own[0] if ranked_own else None
-    default_action = "supplement_existing" if (top_c and top_c["score"] >= 2.0) else "create_new_course"
 
     draft_content = _build_draft_payload(
         topic_label=topic_label,
         group_hint=group_hint,
         requirements=requirements,
         kind="assignment",
+        duration_min=duration_min,
+        topics=topics,
+        homework=homework,
     )
+
+    tp_list = draft_content.get("topicsPlan") or []
+    plan_cnt = int(draft_content.get("planTopicsCount") or 0)
+    plan_mins = int(draft_content.get("totalPlanMinutes") or 0)
+    has_hw_draft = bool(draft_content.get("hasHomeworkDraftTopic"))
+    has_multi = len(tp_list) > 0
+
+    if has_multi:
+        plan_parts: list[str] = []
+        if plan_cnt > 0:
+            plan_parts.append(f"{plan_cnt} {_plural_ru(plan_cnt, 'тема', 'темы', 'тем')} плана")
+        if plan_mins > 0:
+            plan_parts.append(f"{plan_mins} мин")
+        plan_desc = " · ".join(plan_parts) if plan_parts else "материалы занятия"
+        hw_desc = " и 1 скрытая тема-черновик ДЗ с критериями" if has_hw_draft else ""
+    else:
+        plan_desc = f"практическое задание по теме «{topic_label}»"
+        hw_desc = ""
+
+    for item in ranked_own:
+        item["recommendedMode"] = "new_topic"
+        item["recommendedTopicId"] = ""
+        mods = item.get("modules") or []
+        rec_mod = next((m for m in mods if m.get("id") == item.get("recommendedModuleId")), mods[0] if mods else None)
+        rec_mod_title = (rec_mod.get("title") if isinstance(rec_mod, dict) else None) or "Основы курса"
+        if has_multi:
+            item["recommendationReason"] = f"В модуль «{rec_mod_title}» будут добавлены {plan_desc}{hw_desc}."
+        else:
+            item["recommendationReason"] = f"В модуль «{rec_mod_title}» будет добавлена новая тема с практикой по «{topic_label}»."
+
+    top_c = ranked_own[0] if ranked_own else None
+    default_action = "supplement_existing" if (top_c and top_c["score"] >= 2.0) else "create_new_course"
+
+    matched_lesson: dict[str, Any] | None = None
+    rec_cid_for_sched = top_c["courseId"] if top_c else None
+    sched_candidates = store.list_schedule(
+        course_id=rec_cid_for_sched,
+        include_cancelled=False,
+        owner_id=owner_id,
+    )
+    if not sched_candidates and rec_cid_for_sched:
+        sched_candidates = store.list_schedule(include_cancelled=False, owner_id=owner_id)
+    grp_vars_low = {v.lower() for v in _group_variants(group_hint)} if group_hint else set()
+    chosen_lesson = None
+    if sched_candidates:
+        if grp_vars_low:
+            chosen_lesson = next(
+                (l for l in sched_candidates if str(l.get("groupName") or "").strip().lower() in grp_vars_low),
+                None,
+            )
+        if chosen_lesson is None:
+            chosen_lesson = sched_candidates[0]
+    if chosen_lesson is not None:
+        matched_lesson = {
+            "id": str(chosen_lesson.get("id") or ""),
+            "courseId": str(chosen_lesson.get("courseId") or ""),
+            "courseTitle": str(chosen_lesson.get("courseTitle") or ""),
+            "groupName": str(chosen_lesson.get("groupName") or ""),
+            "dateIso": str(chosen_lesson.get("dateIso") or ""),
+            "startTime": str(chosen_lesson.get("startTime") or ""),
+            "endTime": str(chosen_lesson.get("endTime") or ""),
+            "durationMin": int(chosen_lesson.get("durationMin") or 90),
+            "room": str(chosen_lesson.get("room") or ""),
+            "topic": str(chosen_lesson.get("topic") or ""),
+        }
 
     ref_subj = (top_c["subject"] if top_c and top_c.get("subject") else "") or "Информатика и БД"
     ref_cat = (top_c["categoryPath"] if top_c and top_c.get("categoryPath") else "") or store.DEFAULT_DB_CATEGORY_PATH
@@ -1461,24 +1751,27 @@ def build_assignment_proposal(
         "topicTitle": draft_content["topicTitle"],
     }
 
-    if top_c:
-        summary = (
-            f"Подготовил план практики по теме «{topic_label}» на 90 минут (5 тем: 15 + 20 + 25 + 20 + 10 мин) "
-            f"+ 1 отдельную тему-черновик ДЗ с критериями"
-            + (f" для группы {group_hint}" if group_hint else "")
-            + f". Можно создать новый курс или добавить эти 6 тем в ваш курс (рекомендую «{top_c['title']}»)."
-        )
+    grp_phrase = f" для группы {group_hint}" if group_hint else ""
+    if has_multi:
+        base_summary = f"Подготовил адаптивный план практики по теме «{topic_label}»: {plan_desc}{hw_desc}{grp_phrase}"
+        prop_title = "Куда добавить план практики?" if not has_hw_draft else "Куда добавить план практики и черновик ДЗ?"
+        prop_subtitle = f"{plan_desc}{hw_desc}."
+        default_rec_reason = f"Будет создан новый курс ({plan_desc}{hw_desc})."
     else:
-        summary = (
-            f"Подготовил план практики по теме «{topic_label}» на 90 минут (5 тем) + 1 тему-черновик ДЗ с критериями"
-            + (f" для группы {group_hint}" if group_hint else "")
-            + ". Своих курсов пока нет — предлагаю создать новый курс с полным планом и черновиком ДЗ."
-        )
+        base_summary = f"Подготовил практику по теме «{topic_label}»{grp_phrase}"
+        prop_title = "Куда добавить практическое задание?"
+        prop_subtitle = f"Новая тема с практикой по «{topic_label}»{grp_phrase}."
+        default_rec_reason = f"Будет создан новый курс с практикой по теме «{topic_label}»."
+
+    if top_c:
+        summary = f"{base_summary}. Можно создать новый курс или добавить в ваш курс (рекомендую «{top_c['title']}»)."
+    else:
+        summary = f"{base_summary}. Своих курсов пока нет — предлагаю создать новый курс."
 
     proposal = {
         "kind": "assignment",
-        "title": "Куда добавить план практики на 90 минут и черновик ДЗ?",
-        "subtitle": "5 тем плана занятия (90 мин) + отдельная скрытая тема-черновик ДЗ с критериями.",
+        "title": prop_title,
+        "subtitle": prop_subtitle,
         "topic": topic_label,
         "groupName": group_hint,
         "defaultAction": default_action,
@@ -1490,7 +1783,7 @@ def build_assignment_proposal(
         "recommendedModuleId": top_c["recommendedModuleId"] if top_c else "",
         "recommendedMode": "new_topic",
         "recommendedTopicId": "",
-        "recommendationReason": top_c["recommendationReason"] if top_c else "Будет создан новый курс с 5 темами плана на 90 минут и 1 черновиком ДЗ.",
+        "recommendationReason": top_c["recommendationReason"] if top_c else default_rec_reason,
         "courses": ranked_own,
         "suggestedNewCourse": suggested_new_course,
         "draftContent": draft_content,
@@ -1501,6 +1794,7 @@ def build_assignment_proposal(
         "summary": summary,
         "requirements": requirements,
         "searchScopeLabel": scope_label,
+        "matchedLesson": matched_lesson,
         "proposal": proposal,
     }
 
@@ -1537,19 +1831,29 @@ def apply_course_proposal(
         groups = [group_name] if group_name else []
         if topics_plan:
             plan_prefix_mins = sum(int(t.get("minutes") or 0) for t in topics_plan if not t.get("isHomeworkDraft"))
+            has_hw_in_plan = any(bool(t.get("isHomeworkDraft")) for t in topics_plan)
+            mod_sub_text = (f"План практики ({plan_prefix_mins} мин)" if plan_prefix_mins > 0 else "План практики") + (
+                " и черновик ДЗ" if has_hw_in_plan else ""
+            )
             steps, added_topics, first_top_id, first_top_title, hw_top_id, hw_top_title, plan_mins = _materialize_topics_plan_steps(
                 id_prefix=cid,
                 mod_id=mod_id,
                 mod_title=mod_title,
-                mod_sub=f"План практики ({plan_prefix_mins} мин) и черновик ДЗ",
+                mod_sub=mod_sub_text,
                 topics_plan=topics_plan,
                 start_topic_number=1,
                 group_name=group_name,
             )
+            plan_cnt = len([t for t in added_topics if not t["isHomeworkDraft"]])
+            eff_mins = plan_mins or plan_prefix_mins
+            mins_note = f" на {eff_mins} мин" if eff_mins > 0 else ""
+            hw_note = " и 1 скрытая тема-черновик ДЗ с критериями" if hw_top_id else ""
+            hw_desc_note = " и черновик ДЗ с критериями" if hw_top_id else ""
+            topics_noun = _plural_ru(plan_cnt, "тема", "темы", "тем")
             created = store.create_course(
                 course_id=cid,
                 title=course_title,
-                description=f"План практики на {plan_mins or plan_prefix_mins} минут ({len([t for t in added_topics if not t['isHomeworkDraft']])} тем) и черновик ДЗ с критериями" + (f" для {group_name}" if group_name else "") + ".",
+                description=f"План практики ({plan_cnt} {topics_noun}{mins_note}){hw_desc_note}" + (f" для {group_name}" if group_name else "") + ".",
                 subject=subject,
                 category_path=category_path,
                 is_published=True,
@@ -1578,8 +1882,7 @@ def apply_course_proposal(
                 "tab": "program",
                 "summary": (
                     f"Создан новый курс «{created['title']}» с модулем «{mod_title}»: "
-                    f"добавлены {len([t for t in added_topics if not t['isHomeworkDraft']])} тем плана на {plan_mins} минут "
-                    f"и 1 скрытая тема-черновик ДЗ с критериями."
+                    f"добавлено {plan_cnt} {topics_noun} плана{mins_note}{hw_note}."
                 ),
             }
 
@@ -1733,6 +2036,9 @@ def apply_course_proposal(
             new_steps = steps[:insert_pos] + built_steps + steps[insert_pos:]
             updated_course = store.update_course_steps(course_id, owner_id, new_steps)
             plan_cnt = len([t for t in added_topics if not t["isHomeworkDraft"]])
+            topics_noun = _plural_ru(plan_cnt, "тема", "темы", "тем")
+            mins_note = f" на {plan_mins} мин" if plan_mins > 0 else ""
+            hw_note = " и 1 скрытая тема-черновик ДЗ с критериями" if hw_top_id else ""
             return {
                 "ok": True,
                 "action": "supplement_existing",
@@ -1753,8 +2059,8 @@ def apply_course_proposal(
                 "addedStepId": built_steps[-1]["id"] if built_steps else "",
                 "tab": "program",
                 "summary": (
-                    f"В курс «{updated_course['title']}» (модуль «{mod_title}») добавлены "
-                    f"{plan_cnt} тем плана на {plan_mins} минут и 1 скрытая тема-черновик ДЗ с критериями."
+                    f"В курс «{updated_course['title']}» (модуль «{mod_title}») добавлено "
+                    f"{plan_cnt} {topics_noun} плана{mins_note}{hw_note}."
                 ),
             }
 
@@ -1882,6 +2188,36 @@ _PUBLISH_ASSIGNMENT_TARGET_RE = re.compile(
     r"(?:задан\w*|практик\w*|дз\b|домашн\w*|лабораторн\w*|работ\w*|это|эту|тем\w*|модул\w*)",
     re.IGNORECASE,
 )
+_PUB_DL_RU_RE = re.compile(
+    r"\b(\d{2}\.\d{2}\.\d{4})(?:\s*(?:в|до|к)?\s*(\d{1,2}:\d{2}))?",
+    re.IGNORECASE,
+)
+_PUB_DL_ISO_RE = re.compile(
+    r"\b(\d{4}-\d{2}-\d{2})(?:[T\s](\d{1,2}:\d{2}))?",
+    re.IGNORECASE,
+)
+
+
+def extract_publish_deadline_from_query(query: str) -> str:
+    """Извлекает явные дату и время срока сдачи из фразы преподавателя без додумывания."""
+    raw = str(query or "").strip()
+    if not raw:
+        return ""
+    m_ru = _PUB_DL_RU_RE.search(raw)
+    if m_ru:
+        dt_s = m_ru.group(1)
+        tm_s = m_ru.group(2)
+        if tm_s and len(tm_s) == 4:
+            tm_s = f"0{tm_s}"
+        return f"{dt_s} {tm_s}".strip() if tm_s else dt_s
+    m_iso = _PUB_DL_ISO_RE.search(raw)
+    if m_iso:
+        dt_s = m_iso.group(1)
+        tm_s = m_iso.group(2)
+        if tm_s and len(tm_s) == 4:
+            tm_s = f"0{tm_s}"
+        return f"{dt_s} {tm_s}".strip() if tm_s else dt_s
+    return ""
 
 
 def is_publish_assignment_query(
@@ -1901,15 +2237,17 @@ def is_publish_assignment_query(
             "план и задание",
             "подготовь и опубликуй",
             "план занятия",
-            "задай срок",
-            "установи срок",
             "объявлен",
         )
     ):
         return False
     if not _PUBLISH_ASSIGNMENT_VERB_RE.search(low):
         return False
-    if _PUBLISH_ASSIGNMENT_TARGET_RE.search(low) or bool(extract_group_from_query(message)):
+    if (
+        _PUBLISH_ASSIGNMENT_TARGET_RE.search(low)
+        or bool(extract_group_from_query(message))
+        or bool(extract_publish_deadline_from_query(message))
+    ):
         return True
     return False
 
@@ -1923,10 +2261,16 @@ def build_publish_assignment_proposal(
     course_id: str | None = None,
     module_id: str | None = None,
     topic_id: str | None = None,
+    deadline: str | None = None,
+    content_md: str | None = None,
+    title: str | None = None,
     session_memory: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Собирает предложение публикации задания: сначала ищет в памяти чата, затем предлагает курс, модуль и скрытые темы."""
     del module_id, topic_id
+    parsed_dl = str(deadline or "").strip() or extract_publish_deadline_from_query(query)
+    override_md = str(content_md or "").strip()
+    override_title = str(title or "").strip()
     all_own = store.list_courses(owner_id=owner_id)
     known_groups = [g for c in all_own for g in (c.get("groups") or [])]
     applied_mem = session_memory.get("appliedPractice") if isinstance(session_memory, dict) else None
@@ -2019,7 +2363,7 @@ def build_publish_assignment_proposal(
     rec_course_id = courses_out[0]["courseId"] if courses_out else ""
     total_hidden = sum(c["hiddenCount"] for c in courses_out)
 
-    # 1. Проверяем память текущего чата (appliedPractice)
+    # 1. Проверяем память текущего чата (appliedPractice или proposedPractice)
     memory_target: dict[str, Any] | None = None
     if isinstance(applied_mem, dict) and applied_mem.get("courseId"):
         mem_cid = str(applied_mem.get("courseId") or "").strip()
@@ -2046,7 +2390,18 @@ def build_publish_assignment_proposal(
                 c_groups_low = {str(g).strip().lower() for g in (raw_c.get("groups") or [])}
                 grp_attached = (not group_vars) or any(gv in c_groups_low for gv in group_vars)
                 already_vis = (not found_top["effectiveHidden"]) and bool(raw_c.get("isPublished", True)) and grp_attached
+                top_steps = [
+                    s
+                    for s in (raw_c.get("templateSteps") or [])
+                    if isinstance(s, dict) and str(s.get("topicId") or "") == found_top["id"]
+                ]
+                hw_step = next((s for s in top_steps if str(s.get("kind") or "") == "homework"), top_steps[0] if top_steps else {})
+                eff_top_title = override_title or found_top["title"]
+                eff_step_title = override_title or str(applied_mem.get("stepTitle") or hw_step.get("title") or found_top["title"])
+                eff_md = override_md or str(hw_step.get("contentMd") or eff_step_title).strip()
+                eff_dl = parsed_dl or str(hw_step.get("deadline") or "")
                 memory_target = {
+                    "source": "applied_practice",
                     "courseId": mem_cid,
                     "courseTitle": mem_course["title"],
                     "moduleId": found_mod["id"],
@@ -2055,25 +2410,89 @@ def build_publish_assignment_proposal(
                     "moduleHidden": found_mod["hidden"],
                     "topicId": found_top["id"],
                     "topicNumber": found_top["number"],
-                    "topicTitle": found_top["title"],
+                    "topicTitle": eff_top_title,
                     "topicHidden": found_top["hidden"],
                     "effectiveHidden": found_top["effectiveHidden"],
-                    "stepTitle": str(applied_mem.get("stepTitle") or found_top["title"]),
+                    "stepTitle": eff_step_title,
+                    "contentMd": eff_md,
+                    "rubricText": str(hw_step.get("rubricText") or ""),
+                    "deliverableFormat": str(hw_step.get("deliverableFormat") or ""),
+                    "deadline": eff_dl,
                     "coursePublished": mem_course["isPublished"],
                     "groupAttached": grp_attached,
                     "alreadyVisible": already_vis,
                 }
                 rec_course_id = mem_cid
 
+    proposed_mem = session_memory.get("proposedPractice") if isinstance(session_memory, dict) else None
+    if memory_target is None and isinstance(proposed_mem, dict) and (proposed_mem.get("draftContent") or proposed_mem.get("courseId")):
+        prop_cid = str(proposed_mem.get("courseId") or "").strip()
+        prop_course = next((c for c in courses_out if c["courseId"] == prop_cid), None) or (courses_out[0] if courses_out else None)
+        if prop_course is not None:
+            prop_mid = str(proposed_mem.get("moduleId") or prop_course.get("recommendedModuleId") or "").strip()
+            found_mod = next((m for m in prop_course["modules"] if m["id"] == prop_mid), None) or (
+                prop_course["modules"][0] if prop_course["modules"] else None
+            )
+            dc = proposed_mem.get("draftContent") if isinstance(proposed_mem.get("draftContent"), dict) else {}
+            tp_list = dc.get("topicsPlan") if isinstance(dc.get("topicsPlan"), list) else []
+            hw_tp = next((t for t in tp_list if isinstance(t, dict) and t.get("isHomeworkDraft")), None)
+            hw_steps = (hw_tp or {}).get("steps") if isinstance((hw_tp or {}).get("steps"), list) else []
+            hw_step0 = hw_steps[0] if (hw_steps and isinstance(hw_steps[0], dict)) else {}
+            hw_title = override_title or str(
+                (hw_tp or {}).get("title")
+                or dc.get("stepTitle")
+                or dc.get("topicTitle")
+                or proposed_mem.get("topic")
+                or "Практическое задание"
+            ).strip()
+            hw_md = override_md or str(hw_step0.get("contentMd") or dc.get("contentMd") or hw_title).strip()
+            rubric_txt = str((hw_tp or {}).get("rubricText") or hw_step0.get("rubricText") or dc.get("rubricText") or "").strip()
+            fmt_txt = str((hw_tp or {}).get("deliverableFormat") or hw_step0.get("deliverableFormat") or dc.get("deliverableFormat") or "").strip()
+            dl_txt = parsed_dl or str(hw_step0.get("deadline") or "").strip()
+            raw_c = course_by_id.get(prop_course["courseId"], {})
+            c_groups_low = {str(g).strip().lower() for g in (raw_c.get("groups") or [])}
+            grp_attached = (not group_vars) or any(gv in c_groups_low for gv in group_vars)
+            memory_target = {
+                "source": "proposed_practice",
+                "proposalMessageId": str(proposed_mem.get("messageId") or ""),
+                "courseId": prop_course["courseId"],
+                "courseTitle": prop_course["title"],
+                "moduleId": found_mod["id"] if found_mod else "",
+                "moduleNumber": found_mod["number"] if found_mod else 1,
+                "moduleTitle": found_mod["title"] if found_mod else "Модуль 1",
+                "moduleHidden": bool(found_mod.get("hidden")) if found_mod else False,
+                "topicId": "",
+                "topicNumber": (len((found_mod or {}).get("topics") or []) + 1),
+                "topicTitle": hw_title,
+                "topicHidden": True,
+                "effectiveHidden": True,
+                "stepTitle": hw_title,
+                "contentMd": hw_md,
+                "rubricText": rubric_txt,
+                "deliverableFormat": fmt_txt,
+                "deadline": dl_txt,
+                "coursePublished": prop_course["isPublished"],
+                "groupAttached": grp_attached,
+                "alreadyVisible": False,
+            }
+            rec_course_id = prop_course["courseId"]
+
     grp_part = f" для {eff_group}" if eff_group else ""
     if memory_target is not None:
         mode = "memory_found"
-        status_note = "сейчас скрыто от участников" if memory_target["effectiveHidden"] else "доступно к публикации"
-        summary = (
-            f"Нашёл в памяти чата: тема «{memory_target['topicTitle']}» в курсе «{memory_target['courseTitle']}» "
-            f"(модуль «{memory_target['moduleTitle']}», {status_note}). "
-            f"Подтвердите публикацию{grp_part} или выберите другую скрытую тему."
-        )
+        if memory_target.get("source") == "proposed_practice":
+            summary = (
+                f"Нашёл подготовленное в этом чате задание «{memory_target['topicTitle']}» "
+                f"для курса «{memory_target['courseTitle']}» (модуль «{memory_target['moduleTitle']}»). "
+                f"Проверьте параметры в предпросмотре и подтвердите публикацию{grp_part}."
+            )
+        else:
+            status_note = "сейчас скрыто от участников" if memory_target["effectiveHidden"] else "доступно к публикации"
+            summary = (
+                f"Нашёл в памяти чата: тема «{memory_target['topicTitle']}» в курсе «{memory_target['courseTitle']}» "
+                f"(модуль «{memory_target['moduleTitle']}», {status_note}). "
+                f"Подтвердите публикацию{grp_part} или выберите другую скрытую тему."
+            )
         subtitle = f"Из памяти этого чата · подтвердите публикацию{grp_part} или выберите другое задание"
     elif total_hidden > 0:
         mode = "select_hidden"
@@ -2100,6 +2519,7 @@ def build_publish_assignment_proposal(
             "query": query,
             "title": f"Публикация задания{grp_part}",
             "subtitle": subtitle,
+            "deadline": (memory_target or {}).get("deadline") or parsed_dl,
             "memoryTarget": memory_target,
             "recommendedCourseId": rec_course_id,
             "courses": courses_out,
@@ -2114,7 +2534,7 @@ def apply_publish_assignment(
     owner_id: str,
     payload: dict[str, Any],
 ) -> dict[str, Any]:
-    """Открывает (публикует) выбранный модуль или скрытую тему курса и при необходимости привязывает группу."""
+    """Открывает (публикует) выбранный модуль или тему курса, либо добавляет подготовленное задание и фиксирует ID публикации."""
     course_id = str(payload.get("courseId") or "").strip()
     if not course_id:
         raise ValueError("Не выбран курс для публикации задания.")
@@ -2128,73 +2548,140 @@ def apply_publish_assignment(
     req_mod_id = str(payload.get("moduleId") or "").strip()
     req_topic_id = str(payload.get("topicId") or "").strip()
     group_name = str(payload.get("groupName") or "").strip()
+    req_deadline = str(payload.get("deadline") or "").strip()
+    req_title = str(payload.get("title") or "").strip()
+    req_content_md = str(payload.get("contentMd") or "").strip()
+    proposal_draft = payload.get("proposalDraft") if isinstance(payload.get("proposalDraft"), dict) else None
 
     steps = [dict(s) if isinstance(s, dict) else s for s in (course.get("templateSteps") or [])]
     mods = extract_course_hierarchy(steps)
     target_mod: dict[str, Any] | None = None
     target_topic: dict[str, Any] | None = None
-
-    if scope == "topic" and req_topic_id:
-        for m in mods:
-            for t in m.get("topics") or []:
-                if t["id"] == req_topic_id:
-                    target_mod = m
-                    target_topic = t
-                    break
-            if target_topic is not None:
-                break
-        if target_topic is None:
-            raise LookupError("Выбранная тема в курсе не найдена.")
-    else:
-        target_mod = next((m for m in mods if m["id"] == req_mod_id), None) if req_mod_id else (mods[0] if mods else None)
-        if target_mod is None:
-            raise LookupError("Выбранный модуль в курсе не найден.")
-        if scope == "topic":
-            hidden_first = next((t for t in (target_mod.get("topics") or []) if t.get("hidden") or target_mod.get("hidden")), None)
-            target_topic = hidden_first or ((target_mod.get("topics") or [None])[0])
-            if target_topic is None:
-                raise LookupError("В выбранном модуле нет тем для публикации.")
-
-    assert target_mod is not None
-    mod_step_refs: set[int] = set()
-    other_topic_step_refs: set[int] = set()
-    target_topic_step_refs: set[int] = set()
-    for t in target_mod.get("topics") or []:
-        is_target_top = target_topic is not None and t["id"] == target_topic["id"]
-        for st in t.get("steps") or []:
-            mod_step_refs.add(id(st))
-            if is_target_top:
-                target_topic_step_refs.add(id(st))
-            else:
-                other_topic_step_refs.add(id(st))
-
-    mod_was_hidden = bool(target_mod.get("hidden"))
-    raw_steps = list(course.get("templateSteps") or [])
     new_steps: list[dict[str, Any]] = []
-    for raw_st in raw_steps:
-        if not isinstance(raw_st, dict):
-            continue
-        copy_st = dict(raw_st)
-        st_ptr = id(raw_st)
-        st_tid = str(copy_st.get("topicId") or "").strip()
-        st_mid = str(copy_st.get("moduleId") or "").strip()
-        in_mod = st_ptr in mod_step_refs or (bool(req_mod_id) and st_mid == target_mod["id"])
-        in_top = target_topic is not None and (st_ptr in target_topic_step_refs or st_tid == target_topic["id"])
 
-        if scope == "module":
-            if in_mod:
-                copy_st.pop("moduleHidden", None)
-                copy_st.pop("topicHidden", None)
+    if scope == "topic" and not req_topic_id and proposal_draft is not None:
+        target_mod = next((m for m in mods if req_mod_id and m["id"] == req_mod_id), None) or (mods[0] if mods else None)
+        mod_id = str((target_mod or {}).get("id") or f"{course_id}-m-{uuid.uuid4().hex[:5]}")
+        mod_title = str((target_mod or {}).get("title") or "Практический модуль").strip()
+        mod_sub = str((target_mod or {}).get("subtitle") or "Практика и задания").strip()
+        total_topics = sum(len(m.get("topics") or []) for m in mods)
+        tp_list = proposal_draft.get("topicsPlan") if isinstance(proposal_draft.get("topicsPlan"), list) else []
+        hw_tp = next((t for t in tp_list if isinstance(t, dict) and t.get("isHomeworkDraft")), None)
+        hw_steps = (hw_tp or {}).get("steps") if isinstance((hw_tp or {}).get("steps"), list) else []
+        hw_step0 = hw_steps[0] if (hw_steps and isinstance(hw_steps[0], dict)) else {}
+
+        hw_title = req_title or str(
+            (hw_tp or {}).get("title")
+            or proposal_draft.get("stepTitle")
+            or proposal_draft.get("topicTitle")
+            or "Практическое задание"
+        ).strip()
+        hw_md = req_content_md or str(hw_step0.get("contentMd") or proposal_draft.get("contentMd") or hw_title).strip()
+        hw_fmt = str((hw_tp or {}).get("deliverableFormat") or hw_step0.get("deliverableFormat") or proposal_draft.get("deliverableFormat") or "Любой файл").strip()
+        hw_rubric_txt = str((hw_tp or {}).get("rubricText") or hw_step0.get("rubricText") or proposal_draft.get("rubricText") or "").strip()
+        hw_rubric = list((hw_tp or {}).get("rubric") or hw_step0.get("rubric") or proposal_draft.get("rubric") or [])
+        eff_dl = req_deadline or str(hw_step0.get("deadline") or "").strip()
+
+        top_id = f"{course_id}-t-{uuid.uuid4().hex[:6]}"
+        new_step: dict[str, Any] = {
+            "id": f"st-{uuid.uuid4().hex[:8]}",
+            "kind": "homework",
+            "moduleId": mod_id,
+            "module": mod_title,
+            "moduleSubtitle": mod_sub,
+            "topicId": top_id,
+            "topicCode": f"№{total_topics + 1}",
+            "topicTitle": hw_title,
+            "badge": f"Задание{f' · {group_name}' if group_name else ''}",
+            "title": str(hw_step0.get("title") or hw_title),
+            "deliverableFormat": hw_fmt,
+            "checkMode": str(hw_step0.get("checkMode") or proposal_draft.get("checkMode") or "manual"),
+            "rubricText": hw_rubric_txt,
+            "rubric": hw_rubric,
+            "contentMd": hw_md,
+        }
+        if eff_dl:
+            new_step["deadline"] = eff_dl
+
+        mod_topic_ids = {t["id"] for t in (target_mod.get("topics") or [])} if target_mod else set()
+        insert_pos = len(steps)
+        if target_mod is not None:
+            for idx in range(len(steps) - 1, -1, -1):
+                st = steps[idx]
+                if not isinstance(st, dict):
+                    continue
+                if str(st.get("moduleId") or "") == mod_id or str(st.get("topicId") or "") in mod_topic_ids:
+                    insert_pos = idx + 1
+                    break
+        new_steps = [dict(s) for s in steps[:insert_pos] if isinstance(s, dict)] + [new_step] + [dict(s) for s in steps[insert_pos:] if isinstance(s, dict)]
+        target_mod = {"id": mod_id, "number": (target_mod or {}).get("number") or 1, "title": mod_title, "hidden": False}
+        target_topic = {"id": top_id, "number": total_topics + 1, "title": hw_title, "steps": [new_step]}
+    else:
+        if scope == "topic" and req_topic_id:
+            for m in mods:
+                for t in m.get("topics") or []:
+                    if t["id"] == req_topic_id:
+                        target_mod = m
+                        target_topic = t
+                        break
+                if target_topic is not None:
+                    break
+            if target_topic is None:
+                raise LookupError("Выбранная тема в курсе не найдена.")
         else:
-            if in_top:
-                copy_st.pop("moduleHidden", None)
-                copy_st.pop("topicHidden", None)
-            elif mod_was_hidden and in_mod:
-                # При публикации одной темы внутри скрытого модуля раскрываем контейнер модуля,
-                # но сохраняем скрытие на соседних темах этого модуля.
-                copy_st.pop("moduleHidden", None)
-                copy_st["topicHidden"] = True
-        new_steps.append(copy_st)
+            target_mod = next((m for m in mods if m["id"] == req_mod_id), None) if req_mod_id else (mods[0] if mods else None)
+            if target_mod is None:
+                raise LookupError("Выбранный модуль в курсе не найден.")
+            if scope == "topic":
+                hidden_first = next((t for t in (target_mod.get("topics") or []) if t.get("hidden") or target_mod.get("hidden")), None)
+                target_topic = hidden_first or ((target_mod.get("topics") or [None])[0])
+                if target_topic is None:
+                    raise LookupError("В выбранном модуле нет тем для публикации.")
+
+        assert target_mod is not None
+        mod_step_refs: set[int] = set()
+        target_topic_step_refs: set[int] = set()
+        for t in target_mod.get("topics") or []:
+            is_target_top = target_topic is not None and t["id"] == target_topic["id"]
+            for st in t.get("steps") or []:
+                mod_step_refs.add(id(st))
+                if is_target_top:
+                    target_topic_step_refs.add(id(st))
+
+        mod_was_hidden = bool(target_mod.get("hidden"))
+        raw_steps = list(course.get("templateSteps") or [])
+        for raw_st in raw_steps:
+            if not isinstance(raw_st, dict):
+                continue
+            copy_st = dict(raw_st)
+            st_ptr = id(raw_st)
+            st_tid = str(copy_st.get("topicId") or "").strip()
+            st_mid = str(copy_st.get("moduleId") or "").strip()
+            in_mod = st_ptr in mod_step_refs or (bool(req_mod_id) and st_mid == target_mod["id"])
+            in_top = target_topic is not None and (st_ptr in target_topic_step_refs or st_tid == target_topic["id"])
+
+            if scope == "module":
+                if in_mod:
+                    copy_st.pop("moduleHidden", None)
+                    copy_st.pop("topicHidden", None)
+            else:
+                if in_top:
+                    copy_st.pop("moduleHidden", None)
+                    copy_st.pop("topicHidden", None)
+                    if str(copy_st.get("kind") or "") == "homework" or len(target_topic.get("steps") or []) <= 1:
+                        if req_deadline:
+                            copy_st["deadline"] = req_deadline
+                        if req_content_md:
+                            copy_st["contentMd"] = req_content_md
+                        if req_title:
+                            copy_st["title"] = req_title
+                            copy_st["topicTitle"] = req_title
+                elif mod_was_hidden and in_mod:
+                    # При публикации одной темы внутри скрытого модуля раскрываем контейнер модуля,
+                    # но сохраняем скрытие на соседних темах этого модуля.
+                    copy_st.pop("moduleHidden", None)
+                    copy_st["topicHidden"] = True
+            new_steps.append(copy_st)
 
     updated_course = store.update_course_steps(course_id, owner_id, new_steps)
 
@@ -2213,14 +2700,35 @@ def apply_publish_assignment(
             groups=next_groups,
         )
 
+    assert target_mod is not None
     mod_title = str(target_mod.get("title") or f"Модуль {target_mod.get('number') or 1}")
-    top_title = str(target_topic.get("title") or mod_title) if target_topic else mod_title
+    top_title = req_title or (str(target_topic.get("title") or mod_title) if target_topic else mod_title)
     top_id = str(target_topic.get("id") or "") if target_topic else ""
+    eff_group_out = group_name or ((updated_course.get("groups") or [""])[0])
+
+    top_steps = [
+        s for s in (updated_course.get("templateSteps") or [])
+        if isinstance(s, dict) and (str(s.get("topicId") or "") == top_id if top_id else str(s.get("moduleId") or "") == str(target_mod.get("id") or ""))
+    ]
+    pub_step = next((s for s in top_steps if str(s.get("kind") or "") == "homework"), top_steps[0] if top_steps else {})
+    pub_content_md = req_content_md or str(pub_step.get("contentMd") or top_title).strip()
+    pub_deadline = req_deadline or str(pub_step.get("deadline") or "").strip() or None
+    pub, was_dup = store.record_course_topic_publication(
+        owner_id=owner_id,
+        course_id=course_id,
+        group_name=eff_group_out,
+        topic_id=top_id or str(target_mod.get("id") or "module"),
+        title=top_title,
+        content_md=pub_content_md,
+        deadline=pub_deadline,
+    )
+    course_url = f"/tutor#tutor-courses?course={course_id}" + (f"&topic={top_id}" if top_id else "")
+
     grp_part = f" для {group_name}" if group_name else ""
     if scope == "module":
-        summary = f"Модуль «{mod_title}» открыт для участников в курсе «{updated_course['title']}»{grp_part}."
+        summary = f"Модуль «{mod_title}» открыт для участников в курсе «{updated_course['title']}»{grp_part}. ID публикации: {pub['id']}."
     else:
-        summary = f"Задание «{top_title}» (модуль «{mod_title}») открыто для участников в курсе «{updated_course['title']}»{grp_part}."
+        summary = f"Задание «{top_title}» (модуль «{mod_title}») открыто для участников в курсе «{updated_course['title']}»{grp_part}. ID публикации: {pub['id']}."
 
     return {
         "ok": True,
@@ -2232,7 +2740,11 @@ def apply_publish_assignment(
         "topicId": top_id,
         "topicTitle": top_title,
         "scope": scope,
-        "groupName": group_name or ((updated_course.get("groups") or [""])[0]),
+        "groupName": eff_group_out,
+        "publicationId": pub["id"],
+        "publication": pub,
+        "wasDuplicate": was_dup,
+        "courseUrl": course_url,
         "tab": "program",
         "summary": summary,
     }
@@ -3123,10 +3635,10 @@ def select_mcp_tool_for_query(
     explicit = detect_command_intent(clean, has_files=has_files)
     if explicit.get("command") == "@расписание":
         per = _infer_schedule_period(explicit["cleanQuery"] or clean)
-        return {"tool": "get_schedule", "confidence": 1.0, "args": {"period": per}, "commandAlias": "@расписание"}
+        return {"tool": "show_schedule_card", "confidence": 1.0, "args": {"period": per}, "commandAlias": "@расписание"}
     if explicit.get("command") == "@поиск":
         return {
-            "tool": "search_course",
+            "tool": "show_course_requirements",
             "confidence": 1.0,
             "args": {"query": explicit["cleanQuery"] or clean, "scope": "department", "include_proposal": True},
             "commandAlias": "@поиск",
@@ -3140,7 +3652,7 @@ def select_mcp_tool_for_query(
         }
 
     low = _norm_low(clean)
-    if any(m in low for m in _NON_TARGET_MARKERS):
+    if _is_clock_time_query(clean) or any(m in low for m in _NON_TARGET_MARKERS):
         return {"tool": None, "confidence": 0.0, "args": {}, "commandAlias": None}
 
     if any(k in low for k in ("слайд", "презентац", "pptx")):
@@ -3166,12 +3678,12 @@ def select_mcp_tool_for_query(
         k in low for k in ("мои дела", "дела покаж", "по делам", "моих дел", "мои план", "по планам", "как мой день", "повестк")
     ):
         sched_score += 3.0
-    if any(k in low for k in ("задач", "задан", "практик", "дз", "домашн", "требует", "требован", "материал", "дедлайн", "срок")):
+    if any(k in low for k in ("задач", "задан", "практик", "дз", "домашн", "требует", "требован", "материал", "дедлайн", "срок", "план занятия", "план и задание")):
         sched_score -= 2.2
 
     assign_score = 0.0
     has_assign_verb = bool(
-        re.search(r"\b(?:подготов|состав|созда|сдела|сгенер|придума|разработ|напиш|сформир|накида|подкин|предлож|собер|собра|подбер|подобра)", low)
+        re.search(r"\b(?:подготов|состав|созда|сдела|сгенер|придума|разработ|напиш|сформир|накида|подкин|предлож|собер|собра|подбер|подобра|попрос)", low)
     )
     has_assign_art = bool(
         re.search(r"(?:практик|задан|задач|дз\b|домашн|лабораторн|контрольн|упражнен|тест|кейс)", low)
@@ -3182,6 +3694,8 @@ def select_mcp_tool_for_query(
         assign_score += 2.0
     if has_assign_verb and has_assign_art:
         assign_score += 1.5
+    if any(k in low for k in ("план и задание", "план занятия")):
+        assign_score += 3.0
     if any(k in low for k in ("требует", "требован", "что сдавать", "какие критери", "провер", "отзыв")):
         assign_score -= 3.0
 
@@ -3195,14 +3709,15 @@ def select_mcp_tool_for_query(
     if has_assign_verb:
         search_score -= 2.0
 
+    forbid_sched_ui = _forbids_schedule_card(clean)
     best_score = max(sched_score, assign_score, search_score)
     if best_score < 2.8:
         if has_temporal_schedule_cue(clean):
             return {
-                "tool": "get_schedule",
+                "tool": "get_schedule" if forbid_sched_ui else "show_schedule_card",
                 "confidence": 2.9,
                 "args": {"period": _infer_schedule_period(low)},
-                "commandAlias": "@расписание",
+                "commandAlias": None if forbid_sched_ui else "@расписание",
             }
         return {"tool": None, "confidence": round(max(0.0, best_score), 2), "args": {}, "commandAlias": None}
 
@@ -3216,13 +3731,13 @@ def select_mcp_tool_for_query(
     if sched_score >= search_score and sched_score >= 2.8:
         per = _infer_schedule_period(low)
         return {
-            "tool": "get_schedule",
+            "tool": "get_schedule" if forbid_sched_ui else "show_schedule_card",
             "confidence": round(sched_score, 2),
             "args": {"period": per},
-            "commandAlias": "@расписание",
+            "commandAlias": None if forbid_sched_ui else "@расписание",
         }
     return {
-        "tool": "search_course",
+        "tool": "show_course_requirements",
         "confidence": round(search_score, 2),
         "args": {"query": clean, "scope": "department", "include_proposal": True},
         "commandAlias": "@поиск",

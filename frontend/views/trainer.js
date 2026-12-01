@@ -35,25 +35,11 @@
     const embedded = !!(opts && opts.embedded);
     const prof = profile();
     const parts = [];
-    const activeLearnTab = ui.learnTab === "guide" ? "guide" : (ui.learnTab === "courses" ? "courses" : "subjects");
     if (embedded) {
       parts.push(`<div class="row between" style="gap:8px;flex-wrap:wrap"><h2 class="h2">Тесты ЕГЭ</h2><span class="small muted">ФИПИ и КИМ</span></div>`);
     } else {
-      if (store.backend && store.ready && !store.user && !ui.demoAuthed) parts.push(`<div class="notice"><b>Гостевой режим.</b><span>Прогресс хранится в этом браузере. <button type="button" class="link-btn" data-a="auth-modal-open">Войти или создать аккаунт</button>, чтобы синхронизировать.</span></div>`);
       if (store.mode === "local" && !store.backend) parts.push(localNotice());
       parts.push(staleNotice());
-      if (activeLearnTab === "courses") {
-        if (EGE.views.courses && typeof EGE.views.courses.viewCourses === "function") {
-          parts.push(EGE.views.courses.viewCourses());
-        } else {
-          parts.push(`<section class="card pad-lg empty learn-courses-empty" id="learn-courses-empty" aria-label="Курсы"><b>Курсы</b><span>Раздел курсов загружается.</span></section>`);
-        }
-        return parts.join("");
-      }
-      if (activeLearnTab === "guide" && EGE.views.essayGuide && typeof EGE.views.essayGuide.viewTutor === "function") {
-        parts.push(EGE.views.essayGuide.viewTutor({ embedded: true }));
-        return parts.join("");
-      }
     }
 
     const picked = typeof selectedStudySubjects === "function" ? selectedStudySubjects(prof) : CONTENT;
@@ -102,7 +88,6 @@
   // ---------- общение (чаты и отклики) ----------
   function viewHome() {
     const parts = [];
-    if (store.backend && store.ready && !store.user && !ui.demoAuthed) parts.push(`<div class="notice"><b>Гостевой режим.</b><span>Прогресс сохраняется только в этом браузере. <button type="button" class="link-btn" data-a="auth-modal-open">Войти или создать аккаунт</button>, чтобы синхронизировать с сервером.</span></div>`);
     if (store.mode === "local" && !store.backend) parts.push(localNotice());
     parts.push(staleNotice());
     const validFolders = ["chats", "bids", "fav", "unread"];
@@ -156,8 +141,7 @@
         <h2 class="h2">Быстрый переход</h2>
       </div>
       <div class="steps" style="grid-template-columns:1fr">
-        ${stepBtn({ a: "go", v: "tutor", ico: "book", title: "Справочник без ИИ", sub: "Конспекты, таблицы и сочинение №27" })}
-        ${stepBtn({ a: "go", v: "tests", ico: "list", title: "Тесты ЕГЭ", sub: "Задания ФИПИ и полные варианты КИМ" })}
+        ${stepBtn({ a: "go", v: "tutor-courses", ico: "video", title: "Курсы", sub: "Интерактивные курсы, теория и практика ЕГЭ" })}
         ${stepBtn({ a: "go", v: "stats", ico: "chart", title: "Показатели", sub: "Точность, время и повторяемость тем" })}
         ${stepBtn({ a: "go", v: "profile", ico: "gear", title: "Профиль", sub: "Целевые баллы, телефон и настройки" })}
       </div>
@@ -188,7 +172,7 @@
           return `<button type="button" class="chip-btn prep-subj-chip${on ? " on" : ""}" data-a="ob-subj-toggle" data-sid="${s.id}" aria-pressed="${on}"><i class="dot" style="background:${s.color || `var(--c-${s.id})`}"></i><span>${esc(s.name)}</span></button>`;
         }).join("")}
       </div>
-      <p class="hint">Выбранные предметы сразу появятся в разделе «Учёба». По биологии, русскому и химии уже доступны интерактивные тесты и справочник.</p>
+      <p class="hint">Выбранные предметы сохранятся в профиле и помогут подобрать нужные курсы и репетиторов.</p>
       <div class="stu-notch-group">
         <div class="label">Целевые баллы ЕГЭ</div>
         <div class="stu-notch-grid">${pickedMeta.map((s) => {
@@ -463,7 +447,6 @@
         ${t.tablesFirst ? "" : tablesHTML(t)}
         <div class="row">
           <button type="button" class="btn ${ts.read ? "ghost" : "soft"} sm" data-a="theory" data-id="${t.id}">${ts.read ? "Снять отметку «прочитано»" : icon("check") + "Отметить как прочитанное"}</button>
-          ${ai.state === "ready" ? `<button type="button" class="btn ghost sm" data-a="ask-tutor" data-id="${t.id}">${icon("chat")}Спросить репетитора</button>` : ""}
         </div>
       </section>
       <section class="section">
@@ -861,33 +844,27 @@
       }
       if (!tableTitle) tableTitle = t.tables[0].title || "";
     }
-    const rawQuery = anchors[0] || subheading || (t ? t.title.split(/[:.,]/)[0].trim() : "");
-    const guideQuery = rawQuery.split(/\s+/).slice(0, 2).join(" ");
     return {
       subjName: SUBJECT_NAME[q.sid] || "",
       secTitle: t && t.sec ? t.sec.title : "",
       topic: t,
       subheading,
       tableTitle,
-      anchors,
-      guideQuery
+      anchors
     };
   }
   function quizHintHTML(it) {
     const h = questionGuideHint(it.q);
-    return `<div class="hint-box" role="region" aria-label="Подсказка по справочнику">
+    return `<div class="hint-box" role="region" aria-label="Подсказка по конспекту">
       <div class="hint-box-head">
-        <span class="row" style="gap:6px">${icon("hint")}Где искать информацию в справочнике</span>
+        <span class="row" style="gap:6px">${icon("hint")}Где искать информацию в конспекте</span>
         <button type="button" class="link-btn small" data-a="quiz-hint">Скрыть</button>
       </div>
       <div class="small ink2">${esc(h.subjName)}${h.secTitle ? " · " + esc(h.secTitle) : ""}${h.topic ? ` · <b>${esc(codeLabel(h.topic) + " · " + h.topic.title)}</b>` : ""}</div>
       ${h.subheading ? `<div class="small">Раздел конспекта: <b>«${esc(h.subheading)}»</b></div>` : ""}
       ${h.tableTitle ? `<div class="small">Таблица в теме: <b>«${esc(h.tableTitle)}»</b></div>` : ""}
       ${h.anchors.length ? `<div class="small">Ориентиры в тексте: ${h.anchors.map((a) => `<b>«${esc(a)}»</b>`).join(", ")}</div>` : ""}
-      <div class="row" style="gap:8px">
-        <button type="button" class="btn soft sm" data-a="quiz-guide">${icon("book")}Открыть в справочнике</button>
-        ${h.topic ? `<button type="button" class="btn ghost sm" data-a="open-topic" data-id="${h.topic.id}">Открыть конспект темы</button>` : ""}
-      </div>
+      ${h.topic ? `<div class="row" style="gap:8px"><button type="button" class="btn soft sm" data-a="open-topic" data-id="${h.topic.id}">${icon("book")}Открыть конспект темы</button></div>` : ""}
     </div>`;
   }
   function viewQuiz() {
@@ -911,7 +888,6 @@
         <div class="row between">
           <div class="eyebrow">${esc(qz.title)}</div>
           <div class="row" style="gap:6px">
-            <button type="button" class="btn ghost sm" data-a="quiz-guide">${icon("book")}Справочник</button>
             <button type="button" class="btn ghost sm" data-a="quiz-exit">${exam ? "Прервать" : "Завершить"}</button>
           </div>
         </div>
@@ -1281,14 +1257,6 @@
       saveActiveQuiz();
       scheduleRender();
     },
-    "quiz-guide": () => {
-      const it = curItem();
-      if (ui.quiz && !ui.quiz.done && it && it.q) {
-        ui.guideSid = it.q.sid || "all";
-        ui.guideQ = questionGuideHint(it.q).guideQuery || "";
-      }
-      go("tutor");
-    },
     "quiz-check": () => doCheck(),
     "quiz-next": () => doNext(),
     "quiz-exit": () => exitQuiz(),
@@ -1301,7 +1269,6 @@
     },
     "gen-ai": (el) => generateQuestions(el.dataset.id),
     "gen-stop": () => { if (ui.gen && ui.gen.ctl) ui.gen.ctl.abort(); ui.gen = null; scheduleRender(); },
-    "ask-tutor": (el) => { const t = TOPICS[el.dataset.id]; ui.chat.sid = t.sid; ui.chat.draft = `Объясни простыми словами главное по теме «${t.title}» и приведи пример задания ЕГЭ.`; ui.focusNext = "chat-input"; go("tutor"); },
     "chat-subject": (el) => { if (SUBJ[el.dataset.sid]) { ui.chat.sid = el.dataset.sid; scheduleRender(); } },
     "chat-suggest": (el) => sendChat(el.dataset.text),
     "chat-stop": () => { if (ui.chat.ctl) ui.chat.ctl.abort(); },

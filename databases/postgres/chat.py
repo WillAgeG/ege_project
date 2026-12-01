@@ -10,7 +10,7 @@ import uuid
 
 import psycopg
 
-from databases.sqlite.store import StorageError
+from databases.common import StorageError
 
 from .schema import _iso_utc
 

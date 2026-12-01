@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import logging
+import os
+import sys
 from typing import Iterable
 from urllib.parse import urlsplit
 
@@ -15,6 +18,7 @@ from ..ai import AIError
 from ..backups import BackupManager
 from ..config import Settings, load_settings
 from ..fast_json import FastORJSONResponse
+from ..llm_gateway import NewApiChannelMonitor
 from ..media_storage import MediaStorageError, MediaValidationError, create_media_storage
 from ..monitoring import ErrorMonitor, ErrorMonitoringMiddleware
 from ..npd_fns import FnsNpdClient, NpdError
@@ -24,19 +28,21 @@ from ..pally import PallyClient, PallyError
 from ..payouts import PayoutGatewayError, YooKassaPayoutsClient
 from ..realtime import RealtimeBroker
 from ..scheduler import BackgroundScheduler
+from ..tbank import TBankClient, TBankError
 from ..teacher_agent import (
     DshSandboxWorker,
+    TeacherAgentAutomationRunner,
     TeacherAgentOrchestrator,
     TeacherAgentStore,
     TeacherAgentTools,
+    ensure_platform_courses,
     load_dsh_worker_config,
     load_teacher_agent_config,
-    seed_demo_stand,
 )
 from ..telegram_bot import TelegramBotService
 from ..yookassa import YooKassaClient, YooKassaError
 from databases.postgres.store import create_store
-from databases.sqlite.store import StorageError
+from databases.common import StorageError
 from .admin import create_admin_router
 from .auth_docs import PhoneOtpStore, RateLimiter, create_auth_docs_router, is_trusted_proxy_peer
 from .chat import create_chat_router
@@ -61,6 +67,7 @@ _CSRF_SAFE_METHODS = {"GET", "HEAD", "OPTIONS", "TRACE"}
 _CSRF_EXEMPT_PATHS = {
     "/api/payments/yookassa/webhook",
     "/api/payments/pally/webhook",
+    "/api/payments/tbank/webhook",
     "/api/payouts/yookassa/webhook",
     "/api/payouts/pally/webhook",
     "/api/telegram/webhook",
@@ -218,6 +225,15 @@ def _build_csp_policy(settings: Settings | None) -> str:
         form_action.extend(["https://yookassa.ru", "https://yoomoney.ru"])
     if settings is not None and getattr(getattr(settings, "payments", None), "pally_configured", False):
         form_action.extend(["https://pally.info", "https://pal24.pro"])
+    if settings is not None and getattr(getattr(settings, "payments", None), "tbank_configured", False):
+        form_action.extend(
+            [
+                "https://securepay.tinkoff.ru",
+                "https://rest-api-test.tinkoff.ru",
+                "https://pay.tbank.ru",
+                "https://qr.nspk.ru",
+            ]
+        )
 
     return (
         "default-src 'self'; "
@@ -342,23 +358,23 @@ def create_api_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        app.state.db = create_store(settings)
-        app.state.http = httpx.AsyncClient(timeout=httpx.Timeout(90.0, connect=15.0))
+        db = create_store(settings)
+        http = httpx.AsyncClient(timeout=httpx.Timeout(90.0, connect=15.0))
+        realtime = RealtimeBroker()
+        app.state.db = db
+        app.state.http = http
         app.state.limiter = RateLimiter(db_getter=lambda: getattr(app.state, "db", None))
         app.state.otp_store = PhoneOtpStore(db_getter=lambda: getattr(app.state, "db", None))
-        app.state.realtime = RealtimeBroker()
-        if (
-            settings.database_url
-            and (settings.db_mode or "auto").strip().lower() != "sqlite"
-            and bool(getattr(settings, "realtime_pg_notify_enabled", True))
-        ):
-            app.state.realtime.start_pg_listener(settings.database_url, db=app.state.db)
-        app.state.telegram = TelegramBotService(
+        app.state.realtime = realtime
+        if settings.database_url and bool(getattr(settings, "realtime_pg_notify_enabled", True)):
+            realtime.start_pg_listener(settings.database_url, db=db)
+        telegram = TelegramBotService(
             settings=settings,
-            db=app.state.db,
+            db=db,
             http_getter=lambda: app.state.http,
-            realtime=app.state.realtime,
+            realtime=realtime,
         )
+        app.state.telegram = telegram
         app.state.otp_delivery = OtpDeliveryService(
             settings.otp,
             http_getter=lambda: app.state.http,
@@ -377,6 +393,10 @@ def create_api_app(
             payouts_cfg=settings.payouts,
             http_getter=lambda: app.state.http,
         )
+        app.state.tbank = TBankClient(
+            settings.payments,
+            http_getter=lambda: app.state.http,
+        )
         app.state.payout_gateway = (
             app.state.pally
             if settings.payouts.active_provider == "pally"
@@ -391,51 +411,95 @@ def create_api_app(
         )
         app.state.monitor = ErrorMonitor(
             settings=settings,
-            telegram=app.state.telegram,
+            telegram=telegram,
             http_getter=lambda: app.state.http,
         )
-        app.state.scheduler = BackgroundScheduler(
+        scheduler = BackgroundScheduler(
             settings=settings,
-            db=app.state.db,
-            realtime=app.state.realtime,
-            telegram=app.state.telegram,
+            db=db,
+            realtime=realtime,
+            telegram=telegram,
             otp_delivery=app.state.otp_delivery,
             backups=app.state.backups,
             monitor=app.state.monitor,
             yookassa=app.state.yookassa,
             pally=app.state.pally,
+            tbank=app.state.tbank,
             payout_gateway=app.state.payout_gateway,
             npd_client=app.state.npd_client,
         )
+        app.state.scheduler = scheduler
         ta_cfg = load_teacher_agent_config(settings)
-        ta_store = TeacherAgentStore(ta_cfg.db_path)
-        if ta_store.claim_initial_seed():
-            seed_demo_stand(
-                ta_store,
-                reset=False,
-                stand_now_iso=ta_cfg.stand_now_iso,
-                presentations_dir=ta_cfg.presentations_dir,
+        ta_store = TeacherAgentStore(ta_cfg.database_url, data_dir=ta_cfg.data_dir)
+        ensure_platform_courses(ta_store)
+        from ..ai_key_vault import AiKeyVault
+
+        vault_env_secret = (os.environ.get("AI_KEY_VAULT_SECRET") or os.environ.get("SESSION_SECRET") or "").strip()
+        if not vault_env_secret and str(getattr(settings, "env", "development") or "").strip().lower() == "production":
+            logging.getLogger("vektor.security").warning(
+                "AI_KEY_VAULT_SECRET (or SESSION_SECRET) is not set in production; falling back to admin/database secret."
             )
+        ai_key_vault = AiKeyVault(
+            ta_store,
+            secret=(vault_env_secret or settings.admin_api_token or settings.database_url or ""),
+        )
         ta_tools = TeacherAgentTools(ta_store, ta_cfg)
         dsh_worker = DshSandboxWorker(load_dsh_worker_config(ta_cfg, settings))
-        ta_orch = TeacherAgentOrchestrator(ta_tools, ta_cfg, dsh_worker=dsh_worker)
+        ta_orch = TeacherAgentOrchestrator(ta_tools, ta_cfg, dsh_worker=dsh_worker, key_vault=ai_key_vault)
+        ta_automation_runner = TeacherAgentAutomationRunner(ta_store, ta_orch, ta_cfg)
+        ta_tools.attach_automation_runner(ta_automation_runner)
+        ta_automation_runner.start()
+        scheduler.ta_automation_runner = ta_automation_runner
         dsh_worker.attach_vektor_mcp(ta_tools, ta_orch)
+        app.state.ai_key_vault = ai_key_vault
         app.state.teacher_agent_config = ta_cfg
         app.state.teacher_agent_store = ta_store
         app.state.teacher_agent_tools = ta_tools
         app.state.teacher_agent = ta_orch
+        app.state.ta_automation_runner = ta_automation_runner
         app.state.dsh_worker = dsh_worker
-        app.state.scheduler.start()
+        new_api_monitor = NewApiChannelMonitor(
+            base_url=ta_cfg.new_api_base_url,
+            admin_token=ta_cfg.new_api_admin_token,
+            user_id=ta_cfg.new_api_user_id,
+            min_healthy_ratio=ta_cfg.new_api_alert_min_healthy_ratio,
+        )
+        app.state.new_api_monitor = new_api_monitor
+        scheduler.new_api_monitor = new_api_monitor
+        scheduler.start()
+        should_poll_tg = bool(
+            settings.telegram.bot_api_enabled
+            and (
+                settings.telegram.polling_mode == "1"
+                or (
+                    settings.telegram.polling_mode == "auto"
+                    and str(getattr(settings, "env", "development") or "").strip().lower() != "production"
+                    and "pytest" not in sys.modules
+                    and not os.environ.get("PYTEST_CURRENT_TEST")
+                )
+            )
+        )
+        if should_poll_tg:
+            telegram.start_polling_task()
+        elif (
+            settings.telegram.bot_api_enabled
+            and str(getattr(settings, "env", "development") or "").strip().lower() == "production"
+            and "pytest" not in sys.modules
+            and not os.environ.get("PYTEST_CURRENT_TEST")
+        ):
+            telegram.start_webhook_sync_task()
         try:
             yield
         finally:
-            await app.state.scheduler.stop()
-            app.state.realtime.stop_pg_listener()
+            await telegram.stop_polling_task()
+            await scheduler.stop()
+            await ta_automation_runner.stop()
+            realtime.stop_pg_listener()
             close_python_sandbox_pool()
             dsh_worker.close()
-            await app.state.http.aclose()
+            await http.aclose()
             ta_store.close()
-            app.state.db.close()
+            db.close()
 
     expose_docs = str(getattr(settings, "env", "development") or "development").strip().lower() != "production"
     app = FastAPI(
@@ -503,6 +567,10 @@ def create_api_app(
 
     @app.exception_handler(PallyError)
     async def handle_pally_error(_: Request, exc: PallyError) -> FastORJSONResponse:
+        return FastORJSONResponse(status_code=exc.status, content={"code": exc.code, "message": exc.message})
+
+    @app.exception_handler(TBankError)
+    async def handle_tbank_error(_: Request, exc: TBankError) -> FastORJSONResponse:
         return FastORJSONResponse(status_code=exc.status, content={"code": exc.code, "message": exc.message})
 
     @app.exception_handler(PayoutGatewayError)

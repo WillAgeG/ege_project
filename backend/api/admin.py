@@ -4,32 +4,114 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import json
+import secrets
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
 
+from databases.common import VALID_USER_ROLES
 from databases.migrations_status import get_migration_status
+from ..ai_analytics import build_ai_analytics_payload, estimate_smart_key_capacity
+from ..ai_key_vault import AiKeyVault, POOL_LABELS, normalize_pool, parse_smart_key_input
 from ..backups import BackupManager
 from ..config import Settings
+from ..llm_gateway import GATEWAY_TELEMETRY, NewApiChannelMonitor
 from ..media_storage import create_media_storage
 from ..npd_fns import FnsNpdClient
 from ..observability import MetricsRegistry
 from ..otp_delivery import OtpDeliveryService
 from ..pally import PallyClient
 from ..payouts import YooKassaPayoutsClient
+from ..tbank import TBankClient
+from ..teacher_agent.subscriptions import (
+    PAID_PLAN_ORDER,
+    SUBSCRIPTION_PLANS,
+    get_plan,
+    list_plan_limits_config,
+)
 from ..yookassa import YooKassaClient
-from .auth_docs import require_user
+from .auth_docs import (
+    _get_otp_store,
+    _normalize_phone_digits,
+    claim_pending_phone_subscription,
+    client_ip,
+    current_user,
+    is_https,
+    require_user,
+    serialize_user,
+    set_session_cookie,
+)
+from .telegram import resolve_bot_auth_origin
+
+
+class AdminPhoneAuthStartPayload(BaseModel):
+    phone: str = Field(..., min_length=1, max_length=36)
+    country: str = Field(default="RU", max_length=12)
+    resend: bool = Field(default=False)
+
+
+class AdminPhoneAuthVerifyPayload(BaseModel):
+    phone: str = Field(..., min_length=1, max_length=36)
+    country: str = Field(default="RU", max_length=12)
+    code: str = Field(..., min_length=4, max_length=8)
+
+
+class AdminWhitelistAddPayload(BaseModel):
+    phone: str = Field(..., min_length=1, max_length=36)
+    country: str = Field(default="RU", max_length=12)
+    label: str = Field(default="", max_length=80)
+
+
+class AdminBlacklistAddPayload(BaseModel):
+    phone: str = Field(default="", max_length=36)
+    country: str = Field(default="RU", max_length=12)
+    userId: int | None = None
+    displayName: str = Field(default="", max_length=120)
+    reason: str = Field(default="", max_length=300)
 
 
 class AdminUserRolePayload(BaseModel):
-    role: str = Field(..., min_length=1, max_length=32)
+    role: str | None = Field(default=None, max_length=32)
+    roles: list[str] | None = None
+
+
+class AdminUserSubscriptionPayload(BaseModel):
+    planId: str = Field(..., min_length=1, max_length=24)
+    durationDays: int = Field(default=30, ge=1, le=3650)
+    extend: bool = Field(default=False)
+
+
+class AdminPhoneSubscriptionPayload(BaseModel):
+    phone: str = Field(..., min_length=1, max_length=36)
+    country: str = Field(default="RU", max_length=12)
+    planId: str = Field(..., min_length=1, max_length=24)
+    durationDays: int = Field(default=30, ge=1, le=3650)
+    note: str = Field(default="", max_length=200)
+    extend: bool = Field(default=False)
+
+
+class AdminUserBalancePayload(BaseModel):
+    deltaRub: int = Field(..., ge=-500_000, le=500_000)
+    reason: str = Field(default="", max_length=240)
+
+
+class AdminModerateUserPayload(BaseModel):
+    verified: bool | None = None
+    bumped: bool | None = None
+    bumpDays: int | None = Field(default=None, ge=1, le=365)
+    bumpedUntil: str | None = Field(default=None, max_length=40)
+    extend: bool = Field(default=False)
 
 
 class AdminModerateTutorPayload(BaseModel):
     verified: bool | None = None
     bumped: bool | None = None
     tariffId: str | None = Field(default=None, max_length=32)
+    bumpDays: int | None = Field(default=None, ge=1, le=365)
+    bumpedUntil: str | None = Field(default=None, max_length=40)
 
 
 class AdminTutorApplicationReviewPayload(BaseModel):
@@ -49,6 +131,42 @@ class AdminPayoutStatusPayload(BaseModel):
 class AdminDisputeResolvePayload(BaseModel):
     action: str = Field(..., min_length=1, max_length=16)
     resolutionNote: str = Field(default="", max_length=300)
+
+
+class AdminAiKeysPreviewPayload(BaseModel):
+    rawText: str = Field(default="", max_length=32000)
+    pool: str = Field(default="paid", max_length=24)
+    baseUrl: str = Field(default="", max_length=400)
+    models: str = Field(default="", max_length=1000)
+    label: str = Field(default="", max_length=120)
+    provider: str = Field(default="", max_length=64)
+
+
+class AdminAiKeysAddPayload(BaseModel):
+    rawText: str = Field(..., min_length=1, max_length=32000)
+    pool: str = Field(default="paid", max_length=24)
+    baseUrl: str = Field(default="", max_length=400)
+    models: str = Field(default="", max_length=1000)
+    label: str = Field(default="", max_length=120)
+    provider: str = Field(default="", max_length=64)
+    probe: bool = Field(default=True)
+
+
+class AdminAiKeyTrashPayload(BaseModel):
+    reason: str = Field(default="", max_length=200)
+
+
+class AdminPlanLimitPayload(BaseModel):
+    has5hLimit: bool | None = None
+    limit5hTokens: int | None = Field(default=None, ge=0, le=5_000_000_000)
+    limit7dTokens: int | None = Field(default=None, ge=0, le=50_000_000_000)
+    limit5hRub: float | None = Field(default=None, ge=0.0, le=1_000_000.0)
+    limit7dRub: float | None = Field(default=None, ge=0.0, le=10_000_000.0)
+    cacheReadWeight: float | None = Field(default=None, ge=0.0, le=1.0)
+
+
+class AdminPlanLimitResetPayload(BaseModel):
+    planId: str | None = Field(default=None, max_length=24)
 
 
 def _architecture_layers() -> list[dict[str, Any]]:
@@ -151,6 +269,227 @@ def _extract_admin_token(request: Request) -> str:
     return ""
 
 
+def set_admin_session_cookie(response: Response, request: Request, settings: Settings, token: str) -> None:
+    response.set_cookie(
+        key=settings.admin_session_cookie,
+        value=token,
+        max_age=settings.admin_session_ttl_sec,
+        httponly=True,
+        samesite="lax",
+        secure=is_https(request, settings),
+        path="/",
+    )
+
+
+def clear_admin_session_cookie(response: Response, request: Request, settings: Settings) -> None:
+    response.delete_cookie(
+        key=settings.admin_session_cookie,
+        httponly=True,
+        samesite="lax",
+        secure=is_https(request, settings),
+        path="/",
+    )
+
+
+def _is_admin_identity_allowed(
+    db: Any,
+    settings: Settings,
+    *,
+    phone_digits: str = "",
+    chat_id: str = "",
+) -> tuple[bool, Any | None]:
+    clean_digits = _normalize_phone_digits(phone_digits, "RU") if phone_digits else ""
+    clean_chat = str(chat_id or "").strip()
+    user = db.find_user_by_phone(clean_digits) if (clean_digits and hasattr(db, "find_user_by_phone")) else None
+    if user is None and clean_chat and hasattr(db, "get_telegram_binding_by_chat"):
+        binding = db.get_telegram_binding_by_chat(clean_chat)
+        if binding and binding.get("userId") is not None:
+            user = db.get_user_by_id(int(binding["userId"]))
+
+    if not clean_digits:
+        return False, user
+
+    allowed_phones = tuple(getattr(settings, "admin_allowed_phones", ()) or ())
+    if clean_digits in allowed_phones:
+        return True, user
+
+    if hasattr(db, "is_admin_phone_whitelisted") and db.is_admin_phone_whitelisted(clean_digits):
+        return True, user
+
+    return False, user
+
+
+def current_admin_session(request: Request, settings: Settings) -> dict[str, Any] | None:
+    cookie_name = getattr(settings, "admin_session_cookie", "pvm_admin_session") or "pvm_admin_session"
+    raw_tok = (request.cookies.get(cookie_name) or "").strip()
+    if not raw_tok:
+        return None
+    db = getattr(request.app.state, "db", None)
+    if db is None or not hasattr(db, "get_oauth_state_data"):
+        return None
+    rec = db.get_oauth_state_data(raw_tok, "admin_web_session")
+    if not rec:
+        return None
+    uid = rec.get("linkUserId")
+    if uid is None:
+        return None
+    user = db.get_user_by_id(int(uid))
+    if not user:
+        return None
+    try:
+        meta = json.loads(rec.get("codeVerifier") or "{}")
+        if not isinstance(meta, dict):
+            meta = {}
+    except ValueError:
+        meta = {}
+    phone_digits = str(meta.get("phoneDigits") or "")
+    chat_id = str(meta.get("chatId") or "")
+    allowed, _ = _is_admin_identity_allowed(db, settings, phone_digits=phone_digits, chat_id=chat_id)
+    if not allowed:
+        return None
+    return {
+        "token": raw_tok,
+        "user": user,
+        "phoneDigits": phone_digits,
+        "chatId": chat_id,
+    }
+
+
+def _create_admin_bot_auth_session(
+    db: Any,
+    settings: Settings,
+    *,
+    expected_digits: str = "",
+    return_origin: str = "",
+) -> dict[str, Any]:
+    bot_user = (settings.telegram.bot_username or "").strip().lstrip("@")
+    tok = secrets.token_urlsafe(18)
+    clean_origin = (return_origin or (settings.public_base_url or "").strip()).rstrip("/")
+    ttl_sec = 600
+    meta = {
+        "status": "pending",
+        "returnOrigin": clean_origin,
+        "expectedDigits": str(expected_digits or ""),
+        "phoneDigits": "",
+        "chatId": "",
+        "telegramUserId": "",
+        "telegramUsername": "",
+        "firstName": "",
+        "error": "",
+    }
+    db.upsert_oauth_state_by_key(
+        tok,
+        "admin_telegram_bot_auth",
+        json.dumps(meta, ensure_ascii=False),
+        "",
+        ttl_sec=ttl_sec,
+        role="tutor",
+        next_url="/admin",
+        link_user_id=None,
+    )
+    return {
+        "token": tok,
+        "botUsername": bot_user,
+        "deepLink": f"https://t.me/{bot_user}?start=admauth_{tok}" if bot_user else None,
+        "expiresInSec": ttl_sec,
+    }
+
+
+def _finalize_admin_login(
+    db: Any,
+    settings: Settings,
+    request: Request,
+    response: Response,
+    *,
+    phone_digits: str,
+    chat_id: str = "",
+    tg_uid: str = "",
+    tg_username: str = "",
+    first_name: str = "",
+) -> dict[str, Any]:
+    clean_digits = _normalize_phone_digits(phone_digits, "RU")
+    clean_chat = str(chat_id or "").strip()
+    allowed, existing_user = _is_admin_identity_allowed(
+        db,
+        settings,
+        phone_digits=clean_digits,
+        chat_id=clean_chat,
+    )
+    if not allowed:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "admin_phone_denied",
+                "message": "Этот номер телефона не входит в белый список администраторов.",
+            },
+        )
+    clean_phone = f"+{clean_digits}"
+    user = existing_user
+    if user is None:
+        user = db.upsert_oauth_user(
+            "telegram",
+            f"phone:{clean_digits}",
+            display_name=(first_name or "").strip() or clean_phone,
+            role="tutor",
+            max_users=0,
+        )
+    if str(getattr(user, "role", "") or "").strip().lower() != "admin":
+        if hasattr(db, "ensure_admin_role"):
+            promoted = db.ensure_admin_role(user.id)
+            if promoted is not None:
+                user = promoted
+        else:
+            db.admin_set_user_role(user.id, "admin")
+            refreshed = db.get_user_by_id(user.id)
+            if refreshed is not None:
+                user = refreshed
+
+    claim_pending_phone_subscription(request, int(user.id), clean_digits)
+
+    binding = None
+    if clean_chat:
+        binding = db.upsert_telegram_binding(
+            clean_chat,
+            user_id=user.id,
+            telegram_user_id=tg_uid,
+            telegram_username=tg_username,
+            phone_digits=clean_digits,
+            first_name=first_name,
+        )
+    elif hasattr(db, "get_telegram_binding_by_user"):
+        binding = db.get_telegram_binding_by_user(user.id)
+
+    sess_tok = db.create_session(user.id, settings.session_ttl_sec)
+    set_session_cookie(response, request, settings, sess_tok)
+
+    admin_tok = secrets.token_urlsafe(32)
+    admin_meta = {
+        "phoneDigits": clean_digits,
+        "chatId": clean_chat or (str(binding.get("chatId") or "") if binding else ""),
+    }
+    db.upsert_oauth_state_by_key(
+        admin_tok,
+        "admin_web_session",
+        json.dumps(admin_meta, ensure_ascii=False),
+        "",
+        ttl_sec=settings.admin_session_ttl_sec,
+        role="tutor",
+        next_url="/admin",
+        link_user_id=user.id,
+    )
+    set_admin_session_cookie(response, request, settings, admin_tok)
+
+    return {
+        "ok": True,
+        "authenticated": True,
+        "authMode": "admin_session",
+        "phone": clean_phone,
+        "digits": clean_digits,
+        "user": serialize_user(user, db),
+        "binding": binding,
+    }
+
+
 def _require_admin(request: Request, settings: Settings) -> str:
     expected_token = (getattr(settings, "admin_api_token", "") or "").strip()
     candidate = _extract_admin_token(request)
@@ -161,19 +500,453 @@ def _require_admin(request: Request, settings: Settings) -> str:
             status_code=403,
             detail={"code": "invalid_admin_token", "message": "Неверный токен администратора."},
         )
-    if expected_token or getattr(settings, "admin_require_auth", False):
-        user = require_user(request, settings)
-        if str(getattr(user, "role", "student") or "").lower() != "admin":
-            raise HTTPException(
-                status_code=403,
-                detail={"code": "admin_only", "message": "Доступ только для администратора."},
-            )
-        return "session"
-    return "open"
+    if current_admin_session(request, settings) is not None:
+        return "admin_session"
+    user = require_user(request, settings)
+    is_adm = bool(getattr(user, "is_admin", False) or str(getattr(user, "role", "student") or "").lower() == "admin")
+    if not is_adm:
+        raise HTTPException(
+            status_code=403,
+            detail={"code": "admin_only", "message": "Доступ только для администратора."},
+        )
+    return "session"
 
 
 def create_admin_router(settings: Settings) -> APIRouter:
     router = APIRouter()
+
+    @router.get("/api/admin/auth/status")
+    async def admin_auth_status(request: Request) -> dict[str, Any]:
+        db = request.app.state.db
+        expected_token = (getattr(settings, "admin_api_token", "") or "").strip()
+        candidate = _extract_admin_token(request)
+        if expected_token and candidate and hmac.compare_digest(candidate, expected_token):
+            return {
+                "ok": True,
+                "authenticated": True,
+                "authMode": "token",
+                "phone": "",
+                "user": None,
+                "botEnabled": bool(settings.telegram.enabled),
+                "botUsername": settings.telegram.bot_username,
+                "demoMode": False,
+                "allowlistConfigured": bool(
+                    getattr(settings, "admin_allowed_phones", ())
+                    or getattr(settings.telegram, "admin_chat_id", None)
+                ),
+            }
+        adm_sess = current_admin_session(request, settings)
+        if adm_sess is not None:
+            digits = str(adm_sess.get("phoneDigits") or "")
+            return {
+                "ok": True,
+                "authenticated": True,
+                "authMode": "admin_session",
+                "phone": f"+{digits}" if digits else "",
+                "user": serialize_user(adm_sess["user"], db),
+                "botEnabled": bool(settings.telegram.enabled),
+                "botUsername": settings.telegram.bot_username,
+                "demoMode": False,
+                "allowlistConfigured": bool(
+                    getattr(settings, "admin_allowed_phones", ())
+                    or getattr(settings.telegram, "admin_chat_id", None)
+                ),
+            }
+        return {
+            "ok": True,
+            "authenticated": False,
+            "authMode": None,
+            "phone": "",
+            "user": None,
+            "botEnabled": bool(settings.telegram.enabled),
+            "botUsername": settings.telegram.bot_username,
+            "demoMode": False,
+            "allowlistConfigured": bool(
+                getattr(settings, "admin_allowed_phones", ())
+                or getattr(settings.telegram, "admin_chat_id", None)
+            ),
+        }
+
+    @router.post("/api/admin/auth/phone/start")
+    async def admin_auth_phone_start(
+        payload: AdminPhoneAuthStartPayload,
+        request: Request,
+    ) -> dict[str, Any]:
+        request.app.state.limiter.check(
+            f"admin_auth:{client_ip(request)}",
+            settings.auth_rate_limit,
+            settings.auth_rate_window_sec,
+        )
+        digits = _normalize_phone_digits(payload.phone, payload.country)
+        if not (7 <= len(digits) <= 15):
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "invalid_phone", "message": "Введите корректный номер телефона."},
+            )
+        db = request.app.state.db
+        linked_chat = db.find_telegram_chat_by_phone(digits) if hasattr(db, "find_telegram_chat_by_phone") else None
+        allowed, _ = _is_admin_identity_allowed(
+            db,
+            settings,
+            phone_digits=digits,
+            chat_id=linked_chat or "",
+        )
+        if not allowed:
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "code": "admin_phone_denied",
+                    "message": "Этот номер телефона не входит в белый список администраторов.",
+                },
+            )
+
+        clean_phone = payload.phone.strip() or f"+{digits}"
+        tg_svc = getattr(request.app.state, "telegram", None)
+        origin = resolve_bot_auth_origin(request, settings)
+
+        if (
+            settings.telegram.bot_api_enabled
+            and tg_svc is not None
+            and linked_chat
+        ):
+            code = _get_otp_store(request).send(
+                f"admin:{digits}",
+                "tg",
+                mode="login",
+                resend=bool(payload.resend),
+                invite_ok=True,
+                dev_demo_mode=False,
+            )
+            sent_bot = False
+            if hasattr(tg_svc, "send_admin_otp_by_phone"):
+                sent_bot = bool(await tg_svc.send_admin_otp_by_phone(digits, code))
+            elif hasattr(tg_svc, "send_otp_by_phone"):
+                sent_bot = bool(await tg_svc.send_otp_by_phone(digits, code))
+            if sent_bot:
+                bot_sess = (
+                    _create_admin_bot_auth_session(db, settings, expected_digits=digits, return_origin=origin)
+                    if settings.telegram.enabled
+                    else None
+                )
+                return {
+                    "ok": True,
+                    "step": "code",
+                    "phone": clean_phone,
+                    "digits": digits,
+                    "deliveredViaBot": True,
+                    "botUsername": settings.telegram.bot_username,
+                    "botAuthToken": bot_sess["token"] if bot_sess else None,
+                    "botAuthDeepLink": bot_sess["deepLink"] if bot_sess else None,
+                    "demoMode": False,
+                }
+
+        if settings.telegram.enabled:
+            bot_sess = _create_admin_bot_auth_session(
+                db,
+                settings,
+                expected_digits=digits,
+                return_origin=origin,
+            )
+            return {
+                "ok": True,
+                "step": "bot_link",
+                "phone": clean_phone,
+                "digits": digits,
+                "deliveredViaBot": False,
+                "botUsername": bot_sess["botUsername"],
+                "botAuthToken": bot_sess["token"],
+                "botAuthDeepLink": bot_sess["deepLink"],
+                "expiresInSec": bot_sess["expiresInSec"],
+                "demoMode": False,
+            }
+
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "telegram_not_configured",
+                "message": "Telegram-бот не настроен для подтверждения входа в админ-панель.",
+            },
+        )
+
+    @router.post("/api/admin/auth/phone/verify")
+    async def admin_auth_phone_verify(
+        payload: AdminPhoneAuthVerifyPayload,
+        request: Request,
+        response: Response,
+    ) -> dict[str, Any]:
+        request.app.state.limiter.check(
+            f"admin_auth:{client_ip(request)}",
+            settings.auth_rate_limit,
+            settings.auth_rate_window_sec,
+        )
+        digits = _normalize_phone_digits(payload.phone, payload.country)
+        if not (7 <= len(digits) <= 15):
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "invalid_phone", "message": "Введите корректный номер телефона."},
+            )
+        _get_otp_store(request).verify(f"admin:{digits}", payload.code)
+        db = request.app.state.db
+        chat_id = db.find_telegram_chat_by_phone(digits) if hasattr(db, "find_telegram_chat_by_phone") else None
+        return _finalize_admin_login(
+            db,
+            settings,
+            request,
+            response,
+            phone_digits=digits,
+            chat_id=chat_id or "",
+        )
+
+    @router.get("/api/admin/auth/bot-session/{token}")
+    async def admin_auth_bot_session_status(token: str, request: Request) -> dict[str, Any]:
+        rec = request.app.state.db.get_oauth_state_data(token, "admin_telegram_bot_auth")
+        if not rec:
+            return {"ok": True, "status": "expired"}
+        try:
+            meta = json.loads(rec.get("codeVerifier") or "{}")
+            if not isinstance(meta, dict):
+                meta = {}
+        except ValueError:
+            meta = {}
+        status = str(meta.get("status") or "pending")
+        digits = str(meta.get("phoneDigits") or "")
+        if status == "denied":
+            return {
+                "ok": True,
+                "status": "denied",
+                "phone": f"+{digits}" if digits else None,
+                "error": str(meta.get("error") or "Доступ в админ-панель запрещён."),
+            }
+        if status == "completed" and digits:
+            return {
+                "ok": True,
+                "status": "completed",
+                "phone": f"+{digits}",
+                "digits": digits,
+            }
+        is_verified = status == "verified" and bool(digits)
+        return {
+            "ok": True,
+            "status": "verified" if is_verified else "pending",
+            "phone": f"+{digits}" if is_verified else None,
+            "digits": digits if is_verified else None,
+        }
+
+    @router.post("/api/admin/auth/bot-session/{token}/complete")
+    async def admin_auth_bot_session_complete(
+        token: str,
+        request: Request,
+        response: Response,
+    ) -> dict[str, Any]:
+        request.app.state.limiter.check(
+            f"admin_auth:{client_ip(request)}",
+            settings.auth_rate_limit,
+            settings.auth_rate_window_sec,
+        )
+        db = request.app.state.db
+        rec = db.get_oauth_state_data(token, "admin_telegram_bot_auth")
+        if not rec:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "code": "bot_auth_expired",
+                    "message": "Ссылка для входа в админ-панель устарела. Запросите новую.",
+                },
+            )
+        try:
+            meta = json.loads(rec.get("codeVerifier") or "{}")
+            if not isinstance(meta, dict):
+                meta = {}
+        except ValueError:
+            meta = {}
+        status = str(meta.get("status") or "pending")
+        digits = str(meta.get("phoneDigits") or "")
+        if status == "denied":
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "code": "admin_phone_denied",
+                    "message": str(meta.get("error") or "Этот номер не входит в список администраторов."),
+                },
+            )
+        if status == "completed":
+            adm_sess = current_admin_session(request, settings)
+            if adm_sess is not None:
+                return {
+                    "ok": True,
+                    "authenticated": True,
+                    "authMode": "admin_session",
+                    "phone": f"+{digits}" if digits else "",
+                    "user": serialize_user(adm_sess["user"], db),
+                    "alreadyCompleted": True,
+                }
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "code": "bot_auth_expired",
+                    "message": "Ссылка для входа в админ-панель устарела. Запросите новую.",
+                },
+            )
+        if status != "verified" or not digits:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "bot_auth_pending",
+                    "message": "Подтверждение номера в Telegram-боте ещё не завершено.",
+                },
+            )
+        try:
+            res = _finalize_admin_login(
+                db,
+                settings,
+                request,
+                response,
+                phone_digits=digits,
+                chat_id=str(meta.get("chatId") or ""),
+                tg_uid=str(meta.get("telegramUserId") or ""),
+                tg_username=str(meta.get("telegramUsername") or ""),
+                first_name=str(meta.get("firstName") or ""),
+            )
+        except HTTPException as exc:
+            if exc.status_code == 403:
+                meta_denied = dict(meta)
+                meta_denied["status"] = "denied"
+                meta_denied["error"] = "Этот номер телефона не входит в список администраторов."
+                db.upsert_oauth_state_by_key(
+                    token,
+                    "admin_telegram_bot_auth",
+                    json.dumps(meta_denied, ensure_ascii=False),
+                    str(rec.get("redirectUri") or ""),
+                    ttl_sec=120,
+                    role="tutor",
+                    next_url="/admin",
+                    link_user_id=None,
+                )
+            raise
+        meta_done = dict(meta)
+        meta_done["status"] = "completed"
+        db.upsert_oauth_state_by_key(
+            token,
+            "admin_telegram_bot_auth",
+            json.dumps(meta_done, ensure_ascii=False),
+            str(rec.get("redirectUri") or ""),
+            ttl_sec=90,
+            role="tutor",
+            next_url="/admin",
+            link_user_id=res["user"]["id"],
+        )
+        return res
+
+    @router.get("/api/admin/auth/bot-session/{token}/open")
+    async def admin_auth_bot_session_open(token: str, request: Request) -> RedirectResponse:
+        db = request.app.state.db
+        rec = db.get_oauth_state_data(token, "admin_telegram_bot_auth")
+        if not rec:
+            return RedirectResponse(url="/admin", status_code=302)
+        try:
+            meta = json.loads(rec.get("codeVerifier") or "{}")
+            if not isinstance(meta, dict):
+                meta = {}
+        except ValueError:
+            meta = {}
+        if meta.get("status") == "denied":
+            return RedirectResponse(url="/admin?admin_auth_error=admin_phone_denied", status_code=302)
+        if meta.get("status") == "verified" and str(meta.get("phoneDigits") or ""):
+            resp = RedirectResponse(url="/admin", status_code=302)
+            try:
+                res = _finalize_admin_login(
+                    db,
+                    settings,
+                    request,
+                    resp,
+                    phone_digits=str(meta.get("phoneDigits") or ""),
+                    chat_id=str(meta.get("chatId") or ""),
+                    tg_uid=str(meta.get("telegramUserId") or ""),
+                    tg_username=str(meta.get("telegramUsername") or ""),
+                    first_name=str(meta.get("firstName") or ""),
+                )
+                meta_done = dict(meta)
+                meta_done["status"] = "completed"
+                db.upsert_oauth_state_by_key(
+                    token,
+                    "admin_telegram_bot_auth",
+                    json.dumps(meta_done, ensure_ascii=False),
+                    str(rec.get("redirectUri") or ""),
+                    ttl_sec=90,
+                    role="tutor",
+                    next_url="/admin",
+                    link_user_id=res["user"]["id"],
+                )
+                return resp
+            except HTTPException:
+                return RedirectResponse(url="/admin?admin_auth_error=admin_phone_denied", status_code=302)
+        return RedirectResponse(url="/admin", status_code=302)
+
+    @router.post("/api/admin/auth/logout")
+    async def admin_auth_logout(request: Request, response: Response) -> dict[str, bool]:
+        cookie_name = getattr(settings, "admin_session_cookie", "pvm_admin_session") or "pvm_admin_session"
+        raw_tok = (request.cookies.get(cookie_name) or "").strip()
+        if raw_tok and hasattr(request.app.state.db, "consume_oauth_state_data"):
+            request.app.state.db.consume_oauth_state_data(raw_tok, "admin_web_session")
+        clear_admin_session_cookie(response, request, settings)
+        return {"ok": True}
+
+    @router.get("/api/admin/whitelist")
+    async def admin_list_whitelist(request: Request) -> dict[str, Any]:
+        _require_admin(request, settings)
+        db = request.app.state.db
+        items = db.admin_list_phone_whitelist() if hasattr(db, "admin_list_phone_whitelist") else []
+        env_phones = list(getattr(settings, "admin_allowed_phones", ()) or ())
+        return {"ok": True, "items": items, "envPhones": env_phones}
+
+    @router.post("/api/admin/whitelist")
+    async def admin_add_whitelist(
+        payload: AdminWhitelistAddPayload,
+        request: Request,
+    ) -> dict[str, Any]:
+        auth_mode = _require_admin(request, settings)
+        digits = _normalize_phone_digits(payload.phone, payload.country)
+        if not (7 <= len(digits) <= 15):
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "invalid_phone", "message": "Введите корректный номер телефона (7–15 цифр)."},
+            )
+        adm_sess = current_admin_session(request, settings)
+        actor = f"+{adm_sess['phoneDigits']}" if (adm_sess and adm_sess.get("phoneDigits")) else auth_mode
+        db = request.app.state.db
+        item = db.admin_add_phone_whitelist(digits, label=payload.label, added_by=actor)
+        return {
+            "ok": True,
+            "item": item,
+            "items": db.admin_list_phone_whitelist(),
+            "envPhones": list(getattr(settings, "admin_allowed_phones", ()) or ()),
+        }
+
+    @router.delete("/api/admin/whitelist/{phone_digits}")
+    async def admin_remove_whitelist(phone_digits: str, request: Request) -> dict[str, Any]:
+        _require_admin(request, settings)
+        digits = _normalize_phone_digits(phone_digits, "RU")
+        db = request.app.state.db
+        items = db.admin_list_phone_whitelist() if hasattr(db, "admin_list_phone_whitelist") else []
+        env_phones = tuple(getattr(settings, "admin_allowed_phones", ()) or ())
+        active_db_digits = [str(it.get("phoneDigits") or "") for it in items]
+        if digits in active_db_digits:
+            remaining = [d for d in active_db_digits if d != digits]
+            if not remaining and not env_phones:
+                raise HTTPException(
+                    status_code=400,
+                    detail={
+                        "code": "last_admin_phone",
+                        "message": "Нельзя удалить последний номер из белого списка администраторов.",
+                    },
+                )
+        removed = db.admin_remove_phone_whitelist(digits)
+        return {
+            "ok": True,
+            "removed": bool(removed),
+            "items": db.admin_list_phone_whitelist(),
+            "envPhones": list(env_phones),
+        }
 
     @router.get("/api/admin/ping")
     async def admin_ping(request: Request) -> dict[str, Any]:
@@ -184,7 +957,7 @@ def create_admin_router(settings: Settings) -> APIRouter:
     async def admin_architecture(request: Request) -> dict[str, Any]:
         _require_admin(request, settings)
         db = request.app.state.db
-        storage = db.storage_health() if hasattr(db, "storage_health") else {"ok": True, "mode": "sqlite"}
+        storage = db.storage_health() if hasattr(db, "storage_health") else {"ok": True, "mode": "postgres", "postgres": "ok", "outboxPending": 0}
         return {
             "ok": True,
             "layers": _architecture_layers(),
@@ -196,16 +969,341 @@ def create_admin_router(settings: Settings) -> APIRouter:
         _require_admin(request, settings)
         return request.app.state.db.admin_overview()
 
+    def _enrich_users_with_subscriptions(request: Request, users: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if not users:
+            return []
+        ta_store = getattr(request.app.state, "teacher_agent_store", None)
+        owner_ids = [f"user-{int(u['id'])}" for u in users if u.get("id") is not None]
+        subs_map: dict[str, dict[str, Any]] = {}
+        if ta_store is not None:
+            if hasattr(ta_store, "list_subscriptions_for_owners"):
+                subs_map = ta_store.list_subscriptions_for_owners(owner_ids)
+            elif hasattr(ta_store, "get_subscription"):
+                subs_map = {oid: ta_store.get_subscription(oid) for oid in owner_ids}
+        free_plan = get_plan("free")
+        out: list[dict[str, Any]] = []
+        for u in users:
+            oid = f"user-{int(u['id'])}"
+            sub = subs_map.get(oid) or {
+                "ownerId": oid,
+                "planId": free_plan["id"],
+                "planName": free_plan["name"],
+                "priceRub": 0,
+                "priceFormatted": "0 ₽",
+                "status": "active",
+                "provider": "free",
+                "startedAt": None,
+                "expiresAt": None,
+                "isPaid": False,
+            }
+            out.append({**u, "subscription": sub})
+        return out
+
     @router.get("/api/admin/users")
     async def admin_users(request: Request, limit: int = 100) -> dict[str, Any]:
         _require_admin(request, settings)
-        return {"ok": True, "users": request.app.state.db.admin_list_users(limit=_clamp_limit(limit))}
+        users = request.app.state.db.admin_list_users(limit=_clamp_limit(limit))
+        return {"ok": True, "users": _enrich_users_with_subscriptions(request, users)}
 
     @router.post("/api/admin/users/{user_id}/role")
     async def admin_set_user_role(user_id: int, payload: AdminUserRolePayload, request: Request) -> dict[str, Any]:
+        auth_mode = _require_admin(request, settings)
+        target_roles: list[str]
+        if payload.roles is not None:
+            target_roles = [str(r or "").strip().lower() for r in payload.roles if str(r or "").strip()]
+        elif payload.role is not None and str(payload.role).strip():
+            target_roles = [str(payload.role).strip().lower()]
+        else:
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "invalid_role", "message": "Укажите роль или список ролей пользователя."},
+            )
+        if not target_roles or any(r not in VALID_USER_ROLES for r in target_roles):
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "invalid_role", "message": "Допустимые роли: student, tutor, ai-user, admin."},
+            )
+        adm_sess = current_admin_session(request, settings)
+        cur = current_user(request, settings)
+        self_ids = {
+            int(u.id)
+            for u in ((adm_sess["user"] if adm_sess else None), cur)
+            if u is not None and getattr(u, "id", None) is not None
+        }
+        db = request.app.state.db
+        if auth_mode in ("session", "admin_session") and int(user_id) in self_ids and "admin" not in target_roles:
+            existing_target = db.get_user_by_id(int(user_id)) if hasattr(db, "get_user_by_id") else None
+            if existing_target is not None and getattr(existing_target, "is_admin", False):
+                raise HTTPException(
+                    status_code=400,
+                    detail={"code": "cannot_demote_self", "message": "Нельзя снять роль admin с собственного аккаунта."},
+                )
+        if hasattr(db, "admin_set_user_roles"):
+            user = db.admin_set_user_roles(user_id, target_roles)
+        else:
+            user = db.admin_set_user_role(user_id, target_roles[0])
+        enriched = _enrich_users_with_subscriptions(request, [user])[0]
+        return {"ok": True, "user": enriched}
+
+    @router.post("/api/admin/users/{user_id}/subscription")
+    async def admin_set_user_subscription(
+        user_id: int,
+        payload: AdminUserSubscriptionPayload,
+        request: Request,
+    ) -> dict[str, Any]:
         _require_admin(request, settings)
-        user = request.app.state.db.admin_set_user_role(user_id, payload.role)
-        return {"ok": True, "user": user}
+        clean_plan = str(payload.planId or "").strip().lower()
+        if clean_plan not in SUBSCRIPTION_PLANS:
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "invalid_plan", "message": "Допустимые тарифы: free, start, pro, ultra."},
+            )
+        if bool(payload.extend) and clean_plan == "free":
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "code": "cannot_extend_free",
+                    "message": "Сначала выберите платный тариф (Старт, Про или Максимум), чтобы продлить на месяц.",
+                },
+            )
+        db = request.app.state.db
+        uid = int(user_id)
+        if hasattr(db, "get_user_by_id") and db.get_user_by_id(uid) is None:
+            raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Пользователь не найден."})
+        ta_store = getattr(request.app.state, "teacher_agent_store", None)
+        if ta_store is None:
+            raise HTTPException(status_code=503, detail={"code": "store_unavailable", "message": "Хранилище подписок не инициализировано."})
+        plan = get_plan(clean_plan)
+        sub = ta_store.set_subscription(
+            f"user-{uid}",
+            plan["id"],
+            price_rub=int(plan["priceRub"]),
+            provider="admin" if plan["id"] != "free" else "free",
+            duration_days=int(payload.durationDays or 30),
+            extend=bool(payload.extend),
+        )
+        users = [u for u in db.admin_list_users(limit=500) if int(u["id"]) == uid]
+        enriched = _enrich_users_with_subscriptions(request, users)
+        return {"ok": True, "subscription": sub, "user": enriched[0] if enriched else None}
+
+    @router.get("/api/admin/phone-subscriptions")
+    async def admin_list_phone_subscriptions(request: Request) -> dict[str, Any]:
+        _require_admin(request, settings)
+        ta_store = getattr(request.app.state, "teacher_agent_store", None)
+        if ta_store is None or not hasattr(ta_store, "list_phone_subscriptions"):
+            raise HTTPException(
+                status_code=503,
+                detail={"code": "store_unavailable", "message": "Хранилище подписок не инициализировано."},
+            )
+        return {"ok": True, "items": ta_store.list_phone_subscriptions(limit=300)}
+
+    @router.post("/api/admin/phone-subscriptions")
+    async def admin_upsert_phone_subscription(
+        payload: AdminPhoneSubscriptionPayload,
+        request: Request,
+    ) -> dict[str, Any]:
+        auth_mode = _require_admin(request, settings)
+        ta_store = getattr(request.app.state, "teacher_agent_store", None)
+        if ta_store is None or not hasattr(ta_store, "upsert_phone_subscription"):
+            raise HTTPException(
+                status_code=503,
+                detail={"code": "store_unavailable", "message": "Хранилище подписок не инициализировано."},
+            )
+        clean_plan = str(payload.planId or "").strip().lower()
+        if clean_plan not in PAID_PLAN_ORDER:
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "invalid_plan", "message": "Выберите платный тариф: Старт, Про или Максимум."},
+            )
+        digits = ta_store._normalize_sub_phone_digits(payload.phone, payload.country)
+        if not (7 <= len(digits) <= 15):
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "invalid_phone", "message": "Введите корректный номер телефона (7–15 цифр)."},
+            )
+        adm_sess = current_admin_session(request, settings)
+        cur = current_user(request, settings)
+        actor = f"+{adm_sess['phoneDigits']}" if (adm_sess and adm_sess.get("phoneDigits")) else (f"u:{cur.id}" if cur is not None else auth_mode)
+
+        db = request.app.state.db
+        existing_user = db.find_user_by_phone(digits) if hasattr(db, "find_user_by_phone") else None
+        plan = get_plan(clean_plan)
+        days = max(1, min(3650, int(payload.durationDays or 30)))
+
+        if existing_user is not None:
+            sub = ta_store.set_subscription(
+                f"user-{existing_user.id}",
+                plan["id"],
+                price_rub=int(plan["priceRub"]),
+                provider="admin",
+                duration_days=days,
+                extend=True,
+            )
+            for row in ta_store.list_phone_subscriptions(limit=500):
+                if row.get("phoneDigits") == digits and row.get("status") == "pending":
+                    ta_store.delete_phone_subscription(digits)
+                    break
+            return {
+                "ok": True,
+                "appliedImmediately": True,
+                "userId": int(existing_user.id),
+                "subscription": sub,
+                "items": ta_store.list_phone_subscriptions(limit=300),
+            }
+
+        item = ta_store.upsert_phone_subscription(
+            digits,
+            plan["id"],
+            country=payload.country,
+            duration_days=days,
+            note=payload.note,
+            added_by=actor,
+            extend=bool(payload.extend),
+        )
+        return {
+            "ok": True,
+            "appliedImmediately": False,
+            "item": item,
+            "items": ta_store.list_phone_subscriptions(limit=300),
+        }
+
+    @router.delete("/api/admin/phone-subscriptions/{phone_digits}")
+    async def admin_delete_phone_subscription(phone_digits: str, request: Request) -> dict[str, Any]:
+        _require_admin(request, settings)
+        ta_store = getattr(request.app.state, "teacher_agent_store", None)
+        if ta_store is None or not hasattr(ta_store, "delete_phone_subscription"):
+            raise HTTPException(
+                status_code=503,
+                detail={"code": "store_unavailable", "message": "Хранилище подписок не инициализировано."},
+            )
+        removed = ta_store.delete_phone_subscription(phone_digits)
+        return {
+            "ok": True,
+            "removed": bool(removed),
+            "items": ta_store.list_phone_subscriptions(limit=300),
+        }
+
+    @router.post("/api/admin/users/{user_id}/balance")
+    async def admin_adjust_user_balance(
+        user_id: int,
+        payload: AdminUserBalancePayload,
+        request: Request,
+    ) -> dict[str, Any]:
+        auth_mode = _require_admin(request, settings)
+        if int(payload.deltaRub) == 0:
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "invalid_amount", "message": "Укажите ненулевую сумму изменения баланса."},
+            )
+        adm_sess = current_admin_session(request, settings)
+        cur = current_user(request, settings)
+        actor = auth_mode
+        if adm_sess and adm_sess.get("phoneDigits"):
+            actor = f"+{adm_sess['phoneDigits']}"
+        elif cur is not None:
+            actor = f"u:{cur.id}"
+        db = request.app.state.db
+        uid = int(user_id)
+        wallet = db.admin_adjust_wallet_balance(
+            uid,
+            delta_rub=int(payload.deltaRub),
+            reason=payload.reason,
+            actor=actor,
+        )
+        users = [u for u in db.admin_list_users(limit=500) if int(u["id"]) == uid]
+        enriched = _enrich_users_with_subscriptions(request, users)
+        return {"ok": True, "wallet": wallet, "user": enriched[0] if enriched else None}
+
+    @router.post("/api/admin/users/{user_id}/moderate")
+    async def admin_moderate_user(
+        user_id: int,
+        payload: AdminModerateUserPayload,
+        request: Request,
+    ) -> dict[str, Any]:
+        _require_admin(request, settings)
+        db = request.app.state.db
+        user = db.admin_moderate_user(
+            int(user_id),
+            verified=payload.verified,
+            bumped=payload.bumped,
+            bump_days=payload.bumpDays,
+            bumped_until=payload.bumpedUntil,
+            extend=payload.extend,
+        )
+        enriched = _enrich_users_with_subscriptions(request, [user])
+        return {"ok": True, "user": enriched[0]}
+
+    @router.delete("/api/admin/users/{user_id}")
+    async def admin_delete_user(user_id: int, request: Request) -> dict[str, Any]:
+        _require_admin(request, settings)
+        adm_sess = current_admin_session(request, settings)
+        cur = current_user(request, settings)
+        self_ids = {
+            int(u.id)
+            for u in ((adm_sess["user"] if adm_sess else None), cur)
+            if u is not None and getattr(u, "id", None) is not None
+        }
+        if int(user_id) in self_ids:
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "cannot_delete_self", "message": "Нельзя удалить собственный аккаунт администратора."},
+            )
+        res = request.app.state.db.admin_delete_user(int(user_id))
+        return {"ok": True, **res}
+
+    @router.get("/api/admin/blacklist")
+    async def admin_list_blacklist(request: Request, limit: int = 200) -> dict[str, Any]:
+        _require_admin(request, settings)
+        db = request.app.state.db
+        items = db.admin_list_blacklist(limit=_clamp_limit(limit, default=200)) if hasattr(db, "admin_list_blacklist") else []
+        return {"ok": True, "items": items}
+
+    @router.post("/api/admin/blacklist")
+    async def admin_add_blacklist(
+        payload: AdminBlacklistAddPayload,
+        request: Request,
+    ) -> dict[str, Any]:
+        auth_mode = _require_admin(request, settings)
+        clean_phone = _normalize_phone_digits(payload.phone, payload.country) if str(payload.phone or "").strip() else ""
+        if str(payload.phone or "").strip() and not (7 <= len(clean_phone) <= 15):
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "invalid_phone", "message": "Введите корректный номер телефона (7–15 цифр)."},
+            )
+        adm_sess = current_admin_session(request, settings)
+        cur = current_user(request, settings)
+        self_ids = {
+            int(u.id)
+            for u in ((adm_sess["user"] if adm_sess else None), cur)
+            if u is not None and getattr(u, "id", None) is not None
+        }
+        self_phone = str((adm_sess or {}).get("phoneDigits") or "")
+        if (payload.userId is not None and int(payload.userId) in self_ids) or (clean_phone and self_phone and clean_phone == self_phone):
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "cannot_blacklist_self", "message": "Нельзя добавить в чёрный список текущий аккаунт администратора."},
+            )
+        actor = f"+{self_phone}" if self_phone else auth_mode
+        db = request.app.state.db
+        item = db.admin_add_blacklist(
+            phone_digits=clean_phone,
+            user_id=payload.userId,
+            display_name=payload.displayName,
+            reason=payload.reason,
+            added_by=actor,
+        )
+        return {"ok": True, "item": item, "items": db.admin_list_blacklist()}
+
+    @router.delete("/api/admin/blacklist/{entry_id}")
+    async def admin_remove_blacklist(entry_id: str, request: Request) -> dict[str, Any]:
+        _require_admin(request, settings)
+        db = request.app.state.db
+        removed = db.admin_remove_blacklist(entry_id) if hasattr(db, "admin_remove_blacklist") else False
+        return {
+            "ok": True,
+            "removed": bool(removed),
+            "items": db.admin_list_blacklist() if hasattr(db, "admin_list_blacklist") else [],
+        }
 
     @router.get("/api/admin/tutors")
     async def admin_tutors(request: Request, limit: int = 100) -> dict[str, Any]:
@@ -224,6 +1322,8 @@ def create_admin_router(settings: Settings) -> APIRouter:
             verified=payload.verified,
             bumped=payload.bumped,
             tariff_id=payload.tariffId,
+            bump_days=payload.bumpDays,
+            bumped_until=payload.bumpedUntil,
         )
         return {"ok": True, "tutor": tutor}
 
@@ -309,7 +1409,7 @@ def create_admin_router(settings: Settings) -> APIRouter:
             payout.get("status") == "succeeded"
             and payout.get("npdRequested")
             and payout.get("npdStatus") in ("pending", "failed")
-            and settings.payouts.active_npd_provider != "demo"
+            and settings.payouts.active_npd_provider in ("partner", "lknpd")
         ):
             from ..npd_fns import NpdError
             from .payouts import register_payout_npd_receipt
@@ -414,6 +1514,10 @@ def create_admin_router(settings: Settings) -> APIRouter:
             payouts_cfg=settings.payouts,
             http_getter=lambda: getattr(request.app.state, "http", None),
         )
+        tbank = getattr(request.app.state, "tbank", None) or TBankClient(
+            settings.payments,
+            http_getter=lambda: getattr(request.app.state, "http", None),
+        )
         payout_gw = getattr(request.app.state, "payout_gateway", None) or (
             pally
             if settings.payouts.active_provider == "pally"
@@ -435,12 +1539,23 @@ def create_admin_router(settings: Settings) -> APIRouter:
         )
         payments_st = dict(yookassa.status())
         pally_st = pally.status()
+        tbank_st = tbank.status()
         payments_st.update(
             {
                 "pallyConfigured": bool(pally_st.get("pallyConfigured")),
                 "pallyShopIdMasked": pally_st.get("pallyShopIdMasked"),
                 "pallyApiUrl": pally_st.get("pallyApiUrl"),
                 "pallyPayerPaysCommission": bool(pally_st.get("pallyPayerPaysCommission")),
+                "tbankConfigured": bool(tbank_st.get("tbankConfigured")),
+                "tbankTerminalKeyMasked": tbank_st.get("tbankTerminalKeyMasked"),
+                "tbankApiUrl": tbank_st.get("tbankApiUrl"),
+                "tbankSandbox": bool(tbank_st.get("tbankSandbox")),
+                "tbankLocalMock": bool(tbank_st.get("tbankLocalMock")),
+                "tbankSbpQrEnabled": bool(tbank_st.get("tbankSbpQrEnabled")),
+                "tbankReceiptEnabled": bool(tbank_st.get("tbankReceiptEnabled")),
+                "tbankTaxation": tbank_st.get("tbankTaxation"),
+                "tbankTax": tbank_st.get("tbankTax"),
+                "tbankCheckWebhookIp": bool(tbank_st.get("tbankCheckWebhookIp")),
             }
         )
         payouts_st = (
@@ -463,7 +1578,7 @@ def create_admin_router(settings: Settings) -> APIRouter:
             "security": {
                 "rateLimiterStore": getattr(limiter, "backend_name", "memory"),
                 "otpStore": getattr(otp_store, "backend_name", "memory"),
-                "demoMode": bool(settings.dev_demo_mode),
+                "demoMode": False,
             },
             "monitoring": (
                 monitor.status()
@@ -517,7 +1632,7 @@ def create_admin_router(settings: Settings) -> APIRouter:
                     status_code=403,
                     detail={"code": "invalid_metrics_token", "message": "Неверный токен доступа к /metrics."},
                 )
-        elif getattr(settings, "admin_require_auth", False) or (getattr(settings, "admin_api_token", "") or "").strip():
+        else:
             _require_admin(request, settings)
 
         registry = getattr(request.app.state, "metrics", None)
@@ -566,5 +1681,413 @@ def create_admin_router(settings: Settings) -> APIRouter:
             )
         res = await monitor.send_test_alert()
         return {"ok": True, **res, "monitoring": monitor.status()}
+
+    def _get_key_vault(request: Request, *, require: bool = False) -> AiKeyVault | None:
+        kv = getattr(request.app.state, "ai_key_vault", None)
+        if kv is None:
+            ta_store = getattr(request.app.state, "teacher_agent_store", None)
+            if ta_store is not None:
+                kv = AiKeyVault(
+                    ta_store,
+                    secret=(
+                        getattr(settings, "session_secret", None)
+                        or getattr(settings, "admin_api_token", None)
+                        or ""
+                    ),
+                )
+                request.app.state.ai_key_vault = kv
+                orch = getattr(request.app.state, "teacher_agent", None)
+                if orch is not None:
+                    if hasattr(orch, "key_vault") and getattr(orch, "key_vault", None) is None:
+                        orch.key_vault = kv
+                    dr = getattr(orch, "decision_router", None)
+                    if dr is not None and getattr(dr, "key_vault", None) is None:
+                        dr.key_vault = kv
+        if kv is None and require:
+            raise HTTPException(
+                status_code=503,
+                detail={"code": "vault_unavailable", "message": "Хранилище ключей PostgreSQL не инициализировано."},
+            )
+        return kv
+
+    def _sync_decision_router(request: Request) -> None:
+        orch = getattr(request.app.state, "teacher_agent", None)
+        dr = getattr(orch, "decision_router", None) if orch is not None else None
+        if dr is not None and hasattr(dr, "_sync_key_pool"):
+            dr._sync_key_pool()
+
+    def _collect_gateway_live_state(request: Request) -> tuple[Any, Any, Any]:
+        ta_cfg = getattr(request.app.state, "teacher_agent_config", None)
+        orch = getattr(request.app.state, "teacher_agent", None)
+        monitor = getattr(request.app.state, "new_api_monitor", None)
+        if monitor is None and ta_cfg is not None:
+            monitor = NewApiChannelMonitor(
+                base_url=ta_cfg.new_api_base_url,
+                admin_token=ta_cfg.new_api_admin_token,
+                user_id=ta_cfg.new_api_user_id,
+                min_healthy_ratio=ta_cfg.new_api_alert_min_healthy_ratio,
+            )
+            request.app.state.new_api_monitor = monitor
+        decision_pool_status = (
+            orch.decision_router.key_pool.status()
+            if (orch is not None and hasattr(orch, "decision_router") and hasattr(orch.decision_router, "key_pool"))
+            else {"totalKeys": 0, "availableKeys": 0, "cooledDownKeys": 0, "totalRequests": 0, "totalRateLimited": 0, "slots": []}
+        )
+        return ta_cfg, monitor, decision_pool_status
+
+    @router.get("/api/admin/ai-gateway")
+    async def admin_ai_gateway_status(request: Request) -> dict[str, Any]:
+        _require_admin(request, settings)
+        ta_cfg, monitor, decision_pool_status = _collect_gateway_live_state(request)
+        http = getattr(request.app.state, "http", None)
+        channels_summary = (
+            await monitor.fetch_summary(client=http)
+            if monitor is not None
+            else {"configured": False, "ok": False, "totalChannels": 0, "enabledChannels": 0, "models": {}, "channels": []}
+        )
+        gw_enabled = bool(ta_cfg and ta_cfg.new_api_base_url and ta_cfg.new_api_api_key)
+        kv = _get_key_vault(request)
+        vault_keys = kv.list_keys() if kv is not None else []
+        vault_pool_summary = kv.pool_summary() if kv is not None else None
+        smart_caps = estimate_smart_key_capacity(
+            channels_summary=channels_summary,
+            decision_pool_status=decision_pool_status,
+            ta_cfg=ta_cfg,
+            ai_cfg=settings.ai,
+            vault_keys=vault_keys,
+            vault_pool_summary=vault_pool_summary,
+        )
+        return {
+            "ok": True,
+            "gateway": {
+                "enabled": gw_enabled,
+                "baseUrl": (ta_cfg.new_api_base_url or "") if ta_cfg is not None else "",
+                "retryAttempts": int(ta_cfg.new_api_retry_attempts) if ta_cfg is not None else 2,
+                "modelsCount": len(ta_cfg.model_specs) if ta_cfg is not None else 0,
+            },
+            "telemetry": GATEWAY_TELEMETRY.snapshot(),
+            "decisionKeyPool": decision_pool_status,
+            "channels": channels_summary,
+            "smartKeyCapacity": smart_caps,
+        }
+
+    @router.get("/api/admin/ai-analytics")
+    async def admin_ai_analytics(
+        request: Request,
+        window: str = "24h",
+        model: str = "all",
+    ) -> dict[str, Any]:
+        _require_admin(request, settings)
+        ta_cfg, monitor, decision_pool_status = _collect_gateway_live_state(request)
+        ta_store = getattr(request.app.state, "teacher_agent_store", None)
+        http = getattr(request.app.state, "http", None)
+        channels_summary = (
+            await monitor.fetch_summary(client=http)
+            if monitor is not None
+            else {"configured": False, "ok": False, "totalChannels": 0, "enabledChannels": 0, "models": {}, "channels": []}
+        )
+        kv = _get_key_vault(request)
+        vault_keys = kv.list_keys() if kv is not None else []
+        vault_pool_summary = kv.pool_summary() if kv is not None else None
+        payload = await build_ai_analytics_payload(
+            ta_store=ta_store,
+            db=request.app.state.db,
+            ta_cfg=ta_cfg,
+            ai_cfg=settings.ai,
+            channels_summary=channels_summary,
+            decision_pool_status=decision_pool_status,
+            vault_keys=vault_keys,
+            vault_pool_summary=vault_pool_summary,
+            window=window,
+            model_filter=model,
+            http_client=http,
+        )
+        plan_limits = (
+            ta_store.list_plan_limits()
+            if (ta_store is not None and hasattr(ta_store, "list_plan_limits"))
+            else list_plan_limits_config()
+        )
+        return {"ok": True, **payload, "planLimits": plan_limits}
+
+    @router.get("/api/admin/ai-keys")
+    async def admin_ai_keys_list(
+        request: Request,
+        pool: str = "all",
+        status: str = "all",
+    ) -> dict[str, Any]:
+        _require_admin(request, settings)
+        kv = _get_key_vault(request, require=True)
+        assert kv is not None
+        pool_filter = None if str(pool or "all").strip().lower() in {"", "all"} else normalize_pool(pool)
+        status_clean = str(status or "all").strip().lower()
+        status_filter = None if status_clean in {"", "all"} else status_clean
+        all_keys = kv.list_keys(pool=pool_filter, status=status_filter)
+        return {
+            "ok": True,
+            "poolSummary": kv.pool_summary(),
+            "keys": all_keys,
+            "activeKeys": [k for k in all_keys if k.get("status") != "trash"],
+            "unusedKeys": [k for k in all_keys if k.get("status") == "trash"],
+        }
+
+    @router.post("/api/admin/ai-keys/preview")
+    async def admin_ai_keys_preview(
+        payload: AdminAiKeysPreviewPayload,
+        request: Request,
+    ) -> dict[str, Any]:
+        _require_admin(request, settings)
+        kv = _get_key_vault(request)
+        if kv is not None:
+            items = kv.preview_keys(
+                payload.rawText,
+                pool=payload.pool,
+                base_url=payload.baseUrl,
+                models=payload.models,
+                label=payload.label,
+                provider=payload.provider,
+            )
+        else:
+            parsed = parse_smart_key_input(
+                payload.rawText,
+                pool=payload.pool,
+                base_url_override=payload.baseUrl,
+                models_override=payload.models,
+                label_override=payload.label,
+                provider_override=payload.provider,
+            )
+            items = [
+                {
+                    "pool": it["pool"],
+                    "poolLabel": POOL_LABELS.get(it["pool"], it["pool"]),
+                    "keyMasked": it["keyMasked"],
+                    "provider": it["provider"],
+                    "providerLabel": it["providerLabel"],
+                    "baseUrl": it["baseUrl"],
+                    "models": it["models"],
+                    "label": it["label"],
+                    "duplicate": False,
+                    "existingStatus": None,
+                }
+                for it in parsed
+            ]
+        return {
+            "ok": True,
+            "count": len(items),
+            "duplicates": sum(1 for it in items if it.get("duplicate")),
+            "items": items,
+        }
+
+    @router.post("/api/admin/ai-keys")
+    async def admin_ai_keys_add(
+        payload: AdminAiKeysAddPayload,
+        request: Request,
+    ) -> dict[str, Any]:
+        _require_admin(request, settings)
+        kv = _get_key_vault(request, require=True)
+        assert kv is not None
+        http = getattr(request.app.state, "http", None)
+        res = await kv.add_keys(
+            payload.rawText,
+            pool=payload.pool,
+            base_url=payload.baseUrl,
+            models=payload.models,
+            label=payload.label,
+            provider=payload.provider,
+            probe=payload.probe,
+            http_client=http,
+        )
+        if res["added"] == 0 and res["trashedOnAdd"] == 0 and res["duplicates"] == 0:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "code": "no_keys_recognized",
+                    "message": "Не удалось распознать ни одного API-ключа. Вставьте ключ (AIza..., sk-...), блок .env или JSON.",
+                },
+            )
+        _sync_decision_router(request)
+        return {
+            "ok": True,
+            **res,
+            "poolSummary": kv.pool_summary(),
+        }
+
+    @router.post("/api/admin/ai-keys/trash/clear")
+    async def admin_ai_keys_clear_trash(
+        request: Request,
+        pool: str = "all",
+    ) -> dict[str, Any]:
+        _require_admin(request, settings)
+        kv = _get_key_vault(request, require=True)
+        assert kv is not None
+        pool_filter = None if str(pool or "all").strip().lower() in {"", "all"} else normalize_pool(pool)
+        deleted = kv.clear_trash(pool=pool_filter)
+        _sync_decision_router(request)
+        return {
+            "ok": True,
+            "deleted": deleted,
+            "poolSummary": kv.pool_summary(),
+        }
+
+    @router.post("/api/admin/ai-keys/{key_id}/probe")
+    async def admin_ai_key_probe(
+        key_id: str,
+        request: Request,
+    ) -> dict[str, Any]:
+        _require_admin(request, settings)
+        kv = _get_key_vault(request, require=True)
+        assert kv is not None
+        http = getattr(request.app.state, "http", None)
+        try:
+            res = await kv.probe_stored_key(key_id, http_client=http)
+        except LookupError as exc:
+            raise HTTPException(
+                status_code=404,
+                detail={"code": "key_not_found", "message": str(exc)},
+            ) from exc
+        _sync_decision_router(request)
+        return {
+            "ok": True,
+            **res,
+            "poolSummary": kv.pool_summary(),
+        }
+
+    @router.post("/api/admin/ai-keys/{key_id}/trash")
+    async def admin_ai_key_trash(
+        key_id: str,
+        request: Request,
+        payload: AdminAiKeyTrashPayload | None = None,
+    ) -> dict[str, Any]:
+        _require_admin(request, settings)
+        kv = _get_key_vault(request, require=True)
+        assert kv is not None
+        reason = payload.reason if payload is not None else ""
+        try:
+            item = kv.trash_key(key_id, reason=reason)
+        except LookupError as exc:
+            raise HTTPException(
+                status_code=404,
+                detail={"code": "key_not_found", "message": str(exc)},
+            ) from exc
+        _sync_decision_router(request)
+        return {
+            "ok": True,
+            "item": item,
+            "poolSummary": kv.pool_summary(),
+        }
+
+    @router.post("/api/admin/ai-keys/{key_id}/restore")
+    async def admin_ai_key_restore(
+        key_id: str,
+        request: Request,
+    ) -> dict[str, Any]:
+        _require_admin(request, settings)
+        kv = _get_key_vault(request, require=True)
+        assert kv is not None
+        try:
+            item = kv.restore_key(key_id)
+        except LookupError as exc:
+            raise HTTPException(
+                status_code=404,
+                detail={"code": "key_not_found", "message": str(exc)},
+            ) from exc
+        _sync_decision_router(request)
+        return {
+            "ok": True,
+            "item": item,
+            "poolSummary": kv.pool_summary(),
+        }
+
+    @router.delete("/api/admin/ai-keys/{key_id}")
+    async def admin_ai_key_delete(
+        key_id: str,
+        request: Request,
+    ) -> dict[str, Any]:
+        _require_admin(request, settings)
+        kv = _get_key_vault(request, require=True)
+        assert kv is not None
+        deleted = kv.delete_key(key_id)
+        if not deleted:
+            raise HTTPException(
+                status_code=404,
+                detail={"code": "key_not_found", "message": f"Ключ «{key_id}» не найден."},
+            )
+        _sync_decision_router(request)
+        return {
+            "ok": True,
+            "deleted": True,
+            "poolSummary": kv.pool_summary(),
+        }
+
+    def _plan_limits_actor(request: Request, auth_mode: str) -> str:
+        adm_sess = current_admin_session(request, settings)
+        cur = current_user(request, settings)
+        if adm_sess and adm_sess.get("phoneDigits"):
+            return f"+{adm_sess['phoneDigits']}"
+        if cur is not None:
+            return f"u:{cur.id}"
+        return auth_mode or "admin"
+
+    @router.get("/api/admin/plan-limits")
+    async def admin_plan_limits_list(request: Request) -> dict[str, Any]:
+        _require_admin(request, settings)
+        ta_store = getattr(request.app.state, "teacher_agent_store", None)
+        items = (
+            ta_store.list_plan_limits()
+            if (ta_store is not None and hasattr(ta_store, "list_plan_limits"))
+            else list_plan_limits_config()
+        )
+        return {"ok": True, "items": items}
+
+    @router.post("/api/admin/plan-limits/reset")
+    async def admin_plan_limits_reset(
+        request: Request,
+        payload: AdminPlanLimitResetPayload | None = None,
+    ) -> dict[str, Any]:
+        _require_admin(request, settings)
+        ta_store = getattr(request.app.state, "teacher_agent_store", None)
+        if ta_store is None or not hasattr(ta_store, "reset_plan_limit"):
+            raise HTTPException(
+                status_code=503,
+                detail={"code": "store_unavailable", "message": "Хранилище лимитов не инициализировано."},
+            )
+        target = str((payload.planId if payload is not None else None) or "").strip().lower() or "all"
+        if target != "all" and target not in SUBSCRIPTION_PLANS:
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "invalid_plan", "message": "Допустимые тарифы: free, start, pro, ultra или all."},
+            )
+        items = ta_store.reset_plan_limit(None if target == "all" else target)
+        return {"ok": True, "items": items}
+
+    @router.post("/api/admin/plan-limits/{plan_id}")
+    async def admin_plan_limit_update(
+        plan_id: str,
+        payload: AdminPlanLimitPayload,
+        request: Request,
+    ) -> dict[str, Any]:
+        auth_mode = _require_admin(request, settings)
+        clean_plan = str(plan_id or "").strip().lower()
+        if clean_plan not in SUBSCRIPTION_PLANS:
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "invalid_plan", "message": "Допустимые тарифы: free, start, pro, ultra."},
+            )
+        ta_store = getattr(request.app.state, "teacher_agent_store", None)
+        if ta_store is None or not hasattr(ta_store, "upsert_plan_limit"):
+            raise HTTPException(
+                status_code=503,
+                detail={"code": "store_unavailable", "message": "Хранилище лимитов не инициализировано."},
+            )
+        item = ta_store.upsert_plan_limit(
+            clean_plan,
+            has_5h_limit=payload.has5hLimit,
+            limit_5h_tokens=payload.limit5hTokens,
+            limit_7d_tokens=payload.limit7dTokens,
+            limit_5h_rub=payload.limit5hRub,
+            limit_7d_rub=payload.limit7dRub,
+            cache_read_weight=payload.cacheReadWeight,
+            updated_by=_plan_limits_actor(request, auth_mode),
+        )
+        return {"ok": True, "item": item, "items": ta_store.list_plan_limits()}
 
     return router

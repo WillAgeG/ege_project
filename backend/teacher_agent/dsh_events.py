@@ -1,0 +1,502 @@
+"""События стриминга, учёт токенов/стоимости и нотификации DeepSeek Harness."""
+
+from __future__ import annotations
+
+import os
+import time
+from typing import Any, Callable
+
+from .activity_trace import (
+    VEKTOR_MCP_TOOL_NAMES,
+    WorkspaceDiffTracker,
+    _ext_from_file,
+    _parse_args_obj,
+    build_dsh_tool_call_step,
+    build_mcp_tool_step,
+    strip_mcp_prefix,
+)
+
+
+MODEL_PRICE_PER_1M_USD: dict[str, tuple[float, float, float]] = {
+    # (uncached_input_usd, cache_read_usd, output_usd)
+    "gigachat3": (0.0, 0.0, 0.0),
+    "ai-sage/gigachat3-10b-a1.8b": (0.0, 0.0, 0.0),
+    "deepseek-flash": (0.22, 0.0045, 0.90),
+    "deepseek-v4-pro": (0.99, 0.033, 2.97),
+    "claude-haiku-5-5": (0.10, 0.01, 0.50),
+    "claude-sonnet-5-5": (2.00, 0.10, 10.00),
+    "claude-opus-5-5": (4.00, 0.20, 20.00),
+    "claude-fable-5-2": (8.00, 0.20, 40.00),
+    "gpt-6-luna": (0.10, 0.01, 0.50),
+    "gpt-6.1-sol": (2.00, 0.10, 10.00),
+    "gpt-6-astra": (10.00, 0.50, 50.00),
+    "gemini-3.5-flash-lite": (0.10, 0.01, 0.40),
+    "gemini-3.1-flash-lite": (0.10, 0.01, 0.40),
+    "gemini-3.5-flash": (0.15, 0.015, 0.60),
+    "gemini-3.6-flash": (0.30, 0.03, 1.50),
+    "gemini-3-flash-preview": (0.75, 0.075, 3.75),
+    "gemma-4-31b-it": (0.05, 0.005, 0.15),
+}
+
+
+def _normalize_usage_dict(raw: dict[str, Any] | None, *, default_steps: int = 1) -> dict[str, Any]:
+    u = raw if isinstance(raw, dict) else {}
+    inp = max(0, int(u.get("inputTokens") or u.get("input_tokens") or 0))
+    cread = max(0, int(u.get("cacheReadTokens") or u.get("cache_read_tokens") or 0))
+    cwrite = max(0, int(u.get("cacheWriteTokens") or u.get("cache_write_tokens") or 0))
+    out = max(0, int(u.get("outputTokens") or u.get("output_tokens") or 0))
+    tot = max(0, int(u.get("totalTokens") or u.get("total_tokens") or (inp + cread + cwrite + out)))
+    steps = max(0, int(u.get("steps") or (default_steps if tot > 0 else 0)))
+    denom = inp + cread + cwrite
+    hit_pct = round((cread / denom) * 100.0, 1) if denom > 0 else 0.0
+    return {
+        "steps": steps,
+        "inputTokens": inp,
+        "cacheReadTokens": cread,
+        "cacheWriteTokens": cwrite,
+        "outputTokens": out,
+        "totalTokens": tot,
+        "cacheHitPct": hit_pct,
+    }
+
+
+def _extract_dsh_usage(events: list[Any]) -> dict[str, Any]:
+    steps = 0
+    inp = 0
+    cread = 0
+    cwrite = 0
+    out = 0
+    tot = 0
+    for ev in events:
+        if not isinstance(ev, dict) or ev.get("type") != "assistant/message":
+            continue
+        data = ev.get("data")
+        if not isinstance(data, dict):
+            continue
+        u = data.get("usage")
+        if not isinstance(u, dict):
+            msg = data.get("message")
+            u = msg.get("usage") if isinstance(msg, dict) else None
+        if not isinstance(u, dict):
+            continue
+        steps += 1
+        s_in = max(0, int(u.get("inputTokens") or 0))
+        s_cr = max(0, int(u.get("cacheReadTokens") or 0))
+        s_cw = max(0, int(u.get("cacheWriteTokens") or 0))
+        s_out = max(0, int(u.get("outputTokens") or 0))
+        s_tot = max(0, int(u.get("totalTokens") or (s_in + s_cr + s_cw + s_out)))
+        inp += s_in
+        cread += s_cr
+        cwrite += s_cw
+        out += s_out
+        tot += s_tot
+    denom = inp + cread + cwrite
+    hit_pct = round((cread / denom) * 100.0, 1) if denom > 0 else 0.0
+    return {
+        "steps": steps,
+        "inputTokens": inp,
+        "cacheReadTokens": cread,
+        "cacheWriteTokens": cwrite,
+        "outputTokens": out,
+        "totalTokens": tot,
+        "cacheHitPct": hit_pct,
+    }
+
+
+def estimate_usage_cost(model_id: str | None, usage: dict[str, Any] | None) -> tuple[float, float]:
+    """Оценивает себестоимость запроса в USD и RUB по тарифам вход/кэш/выход за 1M токенов."""
+    u = usage if isinstance(usage, dict) else {}
+    key = str(model_id or "").strip().lower()
+    in_p, cr_p, out_p = MODEL_PRICE_PER_1M_USD.get(key, (0.50, 0.05, 1.50))
+    inp = max(0, int(u.get("inputTokens") or 0))
+    cread = max(0, int(u.get("cacheReadTokens") or 0))
+    cwrite = max(0, int(u.get("cacheWriteTokens") or 0))
+    out = max(0, int(u.get("outputTokens") or 0))
+    cost_usd = ((inp + cwrite) * in_p + cread * cr_p + out * out_p) / 1_000_000.0
+    try:
+        usd_rub = float(os.environ.get("USD_RUB_RATE", "95.0") or "95.0")
+    except ValueError:
+        usd_rub = 95.0
+    return round(cost_usd, 6), round(cost_usd * usd_rub, 4)
+
+
+def _extract_dsh_error(events: list[Any], final_text: str) -> str:
+    for ev in reversed(events):
+        data = ev.get("data") if isinstance(ev, dict) else None
+        if not isinstance(data, dict):
+            continue
+        reason = data.get("reason")
+        if isinstance(reason, dict):
+            err_obj = reason.get("error") or reason.get("failure")
+            if isinstance(err_obj, dict) and err_obj.get("message"):
+                return str(err_obj["message"])
+    if final_text:
+        return final_text
+    return ""
+
+
+def _tool_status_label(tool_name: str) -> str:
+    clean = str(tool_name or "").strip().lower()
+    if clean == "list_mcp_resources":
+        return "Просматриваю ресурсы MCP…"
+    if clean == "list_mcp_resource_templates":
+        return "Проверяю шаблоны MCP…"
+    if clean == "read_mcp_resource":
+        return "Читаю MCP-ресурс…"
+    if "get_schedule" in clean or "show_schedule_card" in clean:
+        return "Проверяю расписание…"
+    if "gdrive" in clean:
+        return "Обращаюсь к Google Drive…"
+    if "github" in clean:
+        return "Обращаюсь к GitHub…"
+    if any(k in clean for k in ("rag_search", "search_materials", "search_courses", "search_course", "show_course_requirements")):
+        return "Ищу в курсах…"
+    if any(k in clean for k in ("prepare_assignment", "create_draft", "prepare_presentation", "publish", "announcement")):
+        return "Готовлю материалы…"
+    if "export_pdf" in clean:
+        return "Собираю PDF…"
+    if "workflow" in clean:
+        return "Запускаю пайплайн…"
+    if "subagent" in clean or "wait_agent" in clean or "list_agents" in clean or "send_message" in clean:
+        return "Работаю через субагентов…"
+    if "web_search" in clean:
+        return "Ищу источники в сети…"
+    if "web_fetch" in clean:
+        return "Загружаю веб-страницу…"
+    if "ask_user" in clean or "user_question" in clean:
+        return "Жду ответа преподавателя…"
+    if "office" in clean:
+        return "Обрабатываю документ (LibreOffice)…"
+    if any(k in clean for k in ("bash", "shell", "write", "edit", "read", "glob", "grep")):
+        return "Работаю в песочнице…"
+    return "Выполняю шаг…"
+
+
+def _emit_status_event(
+    cb: Callable[[dict[str, Any]], None] | None,
+    *,
+    stage: str,
+    label: str,
+    tool_name: str = "",
+) -> None:
+    if cb is None:
+        return
+    try:
+        ev: dict[str, Any] = {"type": "status", "stage": stage, "label": label}
+        if tool_name:
+            ev["toolName"] = tool_name
+        cb(ev)
+    except Exception:
+        pass
+
+
+def _emit_step_event(
+    cb: Callable[[dict[str, Any]], None] | None,
+    step: dict[str, Any] | None,
+) -> None:
+    if cb is None or not isinstance(step, dict):
+        return
+    try:
+        cb({"type": "step", "step": step})
+    except Exception:
+        pass
+
+
+def _emit_checklist_event(
+    cb: Callable[[dict[str, Any]], None] | None,
+    items: list[dict[str, str]] | None,
+) -> None:
+    if cb is None or not items:
+        return
+    try:
+        cb({"type": "checklist", "items": items})
+    except Exception:
+        pass
+
+
+def _clean_approval_reason(raw_reason: str) -> str:
+    txt = str(raw_reason or "").strip()
+    for prefix in (
+        "escalate sandbox to workspace-write:",
+        "escalate sandbox to danger-full-access:",
+    ):
+        if txt.lower().startswith(prefix):
+            txt = txt[len(prefix):].strip()
+    return txt[:400]
+
+
+def _make_dsh_notif_handler(
+    *,
+    on_event: Callable[[dict[str, Any]], None] | None,
+    workspace: Path,
+    skip_vektor_mcp: bool = True,
+    call_args_cache: dict[str, dict[str, Any]] | None = None,
+    call_args_lock: threading.Lock | None = None,
+) -> Callable[[Any], None] | None:
+    if on_event is None and call_args_cache is None:
+        return None
+    ws_tracker = WorkspaceDiffTracker(workspace)
+    call_steps: dict[str, dict[str, Any]] = {}
+    call_t0: dict[str, float] = {}
+    wf_runs: dict[str, str] = {}
+    wf_agents: dict[str, dict[str, Any]] = {}
+    wf_agent_t0: dict[str, float] = {}
+    wf_checklist: list[dict[str, str]] = []
+
+    def _sync_wf_phase(phase_title: str) -> None:
+        clean_title = str(phase_title or "").strip()[:140]
+        if not clean_title:
+            return
+        matched = False
+        for item in wf_checklist:
+            if item.get("title") == clean_title:
+                item["status"] = "in_progress"
+                matched = True
+            elif item.get("status") == "in_progress":
+                item["status"] = "done"
+        if not matched:
+            for item in wf_checklist:
+                if item.get("status") == "in_progress":
+                    item["status"] = "done"
+            wf_checklist.append({
+                "id": f"wf-phase-{len(wf_checklist) + 1}",
+                "title": clean_title,
+                "status": "in_progress",
+            })
+
+    def _on_notif(notif: Any) -> None:
+        try:
+            meth = str(getattr(notif, "method", "") or "")
+            if on_event is not None:
+                if meth == "subagent.started":
+                    _emit_status_event(on_event, stage="tool", label="Запущен субагент в песочнице…", tool_name="subagent")
+                    return
+                if meth == "subagent.finished":
+                    _emit_status_event(on_event, stage="thinking", label="Субагент завершил задачу…", tool_name="subagent")
+                    return
+            payload = getattr(notif, "payload", None)
+            ev = payload.get("event") if isinstance(payload, dict) else None
+            if not isinstance(ev, dict):
+                return
+            ev_type = str(ev.get("type") or "")
+            low_type = ev_type.lower()
+            data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
+
+            if low_type.startswith("tool-workflow/"):
+                if on_event is None:
+                    return
+                run_id = str(data.get("runId") or "wf")
+                wf_kind = low_type.split("/", 1)[1]
+                if wf_kind == "run-start":
+                    wf_name = str(data.get("name") or "пайплайн").strip()[:60]
+                    wf_runs[run_id] = wf_name
+                    _emit_status_event(
+                        on_event,
+                        stage="tool",
+                        label=f"Пайплайн «{wf_name}»: запуск…",
+                        tool_name="workflow",
+                    )
+                elif wf_kind == "phase":
+                    ph_title = str(data.get("title") or data.get("phase") or "").strip()[:140]
+                    if ph_title:
+                        _sync_wf_phase(ph_title)
+                        _emit_checklist_event(on_event, [dict(it) for it in wf_checklist])
+                        _emit_status_event(
+                            on_event,
+                            stage="tool",
+                            label=f"Этап пайплайна: {ph_title[:52]}…",
+                            tool_name="workflow",
+                        )
+                elif wf_kind == "log":
+                    msg_txt = str(data.get("message") or data.get("text") or "").strip()
+                    if msg_txt:
+                        _emit_status_event(
+                            on_event,
+                            stage="tool",
+                            label=f"Пайплайн: {msg_txt[:60]}",
+                            tool_name="workflow",
+                        )
+                elif wf_kind == "agent-start":
+                    seq = str(data.get("seq") or len(wf_agents) + 1)
+                    ag_key = f"{run_id}:{seq}"
+                    ph_title = str(data.get("phase") or "").strip()
+                    ag_label = str(data.get("label") or f"Шаг {seq}").strip()[:80]
+                    if ph_title:
+                        _sync_wf_phase(ph_title)
+                        _emit_checklist_event(on_event, [dict(it) for it in wf_checklist])
+                    target_txt = f"{ph_title}: {ag_label}" if ph_title else ag_label
+                    ag_step = {
+                        "id": f"wf-{run_id[:8]}-{seq}",
+                        "kind": "mcp",
+                        "status": "running",
+                        "title": "Этап пайплайна",
+                        "target": target_txt[:100],
+                        "file": "",
+                        "ext": "",
+                        "lineRange": "",
+                        "summary": wf_runs.get(run_id, ""),
+                        "diff": [],
+                        "added": 0,
+                        "removed": 0,
+                        "toolName": "workflow",
+                    }
+                    wf_agents[ag_key] = ag_step
+                    wf_agent_t0[ag_key] = time.monotonic()
+                    _emit_step_event(on_event, ag_step)
+                    _emit_status_event(
+                        on_event,
+                        stage="tool",
+                        label=f"Пайплайн · {ag_label[:52]}…",
+                        tool_name="workflow",
+                    )
+                elif wf_kind == "agent-end":
+                    seq = str(data.get("seq") or "")
+                    ag_key = f"{run_id}:{seq}"
+                    prev_ag = wf_agents.get(ag_key)
+                    if prev_ag is not None:
+                        dur_ms = max(1, int(round((time.monotonic() - wf_agent_t0.get(ag_key, time.monotonic())) * 1000)))
+                        outcome = str(data.get("outcome") or "completed").strip().lower()
+                        done_ag = dict(prev_ag)
+                        done_ag["status"] = "done" if outcome == "completed" else "error"
+                        done_ag["durationMs"] = dur_ms
+                        wf_agents[ag_key] = done_ag
+                        _emit_step_event(on_event, done_ag)
+                elif wf_kind == "run-end":
+                    stop_reason = str(data.get("stopReason") or "completed").strip().lower()
+                    end_status = "done" if stop_reason == "completed" else "error"
+                    if wf_checklist:
+                        for item in wf_checklist:
+                            if item.get("status") != "done":
+                                item["status"] = end_status
+                        _emit_checklist_event(on_event, [dict(it) for it in wf_checklist])
+                    _emit_status_event(
+                        on_event,
+                        stage="thinking",
+                        label="Пайплайн завершён…" if stop_reason == "completed" else "Пайплайн остановлен…",
+                        tool_name="workflow",
+                    )
+                return
+
+            if ev_type == "tool/call" or (
+                not low_type.startswith("tool-workflow/") and "tool" in low_type and "result" not in low_type
+            ):
+                tname = str(
+                    data.get("name") or data.get("toolName") or data.get("tool") or ""
+                )
+                call_id = str(
+                    data.get("callId") or data.get("id") or data.get("subCallId") or f"dsh-{len(call_steps) + 1}"
+                )
+                raw_args = data.get("arguments") or data.get("input") or data.get("args")
+                if call_args_cache is not None and call_id:
+                    parsed_args = _parse_args_obj(raw_args)
+                    if call_args_lock is not None:
+                        with call_args_lock:
+                            call_args_cache[call_id] = {"toolName": tname, "args": parsed_args}
+                    else:
+                        call_args_cache[call_id] = {"toolName": tname, "args": parsed_args}
+                if on_event is None:
+                    return
+                stripped = strip_mcp_prefix(tname)
+                if skip_vektor_mcp and stripped in VEKTOR_MCP_TOOL_NAMES:
+                    return
+                step, chk = build_dsh_tool_call_step(call_id, tname, raw_args, ws_tracker=ws_tracker)
+                if chk:
+                    if stripped == "workflow" or str(tname or "").strip().lower().endswith("workflow"):
+                        wf_checklist.clear()
+                        wf_checklist.extend(dict(it) for it in chk)
+                    _emit_checklist_event(on_event, chk)
+                if step:
+                    call_steps[call_id] = step
+                    call_t0[call_id] = time.monotonic()
+                    _emit_step_event(on_event, step)
+                    _emit_status_event(
+                        on_event,
+                        stage="tool",
+                        label=str(step.get("label") or _tool_status_label(tname)),
+                        tool_name=tname,
+                    )
+                else:
+                    _emit_status_event(
+                        on_event,
+                        stage="tool",
+                        label=_tool_status_label(tname),
+                        tool_name=tname,
+                    )
+                return
+
+            if on_event is None:
+                return
+
+            if ev_type == "step/start":
+                _emit_status_event(on_event, stage="thinking", label="Думаю…")
+                return
+
+            if ev_type == "todo/write":
+                raw_todos = data.get("todos") or data.get("items") or data.get("steps")
+                if isinstance(raw_todos, list):
+                    from .activity_trace import _extract_todos_list
+                    chk = _extract_todos_list({"todos": raw_todos})
+                    _emit_checklist_event(on_event, chk)
+                return
+
+            if ev_type == "tool/result" or ("tool" in low_type and "result" in low_type):
+                msg = data.get("message") if isinstance(data.get("message"), dict) else {}
+                src = msg.get("source") if isinstance(msg.get("source"), dict) else {}
+                call_id = str(
+                    src.get("callId")
+                    or msg.get("toolCallId")
+                    or data.get("callId")
+                    or data.get("subCallId")
+                    or ""
+                )
+                is_err = bool(msg.get("isError") or data.get("isError"))
+                changes = ws_tracker.scan_changes()
+                matched_files: set[str] = set()
+                prev_step = call_steps.get(call_id)
+                if prev_step is not None:
+                    dur_ms = max(1, int(round((time.monotonic() - call_t0.get(call_id, time.monotonic())) * 1000)))
+                    done_step = dict(prev_step)
+                    done_step["status"] = "error" if is_err else "done"
+                    done_step["durationMs"] = dur_ms
+                    step_file = str(done_step.get("file") or "")
+                    for ch in changes:
+                        if ch["file"] == step_file or (
+                            step_file and ch["file"].rsplit("/", 1)[-1] == step_file.rsplit("/", 1)[-1]
+                        ):
+                            matched_files.add(ch["file"])
+                            if ch.get("diff"):
+                                done_step["diff"] = ch["diff"]
+                                done_step["added"] = ch["added"]
+                                done_step["removed"] = ch["removed"]
+                            if ch.get("lineRange") and not done_step.get("lineRange"):
+                                done_step["lineRange"] = ch["lineRange"]
+                            if ch.get("ext") and not done_step.get("ext"):
+                                done_step["ext"] = ch["ext"]
+                    call_steps[call_id] = done_step
+                    _emit_step_event(on_event, done_step)
+
+                for idx, ch in enumerate(changes):
+                    if ch["file"] in matched_files:
+                        continue
+                    ws_step = {
+                        "id": f"ws-{call_id or 'ch'}-{idx + 1}",
+                        "kind": ch["kind"],
+                        "status": "done",
+                        "title": "Запись" if ch["kind"] == "write" else "Правка",
+                        "target": ch["file"],
+                        "file": ch["file"],
+                        "ext": ch.get("ext") or _ext_from_file(ch["file"]),
+                        "lineRange": ch.get("lineRange") or "",
+                        "summary": "",
+                        "diff": ch.get("diff") or [],
+                        "added": ch.get("added") or 0,
+                        "removed": ch.get("removed") or 0,
+                    }
+                    _emit_step_event(on_event, ws_step)
+                return
+        except Exception:
+            pass
+
+    return _on_notif
+
+

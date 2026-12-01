@@ -19,19 +19,31 @@ MAX_SNAPSHOT_BYTES = 131_072
 _IGNORED_DIRS = frozenset({".git", "__pycache__", "node_modules", ".venv", ".dsh_tmp"})
 
 VEKTOR_MCP_TOOL_NAMES = frozenset({
+    "get_current_time",
     "get_schedule",
+    "show_schedule_card",
     "search_course",
+    "show_course_requirements",
     "prepare_assignment_proposal",
+    "prepare_publish",
     "prepare_publish_assignment",
     "prepare_announcement",
     "save_draft",
     "prepare_publish_preview",
     "export_presentation",
+    "export_pdf",
     "review_submission",
     "gdrive_list_files",
     "gdrive_read_file",
     "github_list_files",
     "github_read_file",
+    "create_scheduled_task",
+    "list_scheduled_tasks",
+    "update_scheduled_task",
+    "start_background_job",
+    "list_background_jobs",
+    "get_background_job",
+    "cancel_background_job",
 })
 
 _HUNK_RE = re.compile(r"^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@")
@@ -348,21 +360,30 @@ def build_mcp_tool_step(
     if duration_ms is not None:
         step["durationMs"] = max(1, int(duration_ms))
 
-    if clean_name == "search_course":
+    if clean_name in {"search_course", "show_course_requirements"}:
         q = str(a.get("query") or a.get("course") or "материалы курса").strip()
         step["kind"] = "search"
-        step["title"] = "Поиск по курсу"
+        step["title"] = "Требования курса" if clean_name == "show_course_requirements" else "Поиск по курсу"
         step["target"] = q[:90]
         step["label"] = "Ищу в курсах…"
         matches = res.get("matches")
         if status == "done" and isinstance(matches, list):
             step["summary"] = f"{len(matches)} совп."
-    elif clean_name == "get_schedule":
+    elif clean_name == "get_current_time":
+        tz_label = str((res.get("timezone") if isinstance(res, dict) else None) or "локальное время").strip()
+        step["kind"] = "mcp"
+        step["title"] = "Текущее время"
+        step["target"] = tz_label[:80]
+        step["label"] = "Уточняю текущее время…"
+        t_short = str((res.get("timeShort") if isinstance(res, dict) else None) or "").strip()
+        if status == "done" and t_short:
+            step["summary"] = t_short
+    elif clean_name in {"get_schedule", "show_schedule_card"}:
         grp = str(a.get("group") or "").strip()
         dfrom = str(a.get("date_from") or "").strip()
         target = grp or dfrom or "ближайшая неделя"
         step["kind"] = "mcp"
-        step["title"] = "Расписание"
+        step["title"] = "Карточка расписания" if clean_name == "show_schedule_card" else "Расписание"
         step["target"] = target[:80]
         step["label"] = "Проверяю расписание…"
     elif clean_name in {"gdrive_list_files", "gdrive_read_file"}:
@@ -394,6 +415,7 @@ def build_mcp_tool_step(
         step["label"] = f"Проверяю {step['file']}…"
     elif clean_name in {
         "prepare_assignment_proposal",
+        "prepare_publish",
         "prepare_publish_assignment",
         "prepare_announcement",
         "save_draft",
@@ -402,6 +424,7 @@ def build_mcp_tool_step(
         step["kind"] = "write"
         titles_map = {
             "prepare_assignment_proposal": "Задание",
+            "prepare_publish": "Публикация",
             "prepare_publish_assignment": "Публикация",
             "prepare_announcement": "Объявление",
             "save_draft": "Черновик",
@@ -477,6 +500,56 @@ def build_mcp_tool_step(
         if status == "done" and slides_cnt:
             step["summary"] = f"{slides_cnt} сл."
         step["label"] = "Готовлю презентацию…"
+    elif clean_name == "export_pdf":
+        step["kind"] = "write"
+        step["title"] = "PDF-документ"
+        pdoc = res.get("pdfDocument") if isinstance(res.get("pdfDocument"), dict) else None
+        fname = str((pdoc or {}).get("filename") or a.get("filename") or a.get("title") or "document.pdf").strip()
+        if "." not in fname:
+            fname = f"{fname[:40]}.pdf"
+        step["file"] = _rel_display_path(fname)
+        step["ext"] = _ext_from_file(step["file"]) or "pdf"
+        step["target"] = step["file"]
+        page_cnt = (pdoc or {}).get("pageCount")
+        if status == "done" and page_cnt:
+            step["summary"] = f"{page_cnt} стр."
+        step["label"] = "Собираю PDF…"
+    elif clean_name in {"create_scheduled_task", "list_scheduled_tasks", "update_scheduled_task"}:
+        sched = res.get("schedule") if isinstance(res.get("schedule"), dict) else {}
+        step["kind"] = "mcp" if clean_name == "list_scheduled_tasks" else "write"
+        step["title"] = "Расписание (Cron)"
+        target = str(sched.get("title") or a.get("title") or a.get("cron_expr") or a.get("task_id") or "расписание").strip()
+        step["target"] = target[:90]
+        if clean_name == "list_scheduled_tasks":
+            cnt = len(res.get("schedules") or []) if isinstance(res.get("schedules"), list) else None
+            if status == "done" and cnt is not None:
+                step["summary"] = f"{cnt} шт."
+            step["label"] = "Проверяю расписания…"
+        else:
+            if status == "done" and sched.get("cronHuman"):
+                step["summary"] = str(sched["cronHuman"])[:48]
+            step["label"] = "Настраиваю расписание…"
+    elif clean_name in {"start_background_job", "list_background_jobs", "get_background_job", "cancel_background_job"}:
+        job = res.get("backgroundJob") if isinstance(res.get("backgroundJob"), dict) else {}
+        step["kind"] = "mcp" if clean_name in {"list_background_jobs", "get_background_job"} else "run"
+        step["title"] = "Фоновая задача"
+        target = str(job.get("title") or a.get("title") or a.get("job_id") or "фоновый запуск").strip()
+        step["target"] = target[:90]
+        if clean_name == "list_background_jobs":
+            cnt = len(res.get("jobs") or []) if isinstance(res.get("jobs"), list) else None
+            if status == "done" and cnt is not None:
+                step["summary"] = f"{cnt} задач"
+            step["label"] = "Проверяю фоновые задачи…"
+        elif clean_name == "start_background_job":
+            if status == "done" and job.get("id"):
+                step["summary"] = str(job["id"])
+            step["label"] = "Запускаю фоновую задачу…"
+        elif clean_name == "cancel_background_job":
+            step["label"] = "Останавливаю задачу…"
+        else:
+            if status == "done" and job.get("status"):
+                step["summary"] = str(job["status"])
+            step["label"] = "Проверяю статус задачи…"
 
     return step
 
@@ -501,6 +574,63 @@ def build_dsh_tool_call_step(
     if stripped in VEKTOR_MCP_TOOL_NAMES:
         step = build_mcp_tool_step(call_id, stripped, args, status="running")
         return step, None
+
+    if low == "list_mcp_resources":
+        srv = str(args.get("server") or "vektor").strip()
+        return {
+            "id": str(call_id)[:48],
+            "kind": "mcp",
+            "status": "running",
+            "title": "Ресурсы MCP",
+            "target": srv[:80],
+            "file": "",
+            "ext": "",
+            "lineRange": "",
+            "summary": "",
+            "diff": [],
+            "added": 0,
+            "removed": 0,
+            "toolName": raw_name,
+            "label": "Просматриваю ресурсы MCP…",
+        }, None
+
+    if low == "list_mcp_resource_templates":
+        srv = str(args.get("server") or "vektor").strip()
+        return {
+            "id": str(call_id)[:48],
+            "kind": "mcp",
+            "status": "running",
+            "title": "Шаблоны MCP",
+            "target": srv[:80],
+            "file": "",
+            "ext": "",
+            "lineRange": "",
+            "summary": "",
+            "diff": [],
+            "added": 0,
+            "removed": 0,
+            "toolName": raw_name,
+            "label": "Проверяю шаблоны ресурсов…",
+        }, None
+
+    if low == "read_mcp_resource":
+        uri = str(args.get("uri") or "vektor://").strip()
+        return {
+            "id": str(call_id)[:48],
+            "kind": "read",
+            "status": "running",
+            "title": "Ресурс MCP",
+            "target": uri[:100],
+            "file": "",
+            "ext": "",
+            "lineRange": "",
+            "summary": "",
+            "diff": [],
+            "added": 0,
+            "removed": 0,
+            "toolName": raw_name,
+            "label": f"Читаю ресурс {uri[:60]}…",
+        }, None
 
     workspace = ws_tracker.workspace if ws_tracker is not None else None
     raw_path = str(
@@ -649,6 +779,241 @@ def build_dsh_tool_call_step(
             "removed": 0,
             "toolName": raw_name,
             "label": "Ищу по файлам…",
+        }, None
+
+    if low == "workflow" or low.endswith(".workflow") or low.endswith(":workflow"):
+        meta = args.get("meta") if isinstance(args.get("meta"), dict) else {}
+        wf_title = str(meta.get("description") or meta.get("name") or "Многошаговый пайплайн").strip()[:84]
+        raw_phases = meta.get("phases") if isinstance(meta.get("phases"), list) else []
+        wf_chk: list[dict[str, str]] = []
+        for idx, ph in enumerate(raw_phases[:MAX_CHECKLIST]):
+            if isinstance(ph, dict):
+                ph_title = str(ph.get("title") or ph.get("name") or "").strip()
+            elif isinstance(ph, str):
+                ph_title = ph.strip()
+            else:
+                ph_title = ""
+            if not ph_title:
+                continue
+            wf_chk.append({
+                "id": f"wf-phase-{len(wf_chk) + 1}",
+                "title": ph_title[:140],
+                "status": "in_progress" if not wf_chk else "pending",
+            })
+        n_ph = len(wf_chk)
+        summary = (
+            f"{n_ph} этап"
+            if n_ph == 1
+            else (f"{n_ph} этапа" if 2 <= n_ph % 10 <= 4 and not 12 <= n_ph % 100 <= 14 else f"{n_ph} этапов")
+        ) if n_ph else ""
+        return {
+            "id": str(call_id)[:48],
+            "kind": "mcp",
+            "status": "running",
+            "title": "Пайплайн",
+            "target": wf_title,
+            "file": "",
+            "ext": "",
+            "lineRange": "",
+            "summary": summary,
+            "diff": [],
+            "added": 0,
+            "removed": 0,
+            "toolName": raw_name,
+            "label": f"Пайплайн: {wf_title[:42]}…",
+        }, (wf_chk or None)
+
+    if "subagent_fork" in low:
+        desc = str(args.get("description") or args.get("name") or "ответвление").strip()[:80]
+        return {
+            "id": str(call_id)[:48],
+            "kind": "mcp",
+            "status": "running",
+            "title": "Форк субагента",
+            "target": desc,
+            "file": "",
+            "ext": "",
+            "lineRange": "",
+            "summary": "",
+            "diff": [],
+            "added": 0,
+            "removed": 0,
+            "toolName": raw_name,
+            "label": f"Форк субагента: {desc[:40]}…",
+        }, None
+
+    if "subagent" in low:
+        desc = str(args.get("description") or args.get("name") or "подзадача").strip()[:80]
+        return {
+            "id": str(call_id)[:48],
+            "kind": "mcp",
+            "status": "running",
+            "title": "Субагент",
+            "target": desc,
+            "file": "",
+            "ext": "",
+            "lineRange": "",
+            "summary": "",
+            "diff": [],
+            "added": 0,
+            "removed": 0,
+            "toolName": raw_name,
+            "label": f"Субагент: {desc[:40]}…",
+        }, None
+
+    if low == "skill" or low.endswith(".skill") or low.endswith(":skill"):
+        sk_name = str(args.get("name") or "навык").strip()[:80]
+        return {
+            "id": str(call_id)[:48],
+            "kind": "mcp",
+            "status": "running",
+            "title": "Навык",
+            "target": sk_name,
+            "file": "",
+            "ext": "",
+            "lineRange": "",
+            "summary": "",
+            "diff": [],
+            "added": 0,
+            "removed": 0,
+            "toolName": raw_name,
+            "label": f"Загружаю навык «{sk_name[:40]}»…",
+        }, None
+
+    if low.startswith("team_task_") or "team_task" in low:
+        subj = str(args.get("subject") or "").strip()[:72]
+        tid = str(args.get("task_id") or "").strip()[:24]
+        act = str(args.get("action") or "").strip()[:32]
+        if "create" in low:
+            t_desc = f"Новая задача: {subj}" if subj else "Создание командной задачи"
+        elif "update" in low:
+            t_desc = f"Задача {tid} ({act})" if (tid and act) else (f"Обновление задачи {tid}" if tid else "Обновление командной задачи")
+        elif "get" in low:
+            t_desc = f"Чтение задачи {tid}" if tid else "Чтение командной задачи"
+        else:
+            t_desc = "Просмотр доски задач"
+        return {
+            "id": str(call_id)[:48],
+            "kind": "mcp",
+            "status": "running",
+            "title": "Команда агентов",
+            "target": t_desc,
+            "file": "",
+            "ext": "",
+            "lineRange": "",
+            "summary": "",
+            "diff": [],
+            "added": 0,
+            "removed": 0,
+            "toolName": raw_name,
+            "label": "Координация команды агентов…",
+        }, None
+
+    if low in {"wait_agent", "list_agents", "send_message"} or any(
+        k in low for k in ("wait_agent", "list_agents")
+    ):
+        return {
+            "id": str(call_id)[:48],
+            "kind": "mcp",
+            "status": "running",
+            "title": "Субагенты",
+            "target": "Ожидание результатов субагентов",
+            "file": "",
+            "ext": "",
+            "lineRange": "",
+            "summary": "",
+            "diff": [],
+            "added": 0,
+            "removed": 0,
+            "toolName": raw_name,
+            "label": "Жду результаты субагентов…",
+        }, None
+
+    if "web_search" in low:
+        queries = args.get("queries")
+        q_txt = (
+            ", ".join(str(x).strip() for x in queries[:2] if str(x).strip())
+            if isinstance(queries, list)
+            else str(args.get("query") or "")
+        ).strip()[:80] or "поиск в сети"
+        return {
+            "id": str(call_id)[:48],
+            "kind": "search",
+            "status": "running",
+            "title": "Поиск в сети",
+            "target": q_txt,
+            "file": "",
+            "ext": "",
+            "lineRange": "",
+            "summary": "",
+            "diff": [],
+            "added": 0,
+            "removed": 0,
+            "toolName": raw_name,
+            "label": "Ищу источники в сети…",
+        }, None
+
+    if "web_fetch" in low:
+        fetch_url = str(args.get("url") or "веб-страница").strip()[:80]
+        return {
+            "id": str(call_id)[:48],
+            "kind": "read",
+            "status": "running",
+            "title": "Веб-источник",
+            "target": fetch_url,
+            "file": "",
+            "ext": "",
+            "lineRange": "",
+            "summary": "",
+            "diff": [],
+            "added": 0,
+            "removed": 0,
+            "toolName": raw_name,
+            "label": "Загружаю веб-страницу…",
+        }, None
+
+    if "ask_user" in low or "user_question" in low:
+        qs = args.get("questions")
+        first_q = (
+            str(qs[0].get("question") or qs[0].get("header") or "")
+            if isinstance(qs, list) and qs and isinstance(qs[0], dict)
+            else ""
+        ).strip()[:80] or "уточняющий вопрос"
+        return {
+            "id": str(call_id)[:48],
+            "kind": "mcp",
+            "status": "running",
+            "title": "Уточнение",
+            "target": first_q,
+            "file": "",
+            "ext": "",
+            "lineRange": "",
+            "summary": "",
+            "diff": [],
+            "added": 0,
+            "removed": 0,
+            "toolName": raw_name,
+            "label": "Жду ответа преподавателя…",
+        }, None
+
+    if "office" in low:
+        in_p = str(args.get("input_path") or args.get("input") or args.get("output_path") or raw_path or "документ").strip()
+        in_disp = _rel_display_path(in_p, workspace) or "документ"
+        return {
+            "id": str(call_id)[:48],
+            "kind": "write",
+            "status": "running",
+            "title": "LibreOffice Kit",
+            "target": in_disp,
+            "file": in_disp,
+            "ext": _ext_from_file(in_disp),
+            "lineRange": "",
+            "summary": "",
+            "diff": [],
+            "added": 0,
+            "removed": 0,
+            "toolName": raw_name,
+            "label": "Обрабатываю документ (LibreOffice)…",
         }, None
 
     return {

@@ -213,7 +213,7 @@
   box-shadow: var(--shadow);
 }
 
-/* ---------- репетитор и справочник ---------- */
+/* ---------- репетитор ---------- */
 .chat { display: grid; gap: 12px; }
 .bubble { max-width: min(680px, 92%); padding: 12px 15px; border-radius: 16px; line-height: 1.55; overflow-wrap: anywhere; }
 .bubble.me { justify-self: end; background: var(--accent); color: var(--accent-ink); border-bottom-right-radius: 5px; }
@@ -223,7 +223,7 @@
 .suggest button { border: 1px solid var(--line-strong); background: var(--surface); border-radius: 999px; padding: 7px 13px; font-size: 13.5px; text-align: left; }
 .suggest button:hover { border-color: var(--accent); color: var(--accent); }
 
-/* ---------- показатели и справочник ---------- */
+/* ---------- показатели ---------- */
 .stat-kv { display: grid; gap: 6px; padding-top: 4px; border-top: 1px solid var(--line); font-size: 13.5px; }
 .stat-kv-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
 details.manual-box { padding: 0; overflow: hidden; }
@@ -242,16 +242,6 @@ details.manual-box[open] > summary { border-bottom: 1px solid var(--line); }
 details.manual-box[open] > summary::after { content: "−"; }
 .manual-body { padding: 16px 18px 18px; display: grid; gap: 16px; }
 .manual-body .card { border: 0; padding: 0; background: transparent; box-shadow: none; }
-.guide-card { display: grid; gap: 10px; }
-.guide-meta { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; }
-.guide-search-only { width: 100%; }
-.guide-search-ico {
-  position: absolute; left: 13px; top: 50%; transform: translateY(-50%);
-  display: inline-flex; align-items: center; justify-content: center;
-  color: var(--muted); pointer-events: none;
-}
-.guide-search-ico svg { width: 17px; height: 17px; }
-.guide-search-only .input { min-height: 44px; padding-left: 38px; border-radius: var(--r); }
 .learn-subj-bar {
   display: flex; flex-wrap: nowrap; align-items: center; gap: 8px;
   min-width: 0; max-width: 100%;
@@ -948,21 +938,6 @@ details.manual-box[open] > summary::after { content: "−"; }
 }
 .crs-code-res-row.ok { border-color: var(--good); background: var(--good-soft); }
 .crs-code-res-row.bad { border-color: var(--bad); background: var(--bad-soft); }
-.side-learn-sub {
-  display: grid; gap: 2px;
-  margin: 2px 0 6px 14px; padding-left: 10px;
-  border-left: 1px solid var(--line);
-}
-.side-learn-sub-btn {
-  display: flex; align-items: center; gap: 8px; width: 100%;
-  padding: 6px 10px; border: 0; border-radius: var(--r-sm);
-  background: transparent; color: var(--muted);
-  font-size: 13px; font-weight: 500; text-align: left;
-  transition: background-color .12s ease, color .12s ease;
-}
-.side-learn-sub-btn svg { width: 15px; height: 15px; flex: none; }
-.side-learn-sub-btn:hover { background: var(--surface-2); color: var(--ink); }
-.side-learn-sub-btn[aria-current="page"] { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
 .qtbl-wrap { -webkit-overflow-scrolling: touch; max-width: 100%; }
 .quiz-resume {
   display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 14px;

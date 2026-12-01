@@ -34,5 +34,5 @@ Design interfaces with deliberate visual hierarchy, crisp typography, tactile st
 ## 4. Workflow & Verification
 
 1. Stress-test tokens, typography, tables, and charts inside `ux-ui/` and `/brandbook` first (`Light` & `OLED Dark`, `375px` & `1440px`).
-2. Strictly enforce Zero-API in `ux-ui/` (no `fetch(`, `EventSource`, `WebSocket`, `EGE.api`, `EGE.tutors`) and strict CRLF on `frontend/app.js`.
+2. Strictly enforce Zero-API in `ux-ui/` (no `fetch(`, `EventSource`, `WebSocket`, `EGE.api`, `EGE.tutors`) and keep `<script src="app.js"></script>` last in `frontend/index.html`.
 3. Full QA checklist lives at [design-checklist.md](file:///Users/aleksej/.gemini/config/skills/frontend-design/references/design-checklist.md). Run `jsc tests/check_app.js`, Node/V8 `tests/check_app.js`, and `.venv/bin/python -m pytest -q` after visual/DOM changes.

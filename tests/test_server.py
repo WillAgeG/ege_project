@@ -4,7 +4,6 @@ import hashlib
 import hmac
 import json
 from pathlib import Path
-import sqlite3
 import time
 from urllib.parse import parse_qs, quote as quote_url, urlparse
 
@@ -13,9 +12,20 @@ import httpx
 import pytest
 
 from backend.ai import AIError, extract_json, normalize_messages
-from backend.config import AIConfig, GitHubOAuthConfig, GoogleOAuthConfig, Settings, TelegramAuthConfig, load_ai_config, load_settings, resolve_db_path
+from backend.config import (
+    AIConfig,
+    GitHubOAuthConfig,
+    GoogleOAuthConfig,
+    OtpDeliveryConfig,
+    Settings,
+    TelegramAuthConfig,
+    load_ai_config,
+    load_settings,
+    resolve_data_dir,
+)
 from backend.main import create_app
-from databases.sqlite.store import Database
+from databases.postgres.store import PostgresDatabase
+from tests.pg_test_utils import get_test_pg_url
 
 
 def _make_settings(
@@ -28,15 +38,19 @@ def _make_settings(
     google: GoogleOAuthConfig | None = None,
     github: GitHubOAuthConfig | None = None,
     telegram: TelegramAuthConfig | None = None,
+    otp: OtpDeliveryConfig | None = None,
+    admin_api_token: str = "",
     public_base_url: str = "",
     env: str = "development",
-    dev_demo_mode: bool = True,
+    dev_demo_mode: bool = False,
     cors_origins: tuple[str, ...] = (),
 ) -> Settings:
     return Settings(
-        db_path=tmp_path / "test.db",
+        data_dir=tmp_path,
+        database_url=get_test_pg_url(tmp_path / "test"),
         env=env,
-        dev_demo_mode=dev_demo_mode,
+        dev_demo_mode=False,
+        admin_api_token=admin_api_token,
         cors_origins=cors_origins,
         invite_code=invite_code,
         max_users=max_users,
@@ -45,6 +59,7 @@ def _make_settings(
         google=google or GoogleOAuthConfig(None, None),
         github=github or GitHubOAuthConfig(None, None),
         telegram=telegram or TelegramAuthConfig(),
+        otp=otp or OtpDeliveryConfig(),
         public_base_url=public_base_url,
     )
 
@@ -71,9 +86,9 @@ def test_health_and_html_shell(tmp_path: Path) -> None:
         assert html.startswith("<!doctype html><html>")
         assert "<title>Вектор</title>" in html
         assert "--accent: #0070ff" in html and "--accent: #1d7bff" in html
-        flag_pos = html.find('<script id="ege-host-config" type="application/json">{"backend":true}</script>')
-        helper_pos = html.find('<script src="/core/host-config.js"></script>')
-        app_pos = html.find('<script src="app.js"></script>')
+        flag_pos = html.find('<script id="ege-host-config" type="application/json">{"backend":true,"demoMode":false}</script>')
+        helper_pos = html.find('<script src="/core/host-config.js?v=')
+        app_pos = html.find('<script src="app.js?v=')
         assert 0 < flag_pos < helper_pos < app_pos
         assert "<script>window.EGE_HOST=" not in html
 
@@ -82,9 +97,8 @@ def test_health_and_html_shell(tmp_path: Path) -> None:
         assert "Политика конфиденциальности" in r_priv.text
         assert "/core/legal-theme.js" in r_priv.text
 
-        r_design = client.get("/design")
-        assert r_design.status_code == 200
-        assert "Design Studio" in r_design.text and "frame-mobile" in r_design.text and "390" in r_design.text
+        assert client.get("/design").status_code == 404
+        assert client.get("/studio").status_code == 404
 
 
 def test_static_asset_allowlist(tmp_path: Path) -> None:
@@ -107,6 +121,11 @@ def test_static_asset_allowlist(tmp_path: Path) -> None:
             "/views/tutor-payouts.js",
             "/views/tutor-cabinet.js",
             "/views/teacher-agent-state.js",
+            "/views/teacher-agent-voice.js",
+            "/views/teacher-agent-local.js",
+            "/views/teacher-agent-cards.js",
+            "/views/teacher-agent-rail.js",
+            "/views/teacher-agent-actions.js",
             "/views/course-builder-editors.js",
             "/views/course-builder.js",
             "/views/teacher-agent.js",
@@ -134,6 +153,10 @@ def test_static_asset_allowlist(tmp_path: Path) -> None:
             "/styles/study.css",
             "/styles/marketplace.css",
             "/styles/teacher-agent.css",
+            "/styles/teacher-agent-comm.css",
+            "/styles/teacher-agent-rail.css",
+            "/styles/teacher-agent-sub.css",
+            "/styles/teacher-agent-cards.css",
             "/styles/course-builder.css",
         ):
             resp = client.get(css_path)
@@ -153,7 +176,7 @@ def test_static_asset_allowlist(tmp_path: Path) -> None:
             "/.env",
             "/.env.example",
             "/backend/main.py",
-            "/databases/sqlite/store.py",
+            "/databases/postgres/store.py",
             "/etl/sales/sales_metrics.py",
             "/ux-ui/tokens.json",
             "/ux-ui/README.md",
@@ -164,7 +187,7 @@ def test_static_asset_allowlist(tmp_path: Path) -> None:
             "/subjects/../.env",
             "/styles/../.env",
             "/ux-ui/styles/../../backend/main.py",
-            "/views/../../databases/sqlite/store.py",
+            "/views/../../databases/postgres/store.py",
         ):
             resp = client.get(blocked_path)
             assert resp.status_code == 404, blocked_path
@@ -457,9 +480,9 @@ def test_ai_openai_anthropic_openrouter_and_errors(tmp_path: Path) -> None:
 
 
 def test_config_and_helpers(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("DB_PATH", raising=False)
+    monkeypatch.delenv("DATA_DIR", raising=False)
     monkeypatch.setenv("RAILWAY_VOLUME_MOUNT_PATH", "/data")
-    assert resolve_db_path() == Path("/data/app.db")
+    assert resolve_data_dir() == Path("/data")
 
     monkeypatch.delenv("AI_PROVIDER", raising=False)
     monkeypatch.delenv("AI_API_KEY", raising=False)
@@ -950,50 +973,23 @@ def test_google_oauth_role_and_next_redirect(tmp_path: Path) -> None:
         assert cb_err.headers["location"] == "/tutor?auth_error=oauth_exchange"
 
 
-def test_legacy_sqlite_migration(tmp_path: Path) -> None:
-    db_path = tmp_path / "legacy.db"
-    conn = sqlite3.connect(db_path)
-    conn.executescript(
-        """
-        CREATE TABLE users (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            username TEXT NOT NULL,
-            username_lower TEXT NOT NULL UNIQUE,
-            password_hash TEXT NOT NULL,
-            created_at INTEGER NOT NULL
-        );
-        CREATE TABLE sessions (
-            token_hash TEXT PRIMARY KEY,
-            user_id INTEGER NOT NULL,
-            created_at INTEGER NOT NULL,
-            expires_at INTEGER NOT NULL
-        );
-        CREATE TABLE docs (
-            user_id INTEGER NOT NULL,
-            name TEXT NOT NULL,
-            data_json TEXT NOT NULL,
-            updated_at INTEGER NOT NULL,
-            PRIMARY KEY (user_id, name)
-        );
-        """
-    )
-    conn.commit()
-    conn.close()
-
-    # Инициализация Database должна мягко мигрировать старую схему и сохранить совместимость
-    db = Database(db_path)
-    user = db.create_user("legacyuser", "secret123", display_name="Анна", email="legacy@example.com")
-    assert user.display_name == "Анна"
-    assert db.authenticate("legacy@example.com", "secret123").id == user.id
-    oauth_u = db.upsert_oauth_user(
-        "google",
-        "sub-legacy-1",
-        email="legacy@example.com",
-        email_verified=True,
-        display_name="Анна Google",
-        avatar_url=None,
-    )
-    assert oauth_u.id == user.id
+def test_postgres_email_and_oauth_linking(tmp_path: Path, pg_url: str) -> None:
+    db = PostgresDatabase(pg_url, min_size=1, max_size=2)
+    try:
+        user = db.create_user("legacyuser", "secret123", display_name="Анна", email="legacy@example.com")
+        assert user.display_name == "Анна"
+        assert db.authenticate("legacy@example.com", "secret123").id == user.id
+        oauth_u = db.upsert_oauth_user(
+            "google",
+            "sub-legacy-1",
+            email="legacy@example.com",
+            email_verified=True,
+            display_name="Анна Google",
+            avatar_url=None,
+        )
+        assert oauth_u.id == user.id
+    finally:
+        db.close()
 
 
 def test_landing_and_tutors_catalog(tmp_path: Path) -> None:
@@ -1002,43 +998,49 @@ def test_landing_and_tutors_catalog(tmp_path: Path) -> None:
         r_root = client.get("/")
         assert r_root.status_code == 200
         assert "<title>Вектор</title>" in r_root.text
-        assert '<script id="ege-host-config" type="application/json">{"backend":true}</script>' in r_root.text
-        assert 'src="/core/host-config.js"' in r_root.text
-        assert 'src="/core/theme-boot.js"' in r_root.text
+        assert '<script id="ege-host-config" type="application/json">{"backend":true,"demoMode":false}</script>' in r_root.text
+        assert 'src="/core/host-config.js?v=' in r_root.text
+        assert 'src="/core/theme-boot.js?v=' in r_root.text
         assert '<script>(function()' not in r_root.text
         assert client.get("/core/theme-boot.js").status_code == 200
-        assert 'href="ux-ui/styles/tables.css"' in r_root.text
-        assert 'src="ux-ui/components/tables.js"' in r_root.text
+        assert 'href="ux-ui/styles/tables.css?v=' in r_root.text
+        assert 'src="ux-ui/components/tables.js?v=' in r_root.text
 
         r_stu = client.get("/student")
         assert r_stu.status_code == 200
         assert "<title>Вектор — Ученик</title>" in r_stu.text
-        assert '<script id="ege-host-config" type="application/json">{"backend":true,"site":"student"}</script>' in r_stu.text
-        assert 'src="views/admin.js"' not in r_stu.text
+        assert '<script id="ege-host-config" type="application/json">{"backend":true,"demoMode":false,"site":"student"}</script>' in r_stu.text
+        assert 'src="views/admin.js' not in r_stu.text
 
         for tutor_route in ("/tutor", "/teacher", "/cabinet"):
             r_tut = client.get(tutor_route)
             assert r_tut.status_code == 200, tutor_route
             assert "<title>Вектор — Преподаватель</title>" in r_tut.text
-            assert '<script id="ege-host-config" type="application/json">{"backend":true,"site":"tutor"}</script>' in r_tut.text
-            assert 'src="views/admin.js"' not in r_tut.text
-            assert 'src="subjects/biology.js"' in r_tut.text
+            assert '<script id="ege-host-config" type="application/json">{"backend":true,"demoMode":false,"site":"tutor"}</script>' in r_tut.text
+            assert 'src="views/admin.js' not in r_tut.text
+            assert 'src="subjects/biology.js?v=' in r_tut.text
 
-        assert client.get("/views/admin.js").status_code == 404
-        assert client.get("/admin").status_code == 404
+        assert client.get("/views/admin.js").status_code == 200
+        assert client.get("/styles/admin.css").status_code == 200
+        r_adm = client.get("/admin")
+        assert r_adm.status_code == 200
+        assert "<title>Вектор — Админ-панель</title>" in r_adm.text
+        assert '<script id="ege-host-config" type="application/json">{"backend":true,"demoMode":false,"site":"admin"}</script>' in r_adm.text
+        assert 'src="/views/admin.js?v=' in r_adm.text
+        assert 'href="/styles/admin.css?v=' in r_adm.text
 
         r_land = client.get("/landing")
         assert r_land.status_code == 200
         assert '<meta name="viewport"' in r_land.text
-        assert '<script id="ege-host-config" type="application/json">{"backend":true,"landing":true}</script>' in r_land.text
-        assert 'src="data/tutors.js"' in r_land.text
+        assert '<script id="ege-host-config" type="application/json">{"backend":true,"demoMode":false,"landing":true}</script>' in r_land.text
+        assert 'src="data/tutors.js?v=' in r_land.text
 
         r_bb = client.get("/brandbook")
         assert r_bb.status_code == 200
         assert "<title>Вектор — Брендбук</title>" in r_bb.text
-        assert '<script id="ege-host-config" type="application/json">{"backend":true,"site":"brandbook"}</script>' in r_bb.text
-        assert 'src="ux-ui/brandbook/subsites.js"' in r_bb.text
-        assert 'src="app.js"' in r_bb.text
+        assert '<script id="ege-host-config" type="application/json">{"backend":true,"demoMode":false,"site":"brandbook"}</script>' in r_bb.text
+        assert 'src="ux-ui/brandbook/subsites.js?v=' in r_bb.text
+        assert 'src="app.js?v=' in r_bb.text
 
         for sub_slug in (
             "api",
@@ -1055,33 +1057,32 @@ def test_landing_and_tutors_catalog(tmp_path: Path) -> None:
             r_sub = client.get(f"/brandbook/{sub_slug}")
             assert r_sub.status_code == 200, sub_slug
             assert f'"bbSite":"{sub_slug}"' in r_sub.text
-            assert 'href="/ux-ui/styles/base.css"' in r_sub.text
-            assert 'src="/app.js"' in r_sub.text
+            assert 'href="/ux-ui/styles/base.css?v=' in r_sub.text
+            assert 'src="/app.js?v=' in r_sub.text
 
         assert client.get("/brandbook/nonexistent-page").status_code == 404
 
         r_mkt = client.get("/market")
         assert r_mkt.status_code == 200
         assert "<title>Вектор — Поиск репетиторов</title>" in r_mkt.text
-        assert '<script id="ege-host-config" type="application/json">{"backend":true,"view":"market"}</script>' in r_mkt.text
-        assert 'src="views/admin.js"' not in r_mkt.text
-        assert 'src="app.js"' in r_mkt.text
-        assert 'src="views/marketplace.js"' in r_mkt.text
+        assert '<script id="ege-host-config" type="application/json">{"backend":true,"demoMode":false,"view":"market"}</script>' in r_mkt.text
+        assert 'src="views/admin.js' not in r_mkt.text
+        assert 'src="app.js?v=' in r_mkt.text
+        assert 'src="views/marketplace.js?v=' in r_mkt.text
 
         r_fees = client.get("/fees")
         assert r_fees.status_code == 200
         assert "<title>Вектор — Условия оплаты, эскроу и комиссия</title>" in r_fees.text
-        assert '<script id="ege-host-config" type="application/json">{"backend":true,"view":"fees"}</script>' in r_fees.text
-        assert 'src="views/admin.js"' not in r_fees.text
-        assert 'src="app.js"' in r_fees.text
+        assert '<script id="ege-host-config" type="application/json">{"backend":true,"demoMode":false,"view":"fees"}</script>' in r_fees.text
+        assert 'src="views/admin.js' not in r_fees.text
+        assert 'src="app.js?v=' in r_fees.text
 
         r_priv = client.get("/privacy")
         assert r_priv.status_code == 200
         assert "Политика конфиденциальности" in r_priv.text
 
-        r_design = client.get("/design")
-        assert r_design.status_code == 200
-        assert "Design Studio" in r_design.text and "frame-mobile" in r_design.text and "390" in r_design.text
+        assert client.get("/design").status_code == 404
+        assert client.get("/studio").status_code == 404
 
         r_js = client.get("/data/tutors.js")
         assert r_js.status_code == 200
@@ -1090,8 +1091,32 @@ def test_landing_and_tutors_catalog(tmp_path: Path) -> None:
 
 
 def test_phone_otp_auth_whatsapp_and_telegram(tmp_path: Path) -> None:
-    app = create_app(_make_settings(tmp_path / "phone_otp", invite_code="MED2027"))
+    app = create_app(
+        _make_settings(
+            tmp_path / "phone_otp",
+            invite_code="MED2027",
+            otp=OtpDeliveryConfig(
+                whatsapp_provider="webhook",
+                whatsapp_webhook_url="https://otp.local/wa",
+                whatsapp_webhook_token="wa-tok",
+                telegram_gateway_token="tgw-tok",
+            ),
+        )
+    )
+    otp_codes: list[str] = []
+
+    def _install_otp_http() -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8") or "{}")
+            otp_codes.append(str(body.get("code") or ""))
+            if "gatewayapi.telegram.org" in str(request.url):
+                return httpx.Response(200, json={"ok": True, "result": {"request_id": f"tgw-{len(otp_codes)}"}})
+            return httpx.Response(200, json={"ok": True, "id": f"wa-{len(otp_codes)}"})
+
+        app.state.http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
     with TestClient(app) as client:
+        _install_otp_http()
         me0 = client.get("/api/me").json()
         assert me0["providers"]["phone"] is True
         assert "telegram" in me0["providers"]
@@ -1118,7 +1143,7 @@ def test_phone_otp_auth_whatsapp_and_telegram(tmp_path: Path) -> None:
         assert r_bad_inv.status_code == 403
         assert r_bad_inv.json()["detail"]["code"] == "invalid_invite"
 
-        # 3. Отправка кода в WhatsApp -> смена канала на Telegram -> 7391
+        # 3. Отправка реального OTP-кода в WhatsApp -> смена канала на Telegram (без demoCode)
         r_wa = client.post(
             "/api/auth/phone/send",
             json={
@@ -1134,7 +1159,8 @@ def test_phone_otp_auth_whatsapp_and_telegram(tmp_path: Path) -> None:
         assert d_wa["ok"] is True
         assert d_wa["channel"] == "wa"
         assert d_wa["channelName"] == "WhatsApp"
-        assert d_wa["demoCode"] == "4829"
+        assert "demoCode" not in d_wa
+        assert len(otp_codes[-1]) == 4 and otp_codes[-1].isdigit()
 
         r_tg = client.post(
             "/api/auth/phone/send",
@@ -1151,16 +1177,19 @@ def test_phone_otp_auth_whatsapp_and_telegram(tmp_path: Path) -> None:
         d_tg = r_tg.json()
         assert d_tg["channel"] == "tg"
         assert d_tg["channelName"] == "Telegram"
-        assert d_tg["demoCode"] == "7391"
+        assert "demoCode" not in d_tg
+        tg_code = otp_codes[-1]
+        assert len(tg_code) == 4 and tg_code.isdigit()
 
         # 4. Неверный код -> 400
+        wrong_code = "0000" if tg_code != "0000" else "9999"
         r_wrong = client.post(
             "/api/auth/phone/verify",
             json={
                 "phone": "+7 (914) 210-05-11",
                 "country": "RU",
                 "channel": "tg",
-                "code": "0000",
+                "code": wrong_code,
                 "role": "tutor",
                 "authProvider": "telegram",
             },
@@ -1175,7 +1204,7 @@ def test_phone_otp_auth_whatsapp_and_telegram(tmp_path: Path) -> None:
                 "phone": "+7 (914) 210-05-11",
                 "country": "RU",
                 "channel": "tg",
-                "code": "7391",
+                "code": tg_code,
                 "role": "tutor",
                 "authProvider": "telegram",
             },
@@ -1192,18 +1221,20 @@ def test_phone_otp_auth_whatsapp_and_telegram(tmp_path: Path) -> None:
 
     # 6. Повторный вход по тому же номеру (89142100511 -> нормализуется в 79142100511) возвращает того же пользователя
     with TestClient(app) as c2:
+        _install_otp_http()
         r_send2 = c2.post(
             "/api/auth/phone/send",
             json={"phone": "89142100511", "country": "RU", "channel": "wa", "mode": "login"},
         )
         assert r_send2.status_code == 200
+        assert "demoCode" not in r_send2.json()
         r_ok2 = c2.post(
             "/api/auth/phone/verify",
             json={
                 "phone": "89142100511",
                 "country": "RU",
                 "channel": "wa",
-                "code": r_send2.json()["demoCode"],
+                "code": otp_codes[-1],
                 "authProvider": "telegram",
             },
         )
@@ -1214,13 +1245,19 @@ def test_phone_otp_auth_whatsapp_and_telegram(tmp_path: Path) -> None:
 def test_orchestrator_directions_discover_and_sync(tmp_path: Path) -> None:
     app = create_app(_make_settings(tmp_path / "directions"))
     with TestClient(app) as client:
-        # 1. Изначально список направлений пуст, /api/market/state отдаёт directions
+        # 1. Изначально список направлений пуст, /api/market/state отдаёт directions, но discover закрыт от гостей (401)
         r0 = client.get("/api/market/directions")
         assert r0.status_code == 200
         assert r0.json() == {"ok": True, "directions": []}
         st0 = client.get("/api/market/state")
         assert st0.status_code == 200
         assert st0.json()["directions"] == []
+        assert client.post("/api/market/directions/discover", json={"name": "Каллиграфия"}).status_code == 401
+
+        assert client.post(
+            "/api/auth/register",
+            json={"username": "dir_user", "password": "secret123", "displayName": "Автор"},
+        ).status_code == 200
 
         # 2. Валидация слишком короткого названия -> 400
         r_bad = client.post("/api/market/directions/discover", json={"name": " "})
@@ -1272,25 +1309,36 @@ def test_orchestrator_directions_discover_and_sync(tmp_path: Path) -> None:
 
 
 def test_reviews_recalculate_rating_and_dispute_escrow_refund(tmp_path: Path) -> None:
-    app = create_app(_make_settings(tmp_path / "reviews_disputes"))
-    with TestClient(app) as client:
+    secret = "rev-adm-tok"
+    hdr = {"X-Admin-Token": secret}
+    app = create_app(_make_settings(tmp_path / "reviews_disputes", admin_api_token=secret))
+    with TestClient(app) as client, TestClient(app) as c_tut:
+        assert c_tut.post(
+            "/api/auth/register",
+            json={"username": "tut_review", "password": "secret123", "displayName": "Анна Соколова", "role": "tutor"},
+        ).status_code == 200
+        tid = c_tut.put(
+            "/api/tutor/profile",
+            json={"name": "Анна Соколова", "subject": "eng", "city": "Якутск", "timezone": "UTC+9", "price": 1200, "slots": {"2": ["16:00"]}},
+        ).json()["tutor"]["id"]
+
         r_reg = client.post(
             "/api/auth/register",
             json={"username": "stu_review", "password": "secret123", "displayName": "Мария К."},
         )
         assert r_reg.status_code == 200
+        stu_uid = r_reg.json()["user"]["id"]
 
-        # Пополняем баланс до 5000 ₽
-        r_top = client.post("/api/wallet/topup", json={"amount": 5000, "method": "sbp"})
-        assert r_top.status_code == 200
-        pre_balance = int(r_top.json()["wallet"]["balanceRub"])
+        # Пополняем баланс до 5000 ₽ через БД (без провайдера HTTP отдаёт 503)
+        assert client.post("/api/wallet/topup", json={"amount": 5000, "method": "sbp"}).status_code == 503
+        pre_balance = int(app.state.db.topup_wallet(stu_uid, amount_rub=5000, plan_id="wallet_topup")["balanceRub"])
         assert pre_balance >= 5000
 
-        # Создаём и принимаем бронь за 1200 ₽ (эскроу списывает 1200 ₽ с доступного баланса)
+        # Создаём и принимаем бронь за 1200 ₽ от лица преподавателя
         r_bk = client.post(
             "/api/bookings",
             json={
-                "tutorId": "tut-sokolova",
+                "tutorId": tid,
                 "tutorName": "Анна Соколова",
                 "subject": "eng",
                 "subjectName": "Английский язык",
@@ -1307,14 +1355,15 @@ def test_reviews_recalculate_rating_and_dispute_escrow_refund(tmp_path: Path) ->
         assert r_bk.status_code == 200
         booking_id = r_bk.json()["booking"]["id"]
 
-        r_acc = client.post(f"/api/bookings/{booking_id}/accept", json={"counterPrice": 1200})
+        assert client.post(f"/api/bookings/{booking_id}/accept", json={"counterPrice": 1200}).status_code == 403
+        r_acc = c_tut.post(f"/api/bookings/{booking_id}/accept", json={})
         assert r_acc.status_code == 200
-        after_hold_balance = int(r_acc.json()["wallet"]["balanceRub"])
+        after_hold_balance = int(client.get("/api/wallet").json()["wallet"]["balanceRub"])
         assert after_hold_balance == pre_balance - 1200
 
         # Оставляем отзыв 3 ★ и проверяем пересчёт среднего рейтинга и reviewsSummary
         r_rev1 = client.post(
-            "/api/tutors/tut-sokolova/reviews",
+            f"/api/tutors/{tid}/reviews",
             json={
                 "rating": 3,
                 "comment": "Понятный разбор, но мало практики.",
@@ -1329,7 +1378,7 @@ def test_reviews_recalculate_rating_and_dispute_escrow_refund(tmp_path: Path) ->
         assert rev1_data["rating"] == 3.0
 
         r_rev2 = client.post(
-            "/api/tutors/tut-sokolova/reviews",
+            f"/api/tutors/{tid}/reviews",
             json={"rating": 5, "comment": "Второй урок прошёл идеально!"},
         )
         assert r_rev2.status_code == 200
@@ -1337,7 +1386,7 @@ def test_reviews_recalculate_rating_and_dispute_escrow_refund(tmp_path: Path) ->
         assert rev2_data["reviewsCount"] == 2
         assert rev2_data["rating"] == 4.0
 
-        r_list = client.get("/api/tutors/tut-sokolova/reviews")
+        r_list = client.get(f"/api/tutors/{tid}/reviews")
         assert r_list.status_code == 200
         list_json = r_list.json()
         assert list_json["reviewsCount"] == 2
@@ -1345,8 +1394,8 @@ def test_reviews_recalculate_rating_and_dispute_escrow_refund(tmp_path: Path) ->
         assert len(list_json["reviews"]) == 2
 
         st_after_rev = client.get("/api/market/state").json()
-        assert st_after_rev["reviewsSummary"]["tut-sokolova"]["reviewsCount"] == 2
-        assert st_after_rev["reviewsSummary"]["tut-sokolova"]["rating"] == 4.0
+        assert st_after_rev["reviewsSummary"][tid]["reviewsCount"] == 2
+        assert st_after_rev["reviewsSummary"][tid]["rating"] == 4.0
 
         # Короткий комментарий спора -> 400 / 422
         r_bad_dsp = client.post(
@@ -1375,7 +1424,8 @@ def test_reviews_recalculate_rating_and_dispute_escrow_refund(tmp_path: Path) ->
         assert r_my_dsp.status_code == 200
         assert any(d["id"] == dispute_id for d in r_my_dsp.json()["disputes"])
 
-        r_adm_dsp = client.get("/api/admin/disputes")
+        assert client.get("/api/admin/disputes").status_code == 403
+        r_adm_dsp = client.get("/api/admin/disputes", headers=hdr)
         assert r_adm_dsp.status_code == 200
         assert any(d["id"] == dispute_id for d in r_adm_dsp.json()["disputes"])
 
@@ -1383,6 +1433,7 @@ def test_reviews_recalculate_rating_and_dispute_escrow_refund(tmp_path: Path) ->
         r_res = client.post(
             f"/api/admin/disputes/{dispute_id}/resolve",
             json={"action": "refund", "resolutionNote": "Подтверждено по гарантии 1-го урока"},
+            headers=hdr,
         )
         assert r_res.status_code == 200
         res_json = r_res.json()
@@ -1392,11 +1443,23 @@ def test_reviews_recalculate_rating_and_dispute_escrow_refund(tmp_path: Path) ->
         assert int(res_json["wallet"]["balanceRub"]) == pre_balance
 
         # Повторное решение по закрытому спору -> 409
-        r_dup = client.post(f"/api/admin/disputes/{dispute_id}/resolve", json={"action": "refund"})
+        r_dup = client.post(f"/api/admin/disputes/{dispute_id}/resolve", json={"action": "refund"}, headers=hdr)
         assert r_dup.status_code == 409
 
 
-def test_legal_pages_privacy_terms_refunds_152fz(tmp_path: Path) -> None:
+def test_legal_pages_privacy_terms_refunds_152fz(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for env_key in (
+        "LEGAL_SELLER_NAME",
+        "LEGAL_SELLER_INN",
+        "LEGAL_SELLER_OGRNIP",
+        "LEGAL_SELLER_EMAIL",
+        "LEGAL_SELLER_PHONE",
+        "LEGAL_SELLER_ADDRESS",
+    ):
+        monkeypatch.delenv(env_key, raising=False)
+
     app = create_app(_make_settings(tmp_path / "legal"))
     with TestClient(app) as client:
         r_priv = client.get("/privacy")
@@ -1405,15 +1468,20 @@ def test_legal_pages_privacy_terms_refunds_152fz(tmp_path: Path) -> None:
         assert "152-ФЗ" in r_priv.text
         assert "/terms" in r_priv.text
         assert "/refunds" in r_priv.text
+        assert "ИП Шараборин Алексей" in r_priv.text
+        assert "Т-Касс" in r_priv.text
 
         for path in ("/terms", "/offer"):
             r_terms = client.get(path)
             assert r_terms.status_code == 200
             assert "Публичная оферта" in r_terms.text
-            assert "Пополнение счёта" in r_terms.text
-            assert "«Пополнить счёт»" in r_terms.text
             assert "437" in r_terms.text
-            assert "5%" in r_terms.text and "94%" in r_terms.text and "98%" in r_terms.text
+            assert "Вектор ИИ" in r_terms.text
+            assert "490" in r_terms.text and "1 990" in r_terms.text and "9 900" in r_terms.text
+            assert "НПД" in r_terms.text and "422-ФЗ" in r_terms.text
+            assert "СБП" in r_terms.text and "Т-Касс" in r_terms.text
+            assert "ИП Шараборин Алексей" in r_terms.text
+            assert "94%" not in r_terms.text and "98%" not in r_terms.text
             assert "/student?auth=register" in r_terms.text
             assert "/tutor?auth=register" in r_terms.text
             assert "/student?auth=login" in r_terms.text
@@ -1421,9 +1489,37 @@ def test_legal_pages_privacy_terms_refunds_152fz(tmp_path: Path) -> None:
         for path in ("/refunds", "/escrow"):
             r_ref = client.get(path)
             assert r_ref.status_code == 200
-            assert "Правила возврата средств" in r_ref.text
-            assert "Гарантия первого урока" in r_ref.text
-            assert "first_lesson_guarantee" in r_ref.text
+            assert "Правила оплаты и возврата средств" in r_ref.text
+            assert "ЗоЗПП" in r_ref.text
+            assert "Т-Касс" in r_ref.text and "СБП" in r_ref.text
+            assert "1–3" in r_ref.text and "3–10" in r_ref.text
+            assert "ИП Шараборин Алексей" in r_ref.text
+
+        monkeypatch.setenv("LEGAL_SELLER_NAME", "ИП Тестов Иван Сергеевич")
+        monkeypatch.setenv("LEGAL_SELLER_INN", "143500000000")
+        monkeypatch.setenv("LEGAL_SELLER_OGRNIP", "326140000000001")
+        monkeypatch.setenv("LEGAL_SELLER_PHONE", "+7 900 123-45-67")
+        monkeypatch.setenv("LEGAL_SELLER_EMAIL", "legal-test@vektor.example")
+
+        for path in ("/terms", "/refunds", "/privacy"):
+            r_env = client.get(path)
+            assert r_env.status_code == 200
+            assert "ИП Тестов Иван Сергеевич" in r_env.text
+            assert "143500000000" in r_env.text
+            assert "326140000000001" in r_env.text
+            assert "+7 900 123-45-67" in r_env.text
+            assert "legal-test@vektor.example" in r_env.text
+
+    from backend.teacher_agent.subscriptions import PAID_PLAN_ORDER, SUBSCRIPTION_PLANS
+
+    assert [SUBSCRIPTION_PLANS[pid]["priceRub"] for pid in PAID_PLAN_ORDER] == [490, 1990, 9900]
+    for plan in SUBSCRIPTION_PLANS.values():
+        haystack = " ".join(
+            [str(plan.get("tagline") or ""), str(plan.get("limitsHighlight") or ""), *plan.get("features", ())]
+        ).lower()
+        assert "без vpn" not in haystack
+        assert "chatgpt" not in haystack
+        assert "оригинальной подписк" not in haystack
 
 
 def test_production_mode_disables_demo_otp_and_student_sim_accept(
@@ -1439,8 +1535,26 @@ def test_production_mode_disables_demo_otp_and_student_sim_accept(
     assert prod_loaded.admin_require_auth is True
     assert prod_loaded.cors_origins == ("https://app.vektor-ege.ru", "https://admin.vektor-ege.ru")
 
-    app = create_app(_make_settings(tmp_path / "prod_mode", env="production", dev_demo_mode=False))
+    app = create_app(
+        _make_settings(
+            tmp_path / "prod_mode",
+            env="production",
+            dev_demo_mode=False,
+            otp=OtpDeliveryConfig(
+                whatsapp_provider="webhook",
+                whatsapp_webhook_url="https://otp.local/wa",
+                whatsapp_webhook_token="wa-tok",
+            ),
+        )
+    )
+    sent_codes: list[str] = []
     with TestClient(app) as client:
+        def _wa_handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8") or "{}")
+            sent_codes.append(str(body.get("code") or ""))
+            return httpx.Response(200, json={"ok": True, "id": f"wa-{len(sent_codes)}"})
+
+        app.state.http = httpx.AsyncClient(transport=httpx.MockTransport(_wa_handler))
         me0 = client.get("/api/me").json()
         assert me0["demoMode"] is False
 
@@ -1458,9 +1572,10 @@ def test_production_mode_disables_demo_otp_and_student_sim_accept(
         assert "demoCode" not in send_data
 
         # В проде дефолтный "4829" не принимается
+        bad_otp = "4829" if sent_codes[-1] != "4829" else "0000"
         r_bad_otp = client.post(
             "/api/auth/phone/verify",
-            json={"phone": "+7 (914) 210-05-99", "country": "RU", "channel": "wa", "code": "4829"},
+            json={"phone": "+7 (914) 210-05-99", "country": "RU", "channel": "wa", "code": bad_otp},
         )
         assert r_bad_otp.status_code == 400
         assert r_bad_otp.json()["detail"]["code"] == "invalid_code"
@@ -1509,7 +1624,8 @@ def test_account_export_and_delete_152fz(tmp_path: Path) -> None:
             "/api/docs/profile",
             json={"name": "Ольга Николаева", "phone": "+79142100577", "city": "Якутск"},
         ).status_code == 200
-        assert client.post("/api/wallet/topup", json={"amount": 5000, "method": "sbp"}).status_code == 200
+        assert client.post("/api/wallet/topup", json={"amount": 5000, "method": "sbp"}).status_code == 503
+        app.state.db.topup_wallet(user_id, amount_rub=5000, method="sbp")
         r_bk = client.post(
             "/api/bookings",
             json={
@@ -1557,14 +1673,17 @@ def test_account_export_and_delete_152fz(tmp_path: Path) -> None:
         assert r_relogin.status_code == 401
 
         # Персональные данные в заявке обезличены, а таблица users не содержит запись
-        with sqlite3.connect(app.state.settings.db_path) as conn:
-            u_cnt = conn.execute("SELECT COUNT(*) FROM users WHERE id = ?", (user_id,)).fetchone()[0]
+        with app.state.db._pool.connection() as conn:
+            u_cnt = int(conn.execute("SELECT COUNT(*) AS cnt FROM oltp.users WHERE id = %s", (user_id,)).fetchone()["cnt"])
             assert u_cnt == 0
             bk_row = conn.execute(
-                "SELECT student_user_id, student_name, note FROM admin_lesson_requests WHERE id = ?",
+                "SELECT student_user_id, student_name, note FROM oltp.lesson_requests WHERE id = %s",
                 (booking_id,),
             ).fetchone()
-            assert bk_row == (None, "Удалённый пользователь", "")
+            assert bk_row is not None
+            assert bk_row["student_user_id"] is None
+            assert bk_row["student_name"] == "Удалённый пользователь"
+            assert bk_row["note"] == ""
 
 
 def test_security_headers_and_seo_routes(tmp_path: Path) -> None:
@@ -1597,6 +1716,7 @@ def test_security_headers_and_seo_routes(tmp_path: Path) -> None:
         assert r_rob.status_code == 200
         assert "text/plain" in r_rob.headers["content-type"]
         assert "Disallow: /api/" in r_rob.text
+        assert "Disallow: /brandbook" in r_rob.text
         assert "Sitemap: https://vektor-ege.example.com/sitemap.xml" in r_rob.text
 
         r_map = client.get("/sitemap.xml")
@@ -1604,6 +1724,22 @@ def test_security_headers_and_seo_routes(tmp_path: Path) -> None:
         assert "application/xml" in r_map.headers["content-type"]
         for page in ("/", "/landing", "/market", "/terms", "/refunds", "/privacy"):
             assert f"<loc>https://vektor-ege.example.com{page}</loc>" in r_map.text
+        assert "/brandbook" not in r_map.text
+
+        import re as _re
+
+        r_idx = client.get("/")
+        m_v = _re.search(r'src="app\.js\?v=([0-9a-f]{10})"', r_idx.text)
+        assert m_v is not None
+        r_ver = client.get(f"/app.js?v={m_v.group(1)}")
+        assert r_ver.status_code == 200
+        assert r_ver.headers.get("cache-control") == "public, max-age=31536000, immutable"
+        r_nover = client.get("/app.js")
+        assert r_nover.status_code == 200
+        assert r_nover.headers.get("cache-control") == "no-cache"
+        r_badver = client.get("/app.js?v=0000000000")
+        assert r_badver.status_code == 200
+        assert r_badver.headers.get("cache-control") == "no-cache"
 
 
 def test_courses_run_python_sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1614,6 +1750,15 @@ def test_courses_run_python_sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         {"stdin": "6\n-2 5 8 10 1 -4\n", "expected": "12", "hidden": True},
     ]
     with TestClient(app) as client:
+        # 0. Анонимный запуск Python запрещён (401)
+        r_anon = client.post("/api/courses/run-python", json={"code": "print(1)", "tests": tests[:1]})
+        assert r_anon.status_code == 401
+
+        assert client.post(
+            "/api/auth/register",
+            json={"username": "py_sandbox_user", "password": "Password123!", "role": "student"},
+        ).status_code == 200
+
         # 1. Рабочее решение с разрешённым stdlib (math)
         r_ok = client.post(
             "/api/courses/run-python",

@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 import uuid
 
-from databases.sqlite.store import StorageError
+from databases.common import StorageError
 
 from .schema import _iso_utc
 
@@ -318,6 +318,8 @@ class PgMediaMixin:
                 )
 
                 if next_status == "approved":
+                    if uid is not None:
+                        conn.execute("UPDATE oltp.users SET verified = TRUE WHERE id = %s", (uid,))
                     if resolved_tid:
                         cur = conn.execute(
                             "UPDATE oltp.tutors SET verified = TRUE, updated_at = NOW() WHERE id = %s",

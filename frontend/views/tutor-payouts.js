@@ -212,6 +212,9 @@
   function getWalletSummary() {
     const st = tState();
     const TDATA = getTDATA();
+    const ctx = typeof getCtx === "function" ? (getCtx() || {}) : {};
+    const stObj = ctx.store || null;
+    const mktSt = typeof ctx.mkt === "function" ? (ctx.mkt() || {}) : {};
     const settings = st.payoutSettings || defaultState().payoutSettings;
     const payouts = Array.isArray(st.payouts) ? st.payouts : [];
     if (st.serverSummary && typeof st.serverSummary === "object") {
@@ -223,19 +226,23 @@
         depositedTotal: Math.max(0, Number(srv.depositedRub) || 0),
         withdrawnTotal: Math.max(0, Number(srv.withdrawnRub) || 0),
         minPayout: Number(srv.minPayoutRub) || MIN_PAYOUT_RUB,
+        ledger: Array.isArray(srv.ledger) ? srv.ledger : [],
         settings,
         payouts,
         fromServer: true
       };
     }
-    if (!isDevDemoMode()) {
+    const allowDemoPay = false;
+    if (!isDevDemoMode() || !allowDemoPay) {
+      const hasAuthedUser = Boolean(stObj && stObj.user);
       return {
-        availableRub: 0,
-        escrowRub: 0,
+        availableRub: hasAuthedUser ? Math.max(0, Number(mktSt.balance) || 0) : 0,
+        escrowRub: hasAuthedUser ? Math.max(0, Number(mktSt.frozenRub) || 0) : 0,
         earnedTotal: 0,
         depositedTotal: 0,
         withdrawnTotal: 0,
         minPayout: MIN_PAYOUT_RUB,
+        ledger: Array.isArray(mktSt.ledger) ? mktSt.ledger : [],
         settings,
         payouts,
         fromServer: false
@@ -345,7 +352,8 @@
       availableRub: sumRes.availableRub !== undefined ? (Number(sumRes.availableRub) || 0) : (Number(prev.availableRub) || 0),
       completedLessonsCount: sumRes.completedLessonsCount !== undefined ? (Number(sumRes.completedLessonsCount) || 0) : (Number(prev.completedLessonsCount) || 0),
       completedLessons30dCount: sumRes.completedLessons30dCount !== undefined ? (Number(sumRes.completedLessons30dCount) || 0) : (Number(prev.completedLessons30dCount) || 0),
-      minPayoutRub: sumRes.minPayoutRub !== undefined ? (Number(sumRes.minPayoutRub) || MIN_PAYOUT_RUB) : (Number(prev.minPayoutRub) || MIN_PAYOUT_RUB)
+      minPayoutRub: sumRes.minPayoutRub !== undefined ? (Number(sumRes.minPayoutRub) || MIN_PAYOUT_RUB) : (Number(prev.minPayoutRub) || MIN_PAYOUT_RUB),
+      ledger: Array.isArray(sumRes.ledger) ? sumRes.ledger : (prev.ledger || [])
     });
     saveState();
     return getWalletSummary();

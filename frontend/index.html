@@ -1,5 +1,5 @@
 <title>Вектор</title>
-<meta name="description" content="Назначай цену сам — репетиторы дешевле рынка до 30% (единая база Доски Ykt, Telegram, WhatsApp, MAX) и бесплатный тренажёр ЕГЭ 2027.">
+<meta name="description" content="Передовые ИИ-модели (Claude Opus 5.5, Fable 5.2, GPT-6 Astra) с лимитами больше, чем в ChatGPT и Claude, и репетиторы до 30% дешевле рынка — в РФ без VPN, оплата по СБП.">
 <meta name="theme-color" content="#0070ff">
 <meta name="color-scheme" content="light dark">
 <meta property="og:type" content="website">
@@ -253,6 +253,12 @@
 <link rel="stylesheet" href="ux-ui/styles/brandbook.css">
 <link rel="stylesheet" href="ux-ui/styles/tables.css">
 <link rel="stylesheet" href="styles/teacher-agent.css">
+<link rel="stylesheet" href="styles/teacher-agent-comm.css">
+<link rel="stylesheet" href="styles/teacher-agent-rail.css">
+<link rel="stylesheet" href="styles/teacher-agent-sub.css">
+<link rel="stylesheet" href="styles/teacher-agent-cards.css">
+<link rel="stylesheet" href="styles/teacher-agent-auto.css">
+<link rel="stylesheet" href="styles/teacher-agent-resources.css">
 <link rel="stylesheet" href="styles/course-builder.css">
 <link rel="stylesheet" href="styles/homework-review.css">
 
@@ -276,7 +282,6 @@
           <span class="brand-mark" aria-hidden="true"></span>
           <div class="brand-text">
             <div class="brand-name"><span class="sr">Вектор</span></div>
-            <div class="brand-sub">ЕГЭ 2027 · 3 предмета</div>
           </div>
         </div>
       </div>
@@ -285,10 +290,6 @@
       </button>
     </div>
     <nav class="nav" id="side-nav" aria-label="Основные разделы"></nav>
-    <div id="side-subjects-wrap">
-      <div class="side-label">Предметы</div>
-      <div class="subj-list" id="side-subjects"></div>
-    </div>
     <div class="side-foot" id="side-foot"></div>
   </aside>
   <div class="side-resizer" id="side-resizer" role="separator" aria-orientation="vertical" aria-label="Изменить ширину боковой панели" aria-valuemin="204" aria-valuemax="380" aria-valuenow="256" tabindex="0" title="Потяните, чтобы изменить ширину (двойной клик — сбросить)"></div>
@@ -394,7 +395,6 @@
 <script src="core/market-bb-actions.js"></script>
 <script src="views/trainer.js"></script>
 <script src="views/course-templates.js"></script>
-<script src="views/courses.js"></script>
 <script src="views/essay-guide.js"></script>
 <script src="views/progress.js"></script>
 <script src="views/marketplace.js"></script>
@@ -405,8 +405,15 @@
 <script src="views/tutor-cabinet.js"></script>
 <script src="views/messenger.js"></script>
 <script src="views/teacher-agent-state.js"></script>
+<script src="views/teacher-agent-voice.js"></script>
+<script src="views/teacher-agent-local.js"></script>
+<script src="views/teacher-agent-cards.js"></script>
+<script src="views/teacher-agent-rail.js"></script>
+<script src="views/teacher-agent-actions.js"></script>
 <script src="views/course-builder-editors.js"></script>
 <script src="views/course-builder.js"></script>
+<script src="views/teacher-agent-auto.js"></script>
+<script src="views/teacher-agent-resources.js"></script>
 <script src="views/teacher-agent.js"></script>
 <script src="views/homework-review.js"></script>
 <script src="core/analytics.js"></script>

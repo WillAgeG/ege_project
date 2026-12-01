@@ -213,7 +213,7 @@
   box-shadow: var(--shadow);
 }
 
-/* ---------- репетитор и справочник ---------- */
+/* ---------- репетитор ---------- */
 .chat { display: grid; gap: 12px; }
 .bubble { max-width: min(680px, 92%); padding: 12px 15px; border-radius: 16px; line-height: 1.55; overflow-wrap: anywhere; }
 .bubble.me { justify-self: end; background: var(--accent); color: var(--accent-ink); border-bottom-right-radius: 5px; }
@@ -223,7 +223,7 @@
 .suggest button { border: 1px solid var(--line-strong); background: var(--surface); border-radius: 999px; padding: 7px 13px; font-size: 13.5px; text-align: left; }
 .suggest button:hover { border-color: var(--accent); color: var(--accent); }
 
-/* ---------- показатели и справочник ---------- */
+/* ---------- показатели ---------- */
 .stat-kv { display: grid; gap: 6px; padding-top: 4px; border-top: 1px solid var(--line); font-size: 13.5px; }
 .stat-kv-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
 details.manual-box { padding: 0; overflow: hidden; }
@@ -242,8 +242,6 @@ details.manual-box[open] > summary { border-bottom: 1px solid var(--line); }
 details.manual-box[open] > summary::after { content: "−"; }
 .manual-body { padding: 16px 18px 18px; display: grid; gap: 16px; }
 .manual-body .card { border: 0; padding: 0; background: transparent; box-shadow: none; }
-.guide-card { display: grid; gap: 10px; }
-.guide-meta { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; }
 .qtbl-wrap { -webkit-overflow-scrolling: touch; max-width: 100%; }
 .quiz-resume {
   display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 14px;

@@ -12,7 +12,14 @@ from fastapi.responses import FileResponse
 
 from ..calendar_sync import _ics_escape
 from ..config import Settings
-from ..teacher_agent import build_course_pdf, build_course_pptx
+from ..teacher_agent import (
+    OfficePreviewError,
+    build_course_pdf,
+    build_course_pptx,
+    get_preview_page_path,
+    is_previewable_office_file,
+    render_document_preview,
+)
 from .ta_common import (
     AddMaterialRequest,
     CancelLessonRequest,
@@ -39,7 +46,11 @@ def register_course_routes(router: APIRouter, settings: Settings) -> None:
     async def list_courses(request: Request) -> dict[str, Any]:
         store, _, _, _ = _components(request)
         owner_id, _, _ = _resolve_context(request, settings)
-        return {"ok": True, "courses": store.list_courses(owner_id=owner_id)}
+        return {
+            "ok": True,
+            "courses": store.list_courses(owner_id=owner_id),
+            "catalogCourses": store.list_published_catalog_courses(),
+        }
 
     @router.post("/courses")
     async def create_course(request: Request, body: CreateCourseRequest) -> dict[str, Any]:
@@ -153,7 +164,7 @@ def register_course_routes(router: APIRouter, settings: Settings) -> None:
             module_title=mod_title,
             module_subtitle=mod_sub,
             topics=topics_payload,
-            media_dir=store.db_path.parent / "course_media",
+            media_dir=store.data_dir / "course_media",
             persist=not is_draft,
         )
         return {"ok": True, "presentation": pres}
@@ -177,7 +188,7 @@ def register_course_routes(router: APIRouter, settings: Settings) -> None:
             module_title=mod_title,
             module_subtitle=mod_sub,
             topics=topics_payload,
-            media_dir=store.db_path.parent / "course_media",
+            media_dir=store.data_dir / "course_media",
             include_answers=body.includeAnswers,
         )
         return {"ok": True, "document": doc}
@@ -461,6 +472,160 @@ def register_course_routes(router: APIRouter, settings: Settings) -> None:
             filename=pres["filename"],
             headers={"Cache-Control": "no-cache"},
         )
+
+    @router.get("/pdfs/{pdf_id}/download")
+    async def download_pdf_document(request: Request, pdf_id: str, inline: bool = False) -> FileResponse:
+        store, _, _, _ = _components(request)
+        owner_id, _, _ = _resolve_context(request, settings)
+        doc = store.get_pdf_document(pdf_id)
+        if not doc:
+            raise HTTPException(status_code=404, detail="PDF-документ не найден.")
+        if doc["ownerId"] != owner_id:
+            raise HTTPException(status_code=403, detail="Нет прав доступа к этому PDF-документу.")
+        fpath = Path(doc["filePath"])
+        if not fpath.is_file():
+            raise HTTPException(status_code=404, detail="PDF-файл отсутствует на диске.")
+        return FileResponse(
+            fpath,
+            media_type="application/pdf",
+            filename=doc["filename"],
+            content_disposition_type="inline" if inline else "attachment",
+            headers={"Cache-Control": "no-cache"},
+        )
+
+    @router.get("/files/{file_id}/download")
+    async def download_generated_file(request: Request, file_id: str, inline: bool = False) -> FileResponse:
+        store, _, _, _ = _components(request)
+        owner_id, _, _ = _resolve_context(request, settings)
+        doc = store.get_generated_file(file_id)
+        if not doc:
+            raise HTTPException(status_code=404, detail="Файл не найден.")
+        if doc["ownerId"] != owner_id:
+            raise HTTPException(status_code=403, detail="Нет прав доступа к этому файлу.")
+        fpath = Path(doc["filePath"])
+        if not fpath.is_file():
+            raise HTTPException(status_code=404, detail="Файл отсутствует на диске.")
+        return FileResponse(
+            fpath,
+            media_type=doc["mimeType"],
+            filename=doc["filename"],
+            content_disposition_type="inline" if inline else "attachment",
+            headers={"Cache-Control": "no-cache"},
+        )
+
+    def _resolve_preview_artifact(
+        request: Request,
+        kind: str,
+        item_id: str,
+    ) -> tuple[Path, Path, str, str]:
+        store, _, _, cfg = _components(request)
+        owner_id, _, _ = _resolve_context(request, settings)
+        if kind == "presentation":
+            doc = store.get_presentation(item_id)
+            not_found_msg = "Презентация не найдена."
+            forbidden_msg = "Нет прав доступа к этой презентации."
+            route_prefix = f"/api/teacher-agent/presentations/{item_id}/preview"
+        elif kind == "pdf":
+            doc = store.get_pdf_document(item_id)
+            not_found_msg = "PDF-документ не найден."
+            forbidden_msg = "Нет прав доступа к этому PDF-документу."
+            route_prefix = f"/api/teacher-agent/pdfs/{item_id}/preview"
+        else:
+            doc = store.get_generated_file(item_id)
+            not_found_msg = "Файл не найден."
+            forbidden_msg = "Нет прав доступа к этому файлу."
+            route_prefix = f"/api/teacher-agent/generated-files/{item_id}/preview"
+
+        if not doc:
+            raise HTTPException(status_code=404, detail=not_found_msg)
+        if doc["ownerId"] != owner_id:
+            raise HTTPException(status_code=403, detail=forbidden_msg)
+        fpath = Path(doc["filePath"])
+        if not fpath.is_file():
+            raise HTTPException(status_code=404, detail="Файл отсутствует на диске.")
+        if kind == "file" and not is_previewable_office_file(fpath):
+            raise HTTPException(
+                status_code=422,
+                detail="Этот формат файла не поддерживает постраничный предпросмотр.",
+            )
+        safe_id = "".join(ch for ch in item_id if ch.isalnum() or ch in "-_") or "item"
+        cache_dir = Path(cfg.presentations_dir) / "_preview_cache" / f"{kind}_{safe_id}"
+        return fpath, cache_dir, route_prefix, str(doc.get("filename") or fpath.name)
+
+    async def _serve_preview_manifest(request: Request, kind: str, item_id: str) -> dict[str, Any]:
+        fpath, cache_dir, route_prefix, filename = _resolve_preview_artifact(request, kind, item_id)
+        try:
+            manifest = await asyncio.to_thread(render_document_preview, fpath, cache_dir)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except OfficePreviewError as exc:
+            raise HTTPException(status_code=503, detail=f"Не удалось отрендерить предпросмотр: {exc}") from exc
+
+        pages_with_urls = [
+            {**p, "url": f"{route_prefix}/{int(p['page'])}"}
+            for p in manifest.get("pages", [])
+        ]
+        return {
+            "ok": True,
+            "kind": kind,
+            "itemId": item_id,
+            "filename": filename,
+            **manifest,
+            "pages": pages_with_urls,
+        }
+
+    async def _serve_preview_page(request: Request, kind: str, item_id: str, page: int) -> FileResponse:
+        if page < 1:
+            raise HTTPException(status_code=400, detail="Номер страницы должен быть больше 0.")
+        fpath, cache_dir, _, _ = _resolve_preview_artifact(request, kind, item_id)
+        try:
+            page_path = get_preview_page_path(cache_dir, page)
+        except FileNotFoundError:
+            try:
+                await asyncio.to_thread(render_document_preview, fpath, cache_dir)
+                page_path = get_preview_page_path(cache_dir, page)
+            except IndexError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            except OfficePreviewError as exc:
+                raise HTTPException(status_code=503, detail=f"Не удалось отрендерить предпросмотр: {exc}") from exc
+            except FileNotFoundError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except IndexError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        return FileResponse(
+            page_path,
+            media_type="image/png",
+            headers={"Cache-Control": "private, max-age=3600"},
+        )
+
+    @router.get("/presentations/{pres_id}/preview")
+    async def preview_presentation(request: Request, pres_id: str) -> dict[str, Any]:
+        return await _serve_preview_manifest(request, "presentation", pres_id)
+
+    @router.get("/presentations/{pres_id}/preview/{page}")
+    async def preview_presentation_page(request: Request, pres_id: str, page: int) -> FileResponse:
+        return await _serve_preview_page(request, "presentation", pres_id, page)
+
+    @router.get("/pdfs/{pdf_id}/preview")
+    async def preview_pdf_document(request: Request, pdf_id: str) -> dict[str, Any]:
+        return await _serve_preview_manifest(request, "pdf", pdf_id)
+
+    @router.get("/pdfs/{pdf_id}/preview/{page}")
+    async def preview_pdf_document_page(request: Request, pdf_id: str, page: int) -> FileResponse:
+        return await _serve_preview_page(request, "pdf", pdf_id, page)
+
+    @router.get("/generated-files/{file_id}/preview")
+    async def preview_generated_file(request: Request, file_id: str) -> dict[str, Any]:
+        return await _serve_preview_manifest(request, "file", file_id)
+
+    @router.get("/generated-files/{file_id}/preview/{page}")
+    async def preview_generated_file_page(request: Request, file_id: str, page: int) -> FileResponse:
+        return await _serve_preview_page(request, "file", file_id, page)
 
     @router.get("/groups/{course_id}/{group_name}/messages")
     async def get_group_messages(request: Request, course_id: str, group_name: str) -> dict[str, Any]:

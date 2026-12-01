@@ -7,6 +7,12 @@ import httpx
 
 from . import fast_json as json
 from .config import AIConfig
+from .llm_gateway import (
+    GATEWAY_TELEMETRY,
+    normalize_new_api_v1_base,
+    post_chat_completions_same_model,
+    stream_openai_with_continuation,
+)
 
 
 class AIError(Exception):
@@ -97,7 +103,9 @@ def _select_model(cfg: AIConfig, tier: str | None) -> str:
 
 
 def _openai_endpoint(cfg: AIConfig) -> tuple[str, dict[str, str]]:
-    if cfg.base_url:
+    if cfg.provider == "newapi":
+        base = normalize_new_api_v1_base(cfg.base_url) or "http://127.0.0.1:3000/v1"
+    elif cfg.base_url:
         base = cfg.base_url
     elif cfg.provider == "openrouter":
         base = "https://openrouter.ai/api/v1"
@@ -196,21 +204,25 @@ async def stream_ai_text(
                             yield str(delta["text"])
             return
 
-        # openai / openrouter
+        # openai / openrouter / newapi (строго на той же модели, с повторами и бесшовной доклейкой стрима)
         url, headers = _openai_endpoint(cfg)
         msgs = ([{"role": "system", "content": system_prompt}] if system_prompt else []) + turns
-        payload = {"model": model, "messages": msgs, "stream": True}
-        async with client.stream("POST", url, headers=headers, json=payload) as resp:
-            if resp.status_code >= 400:
-                raise _map_http_error(resp.status_code)
-            async for event in _iter_sse_json(resp):
-                for choice in event.get("choices") or []:
-                    delta = choice.get("delta") or {}
-                    txt = delta.get("content")
-                    if txt:
-                        yield str(txt)
+        max_pre = 2 if cfg.provider == "newapi" else 1
+        async for chunk in stream_openai_with_continuation(
+            client,
+            url=url,
+            headers=headers,
+            model=model,
+            messages=msgs,
+            max_pre_stream_retries=max_pre,
+            max_continuations=2,
+            telemetry=GATEWAY_TELEMETRY,
+        ):
+            yield chunk
     except AIError:
         raise
+    except httpx.HTTPStatusError as exc:
+        raise _map_http_error(exc.response.status_code) from exc
     except httpx.TimeoutException as exc:
         raise AIError("upstream_timeout", "Превышено время ожидания ответа ИИ.", 504) from exc
     except httpx.HTTPError as exc:
@@ -267,7 +279,14 @@ async def complete_ai_json(
 
         url, headers = _openai_endpoint(cfg)
         msgs = ([{"role": "system", "content": system_prompt}] if system_prompt else []) + turns
-        resp = await client.post(url, headers=headers, json={"model": model, "messages": msgs})
+        resp = await post_chat_completions_same_model(
+            client,
+            url=url,
+            headers=headers,
+            payload={"model": model, "messages": msgs},
+            max_retries=2 if cfg.provider == "newapi" else 1,
+            telemetry=GATEWAY_TELEMETRY,
+        )
         if resp.status_code >= 400:
             raise _map_http_error(resp.status_code)
         body = resp.json()

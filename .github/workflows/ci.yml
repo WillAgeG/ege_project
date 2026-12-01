@@ -24,7 +24,7 @@ jobs:
           node-version: "22"
 
       - name: Install Python dependencies
-        run: python -m pip install -r requirements.txt pytest
+        run: python -m pip install -r requirements.txt pytest pytest-xdist
 
       - name: Run backend tests
         run: pytest -q

@@ -8,9 +8,15 @@ import json
 import secrets
 import socketserver
 import threading
+import time
 from typing import Any, Callable
 
-from .mcp_registry import LLM_ALLOWED_TOOL_NAMES, list_mcp_tools
+from .mcp_registry import DISPATCH_ALLOWED_TOOL_NAMES, LEGACY_TOOL_ALIASES, list_mcp_tools
+from .mcp_resources import (
+    list_mcp_resource_templates,
+    list_mcp_resources,
+    read_mcp_resource,
+)
 
 
 _MAX_MCP_TOOL_JSON_CHARS = 14000
@@ -31,33 +37,54 @@ class DshTurnContext:
     trace_id: str
     now_date: Any
     project_context: dict[str, Any] | None = None
+    attachment_text: str | None = None
+    attachment_filename: str | None = None
+    allowed_tools: frozenset[str] | None = None
+    strict_tool_gate: bool = False
     artifacts: dict[str, Any] = field(default_factory=dict)
     on_event: Callable[[dict[str, Any]], None] | None = None
 
 
+def _slim_topics_plan_list(tplan: list[Any]) -> list[dict[str, Any]]:
+    slim_topics: list[dict[str, Any]] = []
+    for item in tplan[:16]:
+        if not isinstance(item, dict):
+            continue
+        slim_item = {
+            k: v
+            for k, v in item.items()
+            if k not in {"blocks", "templateSteps", "steps", "html"}
+        }
+        if isinstance(item.get("steps"), list):
+            slim_item["stepsCount"] = len(item["steps"])
+        if isinstance(item.get("templateSteps"), list):
+            slim_item["stepsCount"] = len(item["templateSteps"])
+        slim_topics.append(slim_item)
+    return slim_topics
+
+
 def _compact_tool_result_for_llm(raw_res: Any) -> dict[str, Any]:
-    """Сжимает тяжёлые вложенные поля (`templateSteps`/`blocks`) перед отправкой обратно в `dsh`, сохраняя полные артефакты в памяти сервера."""
+    """Сжимает тяжёлые вложенные поля (`templateSteps`/`blocks`/`steps`) перед отправкой обратно в `dsh`/LLM, сохраняя полные артефакты в памяти сервера."""
     if not isinstance(raw_res, dict):
         return {"ok": True, "result": str(raw_res)[:2000]}
     compact = dict(raw_res)
+    compact.pop("uiBlock", None)
+    compact.pop("uiBlocks", None)
     cp = compact.get("courseProposal")
     if isinstance(cp, dict):
         cp_copy = dict(cp)
         tplan = cp_copy.get("topicsPlan")
         if isinstance(tplan, list):
-            slim_topics: list[dict[str, Any]] = []
-            for item in tplan[:16]:
-                if not isinstance(item, dict):
-                    continue
-                slim_item = {
-                    k: v
-                    for k, v in item.items()
-                    if k not in {"blocks", "templateSteps", "steps", "html"}
-                }
-                if "templateSteps" in item and isinstance(item["templateSteps"], list):
-                    slim_item["stepsCount"] = len(item["templateSteps"])
-                slim_topics.append(slim_item)
-            cp_copy["topicsPlan"] = slim_topics
+            cp_copy["topicsPlan"] = _slim_topics_plan_list(tplan)
+        dc = cp_copy.get("draftContent")
+        if isinstance(dc, dict):
+            dc_copy = dict(dc)
+            dc_tp = dc_copy.get("topicsPlan")
+            if isinstance(dc_tp, list):
+                dc_copy["topicsPlan"] = _slim_topics_plan_list(dc_tp)
+            if isinstance(dc_copy.get("contentMd"), str) and len(dc_copy["contentMd"]) > 2000:
+                dc_copy["contentMd"] = dc_copy["contentMd"][:2000] + "…"
+            cp_copy["draftContent"] = dc_copy
         for big_key in ("templateSteps", "steps", "blocks"):
             if isinstance(cp_copy.get(big_key), list):
                 cp_copy[f"{big_key}Count"] = len(cp_copy[big_key])
@@ -85,16 +112,16 @@ def _compact_tool_result_for_llm(raw_res: Any) -> dict[str, Any]:
 
 def _normalize_mcp_tool_name(raw_name: str) -> str:
     clean = str(raw_name or "").strip()
-    if clean in LLM_ALLOWED_TOOL_NAMES:
+    if clean in DISPATCH_ALLOWED_TOOL_NAMES:
         return clean
     for prefix in ("mcp__vektor__", "vektor__", "vektor/"):
         if clean.startswith(prefix):
             cand = clean[len(prefix) :]
-            if cand in LLM_ALLOWED_TOOL_NAMES:
+            if cand in DISPATCH_ALLOWED_TOOL_NAMES:
                 return cand
     if "__" in clean:
         tail = clean.rsplit("__", 1)[-1]
-        if tail in LLM_ALLOWED_TOOL_NAMES:
+        if tail in DISPATCH_ALLOWED_TOOL_NAMES:
             return tail
     return clean
 
@@ -111,11 +138,14 @@ class VektorMcpHttpBridge:
         self,
         *,
         tool_executor: Callable[[str, dict[str, Any], DshTurnContext], dict[str, Any]] | None = None,
+        store: Any = None,
     ) -> None:
         self._tool_executor = tool_executor
+        self._store = store
         self._token = secrets.token_hex(24)
         self._lock = threading.Lock()
         self._channel_modes: dict[str, str] = {}
+        self._channel_owners: dict[str, str] = {}
         self._turns: dict[str, DshTurnContext | None] = {}
         self._server: _LoopbackMcpServer | None = None
         self._thread: threading.Thread | None = None
@@ -127,6 +157,14 @@ class VektorMcpHttpBridge:
     ) -> None:
         with self._lock:
             self._tool_executor = tool_executor
+
+    def set_store(self, store: Any) -> None:
+        with self._lock:
+            self._store = store
+
+    def _get_store(self) -> Any:
+        with self._lock:
+            return self._store
 
     def auth_header(self) -> str:
         return f"Bearer {self._token}"
@@ -219,7 +257,10 @@ class VektorMcpHttpBridge:
                                 "id": rpc_id,
                                 "result": {
                                     "protocolVersion": "2025-03-26",
-                                    "capabilities": {"tools": {"listChanged": False}},
+                                    "capabilities": {
+                                        "tools": {"listChanged": False},
+                                        "resources": {"subscribe": False, "listChanged": False},
+                                    },
                                     "serverInfo": {"name": "vektor-mcp", "version": "1.0.0"},
                                 },
                             },
@@ -228,6 +269,102 @@ class VektorMcpHttpBridge:
 
                     if method == "ping":
                         self._send_json(200, {"jsonrpc": "2.0", "id": rpc_id, "result": {}})
+                        return
+
+                    if method == "resources/list":
+                        store_obj = bridge._get_store()
+                        ctx = bridge.get_turn_context(chan)
+                        eff_owner = (ctx.owner_id if ctx else None) or bridge.get_channel_owner(chan)
+                        if store_obj is None or not eff_owner:
+                            self._send_json(200, {"jsonrpc": "2.0", "id": rpc_id, "result": {"resources": []}})
+                            return
+                        try:
+                            res = list_mcp_resources(store_obj, eff_owner, include_ui_meta=False)
+                            self._send_json(200, {"jsonrpc": "2.0", "id": rpc_id, "result": res})
+                        except Exception as exc:  # noqa: BLE001
+                            self._send_json(
+                                200,
+                                {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": -32602, "message": str(exc)}},
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            self._send_json(
+                                200,
+                                {
+                                    "jsonrpc": "2.0",
+                                    "id": rpc_id,
+                                    "error": {"code": -32603, "message": f"Ошибка чтения ресурса: {type(exc).__name__}"},
+                                },
+                            )
+                        return
+
+                    if method == "resources/templates/list":
+                        res = list_mcp_resource_templates(include_ui_meta=False)
+                        self._send_json(200, {"jsonrpc": "2.0", "id": rpc_id, "result": res})
+                        return
+
+                    if method == "resources/read":
+                        store_obj = bridge._get_store()
+                        ctx = bridge.get_turn_context(chan)
+                        eff_owner = (ctx.owner_id if ctx else None) or bridge.get_channel_owner(chan)
+                        uri = str(params.get("uri") or "").strip()
+                        if store_obj is None or not eff_owner:
+                            self._send_json(
+                                200,
+                                {
+                                    "jsonrpc": "2.0",
+                                    "id": rpc_id,
+                                    "error": {"code": -32602, "message": "Контекст владельца для чтения ресурса недоступен."},
+                                },
+                            )
+                            return
+                        t0 = time.monotonic()
+                        try:
+                            res = read_mcp_resource(store_obj, eff_owner, uri)
+                            req_id = ctx.request_id if ctx else "req-dsh-res"
+                            tr_id = ctx.trace_id if ctx else "tr-dsh-res"
+                            store_obj.record_trace(
+                                owner_id=eff_owner,
+                                request_id=req_id,
+                                trace_id=tr_id,
+                                tool_name="read_mcp_resource",
+                                status="ok",
+                                duration_ms=max(1, int(round((time.monotonic() - t0) * 1000))),
+                                source_refs=[uri],
+                            )
+                            if ctx is not None and isinstance(ctx.artifacts, dict):
+                                srcs = ctx.artifacts.setdefault("sources", [])
+                                if isinstance(srcs, list) and not any(isinstance(s, dict) and s.get("docId") == uri for s in srcs):
+                                    meta_title = str((res.get("meta") or {}).get("title") or uri)
+                                    srcs.append({"docId": uri, "docTitle": meta_title, "section": "MCP Resource"})
+                            self._send_json(
+                                200,
+                                {"jsonrpc": "2.0", "id": rpc_id, "result": {"contents": res["contents"]}},
+                            )
+                        except (ValueError, LookupError, PermissionError) as exc:
+                            req_id = ctx.request_id if ctx else "req-dsh-res"
+                            tr_id = ctx.trace_id if ctx else "tr-dsh-res"
+                            store_obj.record_trace(
+                                owner_id=eff_owner,
+                                request_id=req_id,
+                                trace_id=tr_id,
+                                tool_name="read_mcp_resource",
+                                status="error",
+                                duration_ms=max(1, int(round((time.monotonic() - t0) * 1000))),
+                                source_refs=[uri] if uri else [],
+                            )
+                            self._send_json(
+                                200,
+                                {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": -32602, "message": str(exc)}},
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            self._send_json(
+                                200,
+                                {
+                                    "jsonrpc": "2.0",
+                                    "id": rpc_id,
+                                    "error": {"code": -32603, "message": f"Ошибка чтения ресурса: {type(exc).__name__}"},
+                                },
+                            )
                         return
 
                     if method == "tools/list":
@@ -270,7 +407,43 @@ class VektorMcpHttpBridge:
                             )
                             return
                         try:
-                            raw_res = executor(tname, dict(targs), ctx)
+                            canonical_tname = "prepare_publish" if tname in LEGACY_TOOL_ALIASES else tname
+                            eff_tname = canonical_tname
+                            if ctx.allowed_tools is not None and eff_tname not in ctx.allowed_tools:
+                                if not ctx.strict_tool_gate and eff_tname == "show_schedule_card":
+                                    eff_tname = "get_schedule"
+                                elif not ctx.strict_tool_gate and eff_tname == "show_course_requirements":
+                                    eff_tname = "search_course"
+                                elif not ctx.strict_tool_gate and eff_tname in {"get_schedule", "search_course", "get_current_time"}:
+                                    pass
+                                else:
+                                    self._send_json(
+                                        200,
+                                        {
+                                            "jsonrpc": "2.0",
+                                            "id": rpc_id,
+                                            "result": {
+                                                "isError": True,
+                                                "content": [
+                                                    {
+                                                        "type": "text",
+                                                        "text": json.dumps(
+                                                            {
+                                                                "ok": False,
+                                                                "blockedByTurnPolicy": True,
+                                                                "tool": canonical_tname,
+                                                                "allowedTools": sorted(ctx.allowed_tools),
+                                                                "error": f"Инструмент «{canonical_tname}» не разрешён политикой текущего хода.",
+                                                            },
+                                                            ensure_ascii=False,
+                                                        ),
+                                                    }
+                                                ],
+                                            },
+                                        },
+                                    )
+                                    return
+                            raw_res = executor(eff_tname, dict(targs), ctx)
                             compact_res = _compact_tool_result_for_llm(raw_res)
                             is_err = isinstance(raw_res, dict) and (raw_res.get("ok") is False)
                             self._send_json(
@@ -323,7 +496,7 @@ class VektorMcpHttpBridge:
             srv = _LoopbackMcpServer(("127.0.0.1", 0), _Handler)
             self._server = srv
             self._port = int(srv.server_address[1])
-            th = threading.Thread(target=srv.serve_forever, daemon=True, name="vektor-dsh-mcp-bridge")
+            th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True, name="vektor-dsh-mcp-bridge")
             th.start()
             self._thread = th
             return self._port
@@ -332,21 +505,28 @@ class VektorMcpHttpBridge:
         with self._lock:
             return self._tool_executor
 
-    def register_channel(self, channel_id: str, agent_mode: str) -> str:
+    def register_channel(self, channel_id: str, agent_mode: str, owner_id: str | None = None) -> str:
         port = self.ensure_started()
         eff_mode = "chat" if str(agent_mode or "").strip().lower() == "chat" else "work"
         with self._lock:
             self._channel_modes[channel_id] = eff_mode
+            if owner_id is not None and str(owner_id).strip():
+                self._channel_owners[channel_id] = str(owner_id).strip()
         return f"http://127.0.0.1:{port}/mcp/{channel_id}"
 
     def unregister_channel(self, channel_id: str) -> None:
         with self._lock:
             self._channel_modes.pop(channel_id, None)
+            self._channel_owners.pop(channel_id, None)
             self._turns.pop(channel_id, None)
 
     def get_channel_mode(self, channel_id: str) -> str:
         with self._lock:
             return self._channel_modes.get(channel_id, "work")
+
+    def get_channel_owner(self, channel_id: str) -> str:
+        with self._lock:
+            return self._channel_owners.get(channel_id, "")
 
     def set_turn_context(self, channel_id: str, ctx: DshTurnContext | None) -> None:
         with self._lock:
@@ -367,6 +547,7 @@ class VektorMcpHttpBridge:
             self._thread = None
             self._port = 0
             self._channel_modes.clear()
+            self._channel_owners.clear()
             self._turns.clear()
         if srv is not None:
             try:

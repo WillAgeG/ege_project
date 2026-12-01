@@ -375,11 +375,11 @@
   function viewProfile() {
     const prof = profile();
     const isTutor = ui.role === "tutor";
-    const authed = typeof isUserAuthenticated === "function" ? isUserAuthenticated() : Boolean(store.user || ui.demoAuthed);
-    const isDemo = Boolean(!store.user && (ui.demoAuthed || ui.guest));
+    const authed = typeof isUserAuthenticated === "function" ? isUserAuthenticated() : Boolean(store.user);
+    const isDemo = false;
     const showSetupNotif = typeof needsPrepSetup === "function"
       ? needsPrepSetup()
-      : Boolean(!isTutor && store.ready && (!prof.exists || prof.prepSetupPending) && store.error !== "readonly" && (!store.backend || store.user || ui.guest));
+      : Boolean(!isTutor && store.ready && (!prof.exists || prof.prepSetupPending) && store.error !== "readonly" && (!store.backend || store.user));
     const setupNotifHTML = showSetupNotif
       ? `<section class="card profile-setup-notif${ui.prepSetupOpen ? " is-open" : ""}" id="profile-setup-notif" aria-label="Настройка подготовки">
           <div class="profile-setup-bar">
@@ -388,7 +388,7 @@
                 <span class="chip notif num">+1</span>
                 <b>Давай настроим подготовку</b>
               </div>
-              <span class="small muted">Выберите предметы и целевые баллы — раздел «Учёба» и отсчёты подстроятся под вас</span>
+              <span class="small muted">Выберите предметы и целевые баллы — курсы и отсчёты подстроятся под вас</span>
             </div>
             <button type="button" class="btn soft sm profile-setup-btn" data-a="prep-setup-toggle" aria-expanded="${ui.prepSetupOpen ? "true" : "false"}">${ui.prepSetupOpen ? "Свернуть" : "Настроить"}</button>
           </div>
@@ -539,7 +539,38 @@
         ${!isTutor ? `<fieldset class="stu-notch-field is-textarea">
           <legend><label for="pf-goal">О себе и цели подготовки</label></legend>
           <textarea class="stu-notch-textarea" id="pf-goal" name="goal" rows="2" maxlength="200" data-d="pf.goal" placeholder="Например: ЕГЭ по профилю и физике на 85+, удобны занятия вечером">${esc(curGoal)}</textarea>
-        </fieldset>` : ""}
+        </fieldset>
+        <div class="stu-acc-prep-block">
+          ${(() => {
+            const pfCatalog = ALL_STUDY_SUBJECTS || SUBJECT_META;
+            const pfPickedIds = Array.isArray(ui.drafts && ui.drafts["pf.subjects"]) && ui.drafts["pf.subjects"].length
+              ? ui.drafts["pf.subjects"]
+              : (Array.isArray(prof.subjects) && prof.subjects.length ? prof.subjects : SUBJECT_META.map((s) => s.id));
+            const pfPickedMeta = pfPickedIds.map((id) => (STUDY_SUBJ_MAP && STUDY_SUBJ_MAP[id]) || pfCatalog.find((s) => s.id === id)).filter(Boolean);
+            return `<div class="label">Предметы для подготовки</div>
+            <div class="chip-rail prep-subj-picker" role="group" aria-label="Предметы для подготовки">
+              ${pfCatalog.map((s) => {
+                const on = pfPickedIds.includes(s.id);
+                return `<button type="button" class="chip-btn prep-subj-chip${on ? " on" : ""}" data-a="pf-subj-toggle" data-sid="${s.id}" aria-pressed="${on}"><i class="dot" style="background:${s.color || `var(--c-${s.id})`}"></i><span>${esc(s.name)}</span></button>`;
+              }).join("")}
+            </div>
+            <div class="stu-notch-group">
+              <div class="label">Целевые баллы</div>
+              <div class="stu-notch-grid">${pfPickedMeta.map((s) => {
+                const fbT = (prof.targets && prof.targets[s.id] != null) ? prof.targets[s.id] : (s.target || 80);
+                return `<fieldset class="stu-notch-field"><legend><label for="pf-t-${s.id}">${esc(s.name)}</label></legend><input class="stu-notch-input num" type="number" min="0" max="100" inputmode="numeric" id="pf-t-${s.id}" data-d="pf.t.${s.id}" value="${esc(draft("pf.t." + s.id, fbT))}"></fieldset>`;
+              }).join("")}</div>
+            </div>
+            <div class="stu-notch-group">
+              <div class="label">Даты экзаменов</div>
+              <div class="stu-notch-grid is-dates">${pfPickedMeta.map((s) => {
+                const fbE = (prof.exams && prof.exams[s.id]) || s.examDate || "";
+                return `<fieldset class="stu-notch-field"><legend><label for="pf-e-${s.id}">${esc(s.name)}</label></legend><input class="stu-notch-input is-date num" type="date" id="pf-e-${s.id}" data-d="pf.e.${s.id}" value="${esc(draft("pf.e." + s.id, fbE))}"></fieldset>`;
+              }).join("")}</div>
+            </div>`;
+          })()}
+          <p class="hint" style="margin:0">Сейчас стоят даты из проекта расписания ЕГЭ-2027. Когда расписание утвердят, поправь их здесь — план и отсчёты обновятся.</p>
+        </div>` : ""}
         <div class="stu-acc-edit-actions">
           <button type="submit" class="btn sm">${icon("check")}<span>Сохранить аккаунт</span></button>
           <button type="button" class="btn ghost sm" data-a="pf-account-edit-cancel">Отмена</button>
@@ -552,39 +583,7 @@
     return `${topActionBtn ? `<div class="head stu-page-head">${topActionBtn}</div>` : ""}
       ${heroCardHTML}
       ${setupNotifHTML}
-      ${store.backend && store.user ? accountCard() : ""}
-      <form class="card pad form stu-profile-form" data-f="profile">
-        ${(() => {
-          const pfCatalog = ALL_STUDY_SUBJECTS || SUBJECT_META;
-          const pfPickedIds = Array.isArray(ui.drafts && ui.drafts["pf.subjects"]) && ui.drafts["pf.subjects"].length
-            ? ui.drafts["pf.subjects"]
-            : (Array.isArray(prof.subjects) && prof.subjects.length ? prof.subjects : SUBJECT_META.map((s) => s.id));
-          const pfPickedMeta = pfPickedIds.map((id) => (STUDY_SUBJ_MAP && STUDY_SUBJ_MAP[id]) || pfCatalog.find((s) => s.id === id)).filter(Boolean);
-          return `<div class="label">Предметы в разделе «Учёба»</div>
-          <div class="chip-rail prep-subj-picker" role="group" aria-label="Предметы в разделе Учёба">
-            ${pfCatalog.map((s) => {
-              const on = pfPickedIds.includes(s.id);
-              return `<button type="button" class="chip-btn prep-subj-chip${on ? " on" : ""}" data-a="pf-subj-toggle" data-sid="${s.id}" aria-pressed="${on}"><i class="dot" style="background:${s.color || `var(--c-${s.id})`}"></i><span>${esc(s.name)}</span></button>`;
-            }).join("")}
-          </div>
-          <div class="stu-notch-group">
-            <div class="label">Целевые баллы</div>
-            <div class="stu-notch-grid">${pfPickedMeta.map((s) => {
-              const fbT = (prof.targets && prof.targets[s.id] != null) ? prof.targets[s.id] : (s.target || 80);
-              return `<fieldset class="stu-notch-field"><legend><label for="pf-t-${s.id}">${esc(s.name)}</label></legend><input class="stu-notch-input num" type="number" min="0" max="100" inputmode="numeric" id="pf-t-${s.id}" data-d="pf.t.${s.id}" value="${esc(draft("pf.t." + s.id, fbT))}"></fieldset>`;
-            }).join("")}</div>
-          </div>
-          <div class="stu-notch-group">
-            <div class="label">Даты экзаменов</div>
-            <div class="stu-notch-grid is-dates">${pfPickedMeta.map((s) => {
-              const fbE = (prof.exams && prof.exams[s.id]) || s.examDate || "";
-              return `<fieldset class="stu-notch-field"><legend><label for="pf-e-${s.id}">${esc(s.name)}</label></legend><input class="stu-notch-input is-date num" type="date" id="pf-e-${s.id}" data-d="pf.e.${s.id}" value="${esc(draft("pf.e." + s.id, fbE))}"></fieldset>`;
-            }).join("")}</div>
-          </div>`;
-        })()}
-        <p class="hint">Сейчас стоят даты из проекта расписания ЕГЭ-2027. Когда расписание утвердят, поправь их здесь — план и отсчёты обновятся.</p>
-        <div><button class="btn stu-save-btn" type="submit">Сохранить профиль</button></div>
-      </form>
+      ${EGE.ui && typeof EGE.ui.workspaceModeCardHTML === "function" ? EGE.ui.workspaceModeCardHTML() : ""}
       <section class="card pad stu-linked-card" id="stu-linked-accounts" aria-label="Привязанные аккаунты">
         <h2 class="h2">Привязанные аккаунты</h2>
         <div class="stu-link-list">
@@ -686,11 +685,10 @@
       ${dataCard()}`;
   }
   function dataCard() {
-    const isDemo = Boolean(!store.user && (ui.demoAuthed || ui.guest));
     const whereShort = store.mode === "cloud"
       ? (store.backend ? "Сохраняются в аккаунте" : "Сохраняются в облаке")
       : store.mode === "local"
-        ? (isDemo ? "Демо · локально в браузере" : (store.backend ? "Локально до входа" : "Локально в браузере"))
+        ? (store.backend ? "Локально до входа" : "Локально в браузере")
         : "Подключение…";
     const cf = ui.confirm;
     return `<section class="card pad stu-data-card">

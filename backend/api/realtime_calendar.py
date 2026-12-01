@@ -34,7 +34,7 @@ class RealtimePublishPayload(BaseModel):
 
 
 class CalendarSyncPayload(BaseModel):
-    tutorSlug: str = Field(default="anna-sokolova", min_length=1, max_length=120)
+    tutorSlug: str = Field(default="", max_length=120)
     tutorName: str = Field(default="Преподаватель Вектор", max_length=120)
     city: str = Field(default="Якутск", max_length=64)
     timezone: str = Field(default="UTC+9", max_length=64)
@@ -43,7 +43,7 @@ class CalendarSyncPayload(BaseModel):
 
 
 class CalendarImportPayload(BaseModel):
-    tutorSlug: str = Field(default="anna-sokolova", min_length=1, max_length=120)
+    tutorSlug: str = Field(default="", max_length=120)
     tutorName: str = Field(default="Преподаватель Вектор", max_length=120)
     city: str = Field(default="Якутск", max_length=64)
     timezone: str = Field(default="UTC+9", max_length=64)
@@ -51,6 +51,26 @@ class CalendarImportPayload(BaseModel):
     icsUrl: str | None = Field(default=None, max_length=2000)
     openSlots: dict[str, list[str]] = Field(default_factory=dict)
     lessons: list[dict[str, Any]] = Field(default_factory=list)
+
+
+def _resolve_tutor_slug(db: Any, user: Any, raw_slug: str) -> str:
+    slug = str(raw_slug or "").strip()
+    if slug:
+        return slug
+    if db is not None and user is not None and hasattr(db, "list_tutor_ids_for_user"):
+        try:
+            owned = [str(tid).strip() for tid in db.list_tutor_ids_for_user(int(user.id)) if str(tid).strip()]
+            if owned:
+                return owned[0]
+        except Exception:
+            pass
+    raise HTTPException(
+        status_code=400,
+        detail={
+            "code": "tutor_slug_required",
+            "message": "Укажите tutorSlug календаря или создайте анкету преподавателя.",
+        },
+    )
 
 
 _PRIVATE_EVENT_PREFIXES = (
@@ -369,15 +389,16 @@ def create_realtime_calendar_router(settings: Settings) -> APIRouter:
             websocket.app.state.realtime.unsubscribe(sub_id)
 
     @router.get("/api/calendar/state")
-    async def calendar_state(request: Request, tutor_slug: str = "anna-sokolova") -> dict[str, Any]:
+    async def calendar_state(request: Request, tutor_slug: str = "") -> dict[str, Any]:
         user = require_tutor(request, settings)
-        cal_state = request.app.state.db.get_calendar_by_slug(tutor_slug)
-        _assert_calendar_owner(request.app.state.db, user, tutor_slug, existing_cal=cal_state)
+        resolved_slug = _resolve_tutor_slug(request.app.state.db, user, tutor_slug)
+        cal_state = request.app.state.db.get_calendar_by_slug(resolved_slug)
+        _assert_calendar_owner(request.app.state.db, user, resolved_slug, existing_cal=cal_state)
         if not cal_state:
             return {
                 "ok": True,
                 "synced": False,
-                "tutorSlug": tutor_slug,
+                "tutorSlug": resolved_slug,
                 "timezone": "UTC+9",
                 "ianaTimezone": "Asia/Yakutsk",
                 "openSlots": {},
@@ -402,16 +423,17 @@ def create_realtime_calendar_router(settings: Settings) -> APIRouter:
     @router.put("/api/calendar/sync")
     async def calendar_sync(payload: CalendarSyncPayload, request: Request) -> dict[str, Any]:
         user = require_tutor(request, settings)
-        _assert_calendar_owner(request.app.state.db, user, payload.tutorSlug)
+        tutor_slug = _resolve_tutor_slug(request.app.state.db, user, payload.tutorSlug)
+        _assert_calendar_owner(request.app.state.db, user, tutor_slug)
         tz_code, iana_name, _, _ = resolve_timezone_info(payload.timezone, payload.city)
         events = normalize_lessons_to_events(
             payload.lessons,
-            tutor_slug=payload.tutorSlug,
+            tutor_slug=tutor_slug,
             timezone_str=tz_code,
             city=payload.city,
         )
         cal_state = request.app.state.db.upsert_calendar_sync(
-            tutor_slug=payload.tutorSlug,
+            tutor_slug=tutor_slug,
             user_id=user.id,
             tutor_name=payload.tutorName,
             city=payload.city,
@@ -459,7 +481,8 @@ def create_realtime_calendar_router(settings: Settings) -> APIRouter:
         limiter = getattr(request.app.state, "limiter", None)
         if limiter is not None:
             limiter.check(f"cal_import:{int(user.id)}", 15, 300)
-        _assert_calendar_owner(request.app.state.db, user, payload.tutorSlug)
+        tutor_slug = _resolve_tutor_slug(request.app.state.db, user, payload.tutorSlug)
+        _assert_calendar_owner(request.app.state.db, user, tutor_slug)
         tz_code, iana_name, _, _ = resolve_timezone_info(payload.timezone, payload.city)
         ics_text = (payload.icsText or "").strip()
         external_url = (payload.icsUrl or "").strip() or None
@@ -496,19 +519,19 @@ def create_realtime_calendar_router(settings: Settings) -> APIRouter:
         if payload.lessons:
             events_to_save: list[dict[str, Any]] | None = normalize_lessons_to_events(
                 payload.lessons,
-                tutor_slug=payload.tutorSlug,
+                tutor_slug=tutor_slug,
                 timezone_str=tz_code,
                 city=payload.city,
             )
             events_for_conflicts = events_to_save
         else:
-            existing = request.app.state.db.get_calendar_by_slug(payload.tutorSlug)
+            existing = request.app.state.db.get_calendar_by_slug(tutor_slug)
             events_to_save = None
             events_for_conflicts = (existing or {}).get("events") or []
 
         conflicts = detect_busy_conflicts(events_for_conflicts, busy_slots)
         cal_state = request.app.state.db.upsert_calendar_sync(
-            tutor_slug=payload.tutorSlug,
+            tutor_slug=tutor_slug,
             user_id=user.id,
             tutor_name=payload.tutorName,
             city=payload.city,
@@ -530,7 +553,7 @@ def create_realtime_calendar_router(settings: Settings) -> APIRouter:
             event_type="calendar.synced",
             title="Календарь синхронизирован",
             message=f"Импортировано слотов: {len(busy_slots)} ({tz_code})",
-            tutor_slug=payload.tutorSlug,
+            tutor_slug=tutor_slug,
             payload={
                 "userId": int(user.id),
                 "timezone": tz_code,

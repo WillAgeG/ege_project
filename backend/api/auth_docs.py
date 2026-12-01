@@ -25,7 +25,7 @@ from ..fast_json import FastORJSONResponse
 from ..ai import AIError, complete_ai_json, stream_ai_text
 from ..config import Settings
 from ..otp_delivery import OtpDeliveryService
-from databases.sqlite.store import User, hash_token
+from databases.common import User, hash_token
 
 
 class RateLimiter:
@@ -104,6 +104,7 @@ class PhoneOtpSendPayload(BaseModel):
     country: str = Field(default="RU", max_length=12)
     channel: str = Field(default="wa", max_length=16)
     mode: str = Field(default="login", max_length=16)
+    role: str = Field(default="student", max_length=16)
     inviteCode: str = Field(default="", max_length=128)
     resend: bool = Field(default=False)
 
@@ -117,6 +118,11 @@ class PhoneOtpVerifyPayload(BaseModel):
     inviteCode: str = Field(default="", max_length=128)
     authProvider: str = Field(default="phone", max_length=24)
     displayName: str = Field(default="", max_length=64)
+
+
+class PhoneDirectSavePayload(BaseModel):
+    phone: str = Field(..., min_length=1, max_length=36)
+    country: str = Field(default="RU", max_length=12)
 
 
 class PhoneOtpStore:
@@ -167,23 +173,17 @@ class PhoneOtpStore:
         mode: str = "login",
         resend: bool = False,
         invite_ok: bool = False,
-        dev_demo_mode: bool = True,
+        dev_demo_mode: bool = False,
     ) -> str:
+        del dev_demo_mode
         db = self._db()
         if db is not None:
             prev = db.get_phone_otp(digits)
-            if dev_demo_mode:
-                if resend and prev and hmac.compare_digest(str(prev.get("codeHash") or ""), self._otp_hash(digits, "4829")):
-                    code = "7391"
-                else:
-                    code = "4829"
-            else:
-                prev_hash = str(prev.get("codeHash") or "") if resend and prev else ""
-                while True:
-                    code = f"{secrets.randbelow(10000):04d}"
-                    if code not in ("4829", "7391"):
-                        if not prev_hash or not hmac.compare_digest(self._otp_hash(digits, code), prev_hash):
-                            break
+            prev_hash = str(prev.get("codeHash") or "") if resend and prev else ""
+            while True:
+                code = f"{secrets.randbelow(10000):04d}"
+                if not prev_hash or not hmac.compare_digest(self._otp_hash(digits, code), prev_hash):
+                    break
             db.upsert_phone_otp(
                 digits,
                 code_hash=self._otp_hash(digits, code),
@@ -198,17 +198,11 @@ class PhoneOtpStore:
         with self._lock:
             self._prune_locked(now)
             prev = self._records.get(digits)
-            if dev_demo_mode:
-                if resend and prev and prev.get("code") == "4829":
-                    code = "7391"
-                else:
-                    code = "4829"
-            else:
-                prev_code = str(prev.get("code") or "") if resend and prev else ""
-                while True:
-                    code = f"{secrets.randbelow(10000):04d}"
-                    if code not in ("4829", "7391") and code != prev_code:
-                        break
+            prev_code = str(prev.get("code") or "") if resend and prev else ""
+            while True:
+                code = f"{secrets.randbelow(10000):04d}"
+                if code != prev_code:
+                    break
             self._records[digits] = {
                 "code": code,
                 "channel": channel,
@@ -332,6 +326,23 @@ def _otp_channel_name(channel: str) -> str:
     if channel == "sms":
         return "SMS"
     return "WhatsApp"
+
+
+def _otp_delivery_error_message(error_code: str | None) -> str:
+    err = str(error_code or "").upper()
+    if "PHONE_NUMBER_INVALID" in err:
+        return "Некорректный номер телефона для Telegram. Проверьте формат (+7 ...)."
+    if "PHONE_NUMBER_NOT_FOUND" in err or "NO_TELEGRAM" in err:
+        return "К этому номеру не привязан аккаунт Telegram. Попробуйте другой номер или SMS."
+    if "FLOOD_WAIT" in err:
+        return "Слишком много запросов кода. Подождите минуту и попробуйте снова."
+    if "BALANCE_NOT_ENOUGH" in err:
+        return "Временно недоступна отправка кодов в Telegram (недостаточно средств на балансе шлюза)."
+    if "ACCESS_TOKEN_INVALID" in err or "UNAUTHORIZED" in err:
+        return "Ошибка настройки Telegram Gateway (проверьте токен)."
+    if "SENDER_USERNAME" in err:
+        return "Ошибка настройки отправителя Telegram Gateway (проверьте TELEGRAM_GATEWAY_SENDER_USERNAME)."
+    return "Не удалось доставить код подтверждения. Попробуйте другой канал (Telegram / WhatsApp / SMS) или повторите позже."
 
 
 class AIRequestPayload(BaseModel):
@@ -470,6 +481,8 @@ def serialize_user(user: User, db: Any | None = None) -> dict[str, Any]:
             },
             "telegram": {"connected": auth_prov == "telegram", "username": "", "botLinked": False},
         }
+    user_phone = str(getattr(user, "phone", "") or "").strip()
+    phone_verified = bool(getattr(user, "contact_verified", False))
     return {
         "id": user.id,
         "username": user.username,
@@ -478,6 +491,11 @@ def serialize_user(user: User, db: Any | None = None) -> dict[str, Any]:
         "avatarUrl": user.avatar_url,
         "authProvider": user.auth_provider,
         "role": getattr(user, "role", "student"),
+        "roles": list(getattr(user, "roles", ()) or (getattr(user, "role", "student"),)),
+        "isAdmin": bool(getattr(user, "is_admin", False) or str(getattr(user, "role", "")).lower() == "admin"),
+        "phone": user_phone,
+        "phoneVerified": phone_verified,
+        "contactVerified": phone_verified,
         "linkedProviders": linked_providers,
     }
 
@@ -551,17 +569,63 @@ def _telegram_bot_id(settings: Settings) -> str | None:
     return prefix if prefix.isdigit() else None
 
 
+def claim_pending_phone_subscription(
+    request: Request,
+    user_id: int,
+    phone_digits: str,
+) -> dict[str, Any] | None:
+    """Активирует предвыданную по номеру телефона подписку ИИ сразу при подтверждении/регистрации."""
+    clean_digits = str(phone_digits or "").strip()
+    uid = int(user_id or 0)
+    if not clean_digits or uid <= 0:
+        return None
+    ta_store = getattr(request.app.state, "teacher_agent_store", None)
+    if ta_store is None or not hasattr(ta_store, "claim_phone_subscription"):
+        return None
+    try:
+        return ta_store.claim_phone_subscription(clean_digits, uid)
+    except Exception:
+        return None
+
+
+def _check_not_blacklisted(db: Any, *, user_id: int | None = None, phone_digits: str = "") -> None:
+    if db is not None and hasattr(db, "is_user_blacklisted"):
+        if db.is_user_blacklisted(user_id=user_id, phone_digits=phone_digits):
+            raise HTTPException(
+                status_code=403,
+                detail={"code": "user_blacklisted", "message": "Доступ ограничен: аккаунт находится в чёрном списке."},
+            )
+
+
 def current_user(request: Request, settings: Settings) -> User | None:
     token = request.cookies.get(settings.session_cookie)
-    return request.app.state.db.get_user_by_token(token)
+    db = request.app.state.db
+    user = db.get_user_by_token(token)
+    if user is not None and hasattr(db, "is_user_blacklisted"):
+        pdig = _normalize_phone_digits(getattr(user, "phone", ""), "RU") if getattr(user, "phone", "") else ""
+        if db.is_user_blacklisted(user_id=int(user.id), phone_digits=pdig):
+            return None
+    return user
 
 
-def require_user(request: Request, settings: Settings) -> User:
+def require_user(request: Request, settings: Settings, *, allow_unverified_phone: bool = False) -> User:
     user = current_user(request, settings)
     if not user:
         raise HTTPException(
             status_code=401,
             detail={"code": "session_expired", "message": "Нужно войти в аккаунт."},
+        )
+    if (
+        not allow_unverified_phone
+        and bool(getattr(settings, "phone_verification_required", False))
+        and not bool(getattr(user, "contact_verified", False))
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "phone_verification_required",
+                "message": "Укажите номер телефона, чтобы продолжить работу в сервисе.",
+            },
         )
     return user
 
@@ -569,7 +633,11 @@ def require_user(request: Request, settings: Settings) -> User:
 def require_tutor(request: Request, settings: Settings) -> User:
     user = require_user(request, settings)
     role = str(getattr(user, "role", "student") or "student").strip().lower()
-    if role not in ("tutor", "admin"):
+    has_tutor = bool(
+        role in ("tutor", "admin")
+        or (hasattr(user, "has_role") and (user.has_role("tutor") or user.has_role("admin")))
+    )
+    if not has_tutor:
         raise HTTPException(
             status_code=403,
             detail={
@@ -608,27 +676,48 @@ def create_auth_docs_router(settings: Settings) -> APIRouter:
         db.ping()
         return {
             "ok": True,
-            "mode": "sqlite",
-            "sqlite": "ok",
-            "postgres": "disabled",
+            "mode": "postgres",
+            "postgres": "ok",
             "outboxPending": 0,
         }
 
     @router.get("/api/me")
     async def me(request: Request) -> dict[str, Any]:
         user = current_user(request, settings)
+        pay_enabled = bool(
+            (settings.payments.active_provider == "tbank" and settings.payments.tbank_configured)
+            or (settings.payments.active_provider == "pally" and settings.payments.pally_configured)
+            or (settings.payments.active_provider == "yookassa" and settings.payments.yookassa_configured)
+        )
+        eff_pay_provider = (
+            settings.payments.active_provider
+            if pay_enabled
+            else "none"
+        )
+        phone_req = bool(getattr(settings, "phone_verification_required", False))
         return {
             "user": serialize_user(user, request.app.state.db) if user else None,
             "ai": {"enabled": settings.ai.enabled, "provider": settings.ai.provider},
             "inviteRequired": bool(settings.invite_code),
-            "demoMode": bool(settings.dev_demo_mode),
+            "demoMode": False,
+            "phoneRequired": phone_req,
             "telegramBotUsername": settings.telegram.bot_username,
             "telegramBotId": _telegram_bot_id(settings),
             "payments": {
-                "provider": settings.payments.active_provider,
-                "enabled": bool(
-                    (settings.payments.active_provider == "pally" and settings.payments.pally_configured)
-                    or (settings.payments.active_provider == "yookassa" and settings.payments.yookassa_configured)
+                "provider": eff_pay_provider,
+                "enabled": pay_enabled,
+                "demoPaymentsAllowed": False,
+                "tbankEnabled": bool(
+                    settings.payments.active_provider == "tbank" and settings.payments.tbank_configured
+                ),
+                "tbankSandbox": bool(
+                    settings.payments.active_provider == "tbank" and settings.payments.tbank_is_sandbox
+                ),
+                "tbankLocalMock": bool(
+                    settings.payments.active_provider == "tbank"
+                    and settings.payments.tbank_sandbox
+                    and settings.payments.tbank_local_mock
+                    and not (settings.payments.tbank_terminal_key and settings.payments.tbank_password)
                 ),
                 "pallyEnabled": bool(
                     settings.payments.active_provider == "pally" and settings.payments.pally_configured
@@ -637,8 +726,14 @@ def create_auth_docs_router(settings: Settings) -> APIRouter:
                     settings.payments.active_provider == "yookassa" and settings.payments.yookassa_configured
                 ),
                 "receiptEnabled": bool(
-                    settings.payments.yookassa_receipt_enabled
-                    and settings.payments.active_provider == "yookassa"
+                    (
+                        settings.payments.yookassa_receipt_enabled
+                        and settings.payments.active_provider == "yookassa"
+                    )
+                    or (
+                        settings.payments.tbank_receipt_enabled
+                        and settings.payments.active_provider == "tbank"
+                    )
                 ),
             },
             "payouts": {
@@ -654,7 +749,7 @@ def create_auth_docs_router(settings: Settings) -> APIRouter:
                 "npdLive": settings.payouts.active_npd_provider in ("partner", "lknpd"),
             },
             "providers": {
-                "local": True,
+                "local": not phone_req,
                 "phone": True,
                 "google": settings.google.enabled,
                 "github": settings.github.enabled,
@@ -674,7 +769,7 @@ def create_auth_docs_router(settings: Settings) -> APIRouter:
 
     @router.get("/api/me/export")
     async def export_me(request: Request) -> FastORJSONResponse:
-        user = require_user(request, settings)
+        user = require_user(request, settings, allow_unverified_phone=True)
         data = request.app.state.db.export_user_data(user.id)
         return FastORJSONResponse(
             content=data,
@@ -692,7 +787,7 @@ def create_auth_docs_router(settings: Settings) -> APIRouter:
             settings.auth_rate_limit,
             settings.auth_rate_window_sec,
         )
-        user = require_user(request, settings)
+        user = require_user(request, settings, allow_unverified_phone=True)
         summary = request.app.state.db.delete_user_account(user.id)
         clear_session_cookie(response, request, settings)
         return {"ok": True, **summary}
@@ -713,6 +808,7 @@ def create_auth_docs_router(settings: Settings) -> APIRouter:
                     "message": "Введи корректный номер телефона для отправки кода в WhatsApp, Telegram или по SMS.",
                 },
             )
+        _check_not_blacklisted(request.app.state.db, phone_digits=digits)
         channel = _normalize_otp_channel(payload.channel)
         mode = "register" if (payload.mode or "").strip().lower() == "register" else "login"
         invite_ok = True
@@ -729,7 +825,7 @@ def create_auth_docs_router(settings: Settings) -> APIRouter:
             mode=mode,
             resend=bool(payload.resend),
             invite_ok=invite_ok,
-            dev_demo_mode=bool(settings.dev_demo_mode),
+            dev_demo_mode=False,
         )
         tg_svc = getattr(request.app.state, "telegram", None)
         otp_svc = getattr(request.app.state, "otp_delivery", None) or OtpDeliveryService(
@@ -743,16 +839,57 @@ def create_auth_docs_router(settings: Settings) -> APIRouter:
             telegram_bot=tg_svc,
             bot_api_enabled=bool(settings.telegram.bot_api_enabled),
         )
-        if not settings.dev_demo_mode and settings.otp.require_delivery and not delivery.delivered:
-            raise HTTPException(
-                status_code=503,
-                detail={
-                    "code": "otp_delivery_unavailable",
-                    "message": "Не удалось доставить код подтверждения. Попробуйте другой канал (WhatsApp / Telegram / SMS) или повторите позже.",
-                },
-            )
         clean_phone = payload.phone.strip() or f"+{digits}"
         channel_name = _otp_channel_name(channel)
+        if (
+            channel == "tg"
+            and not delivery.delivered
+            and settings.telegram.enabled
+            and not settings.otp.telegram_gateway_configured
+            and not (settings.otp.sms_fallback_enabled and settings.otp.active_sms_provider != "none")
+        ):
+            from .telegram import create_bot_auth_session_record, resolve_bot_auth_origin
+
+            cur = current_user(request, settings)
+            clean_role = normalize_oauth_role(payload.role)
+            bot_sess = create_bot_auth_session_record(
+                request.app.state.db,
+                settings,
+                role=clean_role,
+                mode=mode,
+                link_user_id=cur.id if cur else None,
+                expected_digits=digits,
+                return_origin=resolve_bot_auth_origin(request, settings),
+                next_url="/tutor" if clean_role == "tutor" else "/",
+            )
+            return {
+                "ok": True,
+                "phone": clean_phone,
+                "digits": digits,
+                "channel": "tg",
+                "channelName": channel_name,
+                "demoMode": False,
+                "delivered": False,
+                "deliveredViaBot": False,
+                "deliveredChannel": "tg",
+                "deliveredChannelName": channel_name,
+                "deliveryProvider": None,
+                "fallbackUsed": False,
+                "botAuthRequired": True,
+                "botAuthToken": bot_sess["token"],
+                "botAuthDeepLink": bot_sess["deepLink"],
+                "botUsername": bot_sess["botUsername"],
+            }
+        if not delivery.delivered:
+            err_upper = str(delivery.error or "").upper()
+            status_code = 400 if "PHONE_NUMBER_INVALID" in err_upper else 503
+            raise HTTPException(
+                status_code=status_code,
+                detail={
+                    "code": "otp_delivery_unavailable",
+                    "message": _otp_delivery_error_message(delivery.error),
+                },
+            )
         delivered_ch = delivery.delivered_channel or channel
         out: dict[str, Any] = {
             "ok": True,
@@ -760,8 +897,8 @@ def create_auth_docs_router(settings: Settings) -> APIRouter:
             "digits": digits,
             "channel": channel,
             "channelName": channel_name,
-            "demoMode": bool(settings.dev_demo_mode),
-            "delivered": bool(delivery.delivered),
+            "demoMode": False,
+            "delivered": True,
             "deliveredViaBot": bool(delivery.delivered_via_bot),
             "deliveredChannel": delivered_ch,
             "deliveredChannelName": _otp_channel_name(delivered_ch),
@@ -770,8 +907,6 @@ def create_auth_docs_router(settings: Settings) -> APIRouter:
         }
         if delivery.external_id:
             out["externalId"] = delivery.external_id
-        if settings.dev_demo_mode:
-            out["demoCode"] = code
         return out
 
     @router.post("/api/auth/phone/verify")
@@ -791,6 +926,7 @@ def create_auth_docs_router(settings: Settings) -> APIRouter:
                 status_code=400,
                 detail={"code": "invalid_phone", "message": "Введи корректный номер телефона."},
             )
+        _check_not_blacklisted(request.app.state.db, phone_digits=digits)
         channel = _normalize_otp_channel(payload.channel)
         rec = _get_otp_store(request).verify(
             digits,
@@ -801,25 +937,89 @@ def create_auth_docs_router(settings: Settings) -> APIRouter:
         resolved_channel = rec.get("channel") or channel
         raw_prov = (payload.authProvider or "phone").strip().lower()
         resolved_provider = (
-            "telegram"
-            if raw_prov == "telegram"
-            else ("google" if raw_prov == "google" else "phone")
+            raw_prov if raw_prov in ("telegram", "google", "github") else "phone"
         )
         clean_phone = payload.phone.strip() or f"+{digits}"
         clean_display = (payload.displayName or "").strip() or clean_phone
-        user = request.app.state.db.upsert_oauth_user(
+        cur = current_user(request, settings)
+        db = request.app.state.db
+        if cur is not None:
+            user = db.mark_phone_verified(
+                cur.id,
+                clean_phone,
+                phone_digits=digits,
+                phone_country=payload.country,
+                channel=resolved_channel,
+            )
+            _check_not_blacklisted(db, user_id=int(user.id), phone_digits=digits)
+            claim_pending_phone_subscription(request, int(user.id), digits)
+            return {
+                "user": serialize_user(user, db),
+                "phone": clean_phone,
+                "channel": resolved_channel,
+                "linked": True,
+            }
+        user = db.upsert_oauth_user(
             resolved_provider,
             f"phone:{digits}",
             display_name=clean_display,
             role=payload.role,
             max_users=settings.max_users,
         )
-        token = request.app.state.db.create_session(user.id, settings.session_ttl_sec)
+        user = db.mark_phone_verified(
+            user.id,
+            clean_phone,
+            phone_digits=digits,
+            phone_country=payload.country,
+            channel=resolved_channel,
+        )
+        _check_not_blacklisted(db, user_id=int(user.id), phone_digits=digits)
+        claim_pending_phone_subscription(request, int(user.id), digits)
+        token = db.create_session(user.id, settings.session_ttl_sec)
         set_session_cookie(response, request, settings, token)
         return {
-            "user": serialize_user(user, request.app.state.db),
+            "user": serialize_user(user, db),
             "phone": clean_phone,
             "channel": resolved_channel,
+        }
+
+    @router.post("/api/auth/phone/save")
+    async def phone_save(
+        payload: PhoneDirectSavePayload,
+        request: Request,
+    ) -> dict[str, Any]:
+        request.app.state.limiter.check(
+            f"auth:{client_ip(request)}",
+            settings.auth_rate_limit,
+            settings.auth_rate_window_sec,
+        )
+        cur = require_user(request, settings, allow_unverified_phone=True)
+        digits = _normalize_phone_digits(payload.phone, payload.country)
+        if (payload.country or "RU").strip().upper() == "RU" and len(digits) == 10 and digits.startswith("9"):
+            digits = "7" + digits
+        if not (7 <= len(digits) <= 15):
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "invalid_phone", "message": "Введите корректный номер телефона."},
+            )
+        db = request.app.state.db
+        _check_not_blacklisted(db, user_id=int(cur.id), phone_digits=digits)
+        clean_phone = (payload.phone or "").strip() or f"+{digits}"
+        user = db.mark_phone_verified(
+            cur.id,
+            clean_phone,
+            phone_digits=digits,
+            phone_country=payload.country,
+            channel="direct",
+        )
+        claimed_sub = claim_pending_phone_subscription(request, int(user.id), digits)
+        return {
+            "ok": True,
+            "user": serialize_user(user, db),
+            "phone": clean_phone,
+            "digits": digits,
+            "linked": True,
+            "subscription": claimed_sub,
         }
 
     @router.post("/api/auth/register")
@@ -829,6 +1029,14 @@ def create_auth_docs_router(settings: Settings) -> APIRouter:
             settings.auth_rate_limit,
             settings.auth_rate_window_sec,
         )
+        if bool(getattr(settings, "phone_verification_required", False)):
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "code": "phone_verification_required",
+                    "message": "Регистрация доступна только с подтверждением номера телефона.",
+                },
+            )
         if settings.invite_code and not hmac.compare_digest(payload.inviteCode.strip(), settings.invite_code):
             raise HTTPException(
                 status_code=403,
@@ -859,6 +1067,8 @@ def create_auth_docs_router(settings: Settings) -> APIRouter:
                 status_code=401,
                 detail={"code": "invalid_credentials", "message": "Неверный логин или пароль."},
             )
+        pdig = _normalize_phone_digits(getattr(user, "phone", ""), "RU") if getattr(user, "phone", "") else ""
+        _check_not_blacklisted(request.app.state.db, user_id=int(user.id), phone_digits=pdig)
         token = request.app.state.db.create_session(user.id, settings.session_ttl_sec)
         set_session_cookie(response, request, settings, token)
         return {"user": serialize_user(user, request.app.state.db)}
@@ -1218,7 +1428,7 @@ def create_auth_docs_router(settings: Settings) -> APIRouter:
 
     @router.get("/api/docs")
     async def list_docs(request: Request) -> dict[str, Any]:
-        user = require_user(request, settings)
+        user = require_user(request, settings, allow_unverified_phone=True)
         return {"docs": request.app.state.db.get_docs(user.id)}
 
     @router.patch("/api/docs/{name}")

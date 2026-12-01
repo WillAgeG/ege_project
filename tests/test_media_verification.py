@@ -16,6 +16,7 @@ import pytest
 from admin_streamlit.api_client import AdminApiClient
 from backend.api import create_api_app
 from backend.config import Settings, load_media_config
+from tests.pg_test_utils import get_test_pg_url
 from backend.media_storage import (
     STORAGE_ENGINE_NAME,
     MediaStorageError,
@@ -70,7 +71,8 @@ class _TestClientTransport(httpx.BaseTransport):
 
 def _make_settings(tmp_path: Path, name: str, *, admin_token: str = "") -> Settings:
     return Settings(
-        db_path=tmp_path / name,
+        data_dir=tmp_path,
+        database_url=get_test_pg_url(tmp_path / name),
         admin_api_token=admin_token,
         media=load_media_config(),
     )
@@ -411,7 +413,7 @@ def test_opendal_s3_and_local_storage_roundtrip(tmp_path: Path, monkeypatch: pyt
         monkeypatch.setenv("S3_BUCKET_AVATARS", "avatars-public")
         monkeypatch.setenv("S3_BUCKET_DIPLOMAS", "diplomas-private")
 
-        storage = create_media_storage(Settings(db_path=tmp_path / "s3.db", media=load_media_config()))
+        storage = create_media_storage(Settings(data_dir=tmp_path, media=load_media_config()))
         assert storage.status()["driver"] == "s3"
         assert storage.status()["engine"] == STORAGE_ENGINE_NAME
         assert storage.status()["s3Configured"] is True
@@ -448,7 +450,7 @@ def test_opendal_s3_and_local_storage_roundtrip(tmp_path: Path, monkeypatch: pyt
     # Локальный драйвер OpenDAL fs + потоковый цикл + защита от ../escape
     monkeypatch.setenv("MEDIA_STORAGE", "local")
     monkeypatch.setenv("MEDIA_LOCAL_DIR", str(tmp_path / "local_opendal"))
-    local_storage = create_media_storage(Settings(db_path=tmp_path / "loc.db", media=load_media_config()))
+    local_storage = create_media_storage(Settings(data_dir=tmp_path, media=load_media_config()))
     assert local_storage.status()["driver"] == "local"
     assert local_storage.status()["engine"] == STORAGE_ENGINE_NAME
 

@@ -13,6 +13,7 @@ import pytest
 
 from backend.api import create_api_app
 from backend.config import OtpDeliveryConfig, Settings, TelegramAuthConfig
+from tests.pg_test_utils import get_test_pg_url
 
 
 def _install_mock_http(app, handler) -> None:
@@ -38,7 +39,8 @@ def _make_otp_app(
 ):
     return create_api_app(
         Settings(
-            db_path=tmp_path / f"{name}.db",
+            data_dir=tmp_path,
+            database_url=get_test_pg_url(tmp_path / name),
             env="production",
             dev_demo_mode=False,
             admin_require_auth=True,
@@ -347,3 +349,86 @@ def test_require_delivery_returns_503_when_no_provider_succeeds(tmp_path: Path) 
         )
         assert r.status_code == 503
         assert r.json()["detail"]["code"] == "otp_delivery_unavailable"
+
+
+def test_telegram_gateway_in_dev_demo_mode_sends_real_code_and_hides_demo_code(tmp_path: Path) -> None:
+    calls: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        calls.append(body)
+        return httpx.Response(200, json={"ok": True, "result": {"request_id": "tgw-dev-101"}})
+
+    app = create_api_app(
+        Settings(
+            data_dir=tmp_path,
+            database_url=get_test_pg_url(tmp_path / "tg_dev"),
+            env="development",
+            dev_demo_mode=True,
+            otp=OtpDeliveryConfig(telegram_gateway_token="tgw-dev-tok", sms_fallback_enabled=False),
+        )
+    )
+    with TestClient(app) as tc:
+        _set_transport(app, handler)
+        r_send = tc.post(
+            "/api/auth/phone/send",
+            json={"phone": "+7 (914) 210-55-66", "country": "RU", "channel": "tg", "mode": "login"},
+        )
+        assert r_send.status_code == 200, r_send.text
+        data = r_send.json()
+        assert data["delivered"] is True
+        assert data["deliveryProvider"] == "telegram_gateway"
+        assert "demoCode" not in data
+
+        assert len(calls) == 1
+        code = str(calls[0]["code"])
+        assert len(code) == 4 and code.isdigit() and code not in ("4829", "7391")
+
+        r_ver = tc.post(
+            "/api/auth/phone/verify",
+            json={
+                "phone": "+7 (914) 210-55-66",
+                "country": "RU",
+                "channel": "tg",
+                "code": code,
+                "role": "student",
+                "authProvider": "telegram",
+            },
+        )
+        assert r_ver.status_code == 200, r_ver.text
+        assert r_ver.json()["user"]["authProvider"] == "telegram"
+
+
+def test_telegram_gateway_errors_return_friendly_russian_messages(tmp_path: Path) -> None:
+    def invalid_phone_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, json={"ok": False, "error": "PHONE_NUMBER_INVALID"})
+
+    def low_balance_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, json={"ok": False, "error": "BALANCE_NOT_ENOUGH"})
+
+    app1 = _make_otp_app(
+        tmp_path,
+        "tg_err_phone",
+        otp=OtpDeliveryConfig(telegram_gateway_token="tgw-tok", sms_fallback_enabled=False),
+    )
+    with TestClient(app1) as tc1:
+        _set_transport(app1, invalid_phone_handler)
+        r1 = tc1.post("/api/auth/phone/send", json={"phone": "+7 (914) 210-12-34", "country": "RU", "channel": "tg"})
+        assert r1.status_code == 400
+        d1 = r1.json()["detail"]
+        assert d1["code"] == "otp_delivery_unavailable"
+        assert "формат" in d1["message"].lower()
+
+    app2 = _make_otp_app(
+        tmp_path,
+        "tg_err_bal",
+        otp=OtpDeliveryConfig(telegram_gateway_token="tgw-tok", sms_fallback_enabled=False),
+    )
+    with TestClient(app2) as tc2:
+        _set_transport(app2, low_balance_handler)
+        r2 = tc2.post("/api/auth/phone/send", json={"phone": "+7 (914) 210-12-34", "country": "RU", "channel": "tg"})
+        assert r2.status_code == 503
+        d2 = r2.json()["detail"]
+        assert d2["code"] == "otp_delivery_unavailable"
+        assert "баланс" in d2["message"].lower()
+

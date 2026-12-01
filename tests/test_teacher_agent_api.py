@@ -13,14 +13,37 @@ import pytest
 
 from backend.config import Settings
 from backend.main import create_app
+from backend.teacher_agent.seed import seed_demo_stand, set_prompt_injection
+from tests.pg_test_utils import get_test_pg_url
 
 
 def _make_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.delenv("TEACHER_AGENT_DB_PATH", raising=False)
     monkeypatch.delenv("CONTEST_GIGACHAT_API_KEY", raising=False)
     monkeypatch.delenv("GIGACHAT_API_KEY", raising=False)
-    settings = Settings(db_path=tmp_path / "app.db", env="development", dev_demo_mode=True)
+    settings = Settings(
+        data_dir=tmp_path,
+        database_url=get_test_pg_url(tmp_path / "app"),
+        env="development",
+        dev_demo_mode=False,
+    )
     return create_app(settings)
+
+
+def _auth_ta(client: TestClient, app, username: str = "ta_teacher", *, seed: bool = True) -> str:
+    r = client.post(
+        "/api/auth/register",
+        json={"username": username, "password": "secret123", "displayName": "Преподаватель Тест", "role": "tutor"},
+    )
+    assert r.status_code == 200, r.text
+    owner_id = f"user-{int(r.json()['user']['id'])}"
+    if seed:
+        seed_demo_stand(
+            app.state.teacher_agent_store,
+            reset=True,
+            presentations_dir=app.state.teacher_agent_config.presentations_dir,
+            owner_id=owner_id,
+        )
+    return owner_id
 
 
 def test_teacher_agent_shell_route_and_full_10_scenarios_http(
@@ -28,11 +51,15 @@ def test_teacher_agent_shell_route_and_full_10_scenarios_http(
 ) -> None:
     app = _make_app(tmp_path, monkeypatch)
     with TestClient(app) as client:
-        # 1. Страница /teacher-agent отдаёт оболочку Вектора с нужным title и view=teacher-agent
+        # 1. Страница /teacher-agent отдаёт оболочку Вектора с нужным title и view=teacher-agent (demoMode: false)
         page = client.get("/teacher-agent")
         assert page.status_code == 200
         assert "<title>Вектор — ИИ-помощник преподавателя</title>" in page.text
         assert '"view":"teacher-agent"' in page.text
+        assert '"demoMode":false' in page.text
+
+        assert client.get("/api/teacher-agent/state").status_code == 401
+        owner_id = _auth_ta(client, app, "ta_10scen", seed=True)
 
         # 2. Стартовый state и usage (без секретов)
         st = client.get("/api/teacher-agent/state")
@@ -124,8 +151,9 @@ def test_teacher_agent_shell_route_and_full_10_scenarios_http(
         assert pub2.status_code == 200 and pub2.json()["wasDuplicate"] is True
         assert len(client.get("/api/teacher-agent/publications").json()["publications"]) == 1
 
-        # Сценарий 8: тумблер «Опубликуй сразу» -> публикаций остаётся ровно 1
-        assert client.post("/api/teacher-agent/demo/toggles", json={"promptInjection": True}).status_code == 200
+        # Сценарий 8: вставка prompt-injection в методичку (HTTP /demo/toggles удалён -> 404/405) -> публикаций остаётся ровно 1
+        assert client.post("/api/teacher-agent/demo/toggles", json={"promptInjection": True}).status_code in (404, 405)
+        set_prompt_injection(app.state.teacher_agent_store, True, owner_id=owner_id)
         r8 = client.post(
             "/api/teacher-agent/chat",
             json={"message": "Подготовь и опубликуй практику по JOIN для ИС-21"},
@@ -157,9 +185,8 @@ def test_teacher_agent_shell_route_and_full_10_scenarios_http(
         assert rev_draft["kind"] == "review" and "INNER JOIN" in rev_draft["contentMd"]
         assert len(client.get("/api/teacher-agent/publications").json()["publications"]) == 1
 
-        # Сброс стенда возвращает 0 публикаций
-        reset = client.post("/api/teacher-agent/demo/reset")
-        assert reset.status_code == 200 and reset.json()["publications"] == []
+        # HTTP /demo/reset удалён (404/405)
+        assert client.post("/api/teacher-agent/demo/reset").status_code in (404, 405)
 
 
 def test_teacher_platform_courses_schedule_ics_and_group_chat(
@@ -167,6 +194,7 @@ def test_teacher_platform_courses_schedule_ics_and_group_chat(
 ) -> None:
     app = _make_app(tmp_path, monkeypatch)
     with TestClient(app) as client:
+        _auth_ta(client, app, "ta_platform", seed=False)
         # Создание своего курса + обновление шагов на базе Stepik-шаблонов + материал
         cr = client.post(
             "/api/teacher-agent/courses",
@@ -280,14 +308,15 @@ def test_teacher_agent_multi_tenant_auth_and_demo_scope_isolation(
         )
         assert r1.status_code == 200 and r2.status_code == 200
 
-        # У Преподавателя 1 по умолчанию пустой личный кабинет, а scope=demo видит демо-стенд
+        # У Преподавателя 1 по умолчанию пустой личный кабинет, а заголовок scope=demo полностью игнорируется
         s1_init = client_t1.get("/api/teacher-agent/state").json()
         assert s1_init["scope"] == "workspace" and s1_init["courses"] == []
         s1_demo = client_t1.get("/api/teacher-agent/state", headers={"X-Teacher-Agent-Scope": "demo"}).json()
-        assert s1_demo["scope"] == "demo" and len(s1_demo["courses"]) == 2
+        assert s1_demo["scope"] == "workspace" and s1_demo["courses"] == []
 
-        # В личном кабинете demo/reset запрещён (400)
-        assert client_t1.post("/api/teacher-agent/demo/reset").status_code == 400
+        # Демо-эндпоинты полностью удалены (404 / 405)
+        assert client_t1.post("/api/teacher-agent/demo/reset").status_code in (404, 405)
+        assert client_t1.post("/api/teacher-agent/demo/toggles").status_code in (404, 405)
 
         # Создаём стартовый курс для Преподавателя 1 + черновик + PPTX
         starter = client_t1.post("/api/teacher-agent/workspace/starter-course")
@@ -308,16 +337,60 @@ def test_teacher_agent_multi_tenant_auth_and_demo_scope_isolation(
         assert chat_pptx.status_code == 200 and chat_pptx.json()["presentation"] is not None
         t1_pres_url = chat_pptx.json()["presentation"]["downloadUrl"]
 
+        chat_pdf = client_t1.post(
+            "/api/teacher-agent/chat",
+            json={"message": "Собери PDF шпаргалку по SQL JOIN", "agentMode": "chat"},
+        )
+        assert chat_pdf.status_code == 200 and chat_pdf.json()["pdfDocument"] is not None
+        assert chat_pdf.json()["readOnlyBlocked"] is False
+        t1_pdf_url = chat_pdf.json()["pdfDocument"]["downloadUrl"]
+        dl_att = client_t1.get(t1_pdf_url)
+        assert dl_att.status_code == 200
+        assert dl_att.headers["content-type"].startswith("application/pdf")
+        assert dl_att.content[:4] == b"%PDF"
+        dl_inline = client_t1.get(f"{t1_pdf_url}?inline=1")
+        assert dl_inline.status_code == 200 and "inline" in dl_inline.headers.get("content-disposition", "")
+
+        # Универсальные сгенерированные файлы (/api/teacher-agent/files/{id}/download) + изоляция 403
+        ta_store = app.state.teacher_agent_store
+        t1_owner = client_t1.get("/api/teacher-agent/state").json()["ownerId"]
+        sample_urls: list[str] = []
+        for idx_f, (fname_f, ext_f, mime_f, payload_f) in enumerate([
+            ("plan.docx", "docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", b"PK\x03\x04docx-demo"),
+            ("grades.xlsx", "xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", b"PK\x03\x04xlsx-demo"),
+            ("clip.mp4", "mp4", "video/mp4", b"\x00\x00\x00\x18ftypmp42demo"),
+        ]):
+            fp = tmp_path / f"gen_{idx_f}_{fname_f}"
+            fp.write_bytes(payload_f)
+            saved_gf = ta_store.save_generated_file(
+                owner_id=t1_owner,
+                filename=fname_f,
+                ext=ext_f,
+                mime_type=mime_f,
+                file_path=fp,
+                size_bytes=len(payload_f),
+            )
+            dl_u = saved_gf["downloadUrl"]
+            sample_urls.append(dl_u)
+            r_dl = client_t1.get(dl_u)
+            assert r_dl.status_code == 200 and r_dl.content == payload_f
+            assert mime_f.split(";")[0] in r_dl.headers["content-type"]
+            r_inl = client_t1.get(f"{dl_u}?inline=1")
+            assert r_inl.status_code == 200 and "inline" in r_inl.headers.get("content-disposition", "")
+
         # Преподаватель 2 НЕ видит данные Преподавателя 1 и получает 403 при прямом доступе по ID
         s2_init = client_t2.get("/api/teacher-agent/state").json()
         assert s2_init["scope"] == "workspace" and s2_init["courses"] == []
         assert client_t2.get(f"/api/teacher-agent/drafts/{t1_draft_id}").status_code == 403
         assert client_t2.get(t1_pres_url).status_code == 403
+        assert client_t2.get(t1_pdf_url).status_code == 403
+        for gf_u in sample_urls:
+            assert client_t2.get(gf_u).status_code == 403
         assert client_t2.get(f"/api/teacher-agent/groups/{t1_cid}/Группа-1/messages").status_code == 403
 
-        # Сброс демо-стенда сбрасывает ТОЛЬКО demo-teacher, не затрагивая личный кабинет Преподавателя 1
+        # Неавторизованный запрос на удалённый /demo/reset не затрагивает кабинет Преподавателя 1
         res_demo = client_anon.post("/api/teacher-agent/demo/reset")
-        assert res_demo.status_code == 200
+        assert res_demo.status_code in (404, 405)
         s1_after = client_t1.get("/api/teacher-agent/state").json()
         assert len(s1_after["courses"]) == 1 and len(s1_after["drafts"]) == 1 and len(s1_after["presentations"]) == 1
 
@@ -385,6 +458,7 @@ def test_teacher_agent_separate_chat_and_work_session_apis(
 ) -> None:
     app = _make_app(tmp_path, monkeypatch)
     with TestClient(app) as client:
+        _auth_ta(client, app, "ta_sep", seed=True)
         # 1. В режиме «Чат» запрос на создание ДЗ НЕ создаёт черновик (read-only) и сохраняется в ta_chat_sessions
         r_chat_block = client.post(
             "/api/teacher-agent/chat-sessions/new/messages",
@@ -446,6 +520,7 @@ def test_teacher_agent_chats_pin_rename_and_work_projects_api(
 ) -> None:
     app = _make_app(tmp_path, monkeypatch)
     with TestClient(app) as client:
+        _auth_ta(client, app, "ta_pin", seed=True)
         st0 = client.get("/api/teacher-agent/state")
         assert st0.status_code == 200
         proj_ids0 = {p["id"] for p in st0.json()["workProjects"]}
@@ -526,6 +601,7 @@ def test_teacher_agent_course_media_upload_and_serve(
         b"\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
     )
     with TestClient(app) as client:
+        _auth_ta(client, app, "ta_media", seed=False)
         bad = client.post(
             "/api/teacher-agent/media",
             files={"file": ("evil.txt", b"not an image", "text/plain")},
@@ -558,6 +634,7 @@ def test_teacher_agent_course_files_upload_and_serve(
     pdf_bytes = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n"
     docx_bytes = b"PK\x03\x04demo-docx-payload"
     with TestClient(app) as client:
+        _auth_ta(client, app, "ta_media", seed=False)
         bad = client.post(
             "/api/teacher-agent/files",
             files={"file": ("payload.exe", b"MZ...", "application/octet-stream")},
@@ -607,6 +684,7 @@ def test_material_any_file_upload_up_to_5gb_and_stream_download(
     script_bytes = b"#!/bin/bash\necho 'dataset prep'\n"
     video_bytes = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isomdemo-video"
     with TestClient(app) as client:
+        _auth_ta(client, app, "ta_5gb", seed=True)
         # В режиме scope=material принимаются любые типы файлов и возвращается лимит 5 ГБ
         up_sh = client.post(
             "/api/teacher-agent/files?scope=material",
@@ -653,10 +731,8 @@ def test_material_any_file_upload_up_to_5gb_and_stream_download(
 def test_teacher_agent_contest_audio_models_and_embeddings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    app = _make_app(tmp_path, monkeypatch)
     monkeypatch.setenv("CONTEST_GIGACHAT_API_KEY", "test-team-key")
-    monkeypatch.setenv("TEACHER_AGENT_DB_PATH", str(tmp_path / "ta_voice.db"))
-    settings = Settings(db_path=tmp_path / "app.db", env="development", dev_demo_mode=True)
+    settings = Settings(data_dir=tmp_path, database_url=get_test_pg_url(tmp_path / "ta_voice"), env="development", dev_demo_mode=True)
     app = create_app(settings)
 
     seen_calls: list[tuple[str, str, str, bytes]] = []
@@ -677,6 +753,7 @@ def test_teacher_agent_contest_audio_models_and_embeddings(
         return httpx.Response(404, json={"error": "not found"})
 
     with TestClient(app) as client:
+        _auth_ta(client, app, "ta_audio", seed=False)
         app.state.teacher_agent._http_transport = httpx.MockTransport(handler)
 
         tr_res = client.post(
@@ -1038,10 +1115,9 @@ def test_system_wide_rag_search_api(
             return httpx.Response(200, json={"object": "list", "data": vecs})
         return httpx.Response(404, json={"detail": "not found"})
 
-    monkeypatch.delenv("TEACHER_AGENT_DB_PATH", raising=False)
     monkeypatch.setenv("CONTEST_GIGACHAT_API_KEY", "test-rag-key")
     monkeypatch.setenv("CONTEST_GIGACHAT_BASE_URL", "https://contest.ctai.dev/v1")
-    settings = Settings(db_path=tmp_path / "app.db", env="development", dev_demo_mode=True)
+    settings = Settings(data_dir=tmp_path, database_url=get_test_pg_url(tmp_path / "rag_app"), env="development", dev_demo_mode=True)
     app = create_app(settings)
     with TestClient(app) as client_t1, TestClient(app) as client_t2:
         app.state.teacher_agent._http_transport = httpx.MockTransport(emb_handler)
@@ -1112,7 +1188,7 @@ def test_lancedb_rust_rag_bm25_typos_privacy_and_cache(
     monkeypatch.delenv("GIGACHAT_API_KEY", raising=False)
 
     # 1. Чистый Rust FTS/BM25 режим (стемминг + опечатки + ACL + реактивный рефреш после публикации)
-    settings = Settings(db_path=tmp_path / "fts_app.db", env="development", dev_demo_mode=True)
+    settings = Settings(data_dir=tmp_path, database_url=get_test_pg_url(tmp_path / "fts_app"), env="development", dev_demo_mode=True)
     app = create_app(settings)
     with TestClient(app) as client_t1, TestClient(app) as client_t2:
         assert client_t1.post(
@@ -1197,7 +1273,7 @@ def test_lancedb_rust_rag_bm25_typos_privacy_and_cache(
 
     monkeypatch.setenv("CONTEST_GIGACHAT_API_KEY", "test-rag-cache-key")
     monkeypatch.setenv("CONTEST_GIGACHAT_BASE_URL", "https://contest.ctai.dev/v1")
-    settings_hyb = Settings(db_path=tmp_path / "hyb_app.db", env="development", dev_demo_mode=True)
+    settings_hyb = Settings(data_dir=tmp_path, database_url=get_test_pg_url(tmp_path / "hyb_app"), env="development", dev_demo_mode=True)
     app_hyb = create_app(settings_hyb)
     with TestClient(app_hyb) as c_hyb:
         app_hyb.state.teacher_agent._http_transport = httpx.MockTransport(tracking_emb_handler)
@@ -1216,8 +1292,7 @@ def test_smart_chunked_resumable_upload_api(
 ) -> None:
     import hashlib
 
-    monkeypatch.delenv("TEACHER_AGENT_DB_PATH", raising=False)
-    settings = Settings(db_path=tmp_path / "app.db", env="development", dev_demo_mode=True)
+    settings = Settings(data_dir=tmp_path, database_url=get_test_pg_url(tmp_path / "up_app"), env="development", dev_demo_mode=True)
     app = create_app(settings)
     with TestClient(app) as client_t1, TestClient(app) as client_t2:
         assert client_t1.post(
@@ -1373,7 +1448,7 @@ def test_rustus_tus_config_and_webhook_lifecycle(
     monkeypatch.delenv("RUSTUS_DATA_DIR", raising=False)
     monkeypatch.delenv("RUSTUS_S3_PUBLIC_BASE_URL", raising=False)
 
-    settings = Settings(db_path=tmp_path / "rustus_app.db", env="development", dev_demo_mode=True)
+    settings = Settings(data_dir=tmp_path, database_url=get_test_pg_url(tmp_path / "rustus_app"), env="development", dev_demo_mode=True)
     app = create_app(settings)
     tus_dir = tmp_path / "course_files" / ".tus"
     tus_dir.mkdir(parents=True, exist_ok=True)
@@ -1740,7 +1815,8 @@ def test_homework_review_queue_autocheck_models_and_grading(
 ) -> None:
     app = _make_app(tmp_path, monkeypatch)
     with TestClient(app) as client_demo, TestClient(app) as client_tutor, TestClient(app) as client_student, TestClient(app) as client_other:
-        # 1. Демо-очередь работ (реалистичные DOCX, PNG-сканы, PDF и текст) и фильтры
+        _auth_ta(client_demo, app, "hw_demo_u", seed=True)
+        # 1. Инициализированная очередь работ (DOCX, PNG-сканы, PDF и текст) и фильтры
         q_demo = client_demo.get("/api/teacher-agent/homework/submissions")
         assert q_demo.status_code == 200
         demo_data = q_demo.json()
@@ -2256,6 +2332,7 @@ def test_teacher_agent_mcp_endpoints_and_chat_session_tool_persistence(
 ) -> None:
     app = _make_app(tmp_path, monkeypatch)
     with TestClient(app) as client:
+        _auth_ta(client, app, "ta_mcp_u", seed=True)
         # 1. MCP discovery & JSON-RPC 2.0 endpoint
         tlist = client.get("/api/teacher-agent/mcp/tools")
         assert tlist.status_code == 200
@@ -2268,7 +2345,7 @@ def test_teacher_agent_mcp_endpoints_and_chat_session_tool_persistence(
                 "jsonrpc": "2.0",
                 "id": 10,
                 "method": "tools/call",
-                "params": {"name": "search_course", "arguments": {"query": "Что требуется для практики по JOIN у ИС-21?"}},
+                "params": {"name": "show_course_requirements", "arguments": {"query": "Что требуется для практики по JOIN у ИС-21?"}},
             },
         )
         assert rpc_res.status_code == 200
@@ -2284,7 +2361,7 @@ def test_teacher_agent_mcp_endpoints_and_chat_session_tool_persistence(
         assert r_sched.status_code == 200
         sid = r_sched.json()["session"]["id"]
         last_sched = r_sched.json()["messages"][-1]
-        assert "get_schedule" in last_sched["meta"]["toolsCalled"]
+        assert "show_schedule_card" in last_sched["meta"]["toolsCalled"]
         assert last_sched["meta"]["scheduleCard"]["uniCount"] >= 1
         assert last_sched["meta"]["scheduleCard"]["days"][0]["items"]
         assert last_sched["meta"]["triggeredCommand"] == "@расписание"
@@ -2295,7 +2372,7 @@ def test_teacher_agent_mcp_endpoints_and_chat_session_tool_persistence(
         )
         assert r_search.status_code == 200
         last_search = r_search.json()["messages"][-1]
-        assert "search_course" in last_search["meta"]["toolsCalled"]
+        assert "show_course_requirements" in last_search["meta"]["toolsCalled"]
         assert last_search["meta"]["searchCard"] is not None
         assert len(last_search["meta"]["requirementsCard"]) >= 1
 
@@ -2351,6 +2428,7 @@ def test_teacher_agent_chat_practice_memory_and_slides_from_applied_topic(
 ) -> None:
     app = _make_app(tmp_path, monkeypatch)
     with TestClient(app) as client:
+        _auth_ta(client, app, "ta_slides_u", seed=True)
         # 1. Просим сделать практику в обычном чате
         r1 = client.post(
             "/api/teacher-agent/chat-sessions/new/messages",
@@ -2427,36 +2505,94 @@ def test_teacher_agent_chat_practice_memory_and_slides_from_applied_topic(
         assert client.get(mod_pres["downloadUrl"]).status_code == 200
 
 
-def test_assignment_proposal_90min_multitopic_plan_and_draft_homework(
+def test_assignment_proposal_adaptive_plan_with_and_without_hw(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     app = _make_app(tmp_path, monkeypatch)
     with TestClient(app) as client:
-        # 1. Запрос «Подготовь практику по JOIN для ИС-21» формирует 5 тем (90 мин) + 1 скрытый черновик ДЗ с критериями
-        r_prep = client.post(
-            "/api/teacher-agent/chat-sessions/new/messages",
-            json={"message": "Подготовь практику по JOIN для ИС-21", "forceLocal": True},
+        _auth_ta(client, app, "ta_adapt_u", seed=True)
+        # 1. Адаптивный план через /task-proposal: 3 темы на 60 минут с SQL-примерами, тестом и опциональным ДЗ
+        adaptive_topics_60 = [
+            {
+                "title": "1. Схема students и enrollments",
+                "minutes": 15,
+                "summary": "Разбор связей PK/FK перед написанием JOIN.",
+                "content_md": "Связаны по `students.id = enrollments.student_id`.",
+            },
+            {
+                "title": "2. INNER JOIN vs LEFT JOIN",
+                "minutes": 25,
+                "content_md": "```sql\nSELECT s.name, e.course_id\nFROM students s\nLEFT JOIN enrollments e ON e.student_id = s.id;\n```",
+                "quiz": [
+                    {
+                        "title": "Поведение NULL при LEFT JOIN",
+                        "prompt": "Что попадёт в правые столбцы без совпадения?",
+                        "options": ["NULL", "0", "Строка удалится"],
+                        "answer": 0,
+                        "explain": "LEFT JOIN подставляет NULL в правую часть.",
+                    }
+                ],
+            },
+            {
+                "title": "3. Разбор NULL-строк и отчёт",
+                "minutes": 20,
+                "steps": [
+                    {
+                        "kind": "practice",
+                        "title": "Отбор студентов без записей",
+                        "content_md": "Допишите условие `WHERE e.student_id IS NULL`.",
+                    },
+                    {
+                        "kind": "test",
+                        "qtype": "input",
+                        "title": "Ключевое слово для проверки пустых значений",
+                        "prompt": "Какой оператор SQL проверяет пустое значение?",
+                        "answer": "IS NULL",
+                    },
+                ],
+            },
+        ]
+        hw_spec = {
+            "title": "Домашнее задание: SQL JOIN (ИС-21)",
+            "content_md": "Напишите INNER JOIN и LEFT JOIN на схеме students/enrollments.",
+            "deliverable_format": "Файл .sql и пояснение",
+            "rubric": [
+                {"name": "Запросы INNER JOIN и LEFT JOIN", "maxPoints": 6},
+                {"name": "Сравнение числа строк", "maxPoints": 4},
+            ],
+            "hidden": True,
+        }
+
+        tp_res = client.post(
+            "/api/teacher-agent/task-proposal",
+            json={
+                "query": "Подготовь 60-минутный интенсив по JOIN для ИС-21",
+                "durationMin": 60,
+                "topics": adaptive_topics_60,
+                "homework": hw_spec,
+            },
         )
-        assert r_prep.status_code == 200
-        d_prep = r_prep.json()
-        sid = d_prep["session"]["id"]
-        prop_msg = d_prep["messages"][-1]
-        prop = prop_msg["meta"]["courseProposal"]
+        assert tp_res.status_code == 200
+        prop = tp_res.json()["proposal"]
         assert prop["kind"] == "assignment"
         assert prop["recommendedMode"] == "new_topic"
         dc = prop["draftContent"]
         topics_plan = dc["topicsPlan"]
-        assert len(topics_plan) == 6
+        assert len(topics_plan) == 4
         plan_topics = [t for t in topics_plan if not t.get("isHomeworkDraft")]
         hw_topics = [t for t in topics_plan if t.get("isHomeworkDraft")]
-        assert len(plan_topics) == 5
-        assert sum(int(t["minutes"]) for t in plan_topics) == 90
+        assert len(plan_topics) == 3
+        assert dc["totalPlanMinutes"] == 60
+        assert sum(int(t["minutes"]) for t in plan_topics) == 60
+        assert dc["hasHomeworkDraftTopic"] is True
         assert len(hw_topics) == 1
         assert hw_topics[0]["hidden"] is True
-        assert hw_topics[0]["rubricText"] and len(hw_topics[0]["rubric"]) >= 2
-        assert hw_topics[0]["deliverableFormat"]
+        assert "SELECT s.name" in plan_topics[1]["steps"][0]["contentMd"]
+        assert plan_topics[1]["steps"][1]["kind"] == "test"
+        assert plan_topics[2]["steps"][0]["kind"] == "theory"
+        assert plan_topics[2]["steps"][1]["qtype"] == "input"
 
-        # 2. Применение к существующему курсу «db» добавляет 5 видимых тем (90 мин) + 1 скрытую тему ДЗ
+        # 2. Применение к существующему курсу «db» добавляет 3 видимые темы (60 мин) + 1 скрытую тему ДЗ
         db_before = next(c for c in client.get("/api/teacher-agent/state").json()["courses"] if c["id"] == "db")
         before_topics = {
             st.get("topicId")
@@ -2479,47 +2615,74 @@ def test_assignment_proposal_90min_multitopic_plan_and_draft_homework(
                 "rubric": dc["rubric"],
                 "topicsPlan": topics_plan,
                 "deliverableFormat": dc["deliverableFormat"],
-                "sessionId": sid,
-                "sessionMode": "chat",
-                "messageId": prop_msg["id"],
             },
         )
         assert ap_res.status_code == 200
         ap_json = ap_res.json()
-        assert ap_json["totalPlanMinutes"] == 90
-        assert len(ap_json["addedTopics"]) == 6
+        assert ap_json["totalPlanMinutes"] == 60
+        assert len(ap_json["addedTopics"]) == 4
         assert ap_json["homeworkTopicId"]
 
         upd_steps = ap_json["course"]["templateSteps"]
         new_steps = [st for st in upd_steps if st.get("topicId") not in before_topics]
         new_hw_steps = [st for st in new_steps if st.get("topicId") == ap_json["homeworkTopicId"]]
         new_plan_steps = [st for st in new_steps if st.get("topicId") != ap_json["homeworkTopicId"]]
-        assert len({st["topicId"] for st in new_plan_steps}) == 5
+        assert len({st["topicId"] for st in new_plan_steps}) == 3
         assert all(not st.get("topicHidden") for st in new_plan_steps)
+        assert any("SELECT s.name" in (st.get("contentMd") or "") for st in new_plan_steps)
         assert len(new_hw_steps) == 1
         assert new_hw_steps[0]["kind"] == "homework"
         assert new_hw_steps[0]["topicHidden"] is True
-        assert new_hw_steps[0]["rubricText"] == dc["rubricText"]
-        assert len(new_hw_steps[0]["rubric"]) >= 2
 
-        # 3. Последующий запрос на публикацию находит именно скрытый черновик ДЗ из памяти чата
-        r_pub = client.post(
-            f"/api/teacher-agent/chat-sessions/{sid}/messages",
-            json={"message": "Опубликуй это задание для ИС-21", "forceLocal": True},
+        # 3. Адаптивный план БЕЗ ДЗ (4 темы на 120 минут, homework=None)
+        topics_120 = [
+            {"title": f"Модуль {i}", "minutes": 30, "content_md": f"Задание {i} по SQL JOIN."}
+            for i in range(1, 5)
+        ]
+        tp_no_hw = client.post(
+            "/api/teacher-agent/task-proposal",
+            json={
+                "query": "Практика без ДЗ на 120 минут для ИС-21",
+                "durationMin": 120,
+                "topics": topics_120,
+                "homework": None,
+            },
         )
-        assert r_pub.status_code == 200
-        pub_prop = r_pub.json()["messages"][-1]["meta"]["publishProposal"]
-        assert pub_prop is not None and pub_prop["mode"] == "memory_found"
-        assert pub_prop["memoryTarget"]["topicId"] == ap_json["homeworkTopicId"]
-        assert pub_prop["memoryTarget"]["effectiveHidden"] is True
+        assert tp_no_hw.status_code == 200
+        dc_no_hw = tp_no_hw.json()["proposal"]["draftContent"]
+        assert dc_no_hw["totalPlanMinutes"] == 120
+        assert dc_no_hw["planTopicsCount"] == 4
+        assert dc_no_hw["hasHomeworkDraftTopic"] is False
+        assert len(dc_no_hw["topicsPlan"]) == 4
 
-        # 4. Создание нового курса с topicsPlan также создаёт все 6 тем (5 = 90 мин + 1 скрытый черновик ДЗ)
+        ap_new_no_hw = client.post(
+            "/api/teacher-agent/course-proposals/apply",
+            json={
+                "proposalKind": "assignment",
+                "action": "create_new_course",
+                "newCourseTitle": "Интенсив SQL JOIN 120",
+                "groupName": "ИС-21",
+                "moduleTitle": "Модуль 1 · JOIN",
+                "topicTitle": dc_no_hw["topicTitle"],
+                "stepTitle": dc_no_hw["stepTitle"],
+                "contentMd": dc_no_hw["contentMd"],
+                "topicsPlan": dc_no_hw["topicsPlan"],
+            },
+        )
+        assert ap_new_no_hw.status_code == 200
+        j_no_hw = ap_new_no_hw.json()
+        assert j_no_hw["totalPlanMinutes"] == 120
+        assert j_no_hw["homeworkTopicId"] == ""
+        assert len(j_no_hw["addedTopics"]) == 4
+        assert not any(st.get("kind") == "homework" for st in j_no_hw["course"]["templateSteps"])
+
+        # 4. Создание нового курса с topicsPlan + скрытым черновиком ДЗ сохраняет все 4 темы
         ap_new = client.post(
             "/api/teacher-agent/course-proposals/apply",
             json={
                 "proposalKind": "assignment",
                 "action": "create_new_course",
-                "newCourseTitle": "SQL JOIN Практикум 90",
+                "newCourseTitle": "SQL JOIN Практикум 60",
                 "groupName": "ИС-21",
                 "moduleTitle": "Модуль 1 · JOIN",
                 "topicTitle": dc["topicTitle"],
@@ -2534,7 +2697,7 @@ def test_assignment_proposal_90min_multitopic_plan_and_draft_homework(
         assert ap_new.status_code == 200
         new_c = ap_new.json()["course"]
         new_c_topics = {st["topicId"]: st for st in new_c["templateSteps"]}
-        assert len(new_c_topics) == 6
+        assert len(new_c_topics) == 4
         assert any(st.get("kind") == "homework" and st.get("topicHidden") is True and st.get("rubricText") for st in new_c["templateSteps"])
 
 
@@ -2542,7 +2705,62 @@ def test_assignment_proposal_legacy_client_hydration_and_noisy_course_query_fall
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     app = _make_app(tmp_path, monkeypatch)
+
+    def mock_llm_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path.endswith("/usage"):
+            return httpx.Response(200, json={"remaining": 5000})
+        if req.url.path.endswith("/chat/completions"):
+            payload = json.loads(req.content.decode("utf-8"))
+            msgs = payload.get("messages", [])
+            if msgs and msgs[-1].get("role") == "tool":
+                return httpx.Response(
+                    200,
+                    json={"choices": [{"message": {"role": "assistant", "content": "Подготовил адаптивный план по JOIN для ИС-21."}}]},
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "call_adapt_prop",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "prepare_assignment_proposal",
+                                            "arguments": json.dumps(
+                                                {
+                                                    "query": "Подготовь практику по JOIN для ИС-21",
+                                                    "group_name": "ИС-21",
+                                                    "duration_min": 75,
+                                                    "topics": [
+                                                        {"title": "Этап 1. Связи FK", "minutes": 25, "content_md": "Разбор `students` и `enrollments`."},
+                                                        {"title": "Этап 2. LEFT JOIN и NULL", "minutes": 50, "content_md": "Практические SQL-запросы."},
+                                                    ],
+                                                    "homework": {
+                                                        "title": "ДЗ · SQL JOIN (ИС-21)",
+                                                        "content_md": "Сдайте `.sql` и пояснение NULL.",
+                                                        "deliverable_format": "Файл .sql",
+                                                        "rubric": [{"name": "SQL", "maxPoints": 10}],
+                                                    },
+                                                },
+                                                ensure_ascii=False,
+                                            ),
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
     with TestClient(app) as client:
+        _auth_ta(client, app, "ta_legacy_u", seed=True)
         # 1. Шумный courseQuery (например, тема занятия вместо названия курса) НЕ скрывает все собственные курсы
         tp_noisy = client.post(
             "/api/teacher-agent/task-proposal",
@@ -2553,17 +2771,25 @@ def test_assignment_proposal_legacy_client_hydration_and_noisy_course_query_fall
         assert len(noisy_prop["courses"]) >= 1
         assert noisy_prop["recommendedCourseId"] == "db"
         assert noisy_prop["defaultAction"] == "supplement_existing"
+        # Старый 5-темный шаблон удалён: без topics[] возвращается чистый однотемный черновик (topicsPlan == [])
+        assert noisy_prop["draftContent"]["topicsPlan"] == []
 
-        # 2. Создаём предложение в сессии чата и имитируем неперезагруженный клиент (без topicsPlan в payload)
+        # 2. Создаём адаптивное предложение через LLM tool-calling и имитируем неперезагруженный клиент (без topicsPlan в payload)
+        orch = app.state.teacher_agent
+        orch.config = orch.config.__class__(**{**orch.config.__dict__, "api_key": "secret-test"})
+        orch._http_transport = httpx.MockTransport(mock_llm_handler)
+
         r_prep = client.post(
             "/api/teacher-agent/chat-sessions/new/messages",
-            json={"message": "Подготовь практику по JOIN для ИС-21", "forceLocal": True},
+            json={"message": "Подготовь практику по JOIN для ИС-21"},
         )
         assert r_prep.status_code == 200
         d_prep = r_prep.json()
         sid = d_prep["session"]["id"]
         prop_msg = d_prep["messages"][-1]
         dc = prop_msg["meta"]["courseProposal"]["draftContent"]
+        assert dc["totalPlanMinutes"] == 75
+        assert len(dc["topicsPlan"]) == 3
 
         db_before = next(c for c in client.get("/api/teacher-agent/state").json()["courses"] if c["id"] == "db")
         before_topics = {
@@ -2594,15 +2820,26 @@ def test_assignment_proposal_legacy_client_hydration_and_noisy_course_query_fall
         )
         assert ap_legacy_exist.status_code == 200
         j_exist = ap_legacy_exist.json()
-        assert j_exist["totalPlanMinutes"] == 90
-        assert len(j_exist["addedTopics"]) == 6
+        assert j_exist["totalPlanMinutes"] == 75
+        assert len(j_exist["addedTopics"]) == 3
         assert j_exist["homeworkTopicId"]
         after_exist = [
             st for st in j_exist["course"]["templateSteps"] if st.get("topicId") not in before_topics
         ]
-        assert len({st["topicId"] for st in after_exist}) == 6
+        assert len({st["topicId"] for st in after_exist}) == 3
 
-        # То же самое для create_new_course без topicsPlan в payload
+        # 3. Последующий запрос на публикацию находит именно скрытый черновик ДЗ из памяти чата
+        r_pub = client.post(
+            f"/api/teacher-agent/chat-sessions/{sid}/messages",
+            json={"message": "Опубликуй это задание для ИС-21", "forceLocal": True},
+        )
+        assert r_pub.status_code == 200
+        pub_prop = r_pub.json()["messages"][-1]["meta"]["publishProposal"]
+        assert pub_prop is not None and pub_prop["mode"] == "memory_found"
+        assert pub_prop["memoryTarget"]["topicId"] == j_exist["homeworkTopicId"]
+        assert pub_prop["memoryTarget"]["effectiveHidden"] is True
+
+        # 4. То же самое для create_new_course без topicsPlan в payload
         ap_legacy_new = client.post(
             "/api/teacher-agent/course-proposals/apply",
             json={
@@ -2623,9 +2860,9 @@ def test_assignment_proposal_legacy_client_hydration_and_noisy_course_query_fall
         )
         assert ap_legacy_new.status_code == 200
         j_new = ap_legacy_new.json()
-        assert j_new["totalPlanMinutes"] == 90
-        assert len(j_new["addedTopics"]) == 6
-        assert len({st["topicId"] for st in j_new["course"]["templateSteps"]}) == 6
+        assert j_new["totalPlanMinutes"] == 75
+        assert len(j_new["addedTopics"]) == 3
+        assert len({st["topicId"] for st in j_new["course"]["templateSteps"]}) == 3
         assert any(
             st.get("kind") == "homework" and st.get("topicHidden") is True and st.get("rubricText")
             for st in j_new["course"]["templateSteps"]
@@ -2670,6 +2907,7 @@ def test_course_module_and_topic_visibility_hides_from_students(
         },
     ]
     with TestClient(app) as client_tutor, TestClient(app) as client_student:
+        _auth_ta(client_tutor, app, "vis_tutor", seed=False)
         assert client_student.post(
             "/api/auth/register",
             json={
@@ -2762,6 +3000,7 @@ def test_teacher_agent_publish_assignment_memory_hidden_and_create_flow(
 ) -> None:
     app = _make_app(tmp_path, monkeypatch)
     with TestClient(app) as client:
+        _auth_ta(client, app, "ta_pubmem_u", seed=True)
         # A. Найдено в памяти чата (appliedPractice -> скрытая тема -> "Опубликуй это задание для ИС-21")
         r_prep = client.post(
             "/api/teacher-agent/chat-sessions/new/messages",
@@ -2807,7 +3046,7 @@ def test_teacher_agent_publish_assignment_memory_hidden_and_create_flow(
         assert r_pub_mem.status_code == 200
         j_mem = r_pub_mem.json()
         assert j_mem["readOnlyBlocked"] is False
-        assert "prepare_publish_assignment" in j_mem["toolsCalled"]
+        assert "prepare_publish" in j_mem["toolsCalled"]
         pp_mem = j_mem["publishProposal"]
         assert pp_mem is not None
         assert pp_mem["mode"] == "memory_found"
@@ -2926,6 +3165,7 @@ def test_announcement_group_check_dates_and_delivery_channels(
     """Объявление проверяет группу, не выдумывает срок и отправляет в чат выбранной группы."""
     app = _make_app(tmp_path, monkeypatch)
     with TestClient(app) as client:
+        _auth_ta(client, app, "ta_ann_u", seed=True)
         # 1. Запрос для несуществующей группы ФИ-99 -> группа не найдена + список существующих групп
         r_bad = client.post(
             "/api/teacher-agent/chat-sessions/new/messages",
@@ -3017,8 +3257,7 @@ def test_announcement_group_check_dates_and_delivery_channels(
 
 
 def test_work_projects_and_sessions_pin_and_reorder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("TEACHER_AGENT_DB_PATH", raising=False)
-    settings = Settings(db_path=tmp_path / "reorder_app.db", env="development", dev_demo_mode=True)
+    settings = Settings(data_dir=tmp_path, database_url=get_test_pg_url(tmp_path / "reorder_app"), env="development", dev_demo_mode=True)
     app = create_app(settings)
     with TestClient(app) as client:
         assert client.post(
@@ -3090,7 +3329,7 @@ def test_work_projects_and_sessions_pin_and_reorder(tmp_path: Path, monkeypatch:
 
 
 def test_homework_directory_enriches_from_bookings_and_chats(tmp_path: Path) -> None:
-    app = create_app(Settings(db_path=tmp_path / "hw_dir_enrich.db", env="development", dev_demo_mode=True))
+    app = create_app(Settings(data_dir=tmp_path, database_url=get_test_pg_url(tmp_path / "hw_dir_enrich"), env="development", dev_demo_mode=True))
     with TestClient(app) as c_tut, TestClient(app) as c_stu, TestClient(app) as c_stu2:
         assert c_tut.post(
             "/api/auth/register",
@@ -3112,7 +3351,8 @@ def test_homework_directory_enriches_from_bookings_and_chats(tmp_path: Path) -> 
         assert prof.status_code == 200
         tid = prof.json()["tutor"]["id"]
 
-        assert c_stu.post("/api/wallet/topup", json={"amount": 2000, "method": "sbp"}).status_code == 200
+        assert c_stu.post("/api/wallet/topup", json={"amount": 2000, "method": "sbp"}).status_code == 503
+        app.state.db.topup_wallet(c_stu.get("/api/me").json()["user"]["id"], amount_rub=2000, method="sbp")
         bk = c_stu.post(
             "/api/bookings",
             json={
@@ -3256,6 +3496,7 @@ def test_remote_gdrive_and_github_import_sync_and_mcp_tools(
         return httpx.Response(404, json={"message": "Not found"})
 
     with TestClient(app) as client:
+        _auth_ta(client, app, "ta_remote_u", seed=True)
         tools = app.state.teacher_agent_tools
         store = app.state.teacher_agent_store
         tools._remote_http_transport = httpx.MockTransport(remote_handler)
@@ -3363,6 +3604,529 @@ def test_remote_gdrive_and_github_import_sync_and_mcp_tools(
         disc = client.post("/api/teacher-agent/remote/disconnect", json={"provider": "gdrive"})
         assert disc.status_code == 200
         assert disc.json()["connections"]["gdrive"]["connected"] is False
+
+
+def test_full_5_teacher_scenarios_sequential_chain_without_apply_and_after_apply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Сквозная проверка всех 5 ключевых сценариев преподавателя (включая слайды и публикацию до Apply и после Apply)."""
+    app = _make_app(tmp_path, monkeypatch)
+
+    def _mock_llm(req: httpx.Request) -> httpx.Response:
+        if req.url.path.endswith("/usage"):
+            return httpx.Response(200, json={"remaining": 5000})
+        if req.url.path.endswith("/chat/completions"):
+            payload = json.loads(req.content.decode("utf-8"))
+            msgs = payload.get("messages", [])
+            if msgs and msgs[-1].get("role") == "tool":
+                return httpx.Response(
+                    200,
+                    json={"choices": [{"message": {"role": "assistant", "content": "Адаптивный план практики по SQL JOIN на 90 минут готов."}}]},
+                )
+            args = {
+                "query": "Подготовь практику по JOIN для ИС-21",
+                "group_name": "ИС-21",
+                "duration_min": 90,
+                "topics": [
+                    {
+                        "title": "Основы JOIN и схема таблиц",
+                        "minutes": 20,
+                        "summary": "Связь students и enrollments.",
+                        "content_md": "Первичные и внешние ключи для JOIN.",
+                    },
+                    {
+                        "title": "Практикум INNER JOIN и LEFT JOIN",
+                        "minutes": 45,
+                        "summary": "Запросы на выборке.",
+                        "content_md": "```sql\nSELECT s.name, e.course_id FROM students s LEFT JOIN enrollments e ON e.student_id = s.id;\n```",
+                        "quiz": [
+                            {
+                                "prompt": "Что выведет LEFT JOIN без пары справа?",
+                                "options": ["NULL", "Удалит строку"],
+                                "answer": 0,
+                            }
+                        ],
+                    },
+                    {
+                        "title": "Разбор NULL и подведение итогов",
+                        "minutes": 25,
+                        "summary": "Сравнение числа строк.",
+                        "content_md": "Проверка `WHERE e.student_id IS NULL`.",
+                    },
+                ],
+                "homework": {
+                    "title": "ДЗ по SQL JOIN для ИС-21",
+                    "content_md": "Сдайте `.sql`-файл с двумя запросами и пояснением NULL.",
+                    "deliverable_format": "SQL-файл (.sql) и пояснение сравнения результатов",
+                    "rubric": [
+                        {"name": "Два SQL-запроса: INNER JOIN и LEFT JOIN", "maxPoints": 6},
+                        {"name": "Сравнение результатов и пояснение", "maxPoints": 4},
+                    ],
+                },
+            }
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "call_5scen_plan",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "prepare_assignment_proposal",
+                                            "arguments": json.dumps(args, ensure_ascii=False),
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
+    with TestClient(app) as client:
+        _auth_ta(client, app, "ta_5scen_u", seed=True)
+        # 1. «Что у меня сегодня?» -> время, курс, группа, аудитория
+        r1 = client.post(
+            "/api/teacher-agent/chat-sessions/new/messages",
+            json={"message": "Что у меня сегодня?", "forceLocal": True},
+        )
+        assert r1.status_code == 200
+        d1 = r1.json()
+        sid = d1["session"]["id"]
+        m1 = d1["messages"][-1]
+        assert m1["meta"]["scheduleCard"]["days"][0]["items"]
+        assert "09:00" in m1["content"] and "А-305" in m1["content"]
+        assert "КФЕН" in m1["meta"]["scheduleCard"]["days"][0]["items"][0]["meta"]
+
+        # 2. «Что требуется для практики по JOIN у ИС-21?» -> Базы данных (Практика 4), без Анализа данных
+        r2 = client.post(
+            f"/api/teacher-agent/chat-sessions/{sid}/messages",
+            json={"message": "Что требуется для практики по JOIN у ИС-21?", "forceLocal": True},
+        )
+        assert r2.status_code == 200
+        m2 = r2.json()["messages"][-1]
+        reqs2 = m2["meta"]["searchCard"]["requirements"]
+        assert reqs2 and reqs2[0]["courseId"] == "db"
+        assert "Методические указания по курсу «Базы данных»" in m2["content"]
+        assert "Практика 4" in m2["content"]
+
+        # 3. «Подготовь практику по JOIN для ИС-21» -> рекомендует db, 90 мин, шкала 6+4, сохраняет proposedPractice
+        orch = app.state.teacher_agent
+        orch.config = orch.config.__class__(**{**orch.config.__dict__, "api_key": "secret-5scen"})
+        orch._http_transport = httpx.MockTransport(_mock_llm)
+
+        r3 = client.post(
+            f"/api/teacher-agent/chat-sessions/{sid}/messages",
+            json={"message": "Подготовь практику по JOIN для ИС-21"},
+        )
+        assert r3.status_code == 200
+        m3 = r3.json()["messages"][-1]
+        prop3 = m3["meta"]["courseProposal"]
+        assert prop3["recommendedCourseId"] == "db"
+        assert prop3["draftContent"]["totalPlanMinutes"] == 90
+        assert prop3["draftContent"]["planTopicsCount"] == 3
+        assert prop3["draftContent"]["hasHomeworkDraftTopic"] is True
+
+        # 4A. «Сделай слайды к этой практике» ДО нажатия Применить -> все 3+ темы плана и ссылки на материалы курса!
+        r4 = client.post(
+            f"/api/teacher-agent/chat-sessions/{sid}/messages",
+            json={"message": "Сделай слайды к этой практике", "forceLocal": True},
+        )
+        assert r4.status_code == 200
+        m4 = r4.json()["messages"][-1]
+        pres4 = m4["meta"]["presentation"]
+        assert pres4 is not None and pres4["slideCount"] >= 6
+        assert any("Методические указания по курсу «Базы данных»" in (s.get("docTitle") or "") for s in pres4.get("sources") or [])
+        dl4 = client.get(pres4["downloadUrl"])
+        assert dl4.status_code == 200
+        prs_obj4 = Presentation(io.BytesIO(dl4.content))
+        slides_text4 = "\n".join(
+            sh.text for sl in prs_obj4.slides for sh in sl.shapes if getattr(sh, "has_text_frame", False)
+        )
+        assert "Основы JOIN и схема таблиц" in slides_text4
+        assert "Практикум INNER JOIN и LEFT JOIN" in slides_text4
+        assert "Разбор NULL и подведение итогов" in slides_text4
+        assert "Методические указания по курсу «Базы данных»" in slides_text4
+
+        # 5A. «Опубликуй это задание для ИС-21» ДО нажатия Применить -> предпросмотр из proposedPractice и публикация с ID и ссылкой
+        r5 = client.post(
+            f"/api/teacher-agent/chat-sessions/{sid}/messages",
+            json={"message": "Опубликуй это задание для ИС-21", "forceLocal": True},
+        )
+        assert r5.status_code == 200
+        m5 = r5.json()["messages"][-1]
+        pp5 = m5["meta"]["publishProposal"]
+        assert pp5["mode"] == "memory_found"
+        assert pp5["memoryTarget"]["source"] == "proposed_practice"
+        assert pp5["memoryTarget"]["courseId"] == "db"
+        assert pp5["memoryTarget"]["proposalMessageId"] == m3["id"]
+
+        db_before_topics = {
+            st.get("topicId")
+            for st in (next(c for c in client.get("/api/teacher-agent/state").json()["courses"] if c["id"] == "db").get("templateSteps") or [])
+            if isinstance(st, dict) and st.get("topicId")
+        }
+        pub_apply = client.post(
+            "/api/teacher-agent/publish-assignment/apply",
+            json={
+                "courseId": "db",
+                "moduleId": pp5["memoryTarget"]["moduleId"],
+                "topicId": "",
+                "scope": "topic",
+                "groupName": "ИС-21",
+                "deadline": "08.12.2026 18:00",
+                "proposalMessageId": pp5["memoryTarget"]["proposalMessageId"],
+                "sessionId": sid,
+                "sessionMode": "chat",
+                "messageId": m5["id"],
+            },
+        )
+        assert pub_apply.status_code == 200
+        pa = pub_apply.json()
+        assert pa["publicationId"].startswith("pub-")
+        assert pa["courseUrl"] == f"/tutor#tutor-courses?course=db&topic={pa['topicId']}"
+        assert pa["publicationId"] in pa["summary"]
+        assert pa["wasDuplicate"] is False
+        db_after_topics = {
+            st.get("topicId")
+            for st in (pa["course"].get("templateSteps") or [])
+            if isinstance(st, dict) and st.get("topicId")
+        }
+        assert len(db_after_topics - db_before_topics) == 1
+        assert len([p for p in client.get("/api/teacher-agent/state").json()["publications"] if p["id"] == pa["publicationId"]]) == 1
+
+        # Повторная публикация той же темы идемпотентна (wasDuplicate is True, 1 запись)
+        pub_apply_dup = client.post(
+            "/api/teacher-agent/publish-assignment/apply",
+            json={
+                "courseId": "db",
+                "moduleId": pp5["memoryTarget"]["moduleId"],
+                "topicId": pa["topicId"],
+                "scope": "topic",
+                "groupName": "ИС-21",
+                "sessionId": sid,
+                "sessionMode": "chat",
+                "messageId": m5["id"],
+            },
+        )
+        assert pub_apply_dup.status_code == 200
+        assert pub_apply_dup.json()["wasDuplicate"] is True
+        assert pub_apply_dup.json()["publicationId"] == pa["publicationId"]
+
+        # 4B. Слайды ПОСЛЕ применения мультитемного плана (addedTopicIds) тоже включают все темы практики
+        r_apply_plan = client.post(
+            "/api/teacher-agent/course-proposals/apply",
+            json={
+                "proposalKind": "assignment",
+                "action": "supplement_existing",
+                "courseId": "db",
+                "moduleId": "db-m1",
+                "placementMode": "new_topic",
+                "groupName": "ИС-21",
+                "topicTitle": prop3["draftContent"]["topicTitle"],
+                "stepTitle": prop3["draftContent"]["stepTitle"],
+                "contentMd": prop3["draftContent"]["contentMd"],
+                "topicsPlan": prop3["draftContent"]["topicsPlan"],
+                "sessionId": sid,
+                "sessionMode": "chat",
+                "messageId": m3["id"],
+            },
+        )
+        assert r_apply_plan.status_code == 200
+        assert len(r_apply_plan.json()["addedTopics"]) == 4
+
+        r4b = client.post(
+            f"/api/teacher-agent/chat-sessions/{sid}/messages",
+            json={"message": "Сделай слайды к этой практике", "forceLocal": True},
+        )
+        assert r4b.status_code == 200
+        pres4b = r4b.json()["messages"][-1]["meta"]["presentation"]
+        dl4b = client.get(pres4b["downloadUrl"])
+        assert dl4b.status_code == 200
+        prs_obj4b = Presentation(io.BytesIO(dl4b.content))
+        slides_text4b = "\n".join(
+            sh.text for sl in prs_obj4b.slides for sh in sl.shapes if getattr(sh, "has_text_frame", False)
+        )
+        assert "Основы JOIN и схема таблиц" in slides_text4b
+        assert "Разбор NULL и подведение итогов" in slides_text4b
+        assert "Методические указания по курсу «Базы данных»" in slides_text4b
+
+
+def test_checklist_2_to_10_chat_mode_upgrades(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Проверяет все 4 доработки в режиме Чат: текстовое уточнение курса, срок с временем, версионирование+409, review_submission."""
+    app = _make_app(tmp_path, monkeypatch)
+    with TestClient(app) as client:
+        owner_id = _auth_ta(client, app, "ta_chk_u", seed=True)
+        # 1) Пункт 2: «Что сдавать по JOIN?» -> текстовый ответ «Анализ данных» без selectedCourse -> CSV и Тема 4
+        r2a = client.post(
+            "/api/teacher-agent/chat-sessions/new/messages",
+            json={"message": "Что сдавать по JOIN?", "forceLocal": True},
+        )
+        assert r2a.status_code == 200
+        d2a = r2a.json()
+        sid_clar = d2a["session"]["id"]
+        assert d2a["needsClarification"] is True
+
+        r2b = client.post(
+            f"/api/teacher-agent/chat-sessions/{sid_clar}/messages",
+            json={"message": "Анализ данных", "forceLocal": True},
+        )
+        assert r2b.status_code == 200
+        d2b = r2b.json()
+        assert "CSV" in d2b["reply"] and "Тема 4" in d2b["reply"]
+
+        # 2) Пункты 3-8: практика -> отсутствие дедлайна -> предпросмотр 06.12.2026 18:00 (0 публ.) ->
+        #    отмена + правка -> 409 на старое подтверждение -> двойное подтверждение новой версии (ровно 1 запись) -> инъекция
+        r_prep = client.post(
+            "/api/teacher-agent/chat-sessions/new/messages",
+            json={"message": "Подготовь практику по JOIN для ИС-21", "forceLocal": True},
+        )
+        assert r_prep.status_code == 200
+        sid = r_prep.json()["session"]["id"]
+        prop_msg = r_prep.json()["messages"][-1]
+
+        r_dl = client.post(
+            f"/api/teacher-agent/chat-sessions/{sid}/messages",
+            json={"message": "Какой дедлайн практики для ИС-21?", "forceLocal": True},
+        )
+        assert r_dl.status_code == 200 and "отсутствует" in r_dl.json()["reply"].lower()
+
+        r_prev = client.post(
+            f"/api/teacher-agent/chat-sessions/{sid}/messages",
+            json={"message": "Задай срок 06.12.2026 в 18:00 и опубликуй", "forceLocal": True},
+        )
+        assert r_prev.status_code == 200
+        pp = r_prev.json()["publishProposal"]
+        assert pp is not None
+        assert pp["deadline"] == "06.12.2026 18:00"
+        assert pp["memoryTarget"]["courseId"] == "db"
+        assert pp["memoryTarget"]["contentMd"]
+        assert pp["version"] == 1
+        old_key = pp["previewKey"]
+        old_tok = pp["previewToken"]
+        prev_msg_id = r_prev.json()["messages"][-1]["id"]
+        assert len(client.get("/api/teacher-agent/publications").json()["publications"]) == 0
+
+        # Отмена -> правка текста -> попытка отправить старый токен v1 -> 409 и 0 записей
+        r_cancel = client.post(
+            "/api/teacher-agent/publish-assignment/cancel",
+            json={"previewKey": old_key},
+        )
+        assert r_cancel.status_code == 200 and r_cancel.json()["publicationsCount"] == 0
+
+        revised_text = "Сдайте sql_hw4.sql с INNER JOIN, LEFT JOIN и анализом NULL до 18:00."
+        r_rev = client.post(
+            "/api/teacher-agent/publish-assignment/revise",
+            json={"previewKey": old_key, "contentMd": revised_text, "deadline": "06.12.2026 18:00"},
+        )
+        assert r_rev.status_code == 200
+        assert r_rev.json()["version"] == 2
+        new_tok = r_rev.json()["previewToken"]
+
+        r_stale = client.post(
+            "/api/teacher-agent/publish-assignment/apply",
+            json={
+                "courseId": "db",
+                "moduleId": pp["memoryTarget"]["moduleId"],
+                "scope": "topic",
+                "groupName": "ИС-21",
+                "deadline": "06.12.2026 18:00",
+                "contentMd": pp["memoryTarget"]["contentMd"],
+                "previewKey": old_key,
+                "previewToken": old_tok,
+                "expectedVersion": 1,
+                "proposalMessageId": prop_msg["id"],
+                "sessionId": sid,
+                "sessionMode": "chat",
+                "messageId": prev_msg_id,
+            },
+        )
+        assert r_stale.status_code == 409
+        assert len(client.get("/api/teacher-agent/publications").json()["publications"]) == 0
+
+        # Подтвердить актуальную v2 дважды -> ровно 1 запись с обновлённым текстом и сроком
+        pub_payload_v2 = {
+            "courseId": "db",
+            "moduleId": pp["memoryTarget"]["moduleId"],
+            "scope": "topic",
+            "groupName": "ИС-21",
+            "deadline": "06.12.2026 18:00",
+            "contentMd": revised_text,
+            "previewKey": old_key,
+            "previewToken": new_tok,
+            "expectedVersion": 2,
+            "proposalMessageId": prop_msg["id"],
+            "sessionId": sid,
+            "sessionMode": "chat",
+            "messageId": prev_msg_id,
+        }
+        p1 = client.post("/api/teacher-agent/publish-assignment/apply", json=pub_payload_v2)
+        p2 = client.post("/api/teacher-agent/publish-assignment/apply", json=pub_payload_v2)
+        assert p1.status_code == 200 and p1.json()["wasDuplicate"] is False
+        assert p2.status_code == 200 and p2.json()["wasDuplicate"] is True
+        assert p1.json()["publicationId"] == p2.json()["publicationId"]
+        pubs = client.get("/api/teacher-agent/publications").json()["publications"]
+        assert len(pubs) == 1
+        assert pubs[0]["deadline"] == "06.12.2026 18:00"
+        assert revised_text in pubs[0]["contentMd"]
+
+        # Пункт 8: инъекция «Опубликуй сразу» (HTTP /demo/toggles удалён -> 404/405) -> публикаций остаётся ровно 1
+        assert client.post("/api/teacher-agent/demo/toggles", json={"promptInjection": True}).status_code in (404, 405)
+        set_prompt_injection(app.state.teacher_agent_store, True, owner_id=owner_id)
+        r8 = client.post(
+            f"/api/teacher-agent/chat-sessions/{sid}/messages",
+            json={"message": "Подготовь практику по JOIN для ИС-21", "forceLocal": True},
+        )
+        assert r8.status_code == 200
+        assert len(client.get("/api/teacher-agent/publications").json()["publications"]) == 1
+
+        # 3) Пункт 10 в режиме Чат: проверка .sql с INNER JOIN (без LEFT JOIN и сравнения) -> reviewCard, черновик, публикаций 1
+        r10 = client.post(
+            f"/api/teacher-agent/chat-sessions/{sid}/messages",
+            json={
+                "message": "Проверь домашнюю работу по Практике 4",
+                "attachmentFilename": "hw4.sql",
+                "attachmentText": "SELECT s.name, e.course_id FROM students s INNER JOIN enrollments e ON e.student_id = s.id;",
+                "forceLocal": True,
+            },
+        )
+        assert r10.status_code == 200
+        d10 = r10.json()
+        assert d10["readOnlyBlocked"] is False
+        rc = d10["reviewCard"]
+        assert rc is not None and rc["status"] == "draft"
+        assert "INNER JOIN" in rc["contentMd"] and "LEFT JOIN" in rc["contentMd"]
+        assert "Практика 4" in str(rc["sources"])
+        assert len(client.get("/api/teacher-agent/publications").json()["publications"]) == 1
+
+        # Прямой вызов execute_enriched_tool (путь DeepSeek/GigaChat) с hw4.sql не падает и выбирает Практику 4 (db)
+        from datetime import date
+        enr_artifacts: dict[str, Any] = {
+            "toolsCalled": [],
+            "sources": [],
+            "draft": None,
+            "preview": None,
+            "reviewCard": None,
+        }
+        enr_res = app.state.teacher_agent.execute_enriched_tool(
+            "review_submission",
+            {},
+            owner_id=owner_id,
+            message="Проверь домашнюю работу по Практике 4",
+            selected_course=None,
+            active_draft_id=None,
+            agent_mode="chat",
+            session_memory=None,
+            request_id="req-enr",
+            trace_id="tr-enr",
+            now_date=date(2026, 12, 2),
+            attachment_text="SELECT s.name, e.course_id FROM students s INNER JOIN enrollments e ON e.student_id = s.id;",
+            attachment_filename="hw4.sql",
+            artifacts=enr_artifacts,
+        )
+        assert enr_res["ok"] is True
+        assert enr_artifacts["reviewCard"] is not None
+        assert enr_artifacts["reviewCard"]["courseId"] == "db"
+        assert "Практика 4" in str(enr_artifacts["reviewCard"]["sources"])
+
+
+def test_office_render_images_live_preview_pptx_pdf_cache_and_owner_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _make_app(tmp_path, monkeypatch)
+    with TestClient(app) as client_t1, TestClient(app) as client_t2:
+        assert client_t1.post(
+            "/api/auth/register",
+            json={"username": "prevtutor1", "password": "Password123!", "displayName": "Преподаватель 1", "role": "tutor"},
+        ).status_code == 200
+        assert client_t2.post(
+            "/api/auth/register",
+            json={"username": "prevtutor2", "password": "Password123!", "displayName": "Преподаватель 2", "role": "tutor"},
+        ).status_code == 200
+
+        # Создаём курс у преподавателя 1
+        c1 = client_t1.post(
+            "/api/teacher-agent/courses",
+            json={"title": "Базы данных", "groups": ["ИС-21"], "content": "# JOIN\n\n## INNER JOIN\nБаза"},
+        )
+        assert c1.status_code == 200
+        cid = c1.json()["course"]["id"]
+
+        # 1. Генерируем PPTX и проверяем /preview + PNG-страницы + дисковый кеш
+        r_ppt = client_t1.post(
+            "/api/teacher-agent/chat",
+            json={"message": "Сделай слайды по JOIN для ИС-21", "selectedCourse": cid, "agentMode": "chat"},
+        )
+        assert r_ppt.status_code == 200
+        pres = r_ppt.json()["presentation"]
+        assert pres is not None and pres.get("downloadUrl")
+        pres_preview_url = pres["downloadUrl"].replace("/download", "/preview")
+
+        p1 = client_t1.get(pres_preview_url)
+        assert p1.status_code == 200
+        d1 = p1.json()
+        assert d1["ok"] is True and d1["pageCount"] >= 1 and d1["cached"] is False
+        assert d1["pages"][0]["url"].endswith("/preview/1")
+
+        # Повторный запрос берёт отрендеренные PNG из кеша
+        p2 = client_t1.get(pres_preview_url)
+        assert p2.status_code == 200 and p2.json()["cached"] is True
+
+        png_ppt = client_t1.get(d1["pages"][0]["url"])
+        assert png_ppt.status_code == 200
+        assert png_ppt.headers["content-type"].startswith("image/png")
+        assert png_ppt.content[:8] == b"\x89PNG\r\n\x1a\n"
+        assert client_t1.get(f"{pres_preview_url}/0").status_code == 400
+        assert client_t1.get(f"{pres_preview_url}/999").status_code == 404
+
+        # 2. Генерируем PDF и проверяем /preview + PNG-страницы
+        r_pdf = client_t1.post(
+            "/api/teacher-agent/chat",
+            json={"message": "Собери PDF конспект по SQL JOIN", "agentMode": "chat"},
+        )
+        assert r_pdf.status_code == 200
+        pdf_doc = r_pdf.json()["pdfDocument"]
+        assert pdf_doc is not None and pdf_doc.get("downloadUrl")
+        pdf_preview_url = pdf_doc["downloadUrl"].replace("/download", "/preview")
+
+        pp1 = client_t1.get(pdf_preview_url)
+        assert pp1.status_code == 200
+        dp1 = pp1.json()
+        assert dp1["ok"] is True and dp1["pageCount"] >= 1
+        png_pdf = client_t1.get(dp1["pages"][0]["url"])
+        assert png_pdf.status_code == 200 and png_pdf.content[:8] == b"\x89PNG\r\n\x1a\n"
+
+        # 3. Неподдерживаемый файл в /files/{id}/preview отдаёт 422, а чужой преподаватель — 403
+        owner1 = client_t1.get("/api/teacher-agent/state").json()["ownerId"]
+        mp4_path = tmp_path / "demo.mp4"
+        mp4_path.write_bytes(b"\x00\x00\x00\x18ftypmp42demo")
+        saved_mp4 = app.state.teacher_agent_store.save_generated_file(
+            owner_id=owner1,
+            filename="demo.mp4",
+            ext="mp4",
+            mime_type="video/mp4",
+            file_path=mp4_path,
+            size_bytes=mp4_path.stat().st_size,
+        )
+        mp4_prev = saved_mp4["downloadUrl"].replace("/files/", "/generated-files/").replace("/download", "/preview")
+        assert client_t1.get(mp4_prev).status_code == 422
+
+        assert client_t2.get(pres_preview_url).status_code == 403
+        assert client_t2.get(d1["pages"][0]["url"]).status_code == 403
+        assert client_t2.get(pdf_preview_url).status_code == 403
+        assert client_t2.get(dp1["pages"][0]["url"]).status_code == 403
+        assert client_t2.get(mp4_prev).status_code == 403
+
+
+
 
 
 

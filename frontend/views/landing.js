@@ -62,11 +62,7 @@
   }
 
   function isDevDemoMode() {
-    if (typeof _ctx.isDevDemoMode === "function") return !!_ctx.isDevDemoMode();
-    const st = _ctx && _ctx.store;
-    if (st && st.demoMode === false) return false;
-    if (root.EGE_HOST && root.EGE_HOST.demoMode === false) return false;
-    return true;
+    return false;
   }
 
   const MOTION_PRESETS = {
@@ -744,10 +740,10 @@
         <div class="card stack" style="gap:10px">
           <div class="eyebrow">Что внутри тренажёра</div>
           <h3 class="h3">${totalQ}+ заданий ЕГЭ и ${totalTopics} конспекта</h3>
-          <p class="small ink2">Каждый вопрос связан со справочником: если ошибся — сразу видишь разбор и ссылку на нужный конспект, а сложные номера попадают в повторение.</p>
+          <p class="small ink2">Каждый вопрос связан с конспектом темы: если ошибся — сразу видишь разбор и ссылку на нужную теорию, а сложные номера попадают в повторение.</p>
           <div class="row" style="gap:8px;flex-wrap:wrap;padding-top:4px">
             ${inside
-              ? `<button type="button" class="btn sm" data-a="go" data-v="tests">Перейти к тренажёру</button>`
+              ? `<button type="button" class="btn sm" data-a="go" data-v="tutor-courses">Перейти к курсам</button>`
               : `<button type="button" class="btn sm" data-a="auth-modal-open">Войти и сохранять прогресс</button>`}
           </div>
         </div>
@@ -863,7 +859,7 @@
     },
     {
       q: "Когда открываются прямые кнопки WhatsApp, Telegram и MAX преподавателя?",
-      a: "Прямые контакты защищены шлюзом (Contact Escrow) и открываются автоматически в разделе «Учёба» сразу после бронирования слота (от 490 ₽ или на бесплатном пробном). Так мы защищаем и родителей от спама, и преподавателей от пустых откликов без намерения учиться.",
+      a: "Прямые контакты защищены шлюзом (Contact Escrow) и открываются автоматически в разделе «Календарь» сразу после бронирования слота (от 490 ₽ или на бесплатном пробном). Так мы защищаем и родителей от спама, и преподавателей от пустых откликов без намерения учиться.",
       hasFeesLink: false
     },
     {
@@ -1128,6 +1124,7 @@
       <header class="land-top${isWhiteStage ? " is-scrolled-light" : ""}">
         <a href="#land-market" class="brand-home-link" data-a="land-scroll" data-target="land-market" aria-label="Вектор — к репетиторам">${brandLockupHTML({})}</a>
         <nav class="land-links" aria-label="Разделы лендинга">
+          <a href="#teacher-agent" data-a="go" data-v="teacher-agent">ИИ-модели</a>
           <a href="#land-market" data-a="land-scroll" data-target="land-market">Репетиторы</a>
           <a href="/student?auth=register" data-a="auth-register-open" data-role="student">Для ученика</a>
           <a href="/tutor?auth=register" data-a="auth-register-open" data-role="tutor">Для преподавателя</a>
@@ -1158,12 +1155,12 @@
         </div>
       </footer>
 
-      <div class="land-mobile-sticky" id="land-mobile-sticky" role="region" aria-label="Быстрый переход к подбору">
+      <div class="land-mobile-sticky" id="land-mobile-sticky" role="region" aria-label="Быстрый переход к ИИ-моделям">
         <div class="land-mobile-sticky-copy">
-          <b class="num">${demo ? `Самая большая база · <span class="num" data-countup="${totalNum}">${catalogTotal}</span>+ анкет` : `База преподавателей · <span class="num">${catalogTotal}</span> ${plural(totalNum, "анкета", "анкеты", "анкет")}`}</b>
-          <span class="small muted num">Ставка 0–99 999 ₽/ч · дешевле на <span class="num" data-countup="30">30</span>%</span>
+          <b>ИИ-модели и репетиторы по твоей цене</b>
+          <span class="small muted">Opus 5.5, Fable 5.2, GPT-6 Astra · репетиторы −30%</span>
         </div>
-        <button type="button" class="btn sm land-mobile-sticky-btn" data-a="land-scroll" data-target="land-market">Подобрать →</button>
+        <button type="button" class="btn sm land-mobile-sticky-btn" data-a="go" data-v="teacher-agent">Открыть →</button>
       </div>
     </div>`;
   }

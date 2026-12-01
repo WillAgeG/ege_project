@@ -12,6 +12,7 @@ import httpx
 from backend.config import PaymentsConfig, PayoutsConfig, Settings
 from backend.main import create_app
 from backend.pally import compute_pally_signature, normalize_pally_status, verify_pally_signature
+from tests.pg_test_utils import get_test_pg_url
 
 
 def _pally_settings(
@@ -25,7 +26,8 @@ def _pally_settings(
     payer_pays_commission: bool = False,
 ) -> Settings:
     return Settings(
-        db_path=tmp_path / name,
+        data_dir=tmp_path,
+        database_url=get_test_pg_url(tmp_path / name),
         dev_demo_mode=False,
         admin_api_token=admin_token,
         public_base_url="https://vektor-ege.example.com",

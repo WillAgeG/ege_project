@@ -6,7 +6,6 @@ import asyncio
 import hashlib
 from pathlib import Path
 import re
-import sqlite3
 import threading
 import time
 from typing import Any
@@ -15,6 +14,8 @@ import lancedb
 from lancedb.index import FTS
 from lancedb.query import MatchQuery, MultiMatchQuery
 from lancedb.rerankers import RRFReranker
+import psycopg
+from psycopg.rows import dict_row
 import pyarrow as pa
 
 from .. import fast_json as json
@@ -109,38 +110,36 @@ def _detect_intent_kinds(query: str) -> set[str]:
     return boosted
 
 
-def _load_main_db_context(main_db_path: Path | None) -> tuple[dict[str, str], list[dict[str, Any]]]:
-    """Читает имена владельцев (users) и опубликованных преподавателей (admin_tutors) без блокировки."""
+def _load_main_db_context(main_database_url: str | None) -> tuple[dict[str, str], list[dict[str, Any]]]:
+    """Читает имена владельцев (oltp.users) и опубликованных преподавателей (oltp.tutors) из PostgreSQL."""
     owners_map: dict[str, str] = {}
     tutors_rows: list[dict[str, Any]] = []
-    if main_db_path is None:
-        return owners_map, tutors_rows
-    db_file = Path(main_db_path)
-    if not db_file.is_file():
+    dsn = str(main_database_url or "").strip()
+    if not dsn:
         return owners_map, tutors_rows
     try:
-        con = sqlite3.connect(f"file:{db_file}?mode=ro", uri=True, timeout=2.0)
-        con.row_factory = sqlite3.Row
-        try:
-            tables = {
-                r[0]
-                for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
-            }
-            if "users" in tables:
-                for u in con.execute("SELECT id, username, display_name FROM users").fetchall():
+        with psycopg.connect(dsn, row_factory=dict_row, connect_timeout=3) as conn:
+            has_users = conn.execute("SELECT to_regclass('oltp.users') AS reg").fetchone()["reg"]
+            if has_users:
+                for u in conn.execute("SELECT id, username, display_name FROM oltp.users").fetchall():
                     uid = str(u["id"])
                     disp = str(u["display_name"] or u["username"] or "").strip()
                     if disp:
                         owners_map[uid] = disp
                         owners_map[f"user:{uid}"] = disp
-            if "admin_tutors" in tables:
-                cols = {r[1] for r in con.execute("PRAGMA table_info(admin_tutors)").fetchall()}
-                where_pub = "WHERE is_published = 1" if "is_published" in cols else ""
-                for t in con.execute(f"SELECT * FROM admin_tutors {where_pub} LIMIT 200").fetchall():
+            has_tutors = conn.execute("SELECT to_regclass('oltp.tutors') AS reg").fetchone()["reg"]
+            if has_tutors:
+                has_pub = conn.execute(
+                    """
+                    SELECT 1 FROM information_schema.columns
+                    WHERE table_schema = 'oltp' AND table_name = 'tutors' AND column_name = 'is_published'
+                    LIMIT 1
+                    """
+                ).fetchone()
+                where_pub = "WHERE is_published = TRUE" if has_pub else ""
+                for t in conn.execute(f"SELECT * FROM oltp.tutors {where_pub} LIMIT 200").fetchall():
                     tutors_rows.append(dict(t))
-        finally:
-            con.close()
-    except sqlite3.Error:
+    except psycopg.Error:
         return owners_map, tutors_rows
     return owners_map, tutors_rows
 
@@ -188,42 +187,53 @@ def _make_doc(
     }
 
 
-def _compute_corpus_signature(store: TeacherAgentStore, main_db_path: Path | None) -> str:
+def _compute_corpus_signature(store: TeacherAgentStore, main_database_url: str | None) -> str:
     """Быстро проверяет, изменился ли корпус данных, без полной пересборки индекса."""
-    with store._lock:
-        c_stat = store._conn.execute(
-            "SELECT COUNT(*), COALESCE(MAX(updated_at), ''), COALESCE(SUM(is_published), 0), COALESCE(SUM(LENGTH(template_steps_json)), 0) FROM ta_courses"
+    with store.connection() as conn:
+        c_stat = conn.execute(
+            "SELECT COUNT(*) AS cnt, COALESCE(MAX(updated_at), '') AS mx, COALESCE(SUM(is_published), 0) AS sp, COALESCE(SUM(LENGTH(template_steps_json)), 0) AS sl FROM ta_courses"
         ).fetchone()
-        m_stat = store._conn.execute(
-            "SELECT COUNT(*), COALESCE(MAX(id), ''), COALESCE(SUM(LENGTH(content_md)), 0) FROM ta_materials WHERE is_injection_doc = 0"
+        m_stat = conn.execute(
+            "SELECT COUNT(*) AS cnt, COALESCE(MAX(id), '') AS mx, COALESCE(SUM(LENGTH(content_md)), 0) AS sl FROM ta_materials WHERE is_injection_doc = 0"
         ).fetchone()
-        s_stat = store._conn.execute(
-            "SELECT COUNT(*), COALESCE(MAX(id), '') FROM ta_schedule WHERE status != 'cancelled'"
+        s_stat = conn.execute(
+            "SELECT COUNT(*) AS cnt, COALESCE(MAX(id), '') AS mx FROM ta_schedule WHERE status != 'cancelled'"
         ).fetchone()
-        p_stat = store._conn.execute(
-            "SELECT COUNT(*), COALESCE(MAX(created_at), '') FROM ta_presentations"
+        p_stat = conn.execute(
+            "SELECT COUNT(*) AS cnt, COALESCE(MAX(created_at), '') AS mx FROM ta_presentations"
         ).fetchone()
-        d_stat = store._conn.execute(
-            "SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM ta_drafts"
+        d_stat = conn.execute(
+            "SELECT COUNT(*) AS cnt, COALESCE(MAX(updated_at), '') AS mx FROM ta_drafts"
         ).fetchone()
-        pb_stat = store._conn.execute(
-            "SELECT COUNT(*), COALESCE(MAX(published_at), '') FROM ta_publications"
+        pb_stat = conn.execute(
+            "SELECT COUNT(*) AS cnt, COALESCE(MAX(published_at), '') AS mx FROM ta_publications"
         ).fetchone()
 
     main_sig = "none"
-    if main_db_path is not None:
-        p = Path(main_db_path)
-        if p.is_file():
-            st = p.stat()
-            main_sig = f"{st.st_mtime_ns}:{st.st_size}"
+    eff_url = str(main_database_url or store.database_url or "").strip()
+    if eff_url:
+        try:
+            with psycopg.connect(eff_url, row_factory=dict_row, connect_timeout=2) as mconn:
+                u_cnt = 0
+                t_cnt = 0
+                t_mx = ""
+                if mconn.execute("SELECT to_regclass('oltp.users') AS reg").fetchone()["reg"]:
+                    u_cnt = int(mconn.execute("SELECT COUNT(*) AS cnt FROM oltp.users").fetchone()["cnt"] or 0)
+                if mconn.execute("SELECT to_regclass('oltp.tutors') AS reg").fetchone()["reg"]:
+                    tr = mconn.execute("SELECT COUNT(*) AS cnt, COALESCE(MAX(updated_at)::text, '') AS mx FROM oltp.tutors").fetchone()
+                    t_cnt = int(tr["cnt"] or 0)
+                    t_mx = str(tr["mx"] or "")
+                main_sig = f"pg:{u_cnt}:{t_cnt}:{t_mx}"
+        except psycopg.Error:
+            main_sig = "pg_err"
 
     raw = "|".join([
-        str(tuple(c_stat)),
-        str(tuple(m_stat)),
-        str(tuple(s_stat)),
-        str(tuple(p_stat)),
-        str(tuple(d_stat)),
-        str(tuple(pb_stat)),
+        str(tuple(c_stat.values())),
+        str(tuple(m_stat.values())),
+        str(tuple(s_stat.values())),
+        str(tuple(p_stat.values())),
+        str(tuple(d_stat.values())),
+        str(tuple(pb_stat.values())),
         main_sig,
     ])
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
@@ -232,18 +242,19 @@ def _compute_corpus_signature(store: TeacherAgentStore, main_db_path: Path | Non
 def collect_all_system_rag_docs(
     *,
     store: TeacherAgentStore,
-    main_db_path: Path | None = None,
+    main_database_url: str | None = None,
 ) -> list[dict[str, Any]]:
     """Собирает полный корпус документов по всей системе с атрибутами доступа (owner_id, is_published)."""
-    owners_map, tutors_rows = _load_main_db_context(main_db_path)
+    eff_url = str(main_database_url or store.database_url or "").strip() or None
+    owners_map, tutors_rows = _load_main_db_context(eff_url)
     docs: list[dict[str, Any]] = []
     courses_list: list[dict[str, Any]] = []
 
-    with store._lock:
-        for r in store._conn.execute("SELECT * FROM ta_courses ORDER BY updated_at DESC, id ASC").fetchall():
+    with store.connection() as conn:
+        for r in conn.execute("SELECT * FROM ta_courses ORDER BY updated_at DESC, id ASC").fetchall():
             courses_list.append(store._row_to_course(r))
 
-        m_rows = store._conn.execute(
+        m_rows = conn.execute(
             """
             SELECT m.*, c.title AS course_title, c.owner_id AS course_owner_id,
                    c.subject AS course_subject, c.is_published AS course_published
@@ -254,7 +265,7 @@ def collect_all_system_rag_docs(
             """
         ).fetchall()
 
-        sched_rows = store._conn.execute(
+        sched_rows = conn.execute(
             """
             SELECT s.*, c.title AS course_title, c.owner_id AS course_owner_id
             FROM ta_schedule s
@@ -264,7 +275,7 @@ def collect_all_system_rag_docs(
             """
         ).fetchall()
 
-        pres_rows = store._conn.execute(
+        pres_rows = conn.execute(
             """
             SELECT p.*, c.title AS course_title, c.owner_id AS course_owner_id, c.is_published AS course_published
             FROM ta_presentations p
@@ -273,7 +284,7 @@ def collect_all_system_rag_docs(
             """
         ).fetchall()
 
-        draft_rows = store._conn.execute(
+        draft_rows = conn.execute(
             """
             SELECT d.*, c.title AS course_title, c.owner_id AS course_owner_id
             FROM ta_drafts d
@@ -282,7 +293,7 @@ def collect_all_system_rag_docs(
             """
         ).fetchall()
 
-        pub_rows = store._conn.execute(
+        pub_rows = conn.execute(
             """
             SELECT p.*, c.title AS course_title
             FROM ta_publications p
@@ -299,6 +310,14 @@ def collect_all_system_rag_docs(
         c_pub = bool(c.get("isPublished", True))
         author = owners_map.get(c_owner) or owners_map.get(c_owner.removeprefix("user:")) or ""
         tags = f"{c.get('subject') or ''} {c.get('categoryPath') or ''} {' '.join(c.get('groups') or [])} {author}".strip()
+        template_steps = c.get("templateSteps") or []
+        course_body = str(c.get("description") or "")
+        if c_owner == "platform" and template_steps:
+            module_names = list(dict.fromkeys(str(st.get("module") or "").strip() for st in template_steps if str(st.get("module") or "").strip()))
+            topic_names = list(dict.fromkeys(str(st.get("topicTitle") or "").strip() for st in template_steps if str(st.get("topicTitle") or "").strip()))
+            extra = "\n".join(x for x in [" · ".join(module_names), " · ".join(topic_names)] if x)
+            if extra:
+                course_body = f"{course_body}\n{extra}".strip()
         docs.append(
             _make_doc(
                 doc_id=f"course:{cid}",
@@ -307,7 +326,7 @@ def collect_all_system_rag_docs(
                 title=c_title,
                 source=" · ".join(x for x in [c.get("subject") or "Курс", author] if x),
                 tags=tags,
-                body=str(c.get("description") or ""),
+                body=course_body,
                 snippet=_clean_snippet(c.get("description") or c.get("categoryPath") or f"Курс «{c_title}»"),
                 course_id=cid,
                 topic_id="",
@@ -317,8 +336,10 @@ def collect_all_system_rag_docs(
                 is_published=c_pub,
             )
         )
+        if c_owner == "platform":
+            continue
 
-        for idx, st in enumerate(c.get("templateSteps") or []):
+        for idx, st in enumerate(template_steps):
             if not isinstance(st, dict):
                 continue
             raw_k = str(st.get("kind") or "theory").strip().lower()
@@ -487,7 +508,11 @@ def collect_all_system_rag_docs(
         subj = str(t.get("subject") or "").strip()
         if not full_name:
             continue
-        skills = f"{t.get('subjects_json') or ''} {t.get('exams_json') or ''} {t.get('custom_skills') or ''}"
+        subj_val = t.get("subjects_json") or ""
+        exam_val = t.get("exams_json") or ""
+        subj_txt = " ".join(str(x) for x in subj_val) if isinstance(subj_val, list) else str(subj_val)
+        exam_txt = " ".join(str(x) for x in exam_val) if isinstance(exam_val, list) else str(exam_val)
+        skills = f"{subj_txt} {exam_txt} {t.get('custom_skills') or ''}"
         bio_full = " ".join(
             str(x) for x in (t.get("headline") or "", t.get("bio") or "", t.get("education") or "") if str(x).strip()
         )
@@ -517,10 +542,10 @@ def collect_system_rag_chunks(
     *,
     store: TeacherAgentStore,
     owner_id: str,
-    main_db_path: Path | None = None,
+    main_database_url: str | None = None,
 ) -> list[dict[str, Any]]:
     """Обратно-совместимый сборщик доступных пользователю документов."""
-    all_docs = collect_all_system_rag_docs(store=store, main_db_path=main_db_path)
+    all_docs = collect_all_system_rag_docs(store=store, main_database_url=main_database_url)
     return [d for d in all_docs if d["is_published"] or d["owner_id"] == owner_id]
 
 
@@ -670,13 +695,13 @@ class LanceRagIndex:
         self._corpus_sig = sig
         self._save_meta()
 
-    def ensure_synced(self, store: TeacherAgentStore, main_db_path: Path | None) -> int:
+    def ensure_synced(self, store: TeacherAgentStore, main_database_url: str | None) -> int:
         with self._lock:
-            sig = _compute_corpus_signature(store, main_db_path)
+            sig = _compute_corpus_signature(store, main_database_url)
             if sig == self._corpus_sig and (self._table is not None or self._corpus_sig != ""):
                 if self._table is not None:
                     return 0
-            docs = collect_all_system_rag_docs(store=store, main_db_path=main_db_path)
+            docs = collect_all_system_rag_docs(store=store, main_database_url=main_database_url)
             self._rebuild_table(docs, sig)
             return len(docs)
 
@@ -718,7 +743,7 @@ class LanceRagIndex:
         self,
         *,
         store: TeacherAgentStore,
-        main_db_path: Path | None,
+        main_database_url: str | None,
         model: str,
         new_vectors: dict[str, list[float]],
     ) -> None:
@@ -739,8 +764,8 @@ class LanceRagIndex:
                 if isinstance(vec, list) and len(vec) == dim:
                     self._vectors_cache[k] = [float(x) for x in vec]
             self._save_vectors_cache()
-            docs = collect_all_system_rag_docs(store=store, main_db_path=main_db_path)
-            sig = _compute_corpus_signature(store, main_db_path)
+            docs = collect_all_system_rag_docs(store=store, main_database_url=main_database_url)
+            sig = _compute_corpus_signature(store, main_database_url)
             self._rebuild_table(docs, sig)
 
     def _run_fts_and_fuzzy(
@@ -887,8 +912,8 @@ class LanceRagIndex:
 
 
 def _get_rag_index(store: TeacherAgentStore) -> LanceRagIndex:
-    db_key = str(Path(store.db_path).resolve())
-    index_dir = Path(store.db_path).parent / "rag_lancedb"
+    index_dir = Path(store.data_dir).resolve() / "rag_lancedb"
+    db_key = f"{store.database_url}|{store.schema}|{index_dir}"
     with _INDEX_LOCK:
         cached = _INDEX_CACHE.get(db_key)
         if cached is not None and cached.index_dir == index_dir:
@@ -904,7 +929,7 @@ async def run_system_rag_search(
     orchestrator: Any,
     owner_id: str,
     query: str,
-    main_db_path: Path | None = None,
+    main_database_url: str | None = None,
     limit: int = 8,
     scope: str = "all",
     include_proposal: bool = False,
@@ -919,6 +944,7 @@ async def run_system_rag_search(
         _group_variants,
     )
 
+    eff_main_url = str(main_database_url or store.database_url or "").strip() or None
     clean_q = re.sub(r"\s+", " ", str(query or "").strip())
     fts_q = _build_fts_query(clean_q)
     intent_kinds = _detect_intent_kinds(clean_q)
@@ -927,7 +953,7 @@ async def run_system_rag_search(
     eff_scope = raw_scope if raw_scope in {"all", "department", "own"} else "all"
 
     rag_idx = _get_rag_index(store)
-    await asyncio.to_thread(rag_idx.ensure_synced, store, main_db_path)
+    await asyncio.to_thread(rag_idx.ensure_synced, store, eff_main_url)
     corpus_count = await asyncio.to_thread(rag_idx.count_accessible, owner_id)
 
     q_vec: list[float] | None = None
@@ -966,7 +992,7 @@ async def run_system_rag_search(
                             await asyncio.to_thread(
                                 rag_idx.save_vectors,
                                 store=store,
-                                main_db_path=main_db_path,
+                                main_database_url=eff_main_url,
                                 model=embeddings_model,
                                 new_vectors=new_vecs,
                             )

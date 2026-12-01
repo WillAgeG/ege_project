@@ -15,7 +15,8 @@ import pytest
 from backend.api.ta_common import normalize_attachment_images
 from backend.config import Settings
 from backend.main import create_app
-from backend.teacher_agent.dsh_worker import session_paths
+from backend.teacher_agent.dsh_worker import DshSandboxWorker, DshWorkerConfig, session_paths
+from tests.pg_test_utils import get_test_pg_url
 
 
 def _make_image_data_url(
@@ -39,11 +40,17 @@ def _make_image_data_url(
 
 
 def _make_vision_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.delenv("TEACHER_AGENT_DB_PATH", raising=False)
+    monkeypatch.delenv("TEACHER_AGENT_DATABASE_URL", raising=False)
     monkeypatch.setenv("TEACHER_AGENT_IGNORE_DOTENV", "1")
+    monkeypatch.setenv("DSH_WORKER_ENABLED", "1")
     monkeypatch.setenv("ONEKEY_API_KEY", "test-onekey-secret")
     monkeypatch.setenv("CONTEST_GIGACHAT_API_KEY", "test-giga-secret")
-    settings = Settings(db_path=tmp_path / "vision.db", env="development", dev_demo_mode=True)
+    settings = Settings(
+        data_dir=tmp_path,
+        database_url=get_test_pg_url(tmp_path / "vision"),
+        env="development",
+        dev_demo_mode=False,
+    )
     return create_app(settings)
 
 
@@ -102,6 +109,14 @@ def test_chat_session_sends_multimodal_image_url_and_keeps_thumbnail(
 
     img_data_url = _make_image_data_url(90, 90, (210, 20, 20), fmt="PNG")
     with TestClient(app) as client:
+        assert client.post(
+            "/api/teacher-agent/chat-sessions/new/messages",
+            json={"message": "Что в этом файле есть?"},
+        ).status_code == 401
+        assert client.post(
+            "/api/auth/register",
+            json={"username": "vision_chat_u", "password": "secret123", "role": "tutor"},
+        ).status_code == 200
         app.state.teacher_agent._http_transport = httpx.MockTransport(handler)
         app.state.teacher_agent._use_semantic_router = False
 
@@ -191,6 +206,12 @@ def test_work_session_vision_stages_file_in_workspace_and_keeps_thumbnail(
 
     green_url = _make_image_data_url(100, 60, (20, 180, 40), fmt="PNG")
     with TestClient(app) as client:
+        r_reg = client.post(
+            "/api/auth/register",
+            json={"username": "vision_work_u", "password": "secret123", "role": "tutor"},
+        )
+        assert r_reg.status_code == 200
+        owner_id = f"user-{int(r_reg.json()['user']['id'])}"
         app.state.teacher_agent._http_transport = httpx.MockTransport(handler)
         app.state.teacher_agent._use_semantic_router = False
 
@@ -211,7 +232,7 @@ def test_work_session_vision_stages_file_in_workspace_and_keeps_thumbnail(
         sid = data["session"]["id"]
 
         # Картинка должна быть выложена в workspace рабочей задачи и видна в workspaceFiles
-        _, _, workspace, _ = session_paths(app.state.teacher_agent.dsh_worker.config.root_dir, "demo-teacher", sid)
+        _, _, workspace, _ = session_paths(app.state.teacher_agent.dsh_worker.config.root_dir, owner_id, sid)
         assert (workspace / "chart.png").is_file()
         assert "chart.png" in (data["session"].get("workspaceFiles") or [])
 
@@ -226,3 +247,119 @@ def test_work_session_vision_stages_file_in_workspace_and_keeps_thumbnail(
         )
         assert loc.status_code == 200
         assert "недоступен" in loc.json()["reply"].lower()
+
+
+def test_chat_and_work_vision_route_through_warm_dsh_session_input_blocks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _make_vision_app(tmp_path, monkeypatch)
+    seen_calls: list[dict[str, object]] = []
+
+    def fake_dsh_runner(**kwargs):
+        seen_calls.append(kwargs)
+        inp = kwargs.get("input_blocks")
+        ws: Path = kwargs["workspace"]
+        ws_names = sorted(p.name for p in ws.iterdir() if p.is_file())
+        return {
+            "ok": True,
+            "finishReason": "completed",
+            "finalResponse": (
+                f"DSH Vision OK (has_blocks={isinstance(inp, list)}, "
+                f"resume={kwargs.get('resume')}, files={ws_names})"
+            ),
+            "eventsCount": 3,
+            "durationMs": 40,
+            "usage": {"inputTokens": 50, "outputTokens": 20, "totalTokens": 70},
+            "error": "",
+        }
+
+    png_url = _make_image_data_url(80, 60, (180, 40, 90), fmt="PNG")
+    with TestClient(app) as client:
+        assert client.post(
+            "/api/auth/register",
+            json={"username": "vision_dsh_u", "password": "secret123", "role": "tutor"},
+        ).status_code == 200
+        worker = DshSandboxWorker(
+            DshWorkerConfig(
+                enabled=True,
+                root_dir=tmp_path / "dsh_vision",
+                profile="sdk",
+                provider="vektor-openai",
+                model="deepseek-flash",
+                base_url="http://127.0.0.1:9/v1",
+                api_key="test-dsh-key",
+            ),
+            runner_fn=fake_dsh_runner,
+        )
+        app.state.dsh_worker = worker
+        app.state.teacher_agent.dsh_worker = worker
+        app.state.teacher_agent._use_semantic_router = False
+
+        # 1. В режиме «Чат» картинка уходит в Session.run(input=[text, image]) внутри единого dsh_harness
+        chat_r1 = client.post(
+            "/api/teacher-agent/chat-sessions/new/messages",
+            json={
+                "message": "Разбери схему JOIN на фото.",
+                "model": "deepseek-flash",
+                "attachmentImages": [{"name": "schema.png", "dataUrl": png_url}],
+                "attachments": [{"name": "schema.png", "kind": "image"}],
+            },
+        )
+        assert chat_r1.status_code == 200
+        d1 = chat_r1.json()
+        assert d1["ok"] is True
+        assert d1["mode"] == "dsh_harness"
+        assert "has_blocks=True" in d1["reply"]
+        chat_sid = d1["session"]["id"]
+
+        c1_call = seen_calls[-1]
+        blocks1 = c1_call["input_blocks"]
+        assert isinstance(blocks1, list) and len(blocks1) == 2
+        assert blocks1[0]["type"] == "text"
+        assert "schema.png" in blocks1[0]["text"]
+        assert blocks1[1]["type"] == "image"
+        assert blocks1[1]["mimeType"] == "image/png"
+        assert not str(blocks1[1]["data"]).startswith("data:")
+        assert (d1["messages"][0].get("meta") or {}).get("attachments")[0]["dataUrl"].startswith("data:image/jpeg;base64,")
+
+        # 2. Следующий текстовый ход в том же чате продолжает ПРОГРЕТУЮ dsh-сессию (resume=True)
+        chat_r2 = client.post(
+            f"/api/teacher-agent/chat-sessions/{chat_sid}/messages",
+            json={"message": "А теперь приведи SQL-пример по этой схеме.", "model": "deepseek-flash"},
+        )
+        assert chat_r2.status_code == 200
+        d2 = chat_r2.json()
+        assert d2["mode"] == "dsh_harness"
+        assert "resume=True" in d2["reply"]
+        assert seen_calls[-1]["input_blocks"] is None
+        assert seen_calls[-1]["resume"] is True
+
+        # 3. В «Работе» как обычная модель, так и deepseek-harness принимают фото через input_blocks и кладут его в ./
+        work_r1 = client.post(
+            "/api/teacher-agent/work-sessions/new/messages",
+            json={
+                "message": "Создай задание по этому фото.",
+                "model": "deepseek-flash",
+                "attachmentImages": [{"name": "board.png", "dataUrl": png_url}],
+            },
+        )
+        assert work_r1.status_code == 200
+        wd1 = work_r1.json()
+        assert wd1["mode"] == "dsh_harness"
+        assert "has_blocks=True" in wd1["reply"]
+        assert "board.png" in (wd1["session"].get("workspaceFiles") or [])
+
+        work_r2 = client.post(
+            "/api/teacher-agent/work-sessions/new/messages",
+            json={
+                "message": "Обработай фото в песочнице.",
+                "model": "deepseek-harness",
+                "attachmentImages": [{"name": "lab_photo.png", "dataUrl": png_url}],
+            },
+        )
+        assert work_r2.status_code == 200
+        wd2 = work_r2.json()
+        assert wd2["mode"] == "dsh_worker"
+        assert "has_blocks=True" in wd2["reply"]
+        assert "lab_photo.png" in (wd2["session"].get("workspaceFiles") or [])
+

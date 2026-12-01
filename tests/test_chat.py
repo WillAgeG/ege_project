@@ -7,7 +7,6 @@ from datetime import datetime, timedelta, timezone
 from functools import partial
 import json
 from pathlib import Path
-import sqlite3
 
 from fastapi.testclient import TestClient
 import httpx
@@ -15,16 +14,23 @@ import httpx
 from backend.config import AIConfig, GoogleOAuthConfig, MediaConfig, OtpDeliveryConfig, SchedulerConfig, Settings, TelegramAuthConfig
 from backend.main import create_app
 from backend.otp_delivery import OtpDeliveryService
+from tests.pg_test_utils import get_test_pg_url
 
 
 def _make_settings(tmp_path: Path, name: str = "chat_test.db", *, max_chat_bytes: int = 20 * 1024 * 1024) -> Settings:
     return Settings(
-        db_path=tmp_path / name,
+        data_dir=tmp_path,
+        database_url=get_test_pg_url(tmp_path / name),
         ai=AIConfig(None, None, None, None, None),
         google=GoogleOAuthConfig(None, None),
         telegram=TelegramAuthConfig(),
         media=MediaConfig(local_dir=tmp_path / "media", max_chat_bytes=max_chat_bytes),
     )
+
+
+def _fund_wallet(client: TestClient, amount_rub: int) -> None:
+    uid = client.get("/api/me").json()["user"]["id"]
+    client.app.state.db.topup_wallet(uid, amount_rub=amount_rub, plan_id="wallet_topup")
 
 
 def test_chat_booking_flow_unread_realtime_and_isolation(tmp_path: Path) -> None:
@@ -74,7 +80,7 @@ def test_chat_booking_flow_unread_realtime_and_isolation(tmp_path: Path) -> None
         ).status_code == 200
 
         # 3. Ученик пополняет баланс и создаёт заявку -> диалог сразу виден обоим
-        assert c_stu.post("/api/wallet/topup", json={"amount": 2000, "method": "sbp"}).status_code == 200
+        _fund_wallet(c_stu, 2000)
         r_bk = c_stu.post(
             "/api/bookings",
             json={
@@ -211,7 +217,7 @@ def test_chat_attachments_photos_files_limits_and_access_control(tmp_path: Path)
             json={"username": "other_media", "password": "secret123", "displayName": "Чужой"},
         ).status_code == 200
 
-        assert c_stu.post("/api/wallet/topup", json={"amount": 2000, "method": "sbp"}).status_code == 200
+        _fund_wallet(c_stu, 2000)
         r_bk = c_stu.post(
             "/api/bookings",
             json={
@@ -339,10 +345,9 @@ def test_chat_remind_lesson_platform_delivery_permissions_and_rate_limit(tmp_pat
         assert r_prof.status_code == 200
         tutor_slug = r_prof.json()["tutor"]["id"]
 
-        conn = sqlite3.connect(db_file)
-        conn.execute("UPDATE admin_tutors SET whatsapp_phone = ? WHERE id = ?", ("+7 (914) 555-77-88", tutor_slug))
-        conn.commit()
-        conn.close()
+        with app.state.db._pool.connection() as conn:
+            with conn.transaction():
+                conn.execute("UPDATE oltp.tutors SET whatsapp_phone = %s WHERE id = %s", ("+7 (914) 555-77-88", tutor_slug))
 
         assert c_stu.post(
             "/api/auth/register",
@@ -353,7 +358,7 @@ def test_chat_remind_lesson_platform_delivery_permissions_and_rate_limit(tmp_pat
             json={"username": "other_rem", "password": "secret123", "displayName": "Чужой"},
         ).status_code == 200
 
-        assert c_stu.post("/api/wallet/topup", json={"amount": 2500, "method": "sbp"}).status_code == 200
+        _fund_wallet(c_stu, 2500)
         r_bk = c_stu.post(
             "/api/bookings",
             json={
@@ -438,7 +443,7 @@ def test_chat_realtime_privacy_and_spoof_block(tmp_path: Path) -> None:
             json={"username": "other_priv", "password": "secret123", "displayName": "Посторонний"},
         ).status_code == 200
 
-        assert c_stu.post("/api/wallet/topup", json={"amount": 2000, "method": "sbp"}).status_code == 200
+        _fund_wallet(c_stu, 2000)
         r_bk = c_stu.post(
             "/api/bookings",
             json={"tutorId": tutor_slug, "tutorName": "Репетитор Приват", "subjectName": "Биология", "offerPrice": 1200, "hour": "18:00", "dayIso": "2026-11-28"},
@@ -539,16 +544,15 @@ def test_chat_remind_lesson_tutor_to_student(tmp_path: Path) -> None:
             json={"username": "other_watch", "password": "secret123", "displayName": "Посторонний"},
         ).status_code == 200
 
-        conn = sqlite3.connect(db_file)
-        conn.execute("UPDATE admin_tutors SET whatsapp_phone = ? WHERE id = ?", ("+79140001122", tutor_slug))
-        conn.execute(
-            "INSERT OR IGNORE INTO user_identities (provider, provider_subject, user_id, email, created_at) VALUES ('phone', '79148889900', ?, NULL, 1)",
-            (int(stu_uid),),
-        )
-        conn.commit()
-        conn.close()
+        with app.state.db._pool.connection() as conn:
+            with conn.transaction():
+                conn.execute("UPDATE oltp.tutors SET whatsapp_phone = %s WHERE id = %s", ("+79140001122", tutor_slug))
+                conn.execute(
+                    "INSERT INTO oltp.user_identities (provider, provider_subject, user_id, email) VALUES ('phone', '79148889900', %s, NULL) ON CONFLICT (provider, provider_subject) DO NOTHING",
+                    (int(stu_uid),),
+                )
 
-        assert c_stu.post("/api/wallet/topup", json={"amount": 3000, "method": "sbp"}).status_code == 200
+        _fund_wallet(c_stu, 3000)
         r_bk = c_stu.post(
             "/api/bookings",
             json={"tutorId": tutor_slug, "tutorName": "Мария Преподаватель", "subjectName": "Математика", "offerPrice": 1600, "hour": "16:00", "dayIso": "2026-11-29"},
@@ -617,7 +621,7 @@ def test_telemost_cross_tutor_isolation_and_realtime(tmp_path: Path) -> None:
             "/api/auth/register",
             json={"username": "stu_tm", "password": "secret123", "displayName": "Ученик Видео"},
         ).status_code == 200
-        assert c_stu.post("/api/wallet/topup", json={"amount": 5000, "method": "sbp"}).status_code == 200
+        _fund_wallet(c_stu, 5000)
 
         bk_a = c_stu.post(
             "/api/bookings",
@@ -703,15 +707,14 @@ def test_chat_remind_payment_tutor_permissions_paid_guard_and_rate_limit(tmp_pat
             json={"username": "other_pay", "password": "secret123", "displayName": "Чужой"},
         ).status_code == 200
 
-        conn = sqlite3.connect(db_file)
-        conn.execute(
-            "INSERT OR IGNORE INTO user_identities (provider, provider_subject, user_id, email, created_at) VALUES ('phone', '79147770011', ?, NULL, 1)",
-            (int(stu_uid),),
-        )
-        conn.commit()
-        conn.close()
+        with app.state.db._pool.connection() as conn:
+            with conn.transaction():
+                conn.execute(
+                    "INSERT INTO oltp.user_identities (provider, provider_subject, user_id, email) VALUES ('phone', '79147770011', %s, NULL) ON CONFLICT (provider, provider_subject) DO NOTHING",
+                    (int(stu_uid),),
+                )
 
-        assert c_stu.post("/api/wallet/topup", json={"amount": 3500, "method": "sbp"}).status_code == 200
+        _fund_wallet(c_stu, 3500)
         bk_paid = c_stu.post(
             "/api/bookings",
             json={"tutorId": tutor_slug, "tutorName": "Ольга Физика", "subjectName": "Физика", "offerPrice": 1500, "hour": "18:00", "dayIso": "2026-11-28"},
@@ -721,10 +724,13 @@ def test_chat_remind_payment_tutor_permissions_paid_guard_and_rate_limit(tmp_pat
             json={"tutorId": tutor_slug, "tutorName": "Ольга Физика", "subjectName": "Физика", "offerPrice": 1500, "hour": "19:00", "dayIso": "2026-11-29"},
         ).json()["booking"]
 
-        conn = sqlite3.connect(db_file)
-        conn.execute("UPDATE admin_lesson_requests SET reserved_rub = 0, escrow_status = 'none' WHERE id = ?", (bk_unpaid["id"],))
-        conn.commit()
-        conn.close()
+        with app.state.db._pool.connection() as conn:
+            with conn.transaction():
+                conn.execute(
+                    "UPDATE oltp.lesson_requests SET reserved_rub = 0 WHERE id = %s",
+                    (bk_unpaid["id"],),
+                )
+                conn.execute("DELETE FROM oltp.escrow_holds WHERE request_id = %s", (bk_unpaid["id"],))
 
         tid_paid = f"booking:{bk_paid['id']}"
         tid_unpaid = f"booking:{bk_unpaid['id']}"
@@ -801,7 +807,7 @@ def test_chat_threads_sorted_by_latest_message_from_either_side(tmp_path: Path) 
                 "/api/auth/register",
                 json={"username": uname, "password": "secret123", "displayName": dname},
             ).status_code == 200
-            assert client.post("/api/wallet/topup", json={"amount": 2000, "method": "sbp"}).status_code == 200
+            _fund_wallet(client, 2000)
             r_bk = client.post(
                 "/api/bookings",
                 json={
@@ -819,10 +825,10 @@ def test_chat_threads_sorted_by_latest_message_from_either_side(tmp_path: Path) 
         bk_a, bk_b, bk_c = bks
         tid_a, tid_b, tid_c = f"booking:{bk_a}", f"booking:{bk_b}", f"booking:{bk_c}"
 
-        conn = sqlite3.connect(db_file)
-        conn.execute("UPDATE admin_lesson_requests SET reserved_rub = 0, escrow_status = 'none' WHERE id = ?", (bk_c,))
-        conn.commit()
-        conn.close()
+        with app.state.db._pool.connection() as conn:
+            with conn.transaction():
+                conn.execute("UPDATE oltp.lesson_requests SET reserved_rub = 0 WHERE id = %s", (bk_c,))
+                conn.execute("DELETE FROM oltp.escrow_holds WHERE request_id = %s", (bk_c,))
 
         # 1. Ученик А пишет сообщение -> A становится первым в списке, lastMessageAt и lastMessageSeq заполнены
         assert c_stu_a.post(
@@ -853,10 +859,9 @@ def test_chat_threads_sorted_by_latest_message_from_either_side(tmp_path: Path) 
         # 4. Обновление метаданных заявки C и Б (ссылка Телемост / updated_at) не ломает порядок по последнему сообщению
         assert c_tut.patch(f"/api/bookings/{bk_c}/telemost", json={"url": "https://zoom.us/j/111222333"}).status_code == 200
         assert c_tut.patch(f"/api/bookings/{bk_b}/telemost", json={"url": "https://zoom.us/j/444555666"}).status_code == 200
-        conn = sqlite3.connect(db_file)
-        conn.execute("UPDATE admin_lesson_requests SET updated_at = '2099-01-01T00:00:00Z' WHERE id = ?", (bk_c,))
-        conn.commit()
-        conn.close()
+        with app.state.db._pool.connection() as conn:
+            with conn.transaction():
+                conn.execute("UPDATE oltp.lesson_requests SET updated_at = '2099-01-01T00:00:00Z' WHERE id = %s", (bk_c,))
         tut_ids_4 = [t["threadId"] for t in c_tut.get("/api/chats", params={"role": "tutor"}).json()["threads"]]
         assert tut_ids_4 == [tid_a, tid_b, tid_c]
 
@@ -906,7 +911,7 @@ def test_student_chat_message_notifies_tutor_realtime_without_immediate_external
         ).status_code == 200
         other_uid = c_other.get("/api/me").json()["user"]["id"]
 
-        assert c_stu.post("/api/wallet/topup", json={"amount": 2000, "method": "sbp"}).status_code == 200
+        _fund_wallet(c_stu, 2000)
         bk = c_stu.post(
             "/api/bookings",
             json={
@@ -998,7 +1003,7 @@ def test_chat_read_receipts_state_and_realtime_event(tmp_path: Path) -> None:
             json={"username": "oth_rcp", "password": "secret123", "displayName": "Чужой"},
         ).status_code == 200
 
-        assert c_stu.post("/api/wallet/topup", json={"amount": 2000, "method": "sbp"}).status_code == 200
+        _fund_wallet(c_stu, 2000)
         bk = c_stu.post(
             "/api/bookings",
             json={
@@ -1073,9 +1078,10 @@ def test_chat_read_receipts_state_and_realtime_event(tmp_path: Path) -> None:
 
 
 def test_unanswered_chat_notifies_telegram_and_whatsapp_after_one_minute(tmp_path: Path) -> None:
-    db_file = tmp_path / "chat_unanswered.db"
+    dsn = get_test_pg_url(tmp_path / "chat_unanswered")
     settings = Settings(
-        db_path=db_file,
+        data_dir=tmp_path,
+        database_url=dsn,
         ai=AIConfig(None, None, None, None, None),
         google=GoogleOAuthConfig(None, None),
         telegram=TelegramAuthConfig(
@@ -1116,10 +1122,9 @@ def test_unanswered_chat_notifies_telegram_and_whatsapp_after_one_minute(tmp_pat
 
     def _set_msg_time(mid: str, dt: datetime) -> None:
         iso = dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        conn = sqlite3.connect(db_file)
-        conn.execute("UPDATE chat_messages SET created_at = ? WHERE id = ?", (iso, mid))
-        conn.commit()
-        conn.close()
+        with app.state.db._pool.connection() as conn:
+            with conn.transaction():
+                conn.execute("UPDATE oltp.chat_messages SET created_at = %s WHERE id = %s", (iso, mid))
 
     def _tick(client: TestClient, dt: datetime) -> dict:
         return client.portal.call(partial(client.app.state.scheduler.run_once, now=dt))
@@ -1147,14 +1152,13 @@ def test_unanswered_chat_notifies_telegram_and_whatsapp_after_one_minute(tmp_pat
         app.state.db.upsert_telegram_binding("8101", user_id=tut_uid, notifications_enabled=True)
         app.state.db.upsert_telegram_binding("8102", user_id=stu_uid, notifications_enabled=True)
 
-        conn = sqlite3.connect(db_file)
-        conn.execute("UPDATE admin_tutors SET whatsapp_phone = ? WHERE id = ?", ("+79149001122", tutor_slug))
-        # Проверка fallback на users.phone (без отдельной записи phone в user_identities)
-        conn.execute("UPDATE users SET phone = ? WHERE id = ?", ("+79149001133", int(stu_uid)))
-        conn.commit()
-        conn.close()
+        with app.state.db._pool.connection() as conn:
+            with conn.transaction():
+                conn.execute("UPDATE oltp.tutors SET whatsapp_phone = %s WHERE id = %s", ("+79149001122", tutor_slug))
+                # Проверка fallback на users.phone (без отдельной записи phone в user_identities)
+                conn.execute("UPDATE oltp.users SET phone = %s WHERE id = %s", ("+79149001133", int(stu_uid)))
 
-        assert c_stu.post("/api/wallet/topup", json={"amount": 3000, "method": "sbp"}).status_code == 200
+        _fund_wallet(c_stu, 3000)
         bk = c_stu.post(
             "/api/bookings",
             json={
@@ -1321,9 +1325,10 @@ def test_unanswered_chat_notifies_telegram_and_whatsapp_after_one_minute(tmp_pat
 def test_telemost_update_notifies_counterpart_with_join_link(tmp_path: Path) -> None:
     from backend.api.realtime_calendar import _make_event_filter
 
-    db_file = tmp_path / "telemost_notify.db"
+    dsn = get_test_pg_url(tmp_path / "telemost_notify")
     settings = Settings(
-        db_path=db_file,
+        data_dir=tmp_path,
+        database_url=dsn,
         ai=AIConfig(None, None, None, None, None),
         google=GoogleOAuthConfig(None, None),
         telegram=TelegramAuthConfig(
@@ -1383,13 +1388,12 @@ def test_telemost_update_notifies_counterpart_with_join_link(tmp_path: Path) -> 
 
         app.state.db.upsert_telegram_binding("8201", user_id=tut_uid, notifications_enabled=True)
         app.state.db.upsert_telegram_binding("8202", user_id=stu_uid, notifications_enabled=True)
-        conn = sqlite3.connect(db_file)
-        conn.execute("UPDATE admin_tutors SET whatsapp_phone = ? WHERE id = ?", ("+79149001122", tutor_slug))
-        conn.execute("UPDATE users SET phone = ? WHERE id = ?", ("+79149001133", int(stu_uid)))
-        conn.commit()
-        conn.close()
+        with app.state.db._pool.connection() as conn:
+            with conn.transaction():
+                conn.execute("UPDATE oltp.tutors SET whatsapp_phone = %s WHERE id = %s", ("+79149001122", tutor_slug))
+                conn.execute("UPDATE oltp.users SET phone = %s WHERE id = %s", ("+79149001133", int(stu_uid)))
 
-        assert c_stu.post("/api/wallet/topup", json={"amount": 2500, "method": "sbp"}).status_code == 200
+        _fund_wallet(c_stu, 2500)
         r_bk = c_stu.post(
             "/api/bookings",
             json={

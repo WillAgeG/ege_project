@@ -8,18 +8,20 @@ import time
 
 from fastapi.testclient import TestClient
 from PIL import Image
+import psycopg
 import pytest
 from starlette.websockets import WebSocketDisconnect
 
 from backend.api import create_api_app
 from backend.config import AIConfig, Settings, TelegramAuthConfig, load_media_config
-from databases.sqlite.store import Database
+from databases.postgres.store import PostgresDatabase
+from tests.pg_test_utils import get_test_pg_url
 
 
 def test_persistent_rate_limiter_survives_restart_for_auth_and_ai(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    db_file = tmp_path / "persist_rl.db"
+    dsn = get_test_pg_url(tmp_path / "persist_rl")
     admin_secret = "rl-secret-2026"
 
     async def _fake_complete_ai(*_args, **_kwargs) -> dict:
@@ -30,7 +32,8 @@ def test_persistent_rate_limiter_survives_restart_for_auth_and_ai(
     def _build_app():
         return create_api_app(
             Settings(
-                db_path=db_file,
+                data_dir=tmp_path,
+                database_url=dsn,
                 admin_api_token=admin_secret,
                 auth_rate_limit=2,
                 auth_rate_window_sec=3600,
@@ -82,7 +85,7 @@ def test_persistent_rate_limiter_survives_restart_for_auth_and_ai(
 def test_persistent_phone_otp_survives_restart_attempts_and_pruning(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    db_file = tmp_path / "persist_otp.db"
+    dsn = get_test_pg_url(tmp_path / "persist_otp", seed_demo=False)
     sent_codes: list[str] = []
 
     async def _capture_otp(_self, _digits: str, code: str) -> bool:
@@ -94,7 +97,8 @@ def test_persistent_phone_otp_survives_restart_attempts_and_pruning(
     def _build_prod_app():
         return create_api_app(
             Settings(
-                db_path=db_file,
+                data_dir=tmp_path,
+                database_url=dsn,
                 env="production",
                 dev_demo_mode=False,
                 telegram=TelegramAuthConfig(bot_token="123456:TESTTOKEN", bot_username="vektor_test_bot"),
@@ -157,7 +161,7 @@ def test_persistent_phone_otp_survives_restart_attempts_and_pruning(
             assert r_ok.json()["user"]["authProvider"] == "telegram"
 
     # 3) Очистка истёкших записей security state
-    db = Database(db_file)
+    db = PostgresDatabase(dsn, min_size=1, max_size=2)
     try:
         db.check_rate_limit("expired_test", 5, 1, now_ts=time.time() - 100.0)
         db.upsert_phone_otp(
@@ -195,7 +199,7 @@ def test_avatar_webp_resize_exif_strip_and_cdn_presign_redirects(
     raw_img.save(jpeg_buf, format="JPEG", exif=exif.tobytes())
     exif_jpeg = jpeg_buf.getvalue()
 
-    app_local = create_api_app(Settings(db_path=tmp_path / "webp.db", media=load_media_config()))
+    app_local = create_api_app(Settings(data_dir=tmp_path, database_url=get_test_pg_url(tmp_path / "webp"), media=load_media_config()))
     with TestClient(app_local) as client:
         assert (
             client.post(
@@ -280,7 +284,7 @@ def test_avatar_webp_resize_exif_strip_and_cdn_presign_redirects(
         monkeypatch.setenv("MEDIA_PUBLIC_REDIRECT", "1")
         monkeypatch.setenv("MEDIA_PRIVATE_PRESIGN_REDIRECT", "1")
 
-        app_s3 = create_api_app(Settings(db_path=tmp_path / "s3_redir.db", media=load_media_config()))
+        app_s3 = create_api_app(Settings(data_dir=tmp_path, database_url=get_test_pg_url(tmp_path / "s3_redir"), media=load_media_config()))
         with TestClient(app_s3) as c_tut, TestClient(app_s3) as c_other:
             assert (
                 c_tut.post(
@@ -328,7 +332,14 @@ def test_avatar_webp_resize_exif_strip_and_cdn_presign_redirects(
 
 
 def test_dev_demo_mode_zero_disables_seed_and_serves_real_tutors_with_slots(tmp_path: Path) -> None:
-    app = create_api_app(Settings(db_path=tmp_path / "prod_market.db", env="production", dev_demo_mode=False))
+    app = create_api_app(
+        Settings(
+            data_dir=tmp_path,
+            database_url=get_test_pg_url(tmp_path / "prod_market", seed_demo=False),
+            env="production",
+            dev_demo_mode=False,
+        )
+    )
     with TestClient(app) as c_anon, TestClient(app) as c_tut:
         # Без демо-сидинга свежая БД возвращает пустой каталог реальных репетиторов
         r_empty = c_anon.get("/api/tutors")
@@ -374,7 +385,8 @@ def test_client_ip_blocks_xff_spoofing_for_rate_limit_and_webhooks(tmp_path: Pat
 
     app = create_api_app(
         Settings(
-            db_path=tmp_path / "xff_guard.db",
+            data_dir=tmp_path,
+            database_url=get_test_pg_url(tmp_path / "xff_guard"),
             auth_rate_limit=2,
             auth_rate_window_sec=600,
             payments=PaymentsConfig(provider="yookassa", yookassa_shop_id="1", yookassa_secret_key="s", yookassa_check_webhook_ip=True),
@@ -429,7 +441,7 @@ def test_client_ip_blocks_xff_spoofing_for_rate_limit_and_webhooks(tmp_path: Pat
 
 
 def test_realtime_and_calendar_auth_and_idor_protection(tmp_path: Path) -> None:
-    app = create_api_app(Settings(db_path=tmp_path / "rt_cal_auth.db"))
+    app = create_api_app(Settings(data_dir=tmp_path, database_url=get_test_pg_url(tmp_path / "rt_cal_auth")))
     with TestClient(app) as c_anon, TestClient(app) as c_stu, TestClient(app) as c_tut1, TestClient(app) as c_tut2:
         assert c_stu.post("/api/auth/register", json={"username": "rt_stu", "password": "secret123"}).status_code == 200
         assert c_tut1.post("/api/auth/register", json={"username": "rt_tut1", "password": "secret123", "role": "tutor"}).status_code == 200
@@ -471,7 +483,7 @@ def test_realtime_and_calendar_auth_and_idor_protection(tmp_path: Path) -> None:
 
 
 def test_tutor_endpoints_reject_student_role(tmp_path: Path) -> None:
-    app = create_api_app(Settings(db_path=tmp_path / "tutor_role.db"))
+    app = create_api_app(Settings(data_dir=tmp_path, database_url=get_test_pg_url(tmp_path / "tutor_role")))
     with TestClient(app) as c_stu:
         assert c_stu.post("/api/auth/register", json={"username": "only_student", "password": "secret123", "role": "student"}).status_code == 200
 
@@ -501,7 +513,7 @@ def test_tutor_endpoints_reject_student_role(tmp_path: Path) -> None:
 
 
 def test_csrf_origin_middleware_blocks_cross_site_cookie_mutations(tmp_path: Path) -> None:
-    app = create_api_app(Settings(db_path=tmp_path / "csrf_guard.db"))
+    app = create_api_app(Settings(data_dir=tmp_path, database_url=get_test_pg_url(tmp_path / "csrf_guard")))
     with TestClient(app) as client:
         assert client.post("/api/auth/register", json={"username": "csrf_u", "password": "secret123"}).status_code == 200
 
@@ -530,7 +542,7 @@ def test_csrf_origin_middleware_blocks_cross_site_cookie_mutations(tmp_path: Pat
 def test_prod_hides_swagger_and_enforces_strict_csp_no_unsafe_inline(tmp_path: Path) -> None:
     from backend.main import create_app
 
-    app = create_app(Settings(db_path=tmp_path / "prod_csp.db", env="production", dev_demo_mode=False))
+    app = create_app(Settings(data_dir=tmp_path, database_url=get_test_pg_url(tmp_path / "prod_csp"), env="production", dev_demo_mode=False))
     with TestClient(app) as client:
         for docs_path in ("/docs", "/redoc", "/openapi.json"):
             assert client.get(docs_path).status_code == 404, docs_path
@@ -546,7 +558,7 @@ def test_prod_hides_swagger_and_enforces_strict_csp_no_unsafe_inline(tmp_path: P
 
 
 def test_p1_rate_limits_on_payments_payouts_bookings_reviews_and_media(tmp_path: Path) -> None:
-    app = create_api_app(Settings(db_path=tmp_path / "p1_ratelimits.db"))
+    app = create_api_app(Settings(data_dir=tmp_path, database_url=get_test_pg_url(tmp_path / "p1_ratelimits")))
     with TestClient(app) as c_stu, TestClient(app) as c_tut:
         r_stu = c_stu.post("/api/auth/register", json={"username": "rl_student", "password": "secret123"})
         assert r_stu.status_code == 200
@@ -615,8 +627,6 @@ def test_p1_rate_limits_on_payments_payouts_bookings_reviews_and_media(tmp_path:
 def test_p1_postgres_prod_skips_drop_add_constraint_and_escrow_check_allows_1pct(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import sqlite3
-
     from databases.postgres.schema import PgSchemaMixin
     from databases.postgres.store import PostgresDatabase, create_store
 
@@ -660,6 +670,7 @@ def test_p1_postgres_prod_skips_drop_add_constraint_and_escrow_check_allows_1pct
             self.sql_log: list[str] = []
             self._pool = _FakePool(self.sql_log)
             self._run_constraint_migrations = run_constraint_migrations
+            self._seed_demo = False
 
     # В prod-режиме (run_constraint_migrations=False) DROP/ADD CONSTRAINT на старте не выполняется
     pg_prod = _FakePg(run_constraint_migrations=False)
@@ -696,6 +707,7 @@ def test_p1_postgres_prod_skips_drop_add_constraint_and_escrow_check_allows_1pct
         *,
         min_size: int = 1,
         max_size: int = 10,
+        seed_demo: bool = True,
         run_constraint_migrations: bool = True,
         skip_schema_init: bool = False,
     ) -> None:
@@ -710,46 +722,54 @@ def test_p1_postgres_prod_skips_drop_add_constraint_and_escrow_check_allows_1pct
     monkeypatch.setattr(PostgresDatabase, "__init__", _fake_pg_init)
     create_store(
         Settings(
-            db_path=tmp_path / "cs_prod.db",
-            database_url="postgresql://u:p@localhost:5432/v",
-            db_mode="postgres",
+            data_dir=tmp_path,
+            database_url="postgresql://u:p@localhost:5433/v",
             env="production",
         )
     )
     create_store(
         Settings(
-            db_path=tmp_path / "cs_dev.db",
-            database_url="postgresql://u:p@localhost:5432/v",
-            db_mode="postgres",
+            data_dir=tmp_path,
+            database_url="postgresql://u:p@localhost:5433/v",
             env="development",
         )
     )
     assert captured_calls[0]["run_constraint_migrations"] is False
     assert captured_calls[1]["run_constraint_migrations"] is True
+    monkeypatch.undo()
 
-    # SQLite CHECK-ограничения на escrow_holds допускают тариф ручного ученика 1%+1% и отклоняют перебор > gross_rub
-    db_file = tmp_path / "escrow_1pct.db"
-    db = Database(db_file)
+    # PostgreSQL CHECK-ограничения на oltp.escrow_holds допускают тариф ручного ученика 1%+1% и отклоняют перебор > gross_rub
+    db = PostgresDatabase(get_test_pg_url(tmp_path / "escrow_1pct"), min_size=1, max_size=2)
     try:
         db.topup_wallet(db.create_user("manual_stu", "secret123").id, amount_rub=2000)
-        with db._lock:
-            db._conn.execute(
-                """
-                INSERT INTO escrow_holds (
-                    id, request_id, tutor_id, student_user_id,
-                    gross_rub, platform_fee_rub, tutor_payout_rub, status, created_at
-                ) VALUES ('eh-1pct', 'req-1pct', 'tut-1', NULL, 1000, 10, 980, 'frozen', '2026-11-26T00:00:00Z')
-                """
-            )
-            with pytest.raises(sqlite3.IntegrityError):
-                db._conn.execute(
+        with db._pool.connection() as conn:
+            with conn.transaction():
+                conn.execute(
                     """
-                    INSERT INTO escrow_holds (
-                        id, request_id, tutor_id, student_user_id,
-                        gross_rub, platform_fee_rub, tutor_payout_rub, status, created_at
-                    ) VALUES ('eh-bad', 'req-bad', 'tut-1', NULL, 1000, 200, 900, 'frozen', '2026-11-26T00:00:00Z')
+                    INSERT INTO oltp.lesson_requests (id, tutor_id, student_name, subject, slot_date, hour_slot)
+                    VALUES ('req-1pct', 'tut-ykt-bio-1', 'Тест', 'Биология', '2026-11-26', '18:00'),
+                           ('req-bad', 'tut-ykt-bio-1', 'Тест', 'Биология', '2026-11-26', '19:00')
+                    ON CONFLICT (id) DO NOTHING
                     """
                 )
+                conn.execute(
+                    """
+                    INSERT INTO oltp.escrow_holds (
+                        id, request_id, tutor_id, student_user_id,
+                        gross_rub, platform_fee_rub, tutor_payout_rub, status, created_at
+                    ) VALUES ('eh-1pct', 'req-1pct', 'tut-ykt-bio-1', NULL, 1000, 10, 980, 'frozen', '2026-11-26T00:00:00Z')
+                    """
+                )
+            with pytest.raises(psycopg.errors.CheckViolation):
+                with conn.transaction():
+                    conn.execute(
+                        """
+                        INSERT INTO oltp.escrow_holds (
+                            id, request_id, tutor_id, student_user_id,
+                            gross_rub, platform_fee_rub, tutor_payout_rub, status, created_at
+                        ) VALUES ('eh-bad', 'req-bad', 'tut-ykt-bio-1', NULL, 1000, 200, 900, 'frozen', '2026-11-26T00:00:00Z')
+                        """
+                    )
     finally:
         db.close()
 
@@ -761,50 +781,49 @@ def test_p1_scheduler_prunes_expired_sessions_oauth_telegram_and_old_realtime(tm
     from backend.config import SchedulerConfig
     from backend.scheduler import BackgroundScheduler
 
-    db_file = tmp_path / "sched_prune.db"
-    db = Database(db_file)
+    dsn = get_test_pg_url(tmp_path / "sched_prune")
+    db = PostgresDatabase(dsn, min_size=1, max_size=2)
     try:
         u = db.create_user("prune_u", "secret123")
-        now_int = int(time.time())
         old_iso = (datetime.now(timezone.utc) - timedelta(days=45)).strftime("%Y-%m-%dT%H:%M:%SZ")
         fresh_iso = (datetime.now(timezone.utc) - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        with db._lock:
-            db._conn.execute(
-                "INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
-                ("sess-exp", u.id, now_int - 1000, now_int - 10),
-            )
-            db._conn.execute(
-                "INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
-                ("sess-ok", u.id, now_int, now_int + 3600),
-            )
-            db._conn.execute(
-                "INSERT INTO oauth_states (state_hash, provider, code_verifier, redirect_uri, role, next_url, created_at, expires_at) VALUES (?, 'google', 'v', 'http://localhost', 'student', '/', ?, ?)",
-                ("oa-exp", now_int - 1000, now_int - 10),
-            )
-            db._conn.execute(
-                "INSERT INTO oauth_states (state_hash, provider, code_verifier, redirect_uri, role, next_url, created_at, expires_at) VALUES (?, 'google', 'v', 'http://localhost', 'student', '/', ?, ?)",
-                ("oa-ok", now_int, now_int + 600),
-            )
-            db._conn.execute(
-                "INSERT INTO telegram_link_tokens (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
-                ("tg-exp", u.id, now_int - 1000, now_int - 10),
-            )
-            db._conn.execute(
-                "INSERT INTO telegram_link_tokens (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
-                ("tg-ok", u.id, now_int, now_int + 600),
-            )
-            db._conn.execute(
-                "INSERT INTO realtime_notifications (event_id, channel, event_type, title, message, payload, created_at) VALUES (?, 'all', 'notice', 'old', '', '{}', ?)",
-                ("ev-old", old_iso),
-            )
-            db._conn.execute(
-                "INSERT INTO realtime_notifications (event_id, channel, event_type, title, message, payload, created_at) VALUES (?, 'all', 'notice', 'fresh', '', '{}', ?)",
-                ("ev-fresh", fresh_iso),
-            )
-            db._conn.commit()
+        with db._pool.connection() as conn:
+            with conn.transaction():
+                conn.execute(
+                    "INSERT INTO oltp.sessions (token_hash, user_id, created_at, expires_at) VALUES (%s, %s, NOW() - INTERVAL '1000 seconds', NOW() - INTERVAL '10 seconds')",
+                    ("sess-exp", u.id),
+                )
+                conn.execute(
+                    "INSERT INTO oltp.sessions (token_hash, user_id, created_at, expires_at) VALUES (%s, %s, NOW(), NOW() + INTERVAL '3600 seconds')",
+                    ("sess-ok", u.id),
+                )
+                conn.execute(
+                    "INSERT INTO oltp.oauth_states (state_hash, provider, code_verifier, redirect_uri, role, next_url, created_at, expires_at) VALUES (%s, 'google', 'v', 'http://localhost', 'student', '/', NOW() - INTERVAL '1000 seconds', NOW() - INTERVAL '10 seconds')",
+                    ("oa-exp",),
+                )
+                conn.execute(
+                    "INSERT INTO oltp.oauth_states (state_hash, provider, code_verifier, redirect_uri, role, next_url, created_at, expires_at) VALUES (%s, 'google', 'v', 'http://localhost', 'student', '/', NOW(), NOW() + INTERVAL '600 seconds')",
+                    ("oa-ok",),
+                )
+                conn.execute(
+                    "INSERT INTO oltp.telegram_link_tokens (token_hash, user_id, created_at, expires_at) VALUES (%s, %s, NOW() - INTERVAL '1000 seconds', NOW() - INTERVAL '10 seconds')",
+                    ("tg-exp", u.id),
+                )
+                conn.execute(
+                    "INSERT INTO oltp.telegram_link_tokens (token_hash, user_id, created_at, expires_at) VALUES (%s, %s, NOW(), NOW() + INTERVAL '600 seconds')",
+                    ("tg-ok", u.id),
+                )
+                conn.execute(
+                    "INSERT INTO oltp.realtime_notifications (event_id, channel, event_type, title, message, payload, created_at) VALUES (%s, 'all', 'notice', 'old', '', '{}'::jsonb, %s)",
+                    ("ev-old", old_iso),
+                )
+                conn.execute(
+                    "INSERT INTO oltp.realtime_notifications (event_id, channel, event_type, title, message, payload, created_at) VALUES (%s, 'all', 'notice', 'fresh', '', '{}'::jsonb, %s)",
+                    ("ev-fresh", fresh_iso),
+                )
 
         sched = BackgroundScheduler(
-            settings=Settings(db_path=db_file, scheduler=SchedulerConfig(realtime_retention_days=30)),
+            settings=Settings(data_dir=tmp_path, database_url=dsn, scheduler=SchedulerConfig(realtime_retention_days=30)),
             db=db,
         )
         res = asyncio.run(sched.run_once())
@@ -815,11 +834,11 @@ def test_p1_scheduler_prunes_expired_sessions_oauth_telegram_and_old_realtime(tm
         assert res["realtimePruned"] >= 1
         assert res["securityPruned"] >= 4
 
-        with db._lock:
-            sess_hashes = {r[0] for r in db._conn.execute("SELECT token_hash FROM sessions").fetchall()}
-            oa_hashes = {r[0] for r in db._conn.execute("SELECT state_hash FROM oauth_states").fetchall()}
-            tg_hashes = {r[0] for r in db._conn.execute("SELECT token_hash FROM telegram_link_tokens").fetchall()}
-            rt_ids = {r[0] for r in db._conn.execute("SELECT event_id FROM realtime_notifications").fetchall()}
+        with db._pool.connection() as conn:
+            sess_hashes = {r["token_hash"] for r in conn.execute("SELECT token_hash FROM oltp.sessions").fetchall()}
+            oa_hashes = {r["state_hash"] for r in conn.execute("SELECT state_hash FROM oltp.oauth_states").fetchall()}
+            tg_hashes = {r["token_hash"] for r in conn.execute("SELECT token_hash FROM oltp.telegram_link_tokens").fetchall()}
+            rt_ids = {r["event_id"] for r in conn.execute("SELECT event_id FROM oltp.realtime_notifications").fetchall()}
         assert "sess-exp" not in sess_hashes and "sess-ok" in sess_hashes
         assert "oa-exp" not in oa_hashes and "oa-ok" in oa_hashes
         assert "tg-exp" not in tg_hashes and "tg-ok" in tg_hashes
@@ -831,7 +850,14 @@ def test_p1_scheduler_prunes_expired_sessions_oauth_telegram_and_old_realtime(tm
 def test_prod_blocks_anonymous_ai_media_and_homework_submit(tmp_path: Path) -> None:
     from backend.main import create_app
 
-    app = create_app(Settings(db_path=tmp_path / "prod_ai_guard.db", env="production", dev_demo_mode=False))
+    app = create_app(
+        Settings(
+            data_dir=tmp_path,
+            database_url=get_test_pg_url(tmp_path / "prod_ai_guard", seed_demo=False),
+            env="production",
+            dev_demo_mode=False,
+        )
+    )
     with TestClient(app) as client:
         r_asr = client.post(
             "/api/teacher-agent/audio/transcriptions",
@@ -856,6 +882,208 @@ def test_prod_blocks_anonymous_ai_media_and_homework_submit(tmp_path: Path) -> N
             json={"courseId": "ta-demo", "assignmentTitle": "ДЗ", "submissionText": "Ответ"},
         )
         assert r_hw.status_code == 401
+
+
+def test_no_demo_production_lockdown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.config import load_settings
+    from backend.main import create_app
+
+    monkeypatch.setenv("TEACHER_AGENT_IGNORE_DOTENV", "1")
+    monkeypatch.setenv("DATABASE_URL", get_test_pg_url(tmp_path / "no_demo_lock", seed_demo=False))
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("DEV_DEMO_MODE", "1")
+    monkeypatch.setenv("ALLOW_DEMO_PAYMENTS", "1")
+    monkeypatch.setenv("ADMIN_REQUIRE_AUTH", "0")
+    monkeypatch.setenv("OTP_REQUIRE_DELIVERY", "0")
+
+    loaded = load_settings()
+    assert loaded.dev_demo_mode is False
+    assert loaded.allow_demo_payments is False
+    assert loaded.demo_payments_allowed is False
+    assert loaded.admin_require_auth is True
+    assert loaded.otp.require_delivery is True
+
+    app = create_app(loaded)
+    with TestClient(app) as client:
+        me = client.get("/api/me").json()
+        assert me["demoMode"] is False
+        assert me["payments"]["provider"] == "none"
+        assert me["payments"]["demoPaymentsAllowed"] is False
+        assert me["payouts"]["npdProvider"] == "none"
+
+        for page in ("/", "/teacher-agent"):
+            r_pg = client.get(page)
+            assert r_pg.status_code == 200
+            assert '"demoMode":false' in r_pg.text
+
+        for method, path, payload in (
+            ("GET", "/api/teacher-agent/state", None),
+            ("POST", "/api/teacher-agent/chat", {"message": "Привет"}),
+            ("GET", "/api/teacher-agent/models", None),
+            ("GET", "/api/admin/overview", None),
+            ("GET", "/metrics", None),
+            ("POST", "/api/market/directions/discover", {"name": "Физика"}),
+            ("POST", "/api/courses/homework/submit", {"courseId": "c1", "submissionText": "abc"}),
+        ):
+            r = client.post(path, json=payload) if method == "POST" else client.get(path)
+            assert r.status_code == 401, f"{method} {path} returned {r.status_code}"
+
+        for method, path in (
+            ("POST", "/api/teacher-agent/demo/reset"),
+            ("POST", "/api/teacher-agent/demo/toggles"),
+        ):
+            r = client.post(path, json={})
+            assert r.status_code in (404, 405), f"{method} {path} returned {r.status_code}"
+
+        for path in ("/design", "/studio"):
+            r = client.get(path)
+            assert r.status_code == 404, f"GET {path} returned {r.status_code}"
+
+        assert client.post("/api/auth/register", json={"username": "no_demo_u", "password": "secret123"}).status_code == 200
+        assert client.post("/api/wallet/topup", json={"amount": 1000, "method": "sbp"}).status_code == 503
+        assert client.post("/api/payments/topup", json={"amount": 1000, "method": "sbp"}).status_code == 503
+        assert client.post("/api/teacher-agent/subscription/checkout", json={"planId": "pro", "method": "sbp"}).status_code == 503
+
+
+def test_audit_fixes_auth_quotas_webhooks_and_calendar_defaults(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from backend.main import create_app
+
+    monkeypatch.setenv("TEACHER_AGENT_IGNORE_DOTENV", "1")
+    monkeypatch.delenv("RUSTUS_HOOK_SECRET", raising=False)
+    monkeypatch.setenv("TA_USER_STORAGE_QUOTA_BYTES", "512")
+
+    app = create_app(
+        Settings(
+            data_dir=tmp_path,
+            database_url=get_test_pg_url(tmp_path / "audit_fixes", seed_demo=False),
+            env="production",
+            dev_demo_mode=False,
+            require_phone_verification=False,
+            telegram=TelegramAuthConfig(
+                bot_username="vektor_test_bot",
+                bot_token="123456:TESTTOKEN",
+                webhook_secret=None,
+            ),
+        )
+    )
+
+    png_bytes = (
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+        b"\x08\x06\x00\x00\x00\x1f\x15c4\x00\x00\x00\rIDATx\x9cc\x00\x01\x00\x00"
+        b"\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+    pdf_bytes = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n"
+
+    with TestClient(app) as c_tutor, TestClient(app) as c_anon, TestClient(app) as c_student:
+        # 1. Telegram webhook без секрета закрыт fail-closed (503)
+        r_wh = c_anon.post("/api/telegram/webhook", json={"update_id": 1})
+        assert r_wh.status_code == 503
+        assert r_wh.json()["detail"]["code"] == "webhook_secret_not_configured"
+
+        # 2. Rustus webhook без RUSTUS_HOOK_SECRET закрыт (503), с неверным заголовком -> 403
+        r_rus_503 = c_anon.post("/api/teacher-agent/uploads/rustus-hook", json={"hookName": "pre-create"})
+        assert r_rus_503.status_code == 503
+        assert r_rus_503.json()["detail"]["code"] == "rustus_secret_not_configured"
+
+        monkeypatch.setenv("RUSTUS_HOOK_SECRET", "rustus-sec-1")
+        r_rus_403 = c_anon.post(
+            "/api/teacher-agent/uploads/rustus-hook",
+            headers={"X-Rustus-Secret": "wrong"},
+            json={"hookName": "pre-create"},
+        )
+        assert r_rus_403.status_code == 403
+
+        # 3. Зарегистрируем преподавателя и ученика
+        assert c_tutor.post(
+            "/api/auth/register",
+            json={"username": "audit_tut", "password": "Password123!", "role": "tutor"},
+        ).status_code == 200
+        assert c_student.post(
+            "/api/auth/register",
+            json={"username": "audit_stu", "password": "Password123!", "role": "student"},
+        ).status_code == 200
+
+        # Загружаем медиа и PDF
+        up_img = c_tutor.post(
+            "/api/teacher-agent/media",
+            files={"file": ("scheme.png", png_bytes, "image/png")},
+        )
+        assert up_img.status_code == 200
+        img_url = up_img.json()["url"]
+
+        up_pdf = c_tutor.post(
+            "/api/teacher-agent/files",
+            files={"file": ("notes.pdf", pdf_bytes, "application/pdf")},
+        )
+        assert up_pdf.status_code == 200
+        pdf_url = up_pdf.json()["url"]
+        pdf_fname = up_pdf.json()["filename"]
+
+        # Кладём фейковую страницу превью, чтобы проверить /page/1 auth + private Cache-Control
+        preview_dir = tmp_path / "course_files" / "_pdf_preview_220"
+        preview_dir.mkdir(parents=True, exist_ok=True)
+        (preview_dir / f"{Path(pdf_fname).stem}-1.png").write_bytes(png_bytes)
+
+        # Анониму медиа/файлы/превью недоступны (401)
+        for priv_path in (img_url, pdf_url, f"{pdf_url}/preview", f"{pdf_url}/page/1"):
+            assert c_anon.get(priv_path).status_code == 401, priv_path
+
+        # Авторизованный ученик получает 200 с Cache-Control: private, max-age=3600
+        for priv_path in (img_url, pdf_url, f"{pdf_url}/preview", f"{pdf_url}/page/1"):
+            r_stu = c_student.get(priv_path)
+            assert r_stu.status_code == 200, priv_path
+            if not priv_path.endswith("/preview"):
+                assert r_stu.headers.get("cache-control") == "private, max-age=3600"
+
+        # 4. Проверка квоты TA_USER_STORAGE_QUOTA_BYTES = 512 байт
+        r_over_direct = c_tutor.post(
+            "/api/teacher-agent/files?scope=material",
+            files={"file": ("big.txt", b"x" * 600, "text/plain")},
+        )
+        assert r_over_direct.status_code == 413
+        assert r_over_direct.json()["detail"]["code"] == "storage_quota_exceeded"
+
+        r_over_chunk = c_tutor.post(
+            "/api/teacher-agent/uploads/init",
+            json={"filename": "big.bin", "sizeBytes": 600, "scope": "material"},
+        )
+        assert r_over_chunk.status_code == 413
+        assert r_over_chunk.json()["detail"]["code"] == "storage_quota_exceeded"
+
+        r_ok_300 = c_tutor.post(
+            "/api/teacher-agent/files?scope=material",
+            files={"file": ("part1.txt", b"y" * 300, "text/plain")},
+        )
+        assert r_ok_300.status_code == 200
+        r_over_cum = c_tutor.post(
+            "/api/teacher-agent/files?scope=material",
+            files={"file": ("part2.txt", b"z" * 300, "text/plain")},
+        )
+        assert r_over_cum.status_code == 413
+        assert r_over_cum.json()["detail"]["code"] == "storage_quota_exceeded"
+
+        # 5. Календарь без tutor_slug у преподавателя без анкеты не подставляет anna-sokolova (400)
+        r_cal = c_tutor.get("/api/calendar/state")
+        assert r_cal.status_code == 400
+        assert r_cal.json()["detail"]["code"] == "tutor_slug_required"
+
+
+def test_railway_public_domain_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.config import load_settings
+
+    monkeypatch.setenv("TEACHER_AGENT_IGNORE_DOTENV", "1")
+    monkeypatch.delenv("PUBLIC_BASE_URL", raising=False)
+    monkeypatch.setenv("RAILWAY_PUBLIC_DOMAIN", "vektorpro.tech")
+    assert load_settings().public_base_url == "https://vektorpro.tech"
+
+    monkeypatch.setenv("RAILWAY_PUBLIC_DOMAIN", "school.vektorpro.tech/")
+    assert load_settings().public_base_url == "https://school.vektorpro.tech"
+
+    monkeypatch.setenv("PUBLIC_BASE_URL", "https://custom.vektorpro.tech/")
+    assert load_settings().public_base_url == "https://custom.vektorpro.tech"
+
 
 
 

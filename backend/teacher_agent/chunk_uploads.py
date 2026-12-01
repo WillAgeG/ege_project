@@ -26,6 +26,7 @@ from .. import fast_json as json
 from ..media_storage import MediaValidationError
 
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024 * 1024  # 5 ГиБ
+DEFAULT_USER_STORAGE_QUOTA_BYTES = 10 * 1024 * 1024 * 1024  # 10 ГиБ на пользователя по умолчанию
 MIN_CHUNK_BYTES = 64 * 1024  # 64 КиБ (для мелких загрузок и быстрых тестов)
 MAX_CHUNK_BYTES = 32 * 1024 * 1024  # 32 МиБ
 MAX_CHUNKS_PER_SESSION = 10000
@@ -39,6 +40,19 @@ RUSTUS_ENGINE_NAME = "rustus-tus-v1"
 ANY_FILE_SCOPES = frozenset({"material", "homework"})
 
 
+def get_user_storage_quota_bytes() -> int:
+    """Возвращает квоту дискового хранилища на пользователя из env (по умолчанию 10 ГиБ)."""
+    raw = os.environ.get("TA_USER_STORAGE_QUOTA_BYTES", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_USER_STORAGE_QUOTA_BYTES
+
+
 def get_upload_runtime_config() -> dict[str, Any]:
     """Возвращает активный режим потоковой загрузки: локальный pwrite-parallel-v1 или продакшен-Rustus TUS."""
     pub_url = os.environ.get("RUSTUS_PUBLIC_URL", "").strip().rstrip("/")
@@ -49,6 +63,7 @@ def get_upload_runtime_config() -> dict[str, Any]:
         "defaultEngine": RUSTUS_ENGINE_NAME if tus_enabled else ENGINE_NAME,
         "tusEndpoint": pub_url,
         "maxBytes": MAX_UPLOAD_BYTES,
+        "userQuotaBytes": get_user_storage_quota_bytes(),
         "tusChunkBytes": 8 * 1024 * 1024,
     }
 
@@ -114,11 +129,108 @@ class ChunkUploadManager:
         self.files_dir = Path(files_dir)
         self.staging_root = self.files_dir / ".uploads"
         self.fp_dir = self.staging_root / "fp"
+        self.quotas_dir = self.files_dir / ".quotas"
 
     def _ensure_dirs(self) -> None:
         self.files_dir.mkdir(parents=True, exist_ok=True)
         self.staging_root.mkdir(parents=True, exist_ok=True)
         self.fp_dir.mkdir(parents=True, exist_ok=True)
+        self.quotas_dir.mkdir(parents=True, exist_ok=True)
+
+    def _owner_quota_path(self, owner_id: str) -> Path:
+        owner_hash = hashlib.sha256(str(owner_id).encode("utf-8", errors="ignore")).hexdigest()[:24]
+        return self.quotas_dir / f"{owner_hash}.json"
+
+    def get_owner_used_bytes(self, owner_id: str) -> int:
+        """Возвращает суммарный занятый объём (загруженные файлы + активные staging-сессии) для владельца."""
+        total = 0
+        q_path = self._owner_quota_path(owner_id)
+        if q_path.is_file():
+            try:
+                data = json.loads(q_path.read_text(encoding="utf-8"))
+                files_map = data.get("files") if isinstance(data, dict) else {}
+                if isinstance(files_map, dict):
+                    media_dir = self.files_dir.parent / "course_media"
+                    for fname, entry in files_map.items():
+                        if isinstance(entry, dict):
+                            size_val = int(entry.get("size") or 0)
+                            storage_kind = str(entry.get("storage") or "disk").lower()
+                        else:
+                            size_val = int(entry or 0)
+                            storage_kind = "disk"
+                        if size_val <= 0:
+                            continue
+                        if storage_kind == "s3":
+                            total += size_val
+                        elif (self.files_dir / fname).is_file() or (media_dir / fname).is_file():
+                            total += size_val
+            except Exception:
+                pass
+
+        if self.staging_root.is_dir():
+            now = time.time()
+            cutoff = now - SESSION_TTL_SECONDS
+            target_owner = str(owner_id)
+            for entry in self.staging_root.iterdir():
+                if not entry.is_dir() or not entry.name.startswith("up-"):
+                    continue
+                meta_path = entry / "meta.json"
+                if not meta_path.is_file():
+                    continue
+                try:
+                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                    if str(meta.get("ownerId") or "") != target_owner:
+                        continue
+                    created_at = float(meta.get("createdAt") or meta_path.stat().st_mtime)
+                    if created_at < cutoff:
+                        continue
+                    total += max(0, int(meta.get("sizeBytes") or 0))
+                except Exception:
+                    continue
+        return total
+
+    def check_storage_quota(self, owner_id: str, incoming_bytes: int) -> None:
+        """Проверяет, не превысит ли загрузка квоту дискового хранилища владельца."""
+        add_bytes = max(0, int(incoming_bytes or 0))
+        if add_bytes <= 0:
+            return
+        quota = get_user_storage_quota_bytes()
+        used = self.get_owner_used_bytes(owner_id)
+        if used + add_bytes > quota:
+            raise HTTPException(
+                status_code=413,
+                detail={
+                    "code": "storage_quota_exceeded",
+                    "message": "Превышена квота дискового хранилища аккаунта.",
+                },
+            )
+
+    def record_owner_upload(
+        self,
+        owner_id: str,
+        filename: str,
+        size_bytes: int,
+        *,
+        storage: str = "disk",
+    ) -> None:
+        """Фиксирует загруженный файл в квоте владельца."""
+        self.files_dir.mkdir(parents=True, exist_ok=True)
+        self.quotas_dir.mkdir(parents=True, exist_ok=True)
+        q_path = self._owner_quota_path(owner_id)
+        data: dict[str, Any] = {}
+        if q_path.is_file():
+            try:
+                loaded = json.loads(q_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    data = loaded
+            except Exception:
+                data = {}
+        files_map = data.get("files") if isinstance(data.get("files"), dict) else {}
+        files_map[str(filename)] = {
+            "size": max(0, int(size_bytes or 0)),
+            "storage": str(storage or "disk"),
+        }
+        _write_json_atomic(q_path, {"ownerId": str(owner_id), "files": files_map})
 
     def _session_dir(self, upload_id: str) -> Path:
         if not UPLOAD_ID_RE.match(upload_id or ""):
@@ -265,6 +377,7 @@ class ChunkUploadManager:
                 except Exception:
                     pass
 
+        self.check_storage_quota(owner_id, size_bytes)
         chunk_size = choose_chunk_size(size_bytes, requested_chunk_size)
         total_chunks = math.ceil(size_bytes / chunk_size)
         upload_id = uuid.uuid4().hex[:24]
@@ -450,6 +563,7 @@ class ChunkUploadManager:
 
         # Мгновенная O(1) финализация перемещением без перекопирования гигабайтов
         os.replace(part_path, final_path)
+        self.record_owner_upload(owner_id, stored_name, size_bytes)
         elapsed_ms = max(1, round((time.time() - float(meta.get("createdAt") or time.time())) * 1000))
         self._cleanup_session(sdir, meta)
 
@@ -487,12 +601,15 @@ class ChunkUploadManager:
         size_bytes: int,
         scope: str,
         blocked_exts: frozenset[str],
+        owner_id: str = "",
     ) -> dict[str, Any]:
         """Валидирует метаданные pre-create хука от Rustus (лимит 5 ГБ и защита исполняемых файлов)."""
         if size_bytes <= 0:
             raise HTTPException(status_code=400, detail="Пустой файл загрузить нельзя.")
         if size_bytes > MAX_UPLOAD_BYTES:
             raise HTTPException(status_code=413, detail="Файл слишком большой (максимум 5 ГБ).")
+        if owner_id:
+            self.check_storage_quota(owner_id, size_bytes)
         orig_base = Path(str(filename or "file.bin")).name.strip()
         orig_name = (orig_base or "file.bin")[:180]
         raw_ext = Path(orig_name).suffix.lstrip(".").lower()
@@ -546,6 +663,7 @@ class ChunkUploadManager:
                 "engine": RUSTUS_ENGINE_NAME,
                 "storage": "s3",
             }
+            self.record_owner_upload(owner_id, payload["filename"], int(size_bytes), storage="s3")
             _write_json_atomic(rec_path, {"ownerId": str(owner_id), "result": payload})
             return payload
 
@@ -584,6 +702,7 @@ class ChunkUploadManager:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         os.replace(src_path, final_path)
+        self.record_owner_upload(owner_id, stored_name, actual_size, storage="disk")
         payload = {
             "ok": True,
             "url": f"/api/teacher-agent/files/{stored_name}",

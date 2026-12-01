@@ -27,7 +27,6 @@ from ..teacher_agent import (
     TeacherAgentTools,
     build_quota_summary,
     decorate_available_models,
-    ensure_demo_hw_submissions,
     extract_course_hierarchy,
     is_model_unlocked,
     list_paid_plans_public,
@@ -35,7 +34,6 @@ from ..teacher_agent import (
     required_plan_for_model,
 )
 from ..teacher_agent.activity_trace import sanitize_activity_trace
-from ..teacher_agent.seed import DEMO_OWNER_ID
 from .auth_docs import current_user
 
 
@@ -220,6 +218,10 @@ class DshWorkerRunRequest(BaseModel):
     timeoutSec: float | None = Field(default=None, ge=5.0, le=180.0)
 
 
+class DshApprovalResolveRequest(BaseModel):
+    decision: str = Field(..., min_length=1, max_length=24)
+
+
 class SessionMessageRequest(BaseModel):
     message: str = Field(default="", max_length=8000)
     model: str | None = Field(default=None, max_length=64)
@@ -232,8 +234,14 @@ class SessionMessageRequest(BaseModel):
     attachmentImages: list[dict[str, Any]] = Field(default_factory=list)
     forceLocal: bool = False
     permMode: str | None = Field(default=None, max_length=16)
+    workTools: dict[str, bool] | None = None
     projectId: str | None = Field(default=None, max_length=64)
     attachments: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class DshQuestionAnswerRequest(BaseModel):
+    answers: list[dict[str, Any]] = Field(default_factory=list)
+    cancelled: bool = False
 
 
 class AppendSessionEntryRequest(BaseModel):
@@ -381,6 +389,9 @@ class RagSearchRequest(BaseModel):
 class TaskProposalRequest(BaseModel):
     query: str = Field(..., min_length=1, max_length=1200)
     courseQuery: str = Field(default="", max_length=240)
+    durationMin: int | None = Field(default=None, ge=0, le=600)
+    topics: list[dict[str, Any]] | None = None
+    homework: dict[str, Any] | bool | None = None
 
 
 class ApplyPublishAssignmentRequest(BaseModel):
@@ -389,9 +400,27 @@ class ApplyPublishAssignmentRequest(BaseModel):
     topicId: str = Field(default="", max_length=120)
     scope: str = Field(default="topic", pattern="^(topic|module)$")
     groupName: str = Field(default="", max_length=64)
+    deadline: str = Field(default="", max_length=120)
+    title: str = Field(default="", max_length=240)
+    contentMd: str = Field(default="", max_length=32000)
+    previewKey: str = Field(default="", max_length=180)
+    previewToken: str = Field(default="", max_length=120)
+    expectedVersion: int | None = Field(default=None, ge=1, le=10000)
+    proposalMessageId: str = Field(default="", max_length=120)
     sessionId: str = Field(default="", max_length=120)
     sessionMode: str = Field(default="chat", max_length=16)
     messageId: str = Field(default="", max_length=120)
+
+
+class CancelPublishAssignmentRequest(BaseModel):
+    previewKey: str = Field(..., min_length=1, max_length=180)
+
+
+class RevisePublishAssignmentRequest(BaseModel):
+    previewKey: str = Field(..., min_length=1, max_length=180)
+    title: str | None = Field(default=None, max_length=240)
+    contentMd: str | None = Field(default=None, max_length=32000)
+    deadline: str | None = Field(default=None, max_length=120)
 
 
 class SendAnnouncementChatRequest(BaseModel):
@@ -421,8 +450,8 @@ class ApplyCourseProposalRequest(BaseModel):
     topicTitle: str = Field(default="", max_length=240)
     stepTitle: str = Field(default="", max_length=240)
     materialTitle: str = Field(default="", max_length=240)
-    contentMd: str = Field(default="", max_length=12000)
-    rubricText: str = Field(default="", max_length=1200)
+    contentMd: str = Field(default="", max_length=32000)
+    rubricText: str = Field(default="", max_length=2400)
     rubric: list[dict[str, Any]] = Field(default_factory=list)
     topicsPlan: list[dict[str, Any]] = Field(default_factory=list)
     deliverableFormat: str = Field(default="Любой файл", max_length=160)
@@ -472,24 +501,36 @@ class GradeHwSubmissionRequest(BaseModel):
 
 
 def _resolve_context(request: Request, settings: Settings) -> tuple[str, str, dict[str, Any] | None]:
-    requested_scope = (
-        request.query_params.get("scope")
-        or request.headers.get("x-teacher-agent-scope")
-        or ""
-    ).strip().lower()
     user = current_user(request, settings)
     if user is None:
-        if requested_scope == "workspace":
-            raise HTTPException(
-                status_code=401,
-                detail="Войдите в аккаунт преподавателя, чтобы открыть личный кабинет.",
-            )
-        return DEMO_OWNER_ID, "demo", None
+        raise HTTPException(
+            status_code=401,
+            detail={
+                "code": "auth_required",
+                "message": "Войдите в аккаунт, чтобы пользоваться ИИ-моделями.",
+            },
+        )
+
+    if bool(getattr(settings, "phone_verification_required", False)) and not bool(getattr(user, "contact_verified", False)):
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "phone_verification_required",
+                "message": "Укажите номер телефона, чтобы пользоваться ИИ-помощником.",
+            },
+        )
+
+    user_phone = str(getattr(user, "phone", "") or "").strip()
+    if user_phone and bool(getattr(user, "contact_verified", False)):
+        ta_store = getattr(request.app.state, "teacher_agent_store", None)
+        if ta_store is not None and hasattr(ta_store, "claim_phone_subscription"):
+            try:
+                ta_store.claim_phone_subscription(user_phone, int(user.id))
+            except Exception:
+                pass
 
     user_display = str(getattr(user, "display_name", "") or getattr(user, "username", "") or "Преподаватель").strip()
     user_info = {"id": user.id, "name": user_display, "role": user.role}
-    if requested_scope == "demo":
-        return DEMO_OWNER_ID, "demo", user_info
     return f"user-{user.id}", "workspace", user_info
 
 
@@ -538,31 +579,46 @@ def _assert_model_subscription_allowed(
     if not clean_model:
         return
     sub = store.get_subscription(owner_id)
-    if is_model_unlocked(clean_model, sub.get("planId")):
-        return
-    req = required_plan_for_model(clean_model)
-    raise HTTPException(
-        status_code=402,
-        detail={
-            "code": "subscription_required",
-            "message": (
-                f"Модель доступна на тарифе «{req['name']}» ({req['priceFormatted']}/мес). "
-                "Бесплатно работает GigaChat 3."
-            ),
-            "requiredPlan": req["id"],
-            "requiredPlanName": req["name"],
-            "requiredPriceRub": int(req["priceRub"]),
-        },
-    )
+    if not is_model_unlocked(clean_model, sub.get("planId")):
+        req = required_plan_for_model(clean_model)
+        raise HTTPException(
+            status_code=402,
+            detail={
+                "code": "subscription_required",
+                "message": (
+                    f"Модель доступна на тарифе «{req['name']}» ({req['priceFormatted']}/мес). "
+                    "Бесплатно работает GigaChat 3."
+                ),
+                "requiredPlan": req["id"],
+                "requiredPlanName": req["name"],
+                "requiredPriceRub": int(req["priceRub"]),
+            },
+        )
+    overrides = store.get_plan_limits_overrides() if hasattr(store, "get_plan_limits_overrides") else None
+    usage_5h = store.summarize_usage(owner_id, window_hours=5.0)
+    usage_7d = store.summarize_usage(owner_id, window_hours=168.0)
+    quota = build_quota_summary(sub.get("planId"), usage_5h, usage_7d, overrides=overrides)
+    if quota.get("exceeded"):
+        win = str(quota.get("exceededWindow") or "7d")
+        msg = (
+            f"Исчерпан 5-часовой лимит тарифа «{quota['planName']}». Лимит восстановится автоматически по скользящему 5-часовому окну или после повышения тарифа."
+            if win == "5h"
+            else f"Исчерпан недельный лимит тарифа «{quota['planName']}». Лимит восстановится по скользящему 7-дневному окну или после повышения тарифа."
+        )
+        raise HTTPException(
+            status_code=429,
+            detail={
+                "code": "quota_exceeded",
+                "window": win,
+                "message": msg,
+                "quota": quota,
+            },
+        )
 
 
 def _is_subscription_demo_allowed(settings: Settings | None) -> bool:
-    if settings is None:
-        return True
-    if getattr(settings, "dev_demo_mode", False):
-        return True
-    payments = getattr(settings, "payments", None)
-    return not bool(payments and payments.active_provider in ("yookassa", "pally"))
+    del settings
+    return False
 
 
 def _build_state_payload(
@@ -575,8 +631,6 @@ def _build_state_payload(
     dsh_worker: DshSandboxWorker | None = None,
     settings: Settings | None = None,
 ) -> dict[str, Any]:
-    if scope == "demo":
-        ensure_demo_hw_submissions(store, owner_id)
     chat_sessions = store.list_chat_sessions(owner_id=owner_id)
     work_sessions = store.list_work_sessions(owner_id=owner_id)
     if dsh_worker is not None and hasattr(dsh_worker, "list_session_workspace_files"):
@@ -590,20 +644,25 @@ def _build_state_payload(
     dsh_status = dsh_worker.status() if dsh_worker is not None else None
     dsh_ready = bool((dsh_status or {}).get("ready"))
     sub = store.get_subscription(owner_id)
+    overrides = store.get_plan_limits_overrides() if hasattr(store, "get_plan_limits_overrides") else None
     usage_5h = store.summarize_usage(owner_id, window_hours=5.0)
     usage_7d = store.summarize_usage(owner_id, window_hours=168.0)
-    quota = build_quota_summary(sub["planId"], usage_5h, usage_7d)
+    quota = build_quota_summary(sub["planId"], usage_5h, usage_7d, overrides=overrides)
     raw_models = cfg.available_models_public(dsh_ready=dsh_ready)
     available_models = decorate_available_models(raw_models, sub["planId"])
-    plans_public = list_paid_plans_public(sub["planId"], available_models)
+    plans_public = list_paid_plans_public(sub["planId"], available_models, overrides=overrides)
+    pay_cfg = getattr(settings, "payments", None) if settings is not None else None
+    active_prov = str(getattr(pay_cfg, "active_provider", "none") or "none")
+    payments_configured = active_prov in ("tbank", "yookassa", "pally")
     return {
         "ok": True,
         "ownerId": owner_id,
         "scope": scope,
         "authenticated": bool(user_info),
         "user": user_info,
-        "standState": store.get_stand_state() if scope == "demo" else {},
+        "standState": {},
         "courses": store.list_courses(owner_id=owner_id),
+        "catalogCourses": store.list_published_catalog_courses(),
         "schedule": store.list_schedule(include_cancelled=True, owner_id=owner_id),
         "materials": store.list_materials(owner_id=owner_id),
         "drafts": store.list_drafts(owner_id=owner_id),
@@ -612,6 +671,7 @@ def _build_state_payload(
         "groupMessages": store.list_group_messages(owner_id=owner_id),
         "traces": store.list_traces(limit=50, owner_id=owner_id),
         "pendingHomeworkCount": store.count_pending_hw_submissions(owner_id),
+        "automationsSummary": store.summarize_automations(owner_id),
         "chatSessions": chat_sessions,
         "workProjects": store.list_work_projects(owner_id=owner_id),
         "remoteConnections": store.list_remote_connections(owner_id),
@@ -640,7 +700,9 @@ def _build_state_payload(
             "harnessEngine": "deepseek-harness" if dsh_ready else "direct",
             "availableModels": available_models,
             "dshWorker": dsh_status,
-            "subscriptionDemoEnabled": _is_subscription_demo_allowed(settings),
+            "subscriptionDemoEnabled": False,
+            "paymentsConfigured": payments_configured,
+            "paymentProvider": active_prov if payments_configured else "none",
             "enforceSubscriptions": bool(getattr(cfg, "enforce_subscriptions", False)),
         },
     }
@@ -835,6 +897,8 @@ def _build_assistant_meta(res: dict[str, Any], orig_query: str, *, force_local: 
         "needsClarification": bool(res.get("needsClarification")),
         "courseChoices": res.get("courseChoices") or [],
         "presentation": res.get("presentation") or None,
+        "pdfDocument": res.get("pdfDocument") or None,
+        "generatedFiles": res.get("generatedFiles") or [],
         "hasDraft": bool(res.get("draft") or res.get("preview")),
         "readOnlyBlocked": bool(res.get("readOnlyBlocked")),
         "suggestedMode": res.get("suggestedMode") or None,
@@ -843,14 +907,19 @@ def _build_assistant_meta(res: dict[str, Any], orig_query: str, *, force_local: 
         "toolRouter": res.get("toolRouter") or "",
         "routerDecision": res.get("routerDecision") or None,
         "toolsCalled": res.get("toolsCalled") or [],
+        "uiBlocks": res.get("uiBlocks") or [],
         "scheduleCard": res.get("scheduleCard") or None,
         "searchCard": res.get("searchCard") or None,
         "requirementsCard": res.get("requirementsCard") or None,
         "courseProposal": res.get("courseProposal") or None,
         "publishProposal": res.get("publishProposal") or None,
         "announcementProposal": res.get("announcementProposal") or None,
+        "reviewCard": res.get("reviewCard") or None,
         "dshWorker": res.get("dshWorker") or None,
         "activityTrace": sanitize_activity_trace(res.get("activityTrace")),
+        "automationsChanged": bool(res.get("automationsChanged")),
+        "fallbackFrom": res.get("fallbackFrom") or None,
+        "modelUsed": res.get("modelUsed") or None,
         "canRetryLocal": bool(is_err and not force_local),
     }
 
@@ -1018,4 +1087,4 @@ def _render_pdf_preview_pages(file_path: Path, cache_dir: Path, max_pages: int =
 
 def _upload_mgr(request: Request) -> ChunkUploadManager:
     store, _, _, _ = _components(request)
-    return ChunkUploadManager(store.db_path.parent / "course_files")
+    return ChunkUploadManager(store.data_dir / "course_files")

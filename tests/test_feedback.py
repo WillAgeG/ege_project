@@ -5,7 +5,6 @@ from __future__ import annotations
 import io
 import json
 from pathlib import Path
-import sqlite3
 
 from fastapi.testclient import TestClient
 from PIL import Image
@@ -14,6 +13,7 @@ import pytest
 from backend.config import MediaConfig, Settings
 from backend.main import create_app
 from databases.postgres.store import create_store
+from tests.pg_test_utils import get_test_pg_url
 
 
 def _make_png() -> bytes:
@@ -36,7 +36,8 @@ def _make_settings(
     max_feedback_files: int = 5,
 ) -> Settings:
     return Settings(
-        db_path=tmp_path / name,
+        data_dir=tmp_path,
+        database_url=get_test_pg_url(tmp_path / name),
         admin_api_token=admin_token,
         admin_require_auth=bool(admin_token),
         media=MediaConfig(
@@ -241,75 +242,8 @@ def test_feedback_validation_limits_and_magic_bytes(tmp_path: Path) -> None:
         assert r_cnt.json()["detail"]["code"] == "too_many_files"
 
 
-def test_sqlite_legacy_media_assets_upgrades_preserving_fk(tmp_path: Path) -> None:
-    db_file = tmp_path / "legacy_media.db"
-    conn = sqlite3.connect(db_file)
-    conn.execute(
-        """
-        CREATE TABLE users (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            username TEXT NOT NULL,
-            username_lower TEXT NOT NULL UNIQUE,
-            password_hash TEXT NOT NULL,
-            created_at INTEGER NOT NULL
-        )
-        """
-    )
-    conn.execute(
-        "INSERT INTO users (id, username, username_lower, password_hash, created_at) VALUES (1, 'tut', 'tut', 'h', 1000)"
-    )
-    conn.execute(
-        """
-        CREATE TABLE media_assets (
-            id TEXT PRIMARY KEY,
-            user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
-            kind TEXT NOT NULL CHECK (kind IN ('avatar', 'diploma')),
-            storage_driver TEXT NOT NULL DEFAULT 'local',
-            bucket TEXT NOT NULL,
-            object_key TEXT NOT NULL,
-            content_type TEXT NOT NULL,
-            size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0),
-            sha256 TEXT NOT NULL DEFAULT '',
-            original_filename TEXT NOT NULL DEFAULT '',
-            public_url TEXT,
-            created_at TEXT NOT NULL
-        )
-        """
-    )
-    conn.execute(
-        """
-        CREATE TABLE tutor_verifications (
-            id TEXT PRIMARY KEY,
-            user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
-            tutor_id TEXT NOT NULL DEFAULT '',
-            asset_id TEXT NOT NULL REFERENCES media_assets(id) ON DELETE CASCADE,
-            doc_type TEXT NOT NULL DEFAULT 'diploma',
-            title TEXT NOT NULL DEFAULT '',
-            comment TEXT NOT NULL DEFAULT '',
-            status TEXT NOT NULL DEFAULT 'pending',
-            review_note TEXT NOT NULL DEFAULT '',
-            reviewed_by TEXT NOT NULL DEFAULT '',
-            created_at TEXT NOT NULL,
-            reviewed_at TEXT
-        )
-        """
-    )
-    conn.execute(
-        """
-        INSERT INTO media_assets (id, user_id, kind, storage_driver, bucket, object_key, content_type, size_bytes, created_at)
-        VALUES ('med-old-1', 1, 'diploma', 'local', 'diplomas-private', 'diplomas/1/med-old-1.pdf', 'application/pdf', 123, '2026-11-20T00:00:00Z')
-        """
-    )
-    conn.execute(
-        """
-        INSERT INTO tutor_verifications (id, user_id, tutor_id, asset_id, created_at)
-        VALUES ('ver-old-1', 1, '', 'med-old-1', '2026-11-20T00:00:00Z')
-        """
-    )
-    conn.commit()
-    conn.close()
-
-    store = create_store(Settings(db_path=db_file))
+def test_pg_feedback_media_asset_nullable_user(tmp_path: Path) -> None:
+    store = create_store(_make_settings(tmp_path, "fb_media"))
     try:
         asset = store.create_media_asset(
             asset_id="med-fb-1",
@@ -323,9 +257,6 @@ def test_sqlite_legacy_media_assets_upgrades_preserving_fk(tmp_path: Path) -> No
             original_filename="bug.png",
         )
         assert asset["kind"] == "feedback"
-        assert store.get_media_asset("med-old-1") is not None
-        assert store.get_verification("ver-old-1") is not None
-        fk_issues = store._conn.execute("PRAGMA foreign_key_check").fetchall()
-        assert fk_issues == []
+        assert store.get_media_asset("med-fb-1") is not None
     finally:
         store.close()

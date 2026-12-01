@@ -1,5 +1,5 @@
-"""PostgreSQL 17 хранилище, Dual-Write адаптер и Transactional Outbox для «Вектор»."""
+"""PostgreSQL 17 хранилище и Transactional Outbox для «Вектор»."""
 
-from .store import DualWriteDatabase, PostgresDatabase, create_store
+from .store import PostgresDatabase, create_store
 
-__all__ = ["DualWriteDatabase", "PostgresDatabase", "create_store"]
+__all__ = ["PostgresDatabase", "create_store"]

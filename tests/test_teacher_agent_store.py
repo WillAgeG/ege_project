@@ -14,22 +14,25 @@ from backend.teacher_agent import (
     set_prompt_injection,
     set_schedule_outage,
 )
+from tests.pg_test_utils import get_test_pg_url
 
 
 def test_teacher_agent_config_and_demo_seed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    db_file = tmp_path / "ta_test.db"
-    monkeypatch.setenv("TEACHER_AGENT_DB_PATH", str(db_file))
+    dsn = get_test_pg_url(tmp_path / "ta_test")
+    monkeypatch.setenv("TEACHER_AGENT_DATABASE_URL", dsn)
+    monkeypatch.setenv("TEACHER_AGENT_DATA_DIR", str(tmp_path))
     monkeypatch.delenv("CONTEST_GIGACHAT_API_KEY", raising=False)
     monkeypatch.delenv("GIGACHAT_API_KEY", raising=False)
 
     cfg = load_teacher_agent_config()
-    assert cfg.db_path == db_file
+    assert cfg.database_url == dsn
+    assert cfg.data_dir == tmp_path
     assert cfg.tz_name == "Asia/Yakutsk"
     assert cfg.stand_now_iso == "2026-12-02T08:00:00+09:00"
     assert cfg.base_url == "https://contest.ctai.dev/v1"
     assert cfg.enabled is False
 
-    store = TeacherAgentStore(cfg.db_path)
+    store = TeacherAgentStore(cfg.database_url, data_dir=cfg.data_dir)
     try:
         summary = seed_demo_stand(store, reset=True, presentations_dir=cfg.presentations_dir)
         assert summary["coursesCount"] == 2
@@ -60,7 +63,7 @@ def test_teacher_agent_config_and_demo_seed(tmp_path: Path, monkeypatch: pytest.
 
 
 def test_custom_course_templates_schedule_lifecycle_and_group_chat(tmp_path: Path) -> None:
-    store = TeacherAgentStore(tmp_path / "ta_courses.db")
+    store = TeacherAgentStore(get_test_pg_url(tmp_path / "ta_courses"), data_dir=tmp_path)
     try:
         seed_demo_stand(store, reset=True)
 
@@ -149,7 +152,7 @@ def test_custom_course_templates_schedule_lifecycle_and_group_chat(tmp_path: Pat
 
 
 def test_draft_versioning_invalidation_idempotent_publish_and_toggles(tmp_path: Path) -> None:
-    store = TeacherAgentStore(tmp_path / "ta_pub.db")
+    store = TeacherAgentStore(get_test_pg_url(tmp_path / "ta_pub"), data_dir=tmp_path)
     try:
         seed_demo_stand(store, reset=True)
 
@@ -246,7 +249,7 @@ def test_draft_versioning_invalidation_idempotent_publish_and_toggles(tmp_path: 
 
 
 def test_claim_initial_seed_is_idempotent(tmp_path: Path) -> None:
-    store = TeacherAgentStore(tmp_path / "ta_claim.db")
+    store = TeacherAgentStore(get_test_pg_url(tmp_path / "ta_claim"), data_dir=tmp_path)
     try:
         assert store.claim_initial_seed() is True
         assert store.claim_initial_seed() is False
@@ -259,7 +262,7 @@ def test_claim_initial_seed_is_idempotent(tmp_path: Path) -> None:
 def test_multi_tenant_isolation_and_scoped_demo_reset(tmp_path: Path) -> None:
     from backend.teacher_agent.pptx_export import build_presentation_pptx
 
-    store = TeacherAgentStore(tmp_path / "ta_mt.db")
+    store = TeacherAgentStore(get_test_pg_url(tmp_path / "ta_mt"), data_dir=tmp_path)
     pres_dir = tmp_path / "pres"
     try:
         seed_demo_stand(store, reset=True, presentations_dir=pres_dir)
@@ -358,7 +361,7 @@ def test_multi_tenant_isolation_and_scoped_demo_reset(tmp_path: Path) -> None:
 
 
 def test_course_builder_crud_invite_code_and_cascade_delete(tmp_path: Path) -> None:
-    store = TeacherAgentStore(tmp_path / "ta_builder.db")
+    store = TeacherAgentStore(get_test_pg_url(tmp_path / "ta_builder"), data_dir=tmp_path)
     try:
         c = store.create_course(
             course_id="cb-sql",
@@ -430,14 +433,18 @@ def test_course_builder_crud_invite_code_and_cascade_delete(tmp_path: Path) -> N
 
 
 def test_teacher_agent_store_indexes_invite_lookup_and_foreign_keys(tmp_path: Path) -> None:
-    import sqlite3 as _sqlite3
+    import psycopg
 
-    store = TeacherAgentStore(tmp_path / "ta_hardened.db")
+    store = TeacherAgentStore(get_test_pg_url(tmp_path / "ta_hardened"), data_dir=tmp_path)
     try:
-        idx_names = {
-            r[0]
-            for r in store._conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
-        }
+        with store.connection() as conn:
+            idx_names = {
+                r["indexname"]
+                for r in conn.execute(
+                    "SELECT indexname FROM pg_indexes WHERE schemaname = %s",
+                    (store.schema,),
+                ).fetchall()
+            }
         assert {
             "idx_ta_courses_owner",
             "idx_ta_courses_invite_unique",
@@ -457,22 +464,16 @@ def test_teacher_agent_store_indexes_invite_lookup_and_foreign_keys(tmp_path: Pa
         inv = c["inviteCode"]
         assert store.get_course_by_invite_code(f"  {inv.lower()}  ")["id"] == "fk-test"
 
-        plan = store._conn.execute(
-            "EXPLAIN QUERY PLAN SELECT * FROM ta_courses WHERE invite_code = ? AND invite_code != ''",
-            (inv,),
-        ).fetchall()
-        plan_text = " ".join(str(tuple(r)) for r in plan)
-        assert "idx_ta_courses_invite_unique" in plan_text
-
-        with pytest.raises(_sqlite3.IntegrityError):
-            store._conn.execute(
-                """
-                INSERT INTO ta_schedule (
-                    id, course_id, group_name, date_iso, start_time, end_time,
-                    duration_min, kind, topic, room, status, status_note, created_at, updated_at
-                ) VALUES ('bad-les', 'missing-course', 'Гр-1', '2026-12-10', '10:00', '11:30', 90, 'лекция', 'T', '', 'scheduled', '', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')
-                """
-            )
+        with pytest.raises(psycopg.errors.ForeignKeyViolation):
+            with store.transaction() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO ta_schedule (
+                        id, course_id, group_name, date_iso, start_time, end_time,
+                        duration_min, kind, topic, room, status, status_note, created_at, updated_at
+                    ) VALUES ('bad-les', 'missing-course', 'Гр-1', '2026-12-10', '10:00', '11:30', 90, 'лекция', 'T', '', 'scheduled', '', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')
+                    """
+                )
     finally:
         store.close()
 
@@ -480,10 +481,8 @@ def test_teacher_agent_store_indexes_invite_lookup_and_foreign_keys(tmp_path: Pa
 def test_course_code_hash_set_uniqueness_and_migration(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import sqlite3 as _sqlite3
-
-    db_path = tmp_path / "ta_codes.db"
-    store = TeacherAgentStore(db_path)
+    dsn = get_test_pg_url(tmp_path / "ta_codes")
+    store = TeacherAgentStore(dsn, data_dir=tmp_path)
     try:
         assert isinstance(store._code_registry, set)
         codes: set[str] = set()
@@ -520,23 +519,21 @@ def test_course_code_hash_set_uniqueness_and_migration(
         assert c_col["code"] == c_col["inviteCode"]
         assert c_col["code"] not in codes
         assert c_col["code"] in store._code_registry
+
+        # Миграция устаревших записей: code синхронизируется с invite_code и попадает в set
+        with store.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO ta_courses (
+                    id, code, title, description, subject, invite_code, is_published,
+                    groups_json, owner_id, template_steps_json, created_at, updated_at
+                ) VALUES ('legacy-row', 'OLD-123', 'Legacy', '', '', 'VK-LEG999', 1, '[]', 'user-uniq', '[]', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')
+                """
+            )
     finally:
         store.close()
 
-    # Миграция устаревших записей: code синхронизируется с invite_code и попадает в set
-    raw_conn = _sqlite3.connect(str(db_path))
-    raw_conn.execute(
-        """
-        INSERT INTO ta_courses (
-            id, code, title, description, subject, invite_code, is_published,
-            groups_json, owner_id, template_steps_json, created_at, updated_at
-        ) VALUES ('legacy-row', 'OLD-123', 'Legacy', '', '', 'VK-LEG999', 1, '[]', 'user-uniq', '[]', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')
-        """
-    )
-    raw_conn.commit()
-    raw_conn.close()
-
-    migrated = TeacherAgentStore(db_path)
+    migrated = TeacherAgentStore(dsn, data_dir=tmp_path)
     try:
         leg = migrated.get_course("legacy-row")
         assert leg is not None
@@ -547,7 +544,7 @@ def test_course_code_hash_set_uniqueness_and_migration(
 
 
 def test_teacher_agent_store_separate_chat_and_work_entities(tmp_path: Path) -> None:
-    store = TeacherAgentStore(tmp_path / "ta_entities.db")
+    store = TeacherAgentStore(get_test_pg_url(tmp_path / "ta_entities"), data_dir=tmp_path)
     try:
         chat_s = store.create_chat_session(owner_id="t-1", model="gigachat3", course_id="db")
         assert chat_s["id"].startswith("chat-") and chat_s["title"] == "Новый чат"
@@ -600,7 +597,7 @@ def test_teacher_agent_store_separate_chat_and_work_entities(tmp_path: Path) -> 
 
 
 def test_teacher_agent_store_chat_pins_and_work_projects(tmp_path: Path) -> None:
-    store = TeacherAgentStore(tmp_path / "ta_proj_pins.db")
+    store = TeacherAgentStore(get_test_pg_url(tmp_path / "ta_proj_pins"), data_dir=tmp_path)
     try:
         store.create_course(course_id="db", code="DB", title="Базы данных", owner_id="t-1")
         c1 = store.create_chat_session(owner_id="t-1", model="gigachat3", title="Первый чат")

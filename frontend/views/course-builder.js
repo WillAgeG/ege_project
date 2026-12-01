@@ -39,6 +39,102 @@
     setStandalone
   } = TA;
 
+  function legacyBlocksToMd(blocks) {
+    const out = [];
+    for (const b of (Array.isArray(blocks) ? blocks : [])) {
+      if (!b || typeof b !== "object") continue;
+      if (b.type === "p" && b.text) out.push(String(b.text));
+      else if (b.type === "list" && Array.isArray(b.items)) {
+        for (const it of b.items) out.push("- " + String(it));
+      } else if (b.type === "callout" && b.text) {
+        out.push((b.title ? `**${b.title}:** ` : "") + String(b.text));
+      }
+    }
+    return out.join("\n\n");
+  }
+
+  let _legacyEgeConverted = null;
+  function convertLegacyEgeCourses() {
+    const src = Array.isArray(EGE.courses) ? EGE.courses : [];
+    if (!src.length) return [];
+    if (_legacyEgeConverted && _legacyEgeConverted.length === src.length) return _legacyEgeConverted;
+    const invites = {
+      "rus-ege": "VK-RUSEGE",
+      "math-ege": "VK-MATHEGE",
+      "bio-ege": "VK-BIOEGE",
+      "chem-ege": "VK-CHEMEGE"
+    };
+    _legacyEgeConverted = src.map((c) => {
+      const lessonsById = new Map((c.lessons || []).map((l) => [l.id, l]));
+      const flatSteps = [];
+      for (const m of (c.modules || [])) {
+        for (const lid of (m.lessonIds || [])) {
+          const l = lessonsById.get(lid);
+          if (!l) continue;
+          for (const s of (l.steps || [])) {
+            const copy = Object.assign({}, s, {
+              moduleId: m.id,
+              module: m.title,
+              moduleSubtitle: m.subtitle || "",
+              topicId: l.id,
+              topicCode: l.code || "",
+              topicTitle: l.title || ""
+            });
+            if (copy.kind === "theory" && !copy.contentMd) {
+              copy.contentMd = legacyBlocksToMd(copy.blocks);
+            }
+            flatSteps.push(copy);
+          }
+        }
+      }
+      const subj = String(c.subjectName || "Курс").trim();
+      const inv = invites[c.id] || ("VK-" + String(c.id || "").toUpperCase().replace(/[^A-Z0-9]/g, ""));
+      return {
+        id: c.id,
+        code: inv,
+        inviteCode: inv,
+        title: c.title || "Курс",
+        subject: subj,
+        categoryPath: (SVFU_SDO_DEFAULT_PATHS && SVFU_SDO_DEFAULT_PATHS[c.id]) || `ЕГЭ и ОГЭ / ${subj}`,
+        description: c.subtitle || "",
+        isPublished: true,
+        groups: [],
+        ownerId: "platform",
+        templateSteps: flatSteps
+      };
+    });
+    return _legacyEgeConverted;
+  }
+
+  function getAllCatalogCourses() {
+    const out = [];
+    const seen = new Set();
+    const pushCourse = (c) => {
+      if (!c || !c.id || seen.has(c.id)) return;
+      seen.add(c.id);
+      out.push(c);
+    };
+    (state.data.courses || []).forEach(pushCourse);
+    (state.data.catalogCourses || []).forEach(pushCourse);
+    convertLegacyEgeCourses().forEach(pushCourse);
+    return out;
+  }
+
+  function isStudentSiteRole() {
+    const ctx = typeof TA.getCtx === "function" ? TA.getCtx() : null;
+    const role = ctx && ctx.ui ? ctx.ui.role : "";
+    return Boolean(role && role !== "tutor");
+  }
+
+  function isCourseEditable(course) {
+    if (!course) return false;
+    if (isStudentSiteRole()) return false;
+    if (course.isDraft || course.id === "__draft__") return true;
+    if (course.ownerId === "platform") return false;
+    if (state.ownerId && course.ownerId && course.ownerId !== state.ownerId) return false;
+    return true;
+  }
+
   function courseToneId(courseOrSubj, title) {
     if (courseOrSubj && typeof courseOrSubj === "object") {
       const c = courseOrSubj;
@@ -223,7 +319,23 @@
     return filtered;
   }
 
+  const STEP_TYPE_OPTIONS = [
+    { kind: "theory", qtype: "", label: "Теория", icon: "book" },
+    { kind: "test", qtype: "single", label: "Выбор ответа", icon: "list" },
+    { kind: "test", qtype: "input", label: "Ввод ответа", icon: "inputBox" },
+    { kind: "test", qtype: "match", label: "Соответствие", icon: "match" },
+    { kind: "test", qtype: "order", label: "Порядок", icon: "order" },
+    { kind: "test", qtype: "classify", label: "Распределение", icon: "columns" },
+    { kind: "test", qtype: "gaps", label: "Пропуски в тексте", icon: "gapSlot" },
+    { kind: "test", qtype: "punct", label: "Расстановка знаков", icon: "comma" },
+    { kind: "code", qtype: "code", label: "Задача с кодом", icon: "code" },
+    { kind: "homework", qtype: "", label: "Развёрнутый ответ / ДЗ", icon: "doc" }
+  ];
+
   function quizFormatLabel(qtype) {
+    if (qtype === "gaps") return "Пропуски в тексте";
+    if (qtype === "punct") return "Расстановка знаков";
+    if (qtype === "single" || qtype === "multi") return "Выбор ответа";
     const hit = QUIZ_FORMATS.find((f) => f.id === qtype);
     return hit ? hit.label : "Практика";
   }
@@ -243,10 +355,9 @@
 
   function stepKindRu(step) {
     const lk = stepLogicalKind(step);
-    if (lk === "homework") return "ДЗ";
-    if (lk === "code") return "Код";
-    if (lk === "test") return `Тест · ${quizFormatLabel(step && step.qtype)}`;
-    if (lk === "practice") return `Мини-практика · ${quizFormatLabel(step && step.qtype)}`;
+    if (lk === "homework") return "Развёрнутый ответ / ДЗ";
+    if (lk === "code") return "Задача с кодом";
+    if (isQuizKind(lk)) return quizFormatLabel(step && step.qtype);
     return "Теория";
   }
 
@@ -263,8 +374,17 @@
     const lk = stepLogicalKind(step);
     if (lk === "homework") return "doc";
     if (lk === "code") return "code";
-    if (lk === "test") return "list";
-    if (lk === "practice") return "spark";
+    if (isQuizKind(lk)) {
+      const qt = String((step && step.qtype) || "");
+      if (qt === "single" || qt === "multi") return "list";
+      if (qt === "input") return "inputBox";
+      if (qt === "match") return "match";
+      if (qt === "order") return "order";
+      if (qt === "classify") return "columns";
+      if (qt === "gaps") return "gapSlot";
+      if (qt === "punct") return "comma";
+      return "spark";
+    }
     return "book";
   }
 
@@ -809,6 +929,12 @@
       return { pairs: Array.from({ length: len }, () => -1), checked: false, ok: false };
     }
     if (qt === "order") return { order: [], checked: false, ok: false };
+    if (qt === "gaps") {
+      const m = String((step && step.text) || "").match(/\{\{\d+\}\}/g);
+      const len = m ? m.length : (Array.isArray(step && step.answer) ? step.answer.length : 0);
+      return { gaps: Array.from({ length: len }, () => ""), activeSlot: 0, checked: false, ok: false };
+    }
+    if (qt === "punct") return { digits: [], checked: false, ok: false };
     if (qt === "classify") {
       const len = Array.isArray(step.rows) ? step.rows.length : 0;
       return { cats: Array.from({ length: len }, () => -1), checked: false, ok: false };
@@ -818,7 +944,8 @@
 
   function findStepByPreviewKey(pKey) {
     if (pKey === "__live__") return buildStepPayloadFromEditor();
-    const cur = getActiveStudioCourse() || (state.data.courses || []).find((c) => c.id === state.activeCourseId);
+    const allCourses = getAllCatalogCourses();
+    const cur = getActiveStudioCourse() || allCourses.find((c) => c.id === state.activeCourseId);
     const steps = cur ? (cur.templateSteps || []) : [];
     const foundIdx = steps.findIndex((s, i) => stepPreviewKey(s, i) === pKey);
     return foundIdx >= 0 ? steps[foundIdx] : null;
@@ -840,7 +967,8 @@
   }
 
   function findPreviewStepRefByKey(pKey) {
-    const cur = getActiveStudioCourse() || (state.data.courses || []).find((c) => c.id === state.activeCourseId);
+    const allCourses = getAllCatalogCourses();
+    const cur = getActiveStudioCourse() || allCourses.find((c) => c.id === state.activeCourseId);
     if (!cur) return null;
     const courseId = cur.id || "__draft__";
     const steps = cur.templateSteps || [];
@@ -920,6 +1048,8 @@
     if (qt === "input") return String(att.input || "").trim().length > 0;
     if (qt === "match") return Array.isArray(att.pairs) && att.pairs.length > 0 && att.pairs.every((v) => Number.isInteger(v) && v >= 0);
     if (qt === "order") return Array.isArray(att.order) && Array.isArray(step.o) && att.order.length === step.o.length;
+    if (qt === "gaps") return Array.isArray(att.gaps) && att.gaps.length > 0 && att.gaps.every((g) => String(g || "").trim().length > 0);
+    if (qt === "punct") return Boolean(step.allowEmpty) || (Array.isArray(att.digits) && att.digits.length > 0);
     if (qt === "classify") return Array.isArray(att.cats) && att.cats.length > 0 && att.cats.every((v) => Number.isInteger(v) && v >= 0);
     return false;
   }
@@ -932,7 +1062,10 @@
       const exp = Array.from(new Set(Array.isArray(step.answer) ? step.answer.map(Number) : [Number(step.answer)])).sort((a, b) => a - b);
       return got.length === exp.length && got.every((v, i) => v === exp[i]);
     }
-    if (qt === "input") return checkPreviewInputMatch(att.input, step.answer);
+    if (qt === "input") {
+      const expected = (Array.isArray(step.accept) && step.accept.length) ? step.accept : step.answer;
+      return checkPreviewInputMatch(att.input, expected);
+    }
     if (qt === "match") {
       const exp = Array.isArray(step.answer) ? step.answer : [];
       return exp.length > 0 && exp.every((v, i) => att.pairs[i] === Number(v));
@@ -940,6 +1073,17 @@
     if (qt === "order") {
       const exp = Array.isArray(step.answer) ? step.answer : [];
       return Array.isArray(att.order) && att.order.length === exp.length && exp.every((v, i) => att.order[i] === Number(v));
+    }
+    if (qt === "gaps") {
+      const exp = Array.isArray(step.answer) ? step.answer : [];
+      const got = Array.isArray(att.gaps) ? att.gaps : [];
+      const normGap = (v) => String(v == null ? "" : v).trim().toLowerCase().replace(/\s+/g, "");
+      return exp.length > 0 && got.length === exp.length && exp.every((v, i) => normGap(got[i]) === normGap(v));
+    }
+    if (qt === "punct") {
+      const exp = Array.from(new Set((Array.isArray(step.answer) ? step.answer : []).map(Number))).sort((a, b) => a - b);
+      const got = Array.from(new Set((Array.isArray(att.digits) ? att.digits : []).map(Number))).sort((a, b) => a - b);
+      return got.length === exp.length && got.every((v, i) => v === exp[i]);
     }
     if (qt === "classify") {
       const rows = Array.isArray(step.rows) ? step.rows : [];
@@ -955,6 +1099,8 @@
     if (qt === "input") return "Введите ответ в поле ниже (регистр не важен)";
     if (qt === "match") return "Нажмите цифру правого столбца напротив каждой строки слева";
     if (qt === "order") return "Нажимайте пункты в нужном порядке 1 → 2 → 3 → …";
+    if (qt === "gaps") return "Нажмите на пропуск в тексте и выберите подходящую вставку ниже";
+    if (qt === "punct") return "Нажимайте прямо на цифры в предложении, где должна стоять запятая";
     if (qt === "classify") return "Выберите категорию для каждой строки";
     return "";
   }
@@ -1195,6 +1341,8 @@
       || (qt === "input" && existingAtt.input === undefined)
       || (qt === "match" && !Array.isArray(existingAtt.pairs))
       || (qt === "order" && !Array.isArray(existingAtt.order))
+      || (qt === "gaps" && !Array.isArray(existingAtt.gaps))
+      || (qt === "punct" && !Array.isArray(existingAtt.digits))
       || (qt === "classify" && !Array.isArray(existingAtt.cats));
     if (needFresh) {
       state.previewAttempts[pKey] = initPreviewAttempt(step);
@@ -1226,7 +1374,7 @@
       </div>`;
     } else if (qt === "input") {
       bodyHTML = `<div class="crs-input-wrap">
-        <input class="answer-input" data-ta-input="prevInput" data-pkey="${esc(pKey)}" value="${esc(att.input || "")}" placeholder="Введите ответ..."${att.checked ? " disabled" : ""}>
+        <input class="answer-input" data-ta-input="prevInput" data-pkey="${esc(pKey)}" value="${esc(att.input || "")}" placeholder="${esc(step.placeholder || "Введите ответ...")}"${att.checked ? " disabled" : ""}>
       </div>`;
     } else if (qt === "match") {
       const leftList = Array.isArray(step.l) ? step.l : [];
@@ -1260,6 +1408,48 @@
         }).join("")}
       </div>
       ${pickedOrder.length && !att.checked ? `<div><button type="button" class="btn sm" data-a="ta-prev-order-clear" data-pkey="${esc(pKey)}">Сбросить</button></div>` : ""}`;
+    } else if (qt === "gaps") {
+      const parts = String(step.text || "").split(/(\{\{\d+\}\})/g);
+      const exp = Array.isArray(step.answer) ? step.answer : [];
+      const normGap = (v) => String(v == null ? "" : v).trim().toLowerCase().replace(/\s+/g, "");
+      const renderedText = parts.map((chunk) => {
+        const m = /^\{\{(\d+)\}\}$/.exec(chunk);
+        if (!m) return esc(chunk);
+        const sIdx = Number(m[1]);
+        const filled = String((att.gaps && att.gaps[sIdx]) || "");
+        const active = !att.checked && att.activeSlot === sIdx;
+        let cls = "crs-gap-slot";
+        if (active) cls += " is-active";
+        if (filled) cls += " is-filled";
+        if (att.checked) cls += normGap(filled) === normGap(exp[sIdx]) ? " ok" : " bad";
+        return `<button type="button" class="${cls}" data-a="ta-prev-gap-slot" data-pkey="${esc(pKey)}" data-slot="${sIdx}"${att.checked ? " disabled" : ""}>${esc(filled || `${sIdx + 1}?`)}</button>`;
+      }).join("");
+      const bank = `<div class="crs-gap-bank" role="group" aria-label="Варианты для подстановки">${(step.bank || []).map((val) => `<button type="button" class="crs-gap-chip" data-a="ta-prev-gap-chip" data-pkey="${esc(pKey)}" data-val="${esc(val)}"${att.checked ? " disabled" : ""}>${esc(val)}</button>`).join("")}</div>`;
+      const expLine = att.checked && !att.ok
+        ? `<div class="small muted">Верные вставки: <b>${exp.map((v, i) => `${i + 1}) ${esc(v)}`).join(" · ")}</b></div>`
+        : "";
+      bodyHTML = `<div class="crs-gaps-text">${renderedText}</div>${bank}${expLine}`;
+    } else if (qt === "punct") {
+      const parts = String(step.text || "").split(/(\{\{\d+\}\})/g);
+      const picked = new Set((att.digits || []).map(Number));
+      const exp = new Set((step.answer || []).map(Number));
+      const renderedText = parts.map((chunk) => {
+        const m = /^\{\{(\d+)\}\}$/.exec(chunk);
+        if (!m) return esc(chunk);
+        const num = Number(m[1]);
+        const isOn = picked.has(num);
+        const isRight = exp.has(num);
+        let cls = "crs-punct-pin";
+        if (att.checked) {
+          if (isOn && isRight) cls += " ok";
+          else if (isOn && !isRight) cls += " bad";
+          else if (!isOn && isRight) cls += " miss";
+        }
+        return `<button type="button" class="${cls}" data-a="ta-prev-punct" data-pkey="${esc(pKey)}" data-num="${num}" aria-pressed="${isOn ? "true" : "false"}"${att.checked ? " disabled" : ""}>(${num})${isOn ? "," : ""}</button>`;
+      }).join("");
+      const sortedDigits = Array.from(picked).sort((a, b) => a - b);
+      const preview = `<div class="crs-code-preview tabular-nums"><span>Запятые на месте цифр:</span> <b>${sortedDigits.length ? sortedDigits.join(", ") : "не выбрано"}</b></div>`;
+      bodyHTML = `<div class="crs-punct-text">${renderedText}</div>${preview}`;
     } else if (qt === "classify") {
       const cats = Array.isArray(step.cats) && step.cats.length >= 2 ? step.cats : ["Верно", "Неверно"];
       const rows = Array.isArray(step.rows) ? step.rows : [];
@@ -1299,6 +1489,108 @@
       ${fbHtml}
       <div class="crs-step-actions">${btnsHtml}</div>
     </article>`;
+  }
+
+  function parseGapsTemplate(rawText, rawDistractors) {
+    let idx = 0;
+    const answer = [];
+    const text = String(rawText || "").replace(/\[([^\[\]\n]+)\]/g, (full, inner) => {
+      const ans = String(inner || "").trim();
+      if (!ans) return full;
+      answer.push(ans);
+      return `{{${idx++}}}`;
+    });
+    const distractors = String(rawDistractors || "")
+      .split(/[,;\n]+/)
+      .map((x) => x.trim())
+      .filter(Boolean);
+    const bank = [];
+    const seen = new Set();
+    answer.concat(distractors).forEach((item) => {
+      const key = item.toLowerCase();
+      if (!item || seen.has(key)) return;
+      seen.add(key);
+      bank.push(item);
+    });
+    return { text, answer, bank, distractors };
+  }
+
+  function extractGapsTemplate(step) {
+    const ans = Array.isArray(step && step.answer) ? step.answer : [];
+    const gapsText = String((step && step.text) || "").replace(/\{\{(\d+)\}\}/g, (_, n) => {
+      const v = ans[Number(n)];
+      return `[${v != null ? String(v) : ""}]`;
+    });
+    const ansSet = new Set(ans.map((x) => String(x || "").trim().toLowerCase()).filter(Boolean));
+    const bank = Array.isArray(step && step.bank) ? step.bank : [];
+    const dist = [];
+    const seen = new Set();
+    bank.forEach((b) => {
+      const s = String(b || "").trim();
+      const k = s.toLowerCase();
+      if (s && !ansSet.has(k) && !seen.has(k)) {
+        seen.add(k);
+        dist.push(s);
+      }
+    });
+    return { gapsText, gapsDistractors: dist.join(", ") };
+  }
+
+  function renderGapsPreviewSummaryHTML(rawText, rawDistractors) {
+    const p = parseGapsTemplate(rawText, rawDistractors);
+    if (!p.answer.length) {
+      return `<div class="small muted">Заключите нужные буквы или слова в квадратные скобки, например: <code>з[а]рница</code> — пропуски и банк вариантов появятся автоматически.</div>`;
+    }
+    return `<div class="small muted">Найдено пропусков: <b>${p.answer.length}</b> · ${p.answer.map((v, i) => `<span><b>${i + 1})</b> ${esc(v)}</span>`).join(" · ")}</div>
+      <div class="cb-gaps-preview-row">
+        <span class="small muted">Банк:</span>
+        ${p.bank.map((v) => `<span class="crs-gap-chip">${esc(v)}</span>`).join("")}
+      </div>`;
+  }
+
+  function parsePunctTemplate(rawText, rawAnswer) {
+    const digitSet = new Set();
+    const text = String(rawText || "").replace(/(?:\{\{(\d+)\}\}|\((\d+)\))/g, (full, a, b) => {
+      const num = Number(a || b);
+      if (!Number.isInteger(num) || num <= 0) return full;
+      digitSet.add(num);
+      return `{{${num}}}`;
+    });
+    const digits = Array.from(digitSet).sort((a, b) => a - b);
+    const answer = Array.from(new Set((Array.isArray(rawAnswer) ? rawAnswer : [])
+      .map(Number)
+      .filter((n) => Number.isInteger(n) && digitSet.has(n)))).sort((a, b) => a - b);
+    return {
+      text,
+      digits,
+      answer,
+      allowEmpty: digits.length > 0 && answer.length === 0
+    };
+  }
+
+  function extractPunctTemplate(step) {
+    const punctText = String((step && step.text) || "").replace(/\{\{(\d+)\}\}/g, "($1)");
+    const punctAnswer = Array.from(new Set((Array.isArray(step && step.answer) ? step.answer : [])
+      .map(Number)
+      .filter((n) => Number.isInteger(n) && n > 0))).sort((a, b) => a - b);
+    return { punctText, punctAnswer };
+  }
+
+  function renderPunctDigitsPickerHTML(rawText, rawAnswer) {
+    const p = parsePunctTemplate(rawText, rawAnswer);
+    if (!p.digits.length) {
+      return `<span class="cb-label">Позиции для запятых</span>
+        <div class="small muted">Расставьте в тексте позиции в круглых скобках: <code>(1)</code>, <code>(2)</code>, <code>(3)</code>… — ниже появятся кнопки выбора верных цифр.</div>`;
+    }
+    const ansSet = new Set(p.answer);
+    return `<span class="cb-label">Отметьте позиции, где должна стоять запятая</span>
+      <div class="cb-chip-row">
+        ${p.digits.map((d) => {
+          const isOn = ansSet.has(d);
+          return `<button type="button" class="cb-pick-chip${isOn ? " is-on" : ""}" data-a="ta-step-punct-toggle" data-num="${d}" aria-pressed="${isOn ? "true" : "false"}">(${d})${isOn ? "," : ""}</button>`;
+        }).join("")}
+      </div>
+      <div class="small muted tabular-nums">${p.answer.length ? `Верный ответ: <b>${p.answer.join(", ")}</b>` : "Если запятые не нужны ни на одной позиции, оставьте все цифры невыбранными."}</div>`;
   }
 
   function buildStepPayloadFromEditor() {
@@ -1417,12 +1709,11 @@
 
     const qt = ns.qtype || "single";
     const stepKind = ns.kind === "test" ? "test" : "practice";
-    const defaultBadge = stepKind === "test" ? "Тест" : "Мини-практика";
     const out = Object.assign(baseStep, meta, {
       id: stepId,
       kind: stepKind,
       qtype: qt,
-      badge: String(ns.badge || "").trim() || `${defaultBadge} · ${quizFormatLabel(qt)}`,
+      badge: String(ns.badge || "").trim() || quizFormatLabel(qt),
       title: titleVal,
       prompt: String(ns.prompt || "").trim() || undefined,
       explain: String(ns.explain || "").trim() || undefined
@@ -1432,8 +1723,11 @@
       const cleanOpts = (Array.isArray(ns.options) ? ns.options : []).map((x) => String(x || "").trim()).filter(Boolean);
       const idxs = (Array.isArray(ns.correctIndices) ? ns.correctIndices : [0])
         .filter((n) => Number.isInteger(n) && n >= 0 && (!cleanOpts.length || n < cleanOpts.length));
+      const effectiveQt = idxs.length > 1 ? "multi" : "single";
+      out.qtype = effectiveQt;
+      out.badge = String(ns.badge || "").trim() || quizFormatLabel(effectiveQt);
       out.options = cleanOpts;
-      out.answer = qt === "multi" ? (idxs.length ? idxs : [0]) : (idxs.length ? idxs[0] : 0);
+      out.answer = effectiveQt === "multi" ? idxs : (idxs.length ? idxs[0] : 0);
     } else if (qt === "input") {
       const parts = String(ns.answer || "").split(/\s*;\s*/).map((x) => x.trim()).filter(Boolean);
       out.answer = parts.length > 1 ? parts : (parts[0] || "");
@@ -1458,6 +1752,16 @@
         .filter((r) => r.text);
       out.cats = cats;
       out.rows = rows;
+    } else if (qt === "gaps") {
+      const g = parseGapsTemplate(ns.gapsText, ns.gapsDistractors);
+      out.text = g.text;
+      out.answer = g.answer;
+      out.bank = g.bank;
+    } else if (qt === "punct") {
+      const p = parsePunctTemplate(ns.punctText, ns.punctAnswer);
+      out.text = p.text;
+      out.answer = p.answer;
+      if (p.allowEmpty) out.allowEmpty = true;
     }
     return out;
   }
@@ -1483,6 +1787,8 @@
     const ansInput = qt === "input"
       ? (Array.isArray(step && step.answer) ? step.answer.join("; ") : String((step && step.answer) || ""))
       : "";
+    const gapsData = qt === "gaps" ? extractGapsTemplate(step) : { gapsText: "", gapsDistractors: "" };
+    const punctData = qt === "punct" ? extractPunctTemplate(step) : { punctText: "", punctAnswer: [] };
     state.editingStepIdx = Number.isInteger(idx) ? idx : -1;
     state.stepFormOpen = opts && opts.openLegacyForm !== undefined ? !!opts.openLegacyForm : true;
     state.newStep = Object.assign(base, {
@@ -1527,6 +1833,10 @@
       orderItems: qt === "order" ? extractOrderItems(step) : base.orderItems,
       classifyCats: (qt === "classify" && Array.isArray(step && step.cats) && step.cats.length >= 2) ? step.cats.slice(0, 2) : base.classifyCats,
       classifyRows: (qt === "classify" && Array.isArray(step && step.rows) && step.rows.length) ? step.rows.map((r) => ({ text: String(r.text || ""), answer: Number(r.answer) === 1 ? 1 : 0 })) : base.classifyRows,
+      gapsText: gapsData.gapsText,
+      gapsDistractors: gapsData.gapsDistractors,
+      punctText: punctData.punctText,
+      punctAnswer: punctData.punctAnswer,
       lang: (step && step.lang) || "python",
       starterCode: (step && step.starterCode) || "",
       solutionCode: (step && step.solutionCode) || "",
@@ -1555,7 +1865,7 @@
         templateSteps: nc.steps
       };
     }
-    const courses = state.data.courses || [];
+    const courses = getAllCatalogCourses();
     return state.courseOpenId ? (courses.find((c) => c.id === state.courseOpenId) || null) : null;
   }
 
@@ -1575,15 +1885,12 @@
         method: "PUT",
         body: JSON.stringify({ steps: cleanSteps })
       });
-      if (EGE.views && EGE.views.courses && typeof EGE.views.courses.invalidatePublishedCourses === "function") {
-        EGE.views.courses.invalidatePublishedCourses();
-      }
       await refreshState();
       if (toastMsg) notify(toastMsg);
     } catch (e) { notify(e.message); }
   }
 
-  function createEmptyStepForKind(kind, meta) {
+  function createEmptyStepForKind(kind, meta, qtype) {
     const uid = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
     const base = {
       id: `st-${kind}-${uid}`,
@@ -1596,29 +1903,47 @@
     };
     if (meta && meta.moduleHidden) base.moduleHidden = true;
     if (meta && meta.topicHidden) base.topicHidden = true;
-    if (kind === "practice") {
-      return Object.assign(base, {
-        kind: "practice",
-        qtype: "single",
-        badge: "Мини-практика",
+    if (kind === "practice" || kind === "test") {
+      const rawQt = qtype || (meta && meta.qtype) || "single";
+      const qt = QUIZ_FORMATS.some((f) => f.id === rawQt) ? rawQt : "single";
+      const out = Object.assign(base, {
+        kind: kind === "practice" ? "practice" : "test",
+        qtype: qt,
+        badge: quizFormatLabel(qt),
         title: "",
         prompt: "",
-        options: ["", "", ""],
-        answer: 0,
         explain: ""
       });
-    }
-    if (kind === "test") {
-      return Object.assign(base, {
-        kind: "test",
-        qtype: "single",
-        badge: "Тест",
-        title: "",
-        prompt: "",
-        options: ["", "", ""],
-        answer: 0,
-        explain: ""
-      });
+      if (qt === "multi") {
+        out.options = ["", "", ""];
+        out.answer = [0];
+      } else if (qt === "input") {
+        out.answer = "";
+      } else if (qt === "match") {
+        out.pairs = [{ l: "", r: "" }, { l: "", r: "" }];
+        out.l = [];
+        out.r = [];
+        out.answer = [];
+      } else if (qt === "order") {
+        out.orderItems = ["", "", ""];
+        out.o = [];
+        out.answer = [];
+        out.orderCorrect = [];
+      } else if (qt === "classify") {
+        out.cats = ["Верно", "Неверно"];
+        out.rows = [{ text: "", answer: 0 }, { text: "", answer: 1 }];
+      } else if (qt === "gaps") {
+        out.text = "";
+        out.bank = [];
+        out.answer = [];
+      } else if (qt === "punct") {
+        out.text = "";
+        out.answer = [];
+      } else {
+        out.options = ["", "", ""];
+        out.answer = 0;
+      }
+      return out;
     }
     if (kind === "code") {
       return Object.assign(base, {
@@ -1660,6 +1985,7 @@
     }
     const safeIdx = Math.max(0, Math.min(topic.steps.length - 1, Number(stepIdx) || 0));
     state.courseStepIdx = safeIdx;
+    if (!isCourseEditable(getActiveStudioCourse())) return;
     const ref = topic.steps[safeIdx];
     loadStepIntoEditor(ref.step, ref.flatIdx, { openLegacyForm: false });
     state.topicTitleDraft = topic.title || "";
@@ -2064,7 +2390,7 @@
       const opts = Array.isArray(ns.options) && ns.options.length ? ns.options : ["", "", ""];
       const correctSet = new Set(Array.isArray(ns.correctIndices) ? ns.correctIndices : [0]);
       quizBody = `<div class="cb-field">
-          <span class="cb-label">${qt === "multi" ? "Варианты ответа (отметьте все верные)" : "Варианты ответа (отметьте один верный)"}</span>
+          <span class="cb-label">Варианты ответа <span class="muted">(отметьте один или несколько верных)</span></span>
           <div class="cb-opt-list">
             ${opts.map((optVal, oi) => {
               const isOk = correctSet.has(oi);
@@ -2135,15 +2461,29 @@
           </div>
           <div><button type="button" class="btn ghost sm" data-a="ta-step-classify-add">+ Добавить пример</button></div>
         </div>`;
+    } else if (qt === "gaps") {
+      quizBody = `<fieldset class="cb-notch-field is-textarea">
+          <legend><label for="cb-ns-gaps-text">Текст с пропусками в [квадратных скобках]</label></legend>
+          <textarea class="cb-notch-textarea" id="cb-ns-gaps-text" data-ta-input="nsGapsText" rows="3" placeholder="Например: Утром туристы любовались з[а]рницей, прот[и]рали стёкла и заг[о]рали на привале.">${esc(ns.gapsText || "")}</textarea>
+        </fieldset>
+        <div><button type="button" class="btn ghost sm" data-a="ta-step-gap-insert">+ Вставить пропуск [ ]</button></div>
+        <fieldset class="cb-notch-field">
+          <legend><label for="cb-ns-gaps-dist">Лишние варианты (через запятую, необязательно)</label></legend>
+          <input class="cb-notch-input" id="cb-ns-gaps-dist" data-ta-input="nsGapsDistractors" value="${esc(ns.gapsDistractors || "")}" placeholder="Например: е, о">
+        </fieldset>
+        <div class="cb-gaps-preview-box" id="cb-ns-gaps-preview">${renderGapsPreviewSummaryHTML(ns.gapsText, ns.gapsDistractors)}</div>`;
+    } else if (qt === "punct") {
+      const pParsed = parsePunctTemplate(ns.punctText, ns.punctAnswer);
+      const nextNum = (pParsed.digits.length ? pParsed.digits[pParsed.digits.length - 1] : 0) + 1;
+      quizBody = `<fieldset class="cb-notch-field is-textarea">
+          <legend><label for="cb-ns-punct-text">Предложение с позициями (1), (2), (3)…</label></legend>
+          <textarea class="cb-notch-textarea" id="cb-ns-punct-text" data-ta-input="nsPunctText" rows="3" placeholder="Например: На ярмарке продавали как платки (1) так и шкатулки (2) а дети покупали (3) и пряники (4) и леденцы.">${esc(ns.punctText || "")}</textarea>
+        </fieldset>
+        <div><button type="button" class="btn ghost sm" id="cb-ns-punct-insert" data-a="ta-step-punct-insert">+ Вставить позицию (${nextNum})</button></div>
+        <div class="cb-field" id="cb-ns-punct-digits">${renderPunctDigitsPickerHTML(ns.punctText, ns.punctAnswer)}</div>`;
     }
 
-    return `<div class="cb-field">
-        <span class="cb-label">Формат проверки</span>
-        <div class="cb-chip-row">
-          ${QUIZ_FORMATS.map((f) => `<button type="button" class="cb-pick-chip${qt === f.id ? " is-on" : ""}" data-a="ta-quiz-fmt" data-qtype="${esc(f.id)}">${esc(f.label)}</button>`).join("")}
-        </div>
-      </div>
-      <fieldset class="cb-notch-field is-textarea">
+    return `<fieldset class="cb-notch-field is-textarea">
         <legend><label for="cb-ns-prompt">Вопрос или условие</label></legend>
         ${renderRichFieldHTML({ id: "cb-ns-prompt", fieldKey: "nsPrompt", value: ns.prompt, rows: 2, placeholder: "Сформулируйте вопрос для ученика" })}
       </fieldset>
@@ -2793,6 +3133,7 @@
     }
 
     const copySvg = `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`;
+    const isStudent = isStudentSiteRole();
 
     return `<div class="cb-sdo-courses">${filtered.map((c) => {
       const stepsCnt = (c.templateSteps || []).length;
@@ -2812,7 +3153,7 @@
             <div class="cb-sdo-row-text">
               <div class="cb-sdo-row-titleline">
                 <button type="button" class="cb-sdo-course-link" data-a="ta-course-select" data-id="${esc(c.id)}">${esc(c.title)}</button>
-                <span class="cb-status-dot${isPub ? " is-pub" : ""}">${isPub ? "Опубликован" : "Черновик"}</span>
+                ${!isStudent ? `<span class="cb-status-dot${isPub ? " is-pub" : ""}">${isPub ? "Опубликован" : "Черновик"}</span>` : ""}
               </div>
               <div class="cb-sdo-row-meta">
                 <span class="small muted ta-num">${modsCnt} ${ruPlur(modsCnt, "модуль", "модуля", "модулей")} · ${topicsCnt} ${ruPlur(topicsCnt, "тема", "темы", "тем")} · ${stepsCnt} ${ruPlur(stepsCnt, "шаг", "шага", "шагов")}</span>
@@ -2822,7 +3163,7 @@
             </div>
           </div>
           <div class="cb-sdo-row-actions">
-            ${unifiedCode ? `<button type="button" class="cb-code-copy" data-a="ta-copy-invite" data-code="${esc(unifiedCode)}" title="Скопировать код курса">${copySvg}<span>Код: <b class="ta-num">${esc(unifiedCode)}</b></span></button>` : ""}
+            ${(!isStudent && unifiedCode) ? `<button type="button" class="cb-code-copy" data-a="ta-copy-invite" data-code="${esc(unifiedCode)}" title="Скопировать код курса">${copySvg}<span>Код: <b class="ta-num">${esc(unifiedCode)}</b></span></button>` : ""}
             <button type="button" class="btn soft sm" data-a="ta-course-select" data-id="${esc(c.id)}">Открыть →</button>
             <button type="button" class="cb-sdo-info-btn${infoOpen ? " is-on" : ""}" data-a="ta-sdo-info-toggle" data-id="${esc(c.id)}" aria-expanded="${infoOpen}" aria-label="Сведения о курсе" title="Сведения о курсе">${sdoSvg("info")}</button>
           </div>
@@ -3042,7 +3383,9 @@
     </div>`;
   }
 
-  function renderCourseCatalogHTML(courses) {
+  function renderCourseCatalogHTML(rawCourses) {
+    const isStudent = isStudentSiteRole();
+    const courses = isStudent ? (rawCourses || []).filter((c) => c && c.isPublished !== false) : (rawCourses || []);
     const sdoCtx = buildSdoRuntimeTree(courses);
     const dirs = buildCourseDirections();
     const groupsList = collectCourseGroups(courses);
@@ -3050,7 +3393,7 @@
     const curCat = state.courseCategory || "all";
     const curDir = state.courseDirection || "all";
     const curGroup = state.courseGroup || "all";
-    const fl = state.courseFilter || "all";
+    const fl = isStudent ? "all" : (state.courseFilter || "all");
     const filteredList = filterCatalogCourses(courses, sdoCtx, dirs);
     const pubCount = courses.filter((c) => c.isPublished !== false).length;
     const draftCount = courses.length - pubCount;
@@ -3071,9 +3414,9 @@
     if (curGroup !== "all") {
       activeChips.push(`<button type="button" class="chip-btn on" data-a="ta-course-group" data-v="all">${esc(curGroup)} ×</button>`);
     }
-    if (fl === "published") {
+    if (!isStudent && fl === "published") {
       activeChips.push(`<button type="button" class="chip-btn on" data-a="ta-course-filter" data-filter="all">Опубликованные (${pubCount}) ×</button>`);
-    } else if (fl === "draft") {
+    } else if (!isStudent && fl === "draft") {
       activeChips.push(`<button type="button" class="chip-btn on" data-a="ta-course-filter" data-filter="all">Черновики (${draftCount}) ×</button>`);
     }
     if (activePath) {
@@ -3093,8 +3436,8 @@
         <button type="button" class="chip-btn mkt-filter-trigger${fCount ? " on" : ""}" id="cb-filter-open-btn" data-a="ta-course-filter-open">${uiIcon("sliders")}<span>Фильтры</span>${fCount ? `<span class="mkt-flt-badge num">${fCount}</span>` : ""}</button>
         ${activeChips.join("")}
         ${fCount >= 2 ? `<button type="button" class="chip-btn mkt-reset-inline" data-a="ta-course-filter-reset">Сбросить</button>` : ""}
-        ${fl !== "published" ? `<button type="button" class="chip-btn" data-a="ta-course-filter" data-filter="published">Опубликованные (${pubCount})</button>` : ""}
-        ${fl !== "draft" ? `<button type="button" class="chip-btn" data-a="ta-course-filter" data-filter="draft">Черновики (${draftCount})</button>` : ""}
+        ${!isStudent && fl !== "published" ? `<button type="button" class="chip-btn" data-a="ta-course-filter" data-filter="published">Опубликованные (${pubCount})</button>` : ""}
+        ${!isStudent && fl !== "draft" ? `<button type="button" class="chip-btn" data-a="ta-course-filter" data-filter="draft">Черновики (${draftCount})</button>` : ""}
       </div>
     </div>`;
 
@@ -3120,6 +3463,9 @@
         <div class="cb-sdo-courses-wrap" id="cb-course-grid">${renderCourseGridHTML(courses, sdoCtx)}</div>`;
 
     const filterModalHTML = renderCourseFilterModalHTML(courses, sdoCtx, dirs, groupsList, filteredList.length);
+    const catalogSub = isStudent
+      ? "Проходите интерактивные курсы по ЕГЭ и ОГЭ, IT, анализу данных и другим направлениям."
+      : "Создавайте и фильтруйте курсы по любым направлениям: ЕГЭ и ОГЭ, IT и анализ данных, вокал, языки и вузовские дисциплины.";
 
     return `<section class="cb-shell" id="ta-course-builder" aria-label="Курсы">
       <header class="cb-topbar">
@@ -3128,9 +3474,9 @@
             <h1>Курсы</h1>
             <span class="cb-count-pill">${courses.length ? `${courses.length} ${ruPlur(courses.length, "курс", "курса", "курсов")}` : "Пока пусто"}</span>
           </div>
-          <span class="small muted">Создавайте и фильтруйте курсы по любым направлениям: ЕГЭ и ОГЭ, IT и анализ данных, вокал, языки и вузовские дисциплины.</span>
+          <span class="small muted">${catalogSub}</span>
         </div>
-        <button type="button" class="btn primary sm" data-a="ta-course-form-toggle">+ Новый курс</button>
+        ${!isStudent ? `<button type="button" class="btn primary sm" data-a="ta-course-form-toggle">+ Новый курс</button>` : ""}
       </header>
       ${bodyHTML}
       ${filterModalHTML}
@@ -3315,7 +3661,8 @@
     const stepsList = topic.steps || [];
     const stepIdx = stepsList.length ? Math.max(0, Math.min(stepsList.length - 1, Number(state.courseStepIdx) || 0)) : 0;
     const activeRef = stepsList[stepIdx] || null;
-    const isPreviewView = Boolean(state.coursePreviewMode || state.courseTopicMode === "preview");
+    const canEdit = isCourseEditable(courseObj);
+    const isPreviewView = Boolean(!canEdit || state.coursePreviewMode || state.courseTopicMode === "preview");
 
     if (!isPreviewView && activeRef && state.editingStepIdx !== activeRef.flatIdx) {
       loadStepIntoEditor(activeRef.step, activeRef.flatIdx, { openLegacyForm: false });
@@ -3377,25 +3724,22 @@
     const kindMenuTarget = (!isPreviewView && state.stepKindMenuIdx >= 0 && stepsList[state.stepKindMenuIdx])
       ? stepsList[state.stepKindMenuIdx]
       : null;
-    const activeKind = state.newStep.kind || "theory";
+    const activeKind = stepLogicalKind(state.newStep);
+    const activeQtype = state.newStep.qtype || "single";
     const kindBarHtml = kindMenuTarget
       ? `<div class="cb-step-kind-bar" role="group" aria-label="Тип шага ${state.stepKindMenuIdx + 1}">
-          <button type="button" class="cb-pick-chip${activeKind === "theory" ? " is-on" : ""}" data-a="ta-step-kind-pick" data-kind="theory">Теория</button>
-          <button type="button" class="cb-pick-chip${activeKind === "practice" ? " is-on" : ""}" data-a="ta-step-kind-pick" data-kind="practice">Мини-практика</button>
-          <button type="button" class="cb-pick-chip${activeKind === "test" ? " is-on" : ""}" data-a="ta-step-kind-pick" data-kind="test">Тест</button>
-          <button type="button" class="cb-pick-chip${activeKind === "code" ? " is-on" : ""}" data-a="ta-step-kind-pick" data-kind="code">Код</button>
-          <button type="button" class="cb-pick-chip${activeKind === "homework" ? " is-on" : ""}" data-a="ta-step-kind-pick" data-kind="homework">Задание / ДЗ</button>
+          ${STEP_TYPE_OPTIONS.map((opt) => {
+            const isOn = opt.kind === "test"
+              ? (isQuizKind(activeKind) && (opt.qtype === "single" ? (activeQtype === "single" || activeQtype === "multi") : activeQtype === opt.qtype))
+              : activeKind === opt.kind;
+            return `<button type="button" class="cb-pick-chip${isOn ? " is-on" : ""}" data-a="ta-step-kind-pick" data-kind="${opt.kind}"${opt.qtype ? ` data-qtype="${opt.qtype}"` : ""}>${uiIcon(opt.icon)}<span>${esc(opt.label)}</span></button>`;
+          }).join("")}
         </div>`
       : "";
 
     const addBarHtml = (!isPreviewView && state.stepAddMenuOpen)
       ? `<div class="cb-step-add-bar is-entering">
-          <span class="small muted"><b>Добавить в тему:</b></span>
-          <button type="button" class="cb-pick-chip" data-a="ta-topic-step-create" data-kind="theory">${uiIcon("book")}<span>Теория</span></button>
-          <button type="button" class="cb-pick-chip" data-a="ta-topic-step-create" data-kind="practice">${uiIcon("spark")}<span>Мини-практика</span></button>
-          <button type="button" class="cb-pick-chip" data-a="ta-topic-step-create" data-kind="test">${uiIcon("list")}<span>Тест</span></button>
-          <button type="button" class="cb-pick-chip" data-a="ta-topic-step-create" data-kind="code">${uiIcon("code")}<span>Задача с кодом</span></button>
-          <button type="button" class="cb-pick-chip" data-a="ta-topic-step-create" data-kind="homework">${uiIcon("doc")}<span>Задание / ДЗ</span></button>
+          ${STEP_TYPE_OPTIONS.map((opt) => `<button type="button" class="cb-pick-chip" data-a="ta-topic-step-create" data-kind="${opt.kind}"${opt.qtype ? ` data-qtype="${opt.qtype}"` : ""}>${uiIcon(opt.icon)}<span>${esc(opt.label)}</span></button>`).join("")}
         </div>`
       : "";
 
@@ -3407,7 +3751,7 @@
         <span class="small muted">Добавьте теоретический блок с памяткой «Запомните сразу» или тестовый вопрос.</span>
         <div class="row" style="gap:6px;flex-wrap:wrap">
           <button type="button" class="btn primary sm" data-a="ta-topic-step-create" data-kind="theory">+ Теория</button>
-          <button type="button" class="btn soft sm" data-a="ta-topic-step-create" data-kind="test">+ Тест</button>
+          <button type="button" class="btn soft sm" data-a="ta-topic-step-create" data-kind="test" data-qtype="single">+ Выбор ответа</button>
         </div>
       </div>`;
     } else if (isPreviewView) {
@@ -3460,7 +3804,7 @@
         <span class="small muted"><b>Черновик нового курса</b> · ${esc(courseObj.title)}</span>
         <button type="button" class="btn primary sm" data-a="ta-nc-submit">Создать курс</button>
       </div>` : ""}
-      ${state.coursePreviewMode ? `<div class="cb-ws-top">
+      ${(state.coursePreviewMode && canEdit) ? `<div class="cb-ws-top">
         <button type="button" class="btn ghost sm" data-a="ta-course-student-preview">← Вернуться в редактор</button>
         <span class="cb-count-pill">Режим ученика</span>
       </div>` : ""}
@@ -3469,7 +3813,7 @@
         <div class="crs-head-actions">
           <button type="button" class="btn sm" data-a="ta-topic-close">${uiIcon("back")}<span>К модулям и темам</span></button>
         </div>
-        ${!state.coursePreviewMode ? `<div class="crs-head-actions">
+        ${(canEdit && !state.coursePreviewMode) ? `<div class="crs-head-actions">
           <div class="hh-seg compact" role="group" aria-label="Режим темы">
             <button type="button" data-a="ta-topic-mode" data-mode="edit" aria-pressed="${!isPreviewView ? "true" : "false"}">Редактор</button>
             <button type="button" data-a="ta-topic-mode" data-mode="preview" aria-pressed="${isPreviewView ? "true" : "false"}">Глазами ученика</button>
@@ -3503,12 +3847,14 @@
 
   function renderUnifiedCourseStudioHTML(courseObj, mode) {
     if (!courseObj) return "";
-    const isCreate = mode === "create";
+    const canEdit = isCourseEditable(courseObj);
+    const isCreate = canEdit && mode === "create";
     const steps = courseObj.templateSteps || [];
     const hier = normalizeCourseHierarchy(steps);
-    const viewHier = state.coursePreviewMode ? filterVisibleHierarchy(hier) : hier;
+    const showStudentView = Boolean(!canEdit || state.coursePreviewMode);
+    const viewHier = showStudentView ? filterVisibleHierarchy(hier) : hier;
 
-    if (state.courseTopicId && (!state.coursePreviewMode || findTopicInHierarchy(viewHier, state.courseTopicId))) {
+    if (state.courseTopicId && (!showStudentView || findTopicInHierarchy(viewHier, state.courseTopicId))) {
       return renderTopicStudioHTML(courseObj, viewHier, mode);
     }
 
@@ -3516,18 +3862,27 @@
     const groups = courseDisplayGroups(courseObj);
     const isPub = courseObj.isPublished !== false;
 
-    if (state.coursePreviewMode) {
+    if (showStudentView) {
       const visibleStepsCount = viewHier.topics.reduce((acc, t) => acc + (t.steps || []).length, 0);
       const doneSteps = viewHier.topics.reduce((acc, t) => acc + (t.steps || []).filter((ref) => isPreviewStepDone(courseObj.id, ref.step, ref.flatIdx)).length, 0);
       const doneTopics = viewHier.topics.filter((t) => t.steps.length > 0 && t.steps.every((ref) => isPreviewStepDone(courseObj.id, ref.step, ref.flatIdx))).length;
       const pct = visibleStepsCount ? Math.round((doneSteps / visibleStepsCount) * 100) : 0;
-      return `<section class="cb-shell" id="ta-course-builder" aria-label="Просмотр курса глазами ученика">
+      const topLeftBtn = canEdit
+        ? `<button type="button" class="btn ghost sm" data-a="ta-course-student-preview">← Вернуться в редактор</button>`
+        : `<button type="button" class="btn ghost sm" data-a="ta-course-back">← Все курсы</button>`;
+      const topRightBadge = canEdit
+        ? `<span class="cb-count-pill">Программа курса глазами ученика</span>`
+        : "";
+      const bodySyllabusHTML = visibleStepsCount > 0
+        ? renderSyllabusModulesListHTML(courseObj, viewHier, true)
+        : `<div class="cb-sdo-empty"><div class="stack" style="gap:4px"><b>Модули и уроки этого курса скоро появятся</b><span class="small muted">Курс в разработке: следите за обновлениями в каталоге.</span></div></div>`;
+      return `<section class="cb-shell" id="ta-course-builder" aria-label="${canEdit ? "Просмотр курса глазами ученика" : esc(courseObj.title)}">
         ${isCreate ? '<div id="cb-creator" hidden></div>' : ""}
         <div class="cb-ws-top">
-          <button type="button" class="btn ghost sm" data-a="ta-course-student-preview">← Вернуться в редактор</button>
+          ${topLeftBtn}
           <div class="cb-ws-top-right">
             ${doneSteps > 0 ? `<button type="button" class="btn ghost sm" data-a="ta-preview-progress-reset">${uiIcon("repeat")}<span>Сбросить прогресс</span></button>` : ""}
-            <span class="cb-count-pill">Программа курса глазами ученика</span>
+            ${topRightBadge}
           </div>
         </div>
         <div class="card pad-lg crs-course-hero">
@@ -3544,7 +3899,7 @@
             </div>
           </div>
           <div class="crs-syllabus-body">
-            ${renderSyllabusModulesListHTML(courseObj, viewHier, true)}
+            ${bodySyllabusHTML}
           </div>
         </div>
       </section>`;
@@ -3746,10 +4101,10 @@
     TA.ensureStepDragListeners();
     setStandalone(false);
     ensureLoaded(false);
-    if (state.courseFormOpen) {
+    if (state.courseFormOpen && !isStudentSiteRole()) {
       return renderNewCourseBoxHTML();
     }
-    const courses = state.data.courses || [];
+    const courses = getAllCatalogCourses();
     const cur = state.courseOpenId ? courses.find((c) => c.id === state.courseOpenId) : null;
     if (cur) return renderCourseWorkspaceHTML(cur);
     return renderCourseCatalogHTML(courses);
@@ -3758,7 +4113,8 @@
   function handleCourseBuilderInput(key, val, id, ds) {
     if (key === "courseSearch") {
       state.courseSearch = val;
-      const courses = state.data.courses || [];
+      const rawAll = getAllCatalogCourses();
+      const courses = isStudentSiteRole() ? rawAll.filter((c) => c && c.isPublished !== false) : rawAll;
       const sdoCtx = buildSdoRuntimeTree(courses);
       const dirs = buildCourseDirections();
       const doc = typeof document !== "undefined" ? document : null;
@@ -3931,6 +4287,28 @@
           if (key === "nsTestIn") state.newStep.tests[ti].stdin = val;
           else state.newStep.tests[ti].expected = val;
           if (state.codeEditorRun) state.codeEditorRun.stale = true;
+        }
+      }
+      else if (key === "nsGapsText" || key === "nsGapsDistractors") {
+        if (key === "nsGapsText") state.newStep.gapsText = val;
+        else state.newStep.gapsDistractors = val;
+        if (typeof document !== "undefined" && typeof document.getElementById === "function") {
+          const box = document.getElementById("cb-ns-gaps-preview");
+          if (box) box.innerHTML = renderGapsPreviewSummaryHTML(state.newStep.gapsText, state.newStep.gapsDistractors);
+        }
+      }
+      else if (key === "nsPunctText") {
+        state.newStep.punctText = val;
+        const pInfo = parsePunctTemplate(val, state.newStep.punctAnswer);
+        state.newStep.punctAnswer = pInfo.answer;
+        if (typeof document !== "undefined" && typeof document.getElementById === "function") {
+          const digBox = document.getElementById("cb-ns-punct-digits");
+          if (digBox) digBox.innerHTML = renderPunctDigitsPickerHTML(state.newStep.punctText, state.newStep.punctAnswer);
+          const insBtn = document.getElementById("cb-ns-punct-insert");
+          if (insBtn) {
+            const nextNum = (pInfo.digits.length ? pInfo.digits[pInfo.digits.length - 1] : 0) + 1;
+            insBtn.textContent = `+ Вставить позицию (${nextNum})`;
+          }
         }
       }
       else if (key === "nsAnswer") state.newStep.answer = val;
@@ -4323,6 +4701,7 @@
       TA.flushPendingStepAutoSave();
       const cid = (el && el.dataset && el.dataset.id) || "";
       if (!cid) return;
+      const targetCourse = getAllCatalogCourses().find((c) => c.id === cid) || null;
       state.courseOpenId = cid;
       state.activeCourseId = cid;
       state.courseFormOpen = false;
@@ -4336,7 +4715,7 @@
       state.stepAddMenuOpen = false;
       resetTransientStepUiState();
       state.courseMobileOpen = true;
-      state.coursePreviewMode = false;
+      state.coursePreviewMode = !isCourseEditable(targetCourse);
       state.previewLessonIdx = 0;
       state.courseDetailTab = "program";
       state.editCourseOpen = false;
@@ -4365,10 +4744,11 @@
     };
     ACTIONS["ta-course-mobile-back"] = ACTIONS["ta-course-back"];
     ACTIONS["ta-course-student-preview"] = () => {
+      const cur = getActiveStudioCourse();
+      if (!isCourseEditable(cur)) return;
       TA.flushPendingStepAutoSave();
       state.coursePreviewMode = !state.coursePreviewMode;
       if (state.coursePreviewMode && state.courseTopicId) {
-        const cur = getActiveStudioCourse();
         const visHier = cur ? filterVisibleHierarchy(normalizeCourseHierarchy(cur.templateSteps || [])) : null;
         if (!visHier || !findTopicInHierarchy(visHier, state.courseTopicId)) {
           state.courseTopicId = "";
@@ -5060,6 +5440,7 @@
     ACTIONS["ta-topic-step-create"] = async (el) => {
       TA.cancelPendingStepAutoSave();
       const kind = (el && el.dataset && el.dataset.kind) || "theory";
+      const qtype = (el && el.dataset && el.dataset.qtype) || "";
       const cur = getActiveStudioCourse();
       if (!cur) return;
       const steps = (cur.templateSteps || []).slice();
@@ -5076,7 +5457,7 @@
         topicCode: topic.code,
         topicTitle: topic.title,
         topicHidden: Boolean(topic.hidden)
-      });
+      }, qtype);
       const insertAt = topic.steps.length ? (topic.steps[topic.steps.length - 1].flatIdx + 1) : steps.length;
       steps.splice(insertAt, 0, newStep);
       state.courseStepIdx = topic.steps.length;
@@ -5251,7 +5632,14 @@
     };
     ACTIONS["ta-step-kind-pick"] = (el) => {
       const nextKind = (el && el.dataset && el.dataset.kind) || "theory";
+      const nextQtype = (el && el.dataset && el.dataset.qtype) || "";
       state.newStep.kind = ["theory", "practice", "test", "code", "homework"].includes(nextKind) ? nextKind : "theory";
+      if (nextQtype && QUIZ_FORMATS.some((f) => f.id === nextQtype)) {
+        state.newStep.qtype = nextQtype === "single"
+          ? ((Array.isArray(state.newStep.correctIndices) && state.newStep.correctIndices.length > 1) ? "multi" : "single")
+          : nextQtype;
+      }
+      state.newStep.badge = "";
       state.stepKindMenuIdx = -1;
       state.mdPopover = "";
       state.codeEditorRun = null;
@@ -5265,7 +5653,10 @@
         if (state.newStep.kind !== "test" && state.newStep.kind !== "practice") {
           state.newStep.kind = "practice";
         }
-        state.newStep.qtype = qt;
+        state.newStep.qtype = qt === "single"
+          ? ((Array.isArray(state.newStep.correctIndices) && state.newStep.correctIndices.length > 1) ? "multi" : "single")
+          : qt;
+        state.newStep.badge = "";
         delete state.previewAttempts.__live__;
         TA.scheduleStepAutoSave(true);
         renderApp();
@@ -5562,6 +5953,43 @@
       const att = state.previewAttempts[pk];
       if (att && !att.checked) { att.order = []; renderApp(); }
     };
+    ACTIONS["ta-prev-gap-slot"] = (el) => {
+      const pk = (el && el.dataset && el.dataset.pkey) || "";
+      const sIdx = Number(el && el.dataset && el.dataset.slot);
+      const att = state.previewAttempts[pk];
+      if (!att || att.checked || !Array.isArray(att.gaps) || !Number.isInteger(sIdx) || sIdx < 0 || sIdx >= att.gaps.length) return;
+      if (att.gaps[sIdx]) att.gaps[sIdx] = "";
+      att.activeSlot = sIdx;
+      renderApp();
+    };
+    ACTIONS["ta-prev-gap-chip"] = (el) => {
+      const pk = (el && el.dataset && el.dataset.pkey) || "";
+      const val = String((el && el.dataset && el.dataset.val) || "");
+      const att = state.previewAttempts[pk];
+      if (!att || att.checked || !val || !Array.isArray(att.gaps) || !att.gaps.length) return;
+      const firstEmpty = () => {
+        const i = att.gaps.findIndex((g) => !g);
+        return i >= 0 ? i : 0;
+      };
+      const target = Number.isInteger(att.activeSlot) && att.activeSlot >= 0 && att.activeSlot < att.gaps.length
+        ? att.activeSlot
+        : firstEmpty();
+      att.gaps[target] = val;
+      att.activeSlot = firstEmpty();
+      renderApp();
+    };
+    ACTIONS["ta-prev-punct"] = (el) => {
+      const pk = (el && el.dataset && el.dataset.pkey) || "";
+      const num = Number(el && el.dataset && el.dataset.num);
+      const att = state.previewAttempts[pk];
+      if (!att || att.checked || !Number.isInteger(num)) return;
+      if (!Array.isArray(att.digits)) att.digits = [];
+      const pos = att.digits.indexOf(num);
+      if (pos >= 0) att.digits.splice(pos, 1);
+      else att.digits.push(num);
+      att.digits.sort((a, b) => a - b);
+      renderApp();
+    };
     ACTIONS["ta-prev-classify"] = (el) => {
       const pk = (el && el.dataset && el.dataset.pkey) || "";
       const row = Number(el && el.dataset && el.dataset.row);
@@ -5595,16 +6023,16 @@
     ACTIONS["ta-step-opt-toggle"] = (el) => {
       const oi = Number(el && el.dataset && el.dataset.optIdx);
       if (!Number.isInteger(oi)) return;
-      if (state.newStep.qtype === "multi") {
-        const cur = new Set(Array.isArray(state.newStep.correctIndices) ? state.newStep.correctIndices : []);
-        if (cur.has(oi)) {
-          if (cur.size > 1) cur.delete(oi);
-        } else {
-          cur.add(oi);
-        }
-        state.newStep.correctIndices = Array.from(cur);
+      const cur = new Set(Array.isArray(state.newStep.correctIndices) ? state.newStep.correctIndices : [0]);
+      if (cur.has(oi)) {
+        if (cur.size > 1) cur.delete(oi);
       } else {
-        state.newStep.correctIndices = [oi];
+        cur.add(oi);
+      }
+      if (!cur.size) cur.add(oi);
+      state.newStep.correctIndices = Array.from(cur).sort((a, b) => a - b);
+      if (state.newStep.qtype === "single" || state.newStep.qtype === "multi") {
+        state.newStep.qtype = state.newStep.correctIndices.length > 1 ? "multi" : "single";
       }
       TA.scheduleStepAutoSave(true);
       renderApp();
@@ -5623,6 +6051,65 @@
         .filter((n) => n !== oi)
         .map((n) => (n > oi ? n - 1 : n));
       if (!state.newStep.correctIndices.length) state.newStep.correctIndices = [0];
+      if (state.newStep.qtype === "single" || state.newStep.qtype === "multi") {
+        state.newStep.qtype = state.newStep.correctIndices.length > 1 ? "multi" : "single";
+      }
+      TA.scheduleStepAutoSave(true);
+      renderApp();
+    };
+    ACTIONS["ta-step-gap-insert"] = () => {
+      const area = typeof document !== "undefined" && typeof document.getElementById === "function"
+        ? document.getElementById("cb-ns-gaps-text")
+        : null;
+      const cur = String(state.newStep.gapsText || "");
+      let nextVal = cur;
+      if (area && typeof area.selectionStart === "number" && typeof area.selectionEnd === "number") {
+        const s = area.selectionStart;
+        const e = area.selectionEnd;
+        const sel = cur.slice(s, e);
+        const inside = sel.trim() ? sel : "ответ";
+        nextVal = `${cur.slice(0, s)}[${inside}]${cur.slice(e)}`;
+      } else {
+        nextVal = cur ? `${cur} [ответ]` : "[ответ]";
+      }
+      state.newStep.gapsText = nextVal;
+      delete state.previewAttempts.__live__;
+      TA.scheduleStepAutoSave(true);
+      renderApp();
+    };
+    ACTIONS["ta-step-punct-insert"] = () => {
+      const area = typeof document !== "undefined" && typeof document.getElementById === "function"
+        ? document.getElementById("cb-ns-punct-text")
+        : null;
+      const cur = String(state.newStep.punctText || "");
+      const parsed = parsePunctTemplate(cur, state.newStep.punctAnswer);
+      const nextNum = (parsed.digits.length ? parsed.digits[parsed.digits.length - 1] : 0) + 1;
+      const token = `(${nextNum})`;
+      let nextVal = cur;
+      if (area && typeof area.selectionStart === "number" && typeof area.selectionEnd === "number") {
+        const s = area.selectionStart;
+        const e = area.selectionEnd;
+        const before = cur.slice(0, s);
+        const after = cur.slice(e);
+        const needPre = before && !/\s$/.test(before) ? " " : "";
+        const needPost = after && !/^\s/.test(after) ? " " : "";
+        nextVal = `${before}${needPre}${token}${needPost}${after}`;
+      } else {
+        nextVal = cur ? `${cur} ${token}` : token;
+      }
+      state.newStep.punctText = nextVal;
+      delete state.previewAttempts.__live__;
+      TA.scheduleStepAutoSave(true);
+      renderApp();
+    };
+    ACTIONS["ta-step-punct-toggle"] = (el) => {
+      const num = Number(el && el.dataset && el.dataset.num);
+      if (!Number.isInteger(num) || num <= 0) return;
+      const cur = new Set((Array.isArray(state.newStep.punctAnswer) ? state.newStep.punctAnswer : []).map(Number));
+      if (cur.has(num)) cur.delete(num);
+      else cur.add(num);
+      state.newStep.punctAnswer = Array.from(cur).filter((n) => Number.isInteger(n) && n > 0).sort((a, b) => a - b);
+      delete state.previewAttempts.__live__;
       TA.scheduleStepAutoSave(true);
       renderApp();
     };

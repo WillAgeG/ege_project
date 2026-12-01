@@ -1,24 +1,28 @@
 #!/usr/bin/env python3
-"""Zero-dependency structural + FTS5 BM25 code & context search engine for Vektor EGE."""
+"""Structural + PostgreSQL GIN TSVECTOR code & context search engine for Vektor EGE."""
 
 from __future__ import annotations
 
 import argparse
 import ast
 from dataclasses import dataclass
+import os
 from pathlib import Path
 import re
 import signal
-import sqlite3
 import time
 from typing import Any
+
+import psycopg
+from psycopg.rows import dict_row
 
 if hasattr(signal, "SIGPIPE"):
     signal.signal(signal.SIGPIPE, signal.SIG_DFL)
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 WORKSPACES_PARENT = ROOT_DIR.parent
-DEFAULT_DB_PATH = ROOT_DIR / ".local_data" / "ctx_index.db"
+DEFAULT_SCHEMA = "ctx_index"
+_SCHEMA_RE = re.compile(r"^[a-z_][a-z0-9_]*$")
 LEGACY_GEMINI_BYTES = 42188
 
 SIBLING_REPOS = (
@@ -49,11 +53,25 @@ MAX_FILE_BYTES = 1_200_000
 MAX_JSON_BYTES = 64_000
 
 DOC_TOPICS = {
+    "index": ROOT_DIR / "docs" / "context" / "README.md",
+    "docs": ROOT_DIR / "docs" / "README.md",
     "overview": ROOT_DIR / "docs" / "context" / "overview.md",
     "ux-ui": ROOT_DIR / "docs" / "context" / "ux-ui.md",
     "uikit": ROOT_DIR / "docs" / "context" / "ux-ui.md",
     "frontend": ROOT_DIR / "docs" / "context" / "frontend.md",
     "backend": ROOT_DIR / "docs" / "context" / "backend.md",
+    "marketplace": ROOT_DIR / "docs" / "context" / "product" / "marketplace-payments.md",
+    "payments": ROOT_DIR / "docs" / "context" / "product" / "marketplace-payments.md",
+    "courses": ROOT_DIR / "docs" / "context" / "product" / "courses-homework.md",
+    "homework": ROOT_DIR / "docs" / "context" / "product" / "courses-homework.md",
+    "teacher-agent": ROOT_DIR / "docs" / "context" / "ai" / "teacher-agent.md",
+    "agent": ROOT_DIR / "docs" / "context" / "ai" / "teacher-agent.md",
+    "dsh": ROOT_DIR / "docs" / "context" / "ai" / "deepseek-harness.md",
+    "deepseek-harness": ROOT_DIR / "docs" / "context" / "ai" / "deepseek-harness.md",
+    "admin": ROOT_DIR / "docs" / "context" / "infra" / "admin-ops.md",
+    "ops": ROOT_DIR / "docs" / "context" / "infra" / "admin-ops.md",
+    "deploy": ROOT_DIR / "docs" / "context" / "infra" / "deploy-security.md",
+    "security": ROOT_DIR / "docs" / "context" / "infra" / "deploy-security.md",
     "databases": ROOT_DIR / "docs" / "context" / "databases.md",
     "db": ROOT_DIR / "docs" / "context" / "databases.md",
     "etl": ROOT_DIR / "docs" / "context" / "etl.md",
@@ -509,55 +527,82 @@ def _iter_repo_files(repo_name: str, repo_root: Path, include_bank: bool) -> lis
     return found
 
 
-def open_db(db_path: Path | None = None) -> sqlite3.Connection:
-    target = db_path or DEFAULT_DB_PATH
-    target.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(target))
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA synchronous=NORMAL;")
-    conn.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS files_meta (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            repo TEXT NOT NULL,
-            rel_path TEXT NOT NULL,
-            abs_path TEXT NOT NULL,
-            mtime_ns INTEGER NOT NULL,
-            size_bytes INTEGER NOT NULL,
-            line_count INTEGER NOT NULL,
-            is_bank INTEGER NOT NULL DEFAULT 0,
-            UNIQUE (repo, rel_path)
-        );
-        CREATE TABLE IF NOT EXISTS symbols (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            file_id INTEGER NOT NULL REFERENCES files_meta(id) ON DELETE CASCADE,
-            repo TEXT NOT NULL,
-            rel_path TEXT NOT NULL,
-            abs_path TEXT NOT NULL,
-            name TEXT NOT NULL,
-            kind TEXT NOT NULL,
-            signature TEXT NOT NULL,
-            body TEXT NOT NULL,
-            start_line INTEGER NOT NULL,
-            end_line INTEGER NOT NULL,
-            is_bank INTEGER NOT NULL DEFAULT 0
-        );
-        CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name);
-        CREATE INDEX IF NOT EXISTS idx_symbols_kind ON symbols(kind);
-        CREATE INDEX IF NOT EXISTS idx_symbols_path ON symbols(repo, rel_path, start_line);
-        CREATE VIRTUAL TABLE IF NOT EXISTS symbols_fts USING fts5(
-            name,
-            kind,
-            signature,
-            body,
-            rel_path,
-            repo,
-            tokenize='unicode61'
-        );
-        """
-    )
-    conn.commit()
+def resolve_database_url(explicit: str | None = None) -> str:
+    cand = str(explicit or "").strip()
+    if cand:
+        return cand
+    for key in ("CTX_DATABASE_URL", "DATABASE_URL"):
+        val = os.environ.get(key, "").strip()
+        if val:
+            return val
+    env_path = ROOT_DIR / ".env"
+    if env_path.is_file():
+        try:
+            for line in env_path.read_text(encoding="utf-8").splitlines():
+                s = line.strip()
+                if not s or s.startswith("#") or "=" not in s:
+                    continue
+                k, v = s.split("=", 1)
+                if k.strip() == "DATABASE_URL":
+                    val = v.strip().strip("'\"")
+                    if val:
+                        return val
+        except OSError:
+            pass
+    return "postgresql://postgres@127.0.0.1:5433/vektor_ege"
+
+
+def open_db(
+    database_url: str | None = None,
+    *,
+    schema: str = DEFAULT_SCHEMA,
+) -> psycopg.Connection[Any]:
+    clean_schema = str(schema or DEFAULT_SCHEMA).strip() or DEFAULT_SCHEMA
+    if not _SCHEMA_RE.match(clean_schema):
+        raise ValueError(f"Invalid PostgreSQL schema name: {schema}")
+    dsn = resolve_database_url(database_url)
+    conn = psycopg.connect(dsn, row_factory=dict_row)
+    with conn.transaction():
+        conn.execute(f"CREATE SCHEMA IF NOT EXISTS {clean_schema}")
+        conn.execute(f"SET search_path TO {clean_schema}, public")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS files_meta (
+                id BIGSERIAL PRIMARY KEY,
+                repo TEXT NOT NULL,
+                rel_path TEXT NOT NULL,
+                abs_path TEXT NOT NULL,
+                mtime_ns BIGINT NOT NULL,
+                size_bytes BIGINT NOT NULL,
+                line_count INTEGER NOT NULL,
+                is_bank INTEGER NOT NULL DEFAULT 0,
+                UNIQUE (repo, rel_path)
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS symbols (
+                id BIGSERIAL PRIMARY KEY,
+                file_id BIGINT NOT NULL REFERENCES files_meta(id) ON DELETE CASCADE,
+                repo TEXT NOT NULL,
+                rel_path TEXT NOT NULL,
+                abs_path TEXT NOT NULL,
+                name TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                signature TEXT NOT NULL,
+                body TEXT NOT NULL,
+                start_line INTEGER NOT NULL,
+                end_line INTEGER NOT NULL,
+                is_bank INTEGER NOT NULL DEFAULT 0,
+                search_tsv TSVECTOR
+            )
+            """
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_symbols_kind ON symbols(kind)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_symbols_path ON symbols(repo, rel_path, start_line)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_symbols_tsv ON symbols USING GIN (search_tsv)")
     return conn
 
 
@@ -574,7 +619,7 @@ def _target_repos(all_repos: bool, repo_filter: str | None = None) -> list[tuple
 
 
 def sync_index(
-    conn: sqlite3.Connection,
+    conn: psycopg.Connection[Any],
     *,
     all_repos: bool = False,
     include_bank: bool = False,
@@ -582,85 +627,101 @@ def sync_index(
     repo_filter: str | None = None,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
-    if rebuild:
-        conn.execute("DELETE FROM symbols_fts")
-        conn.execute("DELETE FROM symbols")
-        conn.execute("DELETE FROM files_meta")
-        conn.commit()
+    with conn.transaction():
+        if rebuild:
+            conn.execute("DELETE FROM symbols")
+            conn.execute("DELETE FROM files_meta")
 
-    repos = _target_repos(all_repos, repo_filter)
-    existing_rows = conn.execute("SELECT id, repo, rel_path, mtime_ns, size_bytes, is_bank FROM files_meta").fetchall()
-    existing = {(r["repo"], r["rel_path"]): dict(r) for r in existing_rows}
+        repos = _target_repos(all_repos, repo_filter)
+        existing_rows = conn.execute("SELECT id, repo, rel_path, mtime_ns, size_bytes, is_bank FROM files_meta").fetchall()
+        existing = {(r["repo"], r["rel_path"]): dict(r) for r in existing_rows}
 
-    scanned_files = 0
-    reindexed_files = 0
-    seen_keys: set[tuple[str, str]] = set()
-    active_repos = {name for name, _ in repos}
+        scanned_files = 0
+        reindexed_files = 0
+        seen_keys: set[tuple[str, str]] = set()
+        active_repos = {name for name, _ in repos}
 
-    for repo_name, repo_root in repos:
-        for rel_path, abs_path, is_bank in _iter_repo_files(repo_name, repo_root, include_bank):
-            scanned_files += 1
-            seen_keys.add((repo_name, rel_path))
-            st = abs_path.stat()
-            prev = existing.get((repo_name, rel_path))
-            if prev and int(prev["mtime_ns"]) == int(st.st_mtime_ns) and int(prev["size_bytes"]) == int(st.st_size):
+        for repo_name, repo_root in repos:
+            for rel_path, abs_path, is_bank in _iter_repo_files(repo_name, repo_root, include_bank):
+                scanned_files += 1
+                seen_keys.add((repo_name, rel_path))
+                st = abs_path.stat()
+                prev = existing.get((repo_name, rel_path))
+                if prev and int(prev["mtime_ns"]) == int(st.st_mtime_ns) and int(prev["size_bytes"]) == int(st.st_size):
+                    continue
+
+                try:
+                    text = abs_path.read_text(encoding="utf-8", errors="ignore").replace("\x00", "")
+                except OSError:
+                    continue
+                line_count = text.count("\n") + (1 if text and not text.endswith("\n") else 0)
+                extracted = extract_file_symbols(text, rel_path)
+
+                if prev:
+                    file_id = int(prev["id"])
+                    conn.execute("DELETE FROM symbols WHERE file_id = %s", (file_id,))
+                    conn.execute(
+                        "UPDATE files_meta SET abs_path=%s, mtime_ns=%s, size_bytes=%s, line_count=%s, is_bank=%s WHERE id=%s",
+                        (str(abs_path), int(st.st_mtime_ns), int(st.st_size), line_count, int(is_bank), file_id),
+                    )
+                else:
+                    row = conn.execute(
+                        "INSERT INTO files_meta (repo, rel_path, abs_path, mtime_ns, size_bytes, line_count, is_bank) VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id",
+                        (repo_name, rel_path, str(abs_path), int(st.st_mtime_ns), int(st.st_size), line_count, int(is_bank)),
+                    ).fetchone()
+                    file_id = int(row["id"])
+
+                if extracted:
+                    sym_rows = [
+                        (
+                            file_id,
+                            repo_name,
+                            rel_path,
+                            str(abs_path),
+                            sym.name,
+                            sym.kind,
+                            sym.signature,
+                            sym.body,
+                            sym.start_line,
+                            sym.end_line,
+                            int(is_bank),
+                            sym.name,
+                            sym.signature,
+                            f"{rel_path} {sym.kind} {repo_name}",
+                            sym.body,
+                        )
+                        for sym in extracted
+                    ]
+                    with conn.cursor() as cur:
+                        cur.executemany(
+                            """
+                            INSERT INTO symbols (
+                                file_id, repo, rel_path, abs_path, name, kind, signature, body, start_line, end_line, is_bank, search_tsv
+                            ) VALUES (
+                                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                                setweight(to_tsvector('simple', %s), 'A') ||
+                                setweight(to_tsvector('simple', %s), 'B') ||
+                                setweight(to_tsvector('simple', %s), 'C') ||
+                                setweight(to_tsvector('simple', %s), 'D')
+                            )
+                            """,
+                            sym_rows,
+                        )
+                reindexed_files += 1
+
+        # Prune deleted files within scanned scope
+        for (r_name, r_path), prev in existing.items():
+            if r_name not in active_repos:
                 continue
-
-            try:
-                text = abs_path.read_text(encoding="utf-8", errors="ignore")
-            except OSError:
+            if prev["is_bank"] and not include_bank:
                 continue
-            line_count = text.count("\n") + (1 if text and not text.endswith("\n") else 0)
-            extracted = extract_file_symbols(text, rel_path)
-
-            if prev:
+            if (r_name, r_path) not in seen_keys:
                 file_id = int(prev["id"])
-                old_sym_ids = [int(r[0]) for r in conn.execute("SELECT id FROM symbols WHERE file_id = ?", (file_id,)).fetchall()]
-                if old_sym_ids:
-                    placeholders = ",".join("?" for _ in old_sym_ids)
-                    conn.execute(f"DELETE FROM symbols_fts WHERE rowid IN ({placeholders})", old_sym_ids)
-                    conn.execute("DELETE FROM symbols WHERE file_id = ?", (file_id,))
-                conn.execute(
-                    "UPDATE files_meta SET abs_path=?, mtime_ns=?, size_bytes=?, line_count=?, is_bank=? WHERE id=?",
-                    (str(abs_path), int(st.st_mtime_ns), int(st.st_size), line_count, int(is_bank), file_id),
-                )
-            else:
-                cur = conn.execute(
-                    "INSERT INTO files_meta (repo, rel_path, abs_path, mtime_ns, size_bytes, line_count, is_bank) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (repo_name, rel_path, str(abs_path), int(st.st_mtime_ns), int(st.st_size), line_count, int(is_bank)),
-                )
-                file_id = int(cur.lastrowid)
+                conn.execute("DELETE FROM symbols WHERE file_id = %s", (file_id,))
+                conn.execute("DELETE FROM files_meta WHERE id = %s", (file_id,))
 
-            for sym in extracted:
-                scur = conn.execute(
-                    "INSERT INTO symbols (file_id, repo, rel_path, abs_path, name, kind, signature, body, start_line, end_line, is_bank) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (file_id, repo_name, rel_path, str(abs_path), sym.name, sym.kind, sym.signature, sym.body, sym.start_line, sym.end_line, int(is_bank)),
-                )
-                sid = int(scur.lastrowid)
-                conn.execute(
-                    "INSERT INTO symbols_fts (rowid, name, kind, signature, body, rel_path, repo) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (sid, sym.name, sym.kind, sym.signature, sym.body, rel_path, repo_name),
-                )
-            reindexed_files += 1
-
-    # Prune deleted files within scanned scope
-    for (r_name, r_path), prev in existing.items():
-        if r_name not in active_repos:
-            continue
-        if prev["is_bank"] and not include_bank:
-            continue
-        if (r_name, r_path) not in seen_keys:
-            file_id = int(prev["id"])
-            old_sym_ids = [int(r[0]) for r in conn.execute("SELECT id FROM symbols WHERE file_id = ?", (file_id,)).fetchall()]
-            if old_sym_ids:
-                placeholders = ",".join("?" for _ in old_sym_ids)
-                conn.execute(f"DELETE FROM symbols_fts WHERE rowid IN ({placeholders})", old_sym_ids)
-            conn.execute("DELETE FROM symbols WHERE file_id = ?", (file_id,))
-            conn.execute("DELETE FROM files_meta WHERE id = ?", (file_id,))
-
-    conn.commit()
-    total_symbols = int(conn.execute("SELECT COUNT(*) FROM symbols").fetchone()[0])
-    total_files = int(conn.execute("SELECT COUNT(*) FROM files_meta").fetchone()[0])
+    total_symbols = int(conn.execute("SELECT COUNT(*) AS cnt FROM symbols").fetchone()["cnt"])
+    total_files = int(conn.execute("SELECT COUNT(*) AS cnt FROM files_meta").fetchone()["cnt"])
     elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
     return {
         "scannedFiles": scanned_files,
@@ -671,18 +732,20 @@ def sync_index(
     }
 
 
-def _display_path(row: sqlite3.Row | dict[str, Any]) -> str:
+def _display_path(row: dict[str, Any]) -> str:
     repo = row["repo"]
     rel = row["rel_path"]
     return rel if repo == ROOT_DIR.name else f"{repo}/{rel}"
 
 
-def _build_fts_match(tokens: list[str]) -> str:
-    return " AND ".join(f'"{t}"*' for t in tokens[:8])
+def _build_fts_tsquery(tokens: list[str]) -> str:
+    clean = [re.sub(r"[^0-9A-Za-zА-Яа-яЁё_]", "", t) for t in tokens]
+    clean = [t for t in clean if t][:8]
+    return " & ".join(f"{t}:*" for t in clean)
 
 
 def search_symbols(
-    conn: sqlite3.Connection,
+    conn: psycopg.Connection[Any],
     query: str,
     *,
     kind: str | None = None,
@@ -704,16 +767,16 @@ def search_symbols(
     if not include_bank:
         sql_filters.append("s.is_bank = 0")
     if not all_repos and not repo:
-        sql_filters.append("s.repo = ?")
+        sql_filters.append("s.repo = %s")
         filter_params.append(ROOT_DIR.name)
     elif repo:
-        sql_filters.append("s.repo = ?")
+        sql_filters.append("s.repo = %s")
         filter_params.append(repo)
     if kind:
-        sql_filters.append("s.kind = ?")
+        sql_filters.append("s.kind = %s")
         filter_params.append(kind)
     if module:
-        sql_filters.append("LOWER(s.rel_path) LIKE ?")
+        sql_filters.append("LOWER(s.rel_path) LIKE %s")
         filter_params.append(f"%{module.lower()}%")
 
     where_extra = (" AND " + " AND ".join(sql_filters)) if sql_filters else ""
@@ -725,16 +788,16 @@ def search_symbols(
     exact_sql = f"""
         SELECT s.*,
                CASE
-                 WHEN LOWER(s.name) = ? THEN 0
-                 WHEN LOWER(s.name) LIKE ? THEN 1
-                 WHEN LOWER(s.signature) LIKE ? THEN 2
+                 WHEN LOWER(s.name) = %s THEN 0
+                 WHEN LOWER(s.name) LIKE %s THEN 1
+                 WHEN LOWER(s.signature) LIKE %s THEN 2
                  ELSE 3
                END AS rank_score
         FROM symbols s
-        WHERE (LOWER(s.name) LIKE ? OR LOWER(s.signature) LIKE ? OR LOWER(s.rel_path) LIKE ?)
+        WHERE (LOWER(s.name) LIKE %s OR LOWER(s.signature) LIKE %s OR LOWER(s.rel_path) LIKE %s)
           {where_extra}
         ORDER BY rank_score ASC, s.start_line ASC
-        LIMIT ?
+        LIMIT %s
     """
     exact_params: list[Any] = [raw_q.lower(), f"{raw_q.lower()}%", like_pat, like_pat, like_pat, like_pat, *filter_params, max(limit, 10)]
     if has_punct or len(tokens) == 1:
@@ -743,26 +806,26 @@ def search_symbols(
             seen_ids.add(int(d["id"]))
             results.append(d)
 
-    # FTS5 BM25 pass
-    if tokens and len(results) < limit:
-        match_expr = _build_fts_match(tokens)
+    # PostgreSQL GIN TSVECTOR FTS pass
+    ts_q = _build_fts_tsquery(tokens) if tokens else ""
+    if ts_q and len(results) < limit:
         fts_sql = f"""
-            SELECT s.*, bm25(symbols_fts, 10.0, 2.0, 6.0, 1.5, 2.0, 0.5) AS rank_score
-            FROM symbols_fts
-            JOIN symbols s ON s.id = symbols_fts.rowid
-            WHERE symbols_fts MATCH ?
+            SELECT s.*, ts_rank_cd(s.search_tsv, to_tsquery('simple', %s)) AS rank_score
+            FROM symbols s
+            WHERE s.search_tsv @@ to_tsquery('simple', %s)
               {where_extra}
-            ORDER BY rank_score ASC
-            LIMIT ?
+            ORDER BY rank_score DESC, s.start_line ASC
+            LIMIT %s
         """
         try:
-            for r in conn.execute(fts_sql, [match_expr, *filter_params, limit]).fetchall():
-                d = dict(r)
-                sid = int(d["id"])
-                if sid not in seen_ids:
-                    seen_ids.add(sid)
-                    results.append(d)
-        except sqlite3.OperationalError:
+            with conn.transaction():
+                for r in conn.execute(fts_sql, [ts_q, ts_q, *filter_params, limit]).fetchall():
+                    d = dict(r)
+                    sid = int(d["id"])
+                    if sid not in seen_ids:
+                        seen_ids.add(sid)
+                        results.append(d)
+        except psycopg.Error:
             pass
 
     # Broad LIKE fallback if zero results
@@ -778,7 +841,7 @@ def search_symbols(
 
 
 def find_symbol_slices(
-    conn: sqlite3.Connection,
+    conn: psycopg.Connection[Any],
     name: str,
     *,
     all_repos: bool = False,
@@ -788,28 +851,18 @@ def find_symbol_slices(
     if not q:
         return []
     ql = q.lower()
-    repo_clause = "" if all_repos else "AND repo = ?"
+    repo_clause = "" if all_repos else "AND repo = %s"
     params: list[Any] = [ql, f"{ql}%", f"%{ql}%"]
     if not all_repos:
         params.append(ROOT_DIR.name)
     rows = conn.execute(
         f"""
         SELECT *,
-               CASE WHEN LOWER(name) = ? THEN 0 WHEN LOWER(name) LIKE ? THEN 1 ELSE 2 END AS prio
+               CASE WHEN LOWER(name) = %s THEN 0 WHEN LOWER(name) LIKE %s THEN 1 ELSE 2 END AS prio
         FROM symbols
-        WHERE is_bank = 0 AND LOWER(name) LIKE ? {repo_clause}
+        WHERE is_bank = 0 AND LOWER(name) LIKE %s {repo_clause}
         ORDER BY prio ASC, CASE kind WHEN 'route' THEN 0 WHEN 'class' THEN 1 WHEN 'func' THEN 2 WHEN 'action' THEN 3 ELSE 4 END, start_line ASC
-        LIMIT ?
-        """,
-        [*params[:-1], f"%{ql}%", *([ROOT_DIR.name] if not all_repos else []), limit],
-    ).fetchall() if False else conn.execute(
-        f"""
-        SELECT *,
-               CASE WHEN LOWER(name) = ? THEN 0 WHEN LOWER(name) LIKE ? THEN 1 ELSE 2 END AS prio
-        FROM symbols
-        WHERE is_bank = 0 AND LOWER(name) LIKE ? {repo_clause}
-        ORDER BY prio ASC, CASE kind WHEN 'route' THEN 0 WHEN 'class' THEN 1 WHEN 'func' THEN 2 WHEN 'action' THEN 3 ELSE 4 END, start_line ASC
-        LIMIT ?
+        LIMIT %s
         """,
         [*params, limit],
     ).fetchall()
@@ -830,20 +883,20 @@ def read_numbered_slice(abs_path: str | Path, start_line: int, end_line: int, ma
     return "\n".join(rendered)
 
 
-def file_outline(conn: sqlite3.Connection, file_arg: str, *, full: bool = False) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+def file_outline(conn: psycopg.Connection[Any], file_arg: str, *, full: bool = False) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
     p = Path(file_arg)
     if p.is_absolute():
-        f_row = conn.execute("SELECT * FROM files_meta WHERE abs_path = ?", (str(p.resolve()),)).fetchone()
+        f_row = conn.execute("SELECT * FROM files_meta WHERE abs_path = %s", (str(p.resolve()),)).fetchone()
     else:
         rel = file_arg.lstrip("./")
-        f_row = conn.execute("SELECT * FROM files_meta WHERE repo = ? AND rel_path = ?", (ROOT_DIR.name, rel)).fetchone()
+        f_row = conn.execute("SELECT * FROM files_meta WHERE repo = %s AND rel_path = %s", (ROOT_DIR.name, rel)).fetchone()
         if not f_row:
-            f_row = conn.execute("SELECT * FROM files_meta WHERE rel_path LIKE ?", (f"%{rel}",)).fetchone()
+            f_row = conn.execute("SELECT * FROM files_meta WHERE rel_path LIKE %s", (f"%{rel}",)).fetchone()
 
     if not f_row:
         return None, []
     syms = conn.execute(
-        "SELECT * FROM symbols WHERE file_id = ? ORDER BY start_line ASC",
+        "SELECT * FROM symbols WHERE file_id = %s ORDER BY start_line ASC",
         (int(f_row["id"]),),
     ).fetchall()
     rows = [dict(s) for s in syms]
@@ -857,14 +910,14 @@ def file_outline(conn: sqlite3.Connection, file_arg: str, *, full: bool = False)
     return dict(f_row), rows
 
 
-def list_routes(conn: sqlite3.Connection, *, all_repos: bool = False, substr: str | None = None) -> list[dict[str, Any]]:
+def list_routes(conn: psycopg.Connection[Any], *, all_repos: bool = False, substr: str | None = None) -> list[dict[str, Any]]:
     filters = ["kind = 'route'", "is_bank = 0"]
     params: list[Any] = []
     if not all_repos:
-        filters.append("repo = ?")
+        filters.append("repo = %s")
         params.append(ROOT_DIR.name)
     if substr:
-        filters.append("(LOWER(name) LIKE ? OR LOWER(signature) LIKE ?)")
+        filters.append("(LOWER(name) LIKE %s OR LOWER(signature) LIKE %s)")
         params.extend([f"%{substr.lower()}%", f"%{substr.lower()}%"])
     rows = conn.execute(
         f"SELECT * FROM symbols WHERE {' AND '.join(filters)} ORDER BY repo ASC, rel_path ASC, start_line ASC",
@@ -873,11 +926,11 @@ def list_routes(conn: sqlite3.Connection, *, all_repos: bool = False, substr: st
     return [dict(r) for r in rows]
 
 
-def list_actions(conn: sqlite3.Connection, *, substr: str | None = None) -> list[dict[str, Any]]:
-    filters = ["kind = 'action'", "repo = ?", "is_bank = 0"]
+def list_actions(conn: psycopg.Connection[Any], *, substr: str | None = None) -> list[dict[str, Any]]:
+    filters = ["kind = 'action'", "repo = %s", "is_bank = 0"]
     params: list[Any] = [ROOT_DIR.name]
     if substr:
-        filters.append("LOWER(name) LIKE ?")
+        filters.append("LOWER(name) LIKE %s")
         params.append(f"%{substr.lower()}%")
     rows = conn.execute(
         f"SELECT * FROM symbols WHERE {' AND '.join(filters)} ORDER BY rel_path ASC, start_line ASC",
@@ -887,15 +940,16 @@ def list_actions(conn: sqlite3.Connection, *, substr: str | None = None) -> list
 
 
 def read_doc_topic(topic: str | None = None, *, section: str | None = None) -> tuple[bool, str]:
+    ctx_dir = (ROOT_DIR / "docs" / "context").resolve()
     if not topic:
-        topics = sorted(set(str(p.relative_to(ROOT_DIR)) for p in (ROOT_DIR / "docs" / "context").glob("*.md")))
+        topics = sorted(set(str(p.relative_to(ROOT_DIR)) for p in ctx_dir.rglob("*.md")))
         return True, "Available docs/context shards:\n" + "\n".join(f"- {t}" for t in topics)
 
-    key = topic.strip().lower()
+    key = topic.strip().lower().removesuffix(".md")
     target = DOC_TOPICS.get(key)
     if not target:
-        cand = ROOT_DIR / "docs" / "context" / f"{key}.md"
-        if cand.is_file():
+        cand = (ctx_dir / f"{key}.md").resolve()
+        if cand.is_relative_to(ctx_dir) and cand.is_file():
             target = cand
     if not target or not target.is_file():
         return False, f"Unknown doc topic '{topic}'. Available: {', '.join(sorted(DOC_TOPICS.keys()))}"
@@ -914,7 +968,7 @@ def read_doc_topic(topic: str | None = None, *, section: str | None = None) -> t
     return True, "\n\n---\n\n".join(rendered)
 
 
-def compute_stats(conn: sqlite3.Connection, *, all_repos: bool = False) -> dict[str, Any]:
+def compute_stats(conn: psycopg.Connection[Any], *, all_repos: bool = False) -> dict[str, Any]:
     gemini_bytes = (ROOT_DIR / "GEMINI.md").stat().st_size if (ROOT_DIR / "GEMINI.md").is_file() else 0
     saved_bytes = max(0, LEGACY_GEMINI_BYTES - gemini_bytes)
     saved_pct = round((saved_bytes / LEGACY_GEMINI_BYTES) * 100, 2) if LEGACY_GEMINI_BYTES else 0.0
@@ -922,12 +976,12 @@ def compute_stats(conn: sqlite3.Connection, *, all_repos: bool = False) -> dict[
     where_parts = ["is_bank = 0"]
     params: list[Any] = []
     if not all_repos:
-        where_parts.append("repo = ?")
+        where_parts.append("repo = %s")
         params.append(ROOT_DIR.name)
     repo_where = "WHERE " + " AND ".join(where_parts)
-    f_where = "WHERE f.is_bank = 0" + ("" if all_repos else " AND f.repo = ?")
-    files_cnt = int(conn.execute(f"SELECT COUNT(*) FROM files_meta {repo_where}", params).fetchone()[0])
-    total_sym = int(conn.execute(f"SELECT COUNT(*) FROM symbols {repo_where}", params).fetchone()[0])
+    f_where = "WHERE f.is_bank = 0" + ("" if all_repos else " AND f.repo = %s")
+    files_cnt = int(conn.execute(f"SELECT COUNT(*) AS cnt FROM files_meta {repo_where}", params).fetchone()["cnt"])
+    total_sym = int(conn.execute(f"SELECT COUNT(*) AS cnt FROM symbols {repo_where}", params).fetchone()["cnt"])
 
     by_kind = {
         r["kind"]: int(r["cnt"])
@@ -984,8 +1038,9 @@ def compute_stats(conn: sqlite3.Connection, *, all_repos: bool = False) -> dict[
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Vektor EGE Context & Code Search Engine (zero-dependency SQLite FTS5)")
-    parser.add_argument("--db", default=str(DEFAULT_DB_PATH), help="Path to SQLite FTS5 index file")
+    parser = argparse.ArgumentParser(description="Vektor EGE Context & Code Search Engine (PostgreSQL GIN TSVECTOR)")
+    parser.add_argument("--db-url", default="", help="PostgreSQL DSN (defaults to CTX_DATABASE_URL / DATABASE_URL)")
+    parser.add_argument("--schema", default=DEFAULT_SCHEMA, help="PostgreSQL schema name for index tables")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_idx = sub.add_parser("index", help="Build or incrementally update the index")
@@ -1034,7 +1089,7 @@ def main(argv: list[str] | None = None) -> int:
         print(text)
         return 0 if ok else 1
 
-    conn = open_db(Path(args.db))
+    conn = open_db(args.db_url or None, schema=args.schema)
     try:
         if args.cmd == "index":
             res = sync_index(conn, all_repos=args.all_repos, include_bank=args.include_bank, rebuild=args.rebuild)

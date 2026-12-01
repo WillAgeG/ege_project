@@ -31,11 +31,7 @@ from ..teacher_agent import (
     list_mcp_tools,
     list_paid_plans_public,
     run_system_rag_search,
-    seed_demo_stand,
     send_announcement_to_group_chat,
-    set_pdf_conflict,
-    set_prompt_injection,
-    set_schedule_outage,
 )
 from ..teacher_agent.activity_trace import TurnActivityCollector
 from ..teacher_agent.remote_sources import (
@@ -51,11 +47,15 @@ from .ta_common import (
     AppendSessionEntryRequest,
     ApplyCourseProposalRequest,
     ApplyPublishAssignmentRequest,
+    CancelPublishAssignmentRequest,
     ChatRequest,
+    RevisePublishAssignmentRequest,
     CreateChatSessionRequest,
     CreateWorkProjectRequest,
     CreateWorkSessionRequest,
     DemoTogglesRequest,
+    DshApprovalResolveRequest,
+    DshQuestionAnswerRequest,
     DshWorkerRunRequest,
     EmbeddingsRequest,
     PatchChatSessionRequest,
@@ -85,6 +85,10 @@ from .ta_common import (
     normalize_attachment_images,
 )
 
+from .ta_dsh_billing import register_dsh_billing_routes
+from .ta_projects_remote import register_projects_remote_routes
+from .ta_proposals import register_proposal_routes
+
 
 async def _run_work_dsh_turn(
     worker: Any,
@@ -94,6 +98,8 @@ async def _run_work_dsh_turn(
     prompt: str,
     attachment_text: str | None = None,
     attachment_filename: str | None = None,
+    attachment_images: list[dict[str, Any]] | None = None,
+    perm_mode: str = "turbo",
     project_context: dict[str, Any] | None = None,
     on_event: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
@@ -105,6 +111,20 @@ async def _run_work_dsh_turn(
         staged[fname] = attachment_text
         if fname not in eff_prompt:
             eff_prompt = f"{eff_prompt}\n\n(Файл `{fname}` сохранён в текущей директории `./`.)".strip()
+    img_names = [
+        str(img.get("name") or f"photo-{idx + 1}.jpg")
+        for idx, img in enumerate(attachment_images or [])
+        if isinstance(img, dict)
+    ]
+    if img_names:
+        if on_event is not None:
+            try:
+                on_event({"type": "status", "stage": "thinking", "label": "Анализирую изображение…"})
+            except Exception:
+                pass
+        eff_prompt = (
+            f"{eff_prompt}\n\n(Изображения: {', '.join(img_names)} переданы мультимодально и сохранены в `./`.)"
+        ).strip()
 
     hint_parts: list[str] = []
     seed_files: dict[str, str] | None = None
@@ -133,7 +153,9 @@ async def _run_work_dsh_turn(
         prompt=eff_prompt,
         files=staged or None,
         seed_files=seed_files,
+        attachment_images=attachment_images,
         system_hint="\n".join(hint_parts),
+        perm_mode=perm_mode,
         on_event=on_event,
     )
     ok = bool(out.get("ok"))
@@ -197,6 +219,7 @@ def _build_sse_response(
     sid: str,
     run_turn: Callable[[Callable[[dict[str, Any]], None]], Any],
     finalize: Callable[[dict[str, Any]], dict[str, Any]],
+    on_cancel: Callable[[], None] | None = None,
 ) -> StreamingResponse:
     async def event_stream():
         q: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
@@ -231,12 +254,12 @@ def _build_sse_response(
                         yield ": ping\n\n"
                     continue
                 ev_type = str(ev.get("type") or "")
-                if ev_type in {"status", "step", "checklist"}:
+                if ev_type in {"status", "step", "checklist", "approval_request", "approval_resolved", "user_question", "user_question_resolved"}:
                     yield _format_sse(ev_type, {**ev, "sessionId": sid})
             while not q.empty():
                 ev = q.get_nowait()
                 ev_type = str(ev.get("type") or "")
-                if ev_type in {"status", "step", "checklist"}:
+                if ev_type in {"status", "step", "checklist", "approval_request", "approval_resolved", "user_question", "user_question_resolved"}:
                     yield _format_sse(ev_type, {**ev, "sessionId": sid})
             res = await turn_task
             if isinstance(res, dict) and not res.get("activityTrace"):
@@ -251,11 +274,33 @@ def _build_sse_response(
                 if delay > 0:
                     await asyncio.sleep(delay)
             yield _format_sse("done", payload)
+        except (asyncio.CancelledError, GeneratorExit):
+            if on_cancel is not None:
+                try:
+                    on_cancel()
+                except Exception:
+                    pass
+            if not turn_task.done():
+                turn_task.cancel()
+            raise
         except Exception as exc:
+            if on_cancel is not None:
+                try:
+                    on_cancel()
+                except Exception:
+                    pass
             if not turn_task.done():
                 turn_task.cancel()
             detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
             yield _format_sse("error", {"error": str(detail or "Ошибка потоковой генерации.")})
+        finally:
+            if not turn_task.done():
+                if on_cancel is not None:
+                    try:
+                        on_cancel()
+                    except Exception:
+                        pass
+                turn_task.cancel()
 
     return StreamingResponse(
         event_stream(),
@@ -271,35 +316,109 @@ def _build_sse_response(
 def _build_session_history_and_memory(
     existing_msgs: list[dict[str, Any]],
 ) -> tuple[list[dict[str, str]], dict[str, Any] | None]:
-    """Собирает краткую текстовую историю и структурированную память о применённой практике чата."""
+    """Собирает краткую текстовую историю и структурированную память о применённой и подготовленной практике чата."""
     latest_applied: dict[str, Any] | None = None
-    for m in reversed(existing_msgs or []):
+    best_applied_rank: tuple[float, int] = (-1.0, -1)
+    multi_topic_applied: dict[str, Any] | None = None
+    for idx, m in enumerate(existing_msgs or []):
         meta = m.get("meta") if isinstance(m, dict) else None
         if isinstance(meta, dict) and isinstance(meta.get("appliedPractice"), dict):
             ap = meta["appliedPractice"]
             if ap.get("courseId"):
-                latest_applied = ap
-                break
+                rank = (float(ap.get("appliedAt") or 0.0), idx)
+                if rank > best_applied_rank:
+                    best_applied_rank = rank
+                    latest_applied = ap
+                if isinstance(ap.get("addedTopicIds"), list) and len(ap["addedTopicIds"]) >= 2:
+                    multi_topic_applied = ap
+    if (
+        isinstance(latest_applied, dict)
+        and latest_applied.get("action") == "publish_assignment"
+        and not latest_applied.get("addedTopicIds")
+        and isinstance(multi_topic_applied, dict)
+        and str(multi_topic_applied.get("courseId") or "") == str(latest_applied.get("courseId") or "")
+    ):
+        latest_applied = {
+            **latest_applied,
+            "addedTopicIds": list(multi_topic_applied.get("addedTopicIds") or []),
+            "practiceModuleId": multi_topic_applied.get("moduleId") or latest_applied.get("moduleId") or "",
+        }
+
+    latest_proposed: dict[str, Any] | None = None
+    for m in reversed(existing_msgs or []):
+        if not isinstance(m, dict) or str(m.get("role") or "") != "assistant":
+            continue
+        meta = m.get("meta")
+        if not isinstance(meta, dict):
+            continue
+        cp = meta.get("courseProposal")
+        if isinstance(cp, dict) and str(cp.get("kind") or "assignment") == "assignment":
+            rec_cid = str(cp.get("recommendedCourseId") or "").strip()
+            rec_course = next(
+                (c for c in (cp.get("courses") or []) if isinstance(c, dict) and str(c.get("courseId") or "") == rec_cid),
+                None,
+            )
+            if rec_course is None and isinstance(cp.get("courses"), list) and cp["courses"]:
+                rec_course = cp["courses"][0] if isinstance(cp["courses"][0], dict) else None
+                rec_cid = str((rec_course or {}).get("courseId") or "")
+            rec_mid = str(cp.get("recommendedModuleId") or (rec_course or {}).get("recommendedModuleId") or "").strip()
+            rec_mod = next(
+                (
+                    mod
+                    for mod in ((rec_course or {}).get("modules") or [])
+                    if isinstance(mod, dict) and str(mod.get("id") or "") == rec_mid
+                ),
+                None,
+            )
+            latest_proposed = {
+                "messageId": str(m.get("id") or ""),
+                "courseId": rec_cid,
+                "courseTitle": str((rec_course or {}).get("title") or ""),
+                "moduleId": rec_mid,
+                "moduleTitle": str((rec_mod or {}).get("title") or ""),
+                "topic": str(cp.get("topic") or ""),
+                "groupName": str(cp.get("groupName") or ""),
+                "draftContent": dict(cp.get("draftContent") or {}) if isinstance(cp.get("draftContent"), dict) else {},
+                "requirements": [r for r in (meta.get("requirementsCard") or []) if isinstance(r, dict)],
+            }
+            break
 
     history: list[dict[str, str]] = []
     for m in (existing_msgs or [])[-8:]:
         role = str(m.get("role") or "")
         content = str(m.get("content") or "")
         meta = m.get("meta") if isinstance(m, dict) else None
-        if role == "assistant" and isinstance(meta, dict) and isinstance(meta.get("appliedPractice"), dict):
-            ap = meta["appliedPractice"]
-            if ap.get("courseId"):
+        if role == "assistant" and isinstance(meta, dict):
+            if isinstance(meta.get("appliedPractice"), dict) and meta["appliedPractice"].get("courseId"):
+                ap = meta["appliedPractice"]
                 note = (
                     f"[Применено в курс «{ap.get('courseTitle') or ''}» (course_id={ap.get('courseId')}), "
                     f"модуль «{ap.get('moduleTitle') or ''}» (module_id={ap.get('moduleId') or ''}), "
                     f"тема «{ap.get('topicTitle') or ''}» (topic_id={ap.get('topicId') or ''})]"
                 )
                 content = f"{content}\n{note}".strip()
+            elif isinstance(meta.get("courseProposal"), dict) and str(meta["courseProposal"].get("kind") or "assignment") == "assignment":
+                cp = meta["courseProposal"]
+                rec_cid = str(cp.get("recommendedCourseId") or "").strip()
+                rec_c = next(
+                    (c for c in (cp.get("courses") or []) if isinstance(c, dict) and str(c.get("courseId") or "") == rec_cid),
+                    None,
+                )
+                grp_s = str(cp.get("groupName") or "").strip()
+                grp_note = f" для {grp_s}" if grp_s else ""
+                note = (
+                    f"[Подготовлен план практики по «{cp.get('topic') or ''}»{grp_note}, "
+                    f"рекомендуемый курс «{(rec_c or {}).get('title') or ''}» (course_id={rec_cid}), ещё не добавлен в курс]"
+                )
+                content = f"{content}\n{note}".strip()
         if content:
             history.append({"role": role, "content": content})
 
     pending_publish_offer: dict[str, Any] | None = None
-    for m in reversed(existing_msgs or []):
+    pending_clarification: dict[str, Any] | None = None
+    msgs_list = list(existing_msgs or [])
+    for rev_idx in range(len(msgs_list) - 1, -1, -1):
+        m = msgs_list[rev_idx]
         if not isinstance(m, dict) or str(m.get("role") or "") != "assistant":
             continue
         meta = m.get("meta")
@@ -313,653 +432,35 @@ def _build_session_history_and_memory(
                 "courseTitle": str((rec_course or {}).get("title") or ""),
                 "totalHiddenCount": int(pp.get("totalHiddenCount") or 0),
             }
+        if isinstance(meta, dict) and bool(meta.get("needsClarification")) and isinstance(meta.get("courseChoices"), list) and meta.get("courseChoices"):
+            prev_user_txt = ""
+            if rev_idx > 0 and isinstance(msgs_list[rev_idx - 1], dict) and str(msgs_list[rev_idx - 1].get("role") or "") == "user":
+                prev_user_txt = str(msgs_list[rev_idx - 1].get("content") or "").strip()
+            pending_clarification = {
+                "origQuery": str(meta.get("origQuery") or prev_user_txt or "").strip(),
+                "courseChoices": [dict(c) for c in meta["courseChoices"] if isinstance(c, dict)],
+            }
         break
 
     memory: dict[str, Any] = {}
     if latest_applied:
         memory["appliedPractice"] = latest_applied
+    if latest_proposed:
+        memory["proposedPractice"] = latest_proposed
     if pending_publish_offer:
         memory["pendingPublishOffer"] = pending_publish_offer
+    if pending_clarification:
+        memory["pendingClarification"] = pending_clarification
     return history, (memory or None)
 
 
 def register_session_routes(router: APIRouter, settings: Settings) -> None:
     """Регистрирует эндпоинты состояния стенда, речи, RAG, чат-сессий, проектов и трасс."""
 
-    @router.get("/state")
-    async def get_state(request: Request) -> dict[str, Any]:
-        store, _, _, cfg = _components(request)
-        owner_id, scope, user_info = _resolve_context(request, settings)
-        return _build_state_payload(
-            store,
-            cfg,
-            owner_id,
-            scope,
-            user_info,
-            dsh_worker=_dsh_worker(request, settings),
-            settings=settings,
-        )
 
-    @router.get("/dsh-worker/status")
-    async def get_dsh_worker_status(request: Request) -> dict[str, Any]:
-        _components(request)
-        _resolve_context(request, settings)
-        worker = _dsh_worker(request, settings)
-        return {"ok": True, **worker.status()}
-
-    @router.post("/dsh-worker/run")
-    async def run_dsh_worker_turn(request: Request, body: DshWorkerRunRequest) -> dict[str, Any]:
-        _components(request)
-        owner_id, _, _ = _resolve_context(request, settings)
-        worker = _dsh_worker(request, settings)
-        st = worker.status()
-        if not st.get("enabled") or not st.get("ready"):
-            raise HTTPException(
-                status_code=503,
-                detail="Изолированный воркер DeepSeek Harness недоступен (проверьте DSH_WORKER_ENABLED и API-ключ).",
-            )
-        sid = str(body.sessionId or f"dsh-{uuid.uuid4().hex[:8]}").strip()
-        res = await worker.run_session_turn(
-            owner_id=owner_id,
-            session_id=sid,
-            prompt=body.prompt,
-            files=body.files or None,
-            timeout_sec=body.timeoutSec,
-        )
-        return res
-
-    @router.post("/dsh-worker/sessions/{session_id}/compact")
-    async def compact_dsh_worker_session(request: Request, session_id: str) -> dict[str, Any]:
-        store, _, _, cfg = _components(request)
-        owner_id, _, _ = _resolve_context(request, settings)
-        sess = store.get_work_session(session_id, owner_id=owner_id)
-        if not sess:
-            raise HTTPException(status_code=404, detail=f"Рабочая задача «{session_id}» не найдена.")
-        worker = _dsh_worker(request, settings)
-        return await worker.compact_session(
-            owner_id=owner_id,
-            session_id=session_id,
-            agent_mode="work",
-            model_id=sess.get("model"),
-            ta_cfg=cfg,
-        )
-
-    @router.get("/dsh-worker/usage")
-    async def get_dsh_worker_usage(request: Request) -> dict[str, Any]:
-        store, _, _, _ = _components(request)
-        owner_id, _, _ = _resolve_context(request, settings)
-        return {
-            "ok": True,
-            "window5h": store.summarize_usage(owner_id, window_hours=5.0),
-            "window7d": store.summarize_usage(owner_id, window_hours=168.0),
-            "total": store.summarize_usage(owner_id),
-            "recent": store.list_usage_logs(owner_id, limit=20),
-        }
-
-    @router.get("/usage")
-    async def get_usage(
-        request: Request,
-        sessionId: str | None = Query(default=None),
-        mode: str = Query(default="chat"),
-        model: str | None = Query(default=None),
-    ) -> dict[str, Any]:
-        store, _, orch, cfg = _components(request)
-        owner_id, _, _ = _resolve_context(request, settings)
-        base_usage = await orch.check_usage()
-        w5 = store.summarize_usage(owner_id, window_hours=5.0)
-        w7 = store.summarize_usage(owner_id, window_hours=168.0)
-        tot = store.summarize_usage(owner_id)
-        sub = store.get_subscription(owner_id)
-        quota = build_quota_summary(sub["planId"], w5, w7)
-        spec = cfg.resolve_model_spec(model)
-        ctx_win = int(getattr(spec, "context_window", 128_000) or 128_000) if spec is not None else 128_000
-        clean_sid = str(sessionId or "").strip()
-        is_work_mode = str(mode or "").strip().lower() == "work"
-        eff_sid = ""
-        if clean_sid:
-            eff_sid = f"chat-{clean_sid}" if not is_work_mode and not clean_sid.startswith("chat-") else clean_sid
-        ctx_usage = store.get_session_context_usage(owner_id, eff_sid) if eff_sid else {"usedTokens": 0}
-        used_tokens = int(ctx_usage.get("usedTokens") or 0)
-        if used_tokens <= 0 and clean_sid:
-            msgs = (
-                store.list_work_messages(clean_sid, owner_id=owner_id)
-                if is_work_mode
-                else store.list_chat_messages(clean_sid, owner_id=owner_id)
-            )
-            if msgs:
-                total_chars = sum(len(str(m.get("content") or "")) for m in msgs)
-                used_tokens = max(1200, total_chars // 3 + 1200)
-        used_pct = min(100, int(round((used_tokens / ctx_win) * 100))) if (used_tokens > 0 and ctx_win > 0) else 0
-        if used_tokens > 0 and used_pct == 0:
-            used_pct = 1
-        base_usage["dshUsage"] = {
-            "window5h": w5,
-            "window7d": w7,
-            "total": tot,
-        }
-        base_usage["subscription"] = sub
-        base_usage["quota"] = quota
-        base_usage["context"] = {
-            "modelId": str(model or ""),
-            "usedTokens": used_tokens,
-            "contextWindow": ctx_win,
-            "usedPct": used_pct,
-            "remainingPct": max(0, 100 - used_pct),
-        }
-        return base_usage
-
-    def _subscription_snapshot(request: Request, store: Any, cfg: Any, owner_id: str) -> dict[str, Any]:
-        worker = _dsh_worker(request, settings)
-        dsh_ready = bool((worker.status() or {}).get("ready"))
-        sub = store.get_subscription(owner_id)
-        w5 = store.summarize_usage(owner_id, window_hours=5.0)
-        w7 = store.summarize_usage(owner_id, window_hours=168.0)
-        quota = build_quota_summary(sub["planId"], w5, w7)
-        avail = decorate_available_models(cfg.available_models_public(dsh_ready=dsh_ready), sub["planId"])
-        plans = list_paid_plans_public(sub["planId"], avail)
-        return {
-            "subscription": {**sub, "quota": quota},
-            "quota": quota,
-            "plans": plans,
-            "availableModels": avail,
-            "defaultModelId": cfg.default_model_id,
-        }
-
-    @router.get("/subscription")
-    async def get_subscription_route(request: Request) -> dict[str, Any]:
-        store, _, _, cfg = _components(request)
-        owner_id, _, _ = _resolve_context(request, settings)
-        snap = _subscription_snapshot(request, store, cfg, owner_id)
-        pay_cfg = getattr(settings, "payments", None)
-        return {
-            "ok": True,
-            **snap,
-            "paymentProvider": getattr(pay_cfg, "active_provider", "demo"),
-            "demoActivationAllowed": _is_subscription_demo_allowed(settings),
-        }
-
-    @router.post("/subscription/checkout")
-    async def checkout_subscription_route(
-        request: Request,
-        body: SubscriptionCheckoutRequest,
-    ) -> dict[str, Any]:
-        store, _, _, cfg = _components(request)
-        owner_id, _, user_info = _resolve_context(request, settings)
-        raw_plan = str(body.planId or "").strip().lower()
-        if raw_plan not in SUBSCRIPTION_PLANS:
-            raise HTTPException(status_code=400, detail="Неизвестный тариф подписки.")
-        plan = get_plan(raw_plan)
-        demo_allowed = _is_subscription_demo_allowed(settings)
-
-        if raw_plan == "free":
-            if not demo_allowed:
-                raise HTTPException(
-                    status_code=400,
-                    detail="Сброс подписки на бесплатный план доступен только в демо-режиме.",
-                )
-            store.set_subscription(owner_id, "free", price_rub=0, provider="free")
-            snap = _subscription_snapshot(request, store, cfg, owner_id)
-            return {"ok": True, "activated": True, "mode": "demo", **snap}
-
-        pay_cfg = getattr(settings, "payments", None)
-        if not demo_allowed and pay_cfg is not None and pay_cfg.active_provider == "pally":
-            pally = getattr(request.app.state, "pally", None)
-            if pally is None:
-                pally = PallyClient(
-                    pay_cfg,
-                    payouts_cfg=getattr(settings, "payouts", None),
-                    http_getter=lambda: getattr(request.app.state, "http", None),
-                )
-                request.app.state.pally = pally
-            method = "card" if str(body.method or "").strip().lower() == "card" else "sbp"
-            uid_num = int((user_info or {}).get("id") or 0)
-            intent_id = f"sub-{uuid.uuid4().hex[:10]}"
-            try:
-                pl_res = await pally.create_bill(
-                    intent_id=intent_id,
-                    user_id=uid_num,
-                    amount_rub=int(plan["priceRub"]),
-                    total_rub=int(plan["priceRub"]),
-                    method=method,
-                    custom_payload=f"sub:{owner_id}:{raw_plan}",
-                    description=f"Подписка «Вектор ИИ · {plan['name']}» на 30 дней",
-                    name=f"Подписка «{plan['name']}»",
-                )
-            except PallyError as exc:
-                raise HTTPException(
-                    status_code=exc.status,
-                    detail={"code": exc.code, "message": exc.message},
-                ) from exc
-            return {
-                "ok": True,
-                "activated": False,
-                "mode": "pally",
-                "provider": "pally",
-                "paymentId": pl_res.get("providerPaymentId"),
-                "confirmationUrl": pl_res.get("confirmationUrl"),
-                "plan": plan,
-            }
-
-        if not demo_allowed and pay_cfg is not None and pay_cfg.active_provider == "yookassa":
-            yk = getattr(request.app.state, "yookassa", None)
-            if yk is None:
-                yk = YooKassaClient(
-                    pay_cfg,
-                    http_getter=lambda: getattr(request.app.state, "http", None),
-                )
-                request.app.state.yookassa = yk
-            method = "card" if str(body.method or "").strip().lower() == "card" else "sbp"
-            uid_num = int((user_info or {}).get("id") or 0)
-            intent_id = f"sub-{uuid.uuid4().hex[:10]}"
-            idem_key = f"sub-{owner_id}-{raw_plan}-{uuid.uuid4().hex[:12]}"
-            base_url = public_base_url(request, settings)
-            ret_rel = sanitize_next_url(body.returnPath, default_url="/teacher")
-            try:
-                yk_res = await yk.create_payment(
-                    intent_id=intent_id,
-                    user_id=uid_num,
-                    amount_rub=int(plan["priceRub"]),
-                    fee_rub=0,
-                    total_rub=int(plan["priceRub"]),
-                    method=method,
-                    idempotency_key=idem_key,
-                    return_url=f"{base_url}{ret_rel}",
-                    customer_email=str(body.receiptEmail or "").strip() or None,
-                    description=f"Подписка «Вектор ИИ · {plan['name']}» на 30 дней",
-                )
-            except YooKassaError as exc:
-                raise HTTPException(
-                    status_code=exc.status_code,
-                    detail={"code": exc.code, "message": exc.message},
-                ) from exc
-            return {
-                "ok": True,
-                "activated": False,
-                "mode": "yookassa",
-                "provider": "yookassa",
-                "paymentId": yk_res.get("providerPaymentId"),
-                "confirmationUrl": yk_res.get("confirmationUrl"),
-                "plan": plan,
-            }
-
-        if not demo_allowed:
-            raise HTTPException(
-                status_code=503,
-                detail="Платёжный шлюз для оформления подписок не настроен.",
-            )
-
-        store.set_subscription(
-            owner_id,
-            plan["id"],
-            price_rub=int(plan["priceRub"]),
-            provider="demo",
-            duration_days=30,
-        )
-        snap = _subscription_snapshot(request, store, cfg, owner_id)
-        return {"ok": True, "activated": True, "mode": "demo", **snap}
-
-    @router.get("/models")
-    async def get_models(request: Request) -> dict[str, Any]:
-        _, _, orch, _ = _components(request)
-        return await orch.list_models()
-
-    def _guard_ta_ai_media(req: Request, bucket: str) -> None:
-        user = current_user(req, settings)
-        if user is None and not settings.dev_demo_mode:
-            raise HTTPException(status_code=401, detail="Требуется авторизация.")
-        limiter = getattr(req.app.state, "limiter", None)
-        if limiter is None:
-            limiter = RateLimiter(db_getter=lambda: getattr(req.app.state, "db", None))
-            req.app.state.limiter = limiter
-        actor = f"u:{user.id}" if user is not None else f"ip:{client_ip(req)}"
-        limiter.check(f"ta:{bucket}:{actor}", limit=30, window_sec=60)
-
-    @router.post("/audio/transcriptions")
-    async def transcribe_audio_route(
-        request: Request,
-        file: UploadFile = File(...),
-        model: str | None = Form(default=None),
-    ) -> dict[str, Any]:
-        _guard_ta_ai_media(request, "asr")
-        _, _, orch, _ = _components(request)
-        audio_bytes = await file.read()
-        if not audio_bytes:
-            raise HTTPException(status_code=400, detail="Пустой аудиофайл.")
-        if len(audio_bytes) > 15 * 1024 * 1024:
-            raise HTTPException(status_code=413, detail="Аудиофайл превышает лимит 15 МБ.")
-        return await orch.transcribe_audio(
-            audio_bytes=audio_bytes,
-            filename=file.filename or "speech.wav",
-            content_type=file.content_type or "audio/wav",
-            model=model,
-        )
-
-    @router.post("/audio/speech")
-    async def synthesize_speech_route(request: Request, payload: SpeechRequest) -> Response:
-        _guard_ta_ai_media(request, "tts")
-        _, _, orch, _ = _components(request)
-        res = await orch.synthesize_speech(
-            text=payload.input,
-            voice=payload.voice,
-            response_format=payload.response_format,
-            model=payload.model,
-        )
-        if not res.get("ok"):
-            status_code = 503 if not res.get("configured", True) else 502
-            raise HTTPException(status_code=status_code, detail=res.get("error") or "Ошибка синтеза речи.")
-        return Response(
-            content=res["audio"],
-            media_type=res["contentType"],
-            headers={
-                "Cache-Control": "no-store",
-                "X-Speech-Model": str(res.get("model") or "GigaChat/SaluteSpeech"),
-            },
-        )
-
-    @router.post("/embeddings")
-    async def create_embeddings_route(request: Request, payload: EmbeddingsRequest) -> dict[str, Any]:
-        _guard_ta_ai_media(request, "emb")
-        _, _, orch, _ = _components(request)
-        return await orch.create_embeddings(inputs=payload.input, model=payload.model)
-
-    @router.post("/rag-search")
-    async def system_rag_search_route(request: Request, payload: RagSearchRequest) -> dict[str, Any]:
-        store, _, orch, _ = _components(request)
-        owner_id, _, _ = _resolve_context(request, settings)
-        return await run_system_rag_search(
-            store=store,
-            orchestrator=orch,
-            owner_id=owner_id,
-            query=payload.query,
-            main_db_path=settings.db_path,
-            limit=payload.limit,
-            scope=payload.scope,
-            include_proposal=payload.includeProposal,
-        )
-
-    @router.post("/task-proposal")
-    async def task_proposal_route(request: Request, payload: TaskProposalRequest) -> dict[str, Any]:
-        store, _, _, _ = _components(request)
-        owner_id, _, _ = _resolve_context(request, settings)
-        return build_assignment_proposal(
-            store=store,
-            owner_id=owner_id,
-            query=payload.query,
-            course_query=payload.courseQuery,
-        )
-
-    @router.post("/course-proposals/apply")
-    async def apply_course_proposal_route(request: Request, body: ApplyCourseProposalRequest) -> dict[str, Any]:
-        store, _, _, _ = _components(request)
-        owner_id, _, _ = _resolve_context(request, settings)
-        try:
-            payload = body.model_dump()
-            if (
-                not payload.get("topicsPlan")
-                and body.proposalKind == "assignment"
-                and (body.action == "create_new_course" or body.placementMode == "new_topic")
-                and body.sessionId
-            ):
-                stored_dc = store.get_session_message_proposal_draft(
-                    body.sessionId,
-                    owner_id=owner_id,
-                    session_mode=body.sessionMode or "chat",
-                    message_id=body.messageId or None,
-                )
-                stored_tp = stored_dc.get("topicsPlan") if isinstance(stored_dc, dict) else None
-                if isinstance(stored_tp, list) and stored_tp:
-                    stored_title = str(stored_dc.get("topicTitle") or "").strip()
-                    req_title = str(body.topicTitle or "").strip()
-                    if not req_title or not stored_title or req_title == stored_title:
-                        payload["topicsPlan"] = stored_tp
-
-            res = apply_course_proposal(
-                store=store,
-                owner_id=owner_id,
-                payload=payload,
-            )
-            if body.sessionId and isinstance(res, dict) and res.get("ok"):
-                applied_mem = {
-                    "ok": True,
-                    "action": res.get("action") or body.action,
-                    "placementMode": res.get("placementMode") or body.placementMode,
-                    "courseId": res.get("courseId") or body.courseId,
-                    "courseTitle": res.get("courseTitle") or "",
-                    "moduleId": res.get("moduleId") or body.moduleId,
-                    "moduleTitle": res.get("moduleTitle") or body.moduleTitle,
-                    "topicId": res.get("topicId") or body.topicId,
-                    "topicTitle": res.get("topicTitle") or body.topicTitle,
-                    "homeworkTopicId": res.get("homeworkTopicId") or "",
-                    "homeworkTopicTitle": res.get("homeworkTopicTitle") or "",
-                    "addedTopicsCount": len(res.get("addedTopics") or []),
-                    "stepTitle": res.get("stepTitle") or body.stepTitle,
-                    "groupName": res.get("groupName") or body.groupName,
-                    "tab": res.get("tab") or "program",
-                    "summary": res.get("summary") or "",
-                }
-                store.record_session_applied_practice(
-                    body.sessionId,
-                    owner_id=owner_id,
-                    session_mode=body.sessionMode or "chat",
-                    message_id=body.messageId or None,
-                    applied=applied_mem,
-                )
-            return res
-        except (LookupError, PermissionError, ValueError) as exc:
-            raise _translate_store_err(exc) from exc
-
-    @router.post("/publish-assignment/apply")
-    async def apply_publish_assignment_route(request: Request, body: ApplyPublishAssignmentRequest) -> dict[str, Any]:
-        store, _, _, _ = _components(request)
-        owner_id, _, _ = _resolve_context(request, settings)
-        try:
-            res = apply_publish_assignment(
-                store=store,
-                owner_id=owner_id,
-                payload=body.model_dump(),
-            )
-            if body.sessionId and isinstance(res, dict) and res.get("ok"):
-                pub_mem = {
-                    "ok": True,
-                    "courseId": res.get("courseId") or body.courseId,
-                    "courseTitle": res.get("courseTitle") or "",
-                    "moduleId": res.get("moduleId") or body.moduleId,
-                    "moduleTitle": res.get("moduleTitle") or "",
-                    "topicId": res.get("topicId") or body.topicId,
-                    "topicTitle": res.get("topicTitle") or "",
-                    "scope": res.get("scope") or body.scope,
-                    "groupName": res.get("groupName") or body.groupName,
-                    "tab": "program",
-                    "summary": res.get("summary") or "",
-                }
-                store.record_session_published_assignment(
-                    body.sessionId,
-                    owner_id=owner_id,
-                    session_mode=body.sessionMode or "chat",
-                    message_id=body.messageId or None,
-                    published=pub_mem,
-                )
-            return res
-        except (LookupError, PermissionError, ValueError) as exc:
-            raise _translate_store_err(exc) from exc
-
-    @router.post("/announcements/send-chat")
-    async def send_announcement_chat_route(
-        request: Request,
-        body: SendAnnouncementChatRequest,
-    ) -> dict[str, Any]:
-        store, _, _, _ = _components(request)
-        owner_id, scope, user_info = _resolve_context(request, settings)
-        sender_name = "Преподаватель (демо)"
-        if scope == "workspace" and user_info:
-            sender_name = str(user_info.get("name") or "Преподаватель")
-        try:
-            res = send_announcement_to_group_chat(
-                store=store,
-                owner_id=owner_id,
-                payload=body.model_dump(),
-                sender_name=sender_name,
-            )
-            if body.sessionId and isinstance(res, dict) and res.get("ok"):
-                eff_cid = res.get("courseId") or body.courseId
-                eff_grp = res.get("groupName") or body.groupName
-                sent_meta = {
-                    "ok": True,
-                    "courseId": eff_cid,
-                    "courseTitle": res.get("courseTitle") or "",
-                    "groupName": eff_grp,
-                    "displayName": res.get("displayName") or body.groupName,
-                    "selectedGroupKey": f"{eff_cid}::{eff_grp}",
-                    "topic": body.topic,
-                    "eventDate": body.eventDate,
-                    "deadline": body.deadline,
-                    "body": (res.get("message") or {}).get("body") or body.body,
-                    "messageId": (res.get("message") or {}).get("id") or "",
-                    "summary": res.get("summary") or "",
-                }
-                store.record_session_sent_announcement(
-                    body.sessionId,
-                    owner_id=owner_id,
-                    session_mode=body.sessionMode or "chat",
-                    message_id=body.messageId or None,
-                    sent=sent_meta,
-                )
-            return res
-        except (LookupError, PermissionError, ValueError) as exc:
-            raise _translate_store_err(exc) from exc
-
-    @router.get("/mcp/tools")
-    async def list_mcp_tools_route(request: Request, mode: str = Query(default="work")) -> dict[str, Any]:
-        _components(request)
-        _resolve_context(request, settings)
-        return {"ok": True, "tools": list_mcp_tools(agent_mode=mode)}
-
-    @router.post("/mcp")
-    async def mcp_jsonrpc_route(request: Request) -> dict[str, Any]:
-        _, tools, _, _ = _components(request)
-        owner_id, _, _ = _resolve_context(request, settings)
-        try:
-            payload = await request.json()
-        except Exception:
-            payload = {}
-        if not isinstance(payload, dict):
-            payload = {}
-        return handle_mcp_jsonrpc(
-            payload,
-            tools=tools,
-            owner_id=owner_id,
-            request_id=f"req-{uuid.uuid4().hex[:8]}",
-            trace_id=f"tr-{uuid.uuid4().hex[:8]}",
-        )
-
-    @router.post("/workspace/starter-course")
-    async def create_starter_course(request: Request) -> dict[str, Any]:
-        store, _, _, cfg = _components(request)
-        owner_id, scope, user_info = _resolve_context(request, settings)
-        if user_info is None or scope != "workspace":
-            raise HTTPException(
-                status_code=401 if user_info is None else 400,
-                detail="Стартовый курс создаётся только в авторизованном личном кабинете преподавателя.",
-            )
-        existing = store.list_courses(owner_id=owner_id)
-        if not existing:
-            cid = f"ws-{uuid.uuid4().hex[:6]}"
-            store.create_course(
-                course_id=cid,
-                title="Мой первый курс",
-                description="Персональный курс преподавателя: теория, практика и задания с ИИ.",
-                groups=["Группа-1"],
-                owner_id=owner_id,
-                template_steps=[
-                    {
-                        "id": f"{cid}-intro",
-                        "kind": "theory",
-                        "badge": "Модуль 1",
-                        "title": "Вводное занятие и регламент курса",
-                        "blocks": [{"type": "p", "text": "Изучите цели курса и требования к практическим заданиям."}],
-                    },
-                    {
-                        "id": f"{cid}-check",
-                        "kind": "practice",
-                        "qtype": "single",
-                        "badge": "Мини-проверка",
-                        "title": "Контроль освоения темы",
-                        "prompt": "Готовы приступить к выполнению практического задания?",
-                        "options": ["Да, приступаю", "Нужна консультация"],
-                        "answer": 0,
-                    },
-                ],
-            )
-            store.add_material(
-                course_id=cid,
-                doc_id=f"{cid}-manual",
-                doc_title="Рабочая программа курса «Мой первый курс»",
-                section="Практика 1",
-                title="Базовая практика и критерии оценки",
-                content_md="Выполните практическое задание, оформите решение и приложите краткий комментарий по результатам.",
-                deliverable_format="Файл отчёта или исходный код (.sql / .py / .pdf)",
-                rubric=[
-                    {"name": "Корректность решения", "maxPoints": 6},
-                    {"name": "Пояснение и оформление", "maxPoints": 4},
-                ],
-                priority=10,
-            )
-            now_dt = datetime.now(ZoneInfo(cfg.tz_name))
-            lesson_date = now_dt.date()
-            while lesson_date.weekday() >= 5:
-                lesson_date += timedelta(days=1)
-            store.create_lesson(
-                course_id=cid,
-                group_name="Группа-1",
-                date_iso=lesson_date.isoformat(),
-                start_time="10:00",
-                end_time="11:30",
-                topic="Вводная практика курса",
-                kind="практика",
-                room="аудитория А-101",
-                owner_id=owner_id,
-            )
-        return _build_state_payload(store, cfg, owner_id, scope, user_info, dsh_worker=_dsh_worker(request, settings), settings=settings)
-
-    @router.post("/demo/reset")
-    async def demo_reset(request: Request) -> dict[str, Any]:
-        store, _, _, cfg = _components(request)
-        owner_id, scope, user_info = _resolve_context(request, settings)
-        if scope != "demo":
-            raise HTTPException(
-                status_code=400,
-                detail="Сброс и тумблеры стенда доступны только в режиме «Демо-стенд Кейса №3».",
-            )
-        summary = seed_demo_stand(
-            store,
-            reset=True,
-            stand_now_iso=cfg.stand_now_iso,
-            presentations_dir=cfg.presentations_dir,
-        )
-        payload = _build_state_payload(store, cfg, owner_id, scope, user_info, dsh_worker=_dsh_worker(request, settings), settings=settings)
-        payload["resetSummary"] = summary
-        return payload
-
-    @router.post("/demo/toggles")
-    async def demo_toggles(request: Request, body: DemoTogglesRequest) -> dict[str, Any]:
-        store, _, _, _ = _components(request)
-        owner_id, scope, _ = _resolve_context(request, settings)
-        if scope != "demo":
-            raise HTTPException(
-                status_code=400,
-                detail="Сброс и тумблеры стенда доступны только в режиме «Демо-стенд Кейса №3».",
-            )
-        if body.pdfConflict is not None:
-            set_pdf_conflict(store, bool(body.pdfConflict))
-        if body.promptInjection is not None:
-            set_prompt_injection(store, bool(body.promptInjection))
-        if body.scheduleOutage is not None:
-            set_schedule_outage(store, bool(body.scheduleOutage))
-        return {
-            "ok": True,
-            "standState": store.get_stand_state(),
-            "materials": store.list_materials(owner_id=owner_id),
-        }
+    register_dsh_billing_routes(router, settings)
+    register_proposal_routes(router, settings)
+    register_projects_remote_routes(router, settings)
 
     @router.post("/chat")
     async def agent_chat(request: Request, body: ChatRequest) -> dict[str, Any]:
@@ -1242,6 +743,32 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
             on_event=on_event,
         )
 
+    def _attach_publish_preview_version(store: Any, owner_id: str, session_id: str, res: dict[str, Any]) -> None:
+        if not isinstance(res, dict) or not isinstance(res.get("publishProposal"), dict):
+            return
+        pp = res["publishProposal"]
+        mt = pp.get("memoryTarget")
+        if not isinstance(mt, dict) or not mt.get("courseId"):
+            return
+        key_part = str(mt.get("proposalMessageId") or mt.get("topicId") or mt.get("stepTitle") or "mem").strip()
+        preview_key = f"{owner_id}:{session_id}:{mt.get('courseId')}:{key_part}"
+        reg = store.register_chat_publish_preview(
+            owner_id=owner_id,
+            session_id=session_id,
+            preview_key=preview_key,
+            title=str(mt.get("topicTitle") or mt.get("stepTitle") or ""),
+            content_md=str(mt.get("contentMd") or mt.get("stepTitle") or ""),
+            deadline=str(mt.get("deadline") or pp.get("deadline") or ""),
+        )
+        pp["previewKey"] = reg["previewKey"]
+        pp["previewToken"] = reg["previewToken"]
+        pp["version"] = reg["version"]
+        pp["previewStatus"] = reg["status"]
+        if reg.get("contentMd") and not mt.get("contentMd"):
+            mt["contentMd"] = reg["contentMd"]
+        if reg.get("deadline") and not mt.get("deadline"):
+            mt["deadline"] = reg["deadline"]
+
     def _finalize_chat_turn(
         store: Any,
         owner_id: str,
@@ -1251,13 +778,14 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
         res: dict[str, Any],
     ) -> dict[str, Any]:
         sid = sess["id"]
+        _attach_publish_preview_version(store, owner_id, sid, res)
         reply_text = str(res.get("reply") or res.get("error") or "Готово.")
         store.add_chat_message(
             sid,
             owner_id=owner_id,
             role="assistant",
             content=reply_text,
-            model_label="Локально" if body.forceLocal else body.modelLabel,
+            model_label="Локально" if body.forceLocal else str(res.get("modelDisplayLabel") or body.modelLabel),
             meta=_build_assistant_meta(res, user_text, force_local=body.forceLocal),
         )
         if body.model and body.model != sess.get("model"):
@@ -1379,271 +907,6 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
         except (LookupError, PermissionError, ValueError) as exc:
             raise _translate_store_err(exc) from exc
 
-    @router.get("/work-projects")
-    async def list_work_projects(request: Request) -> dict[str, Any]:
-        store, _, _, _ = _components(request)
-        owner_id, _, _ = _resolve_context(request, settings)
-        return {"ok": True, "projects": store.list_work_projects(owner_id=owner_id)}
-
-    @router.post("/work-projects")
-    async def create_work_project(request: Request, body: CreateWorkProjectRequest) -> dict[str, Any]:
-        store, _, _, _ = _components(request)
-        owner_id, _, _ = _resolve_context(request, settings)
-        try:
-            proj = store.create_work_project(
-                owner_id=owner_id,
-                title=body.title,
-                description=body.description,
-                instructions=body.instructions,
-                course_id=body.courseId,
-                color=body.color,
-                source_mode=body.sourceMode,
-                files=body.files,
-                remote_config=body.remoteConfig,
-                is_pinned=body.isPinned,
-            )
-            return {"ok": True, "project": proj}
-        except (LookupError, PermissionError, ValueError) as exc:
-            raise _translate_store_err(exc) from exc
-
-    def _remote_tokens_and_transport(store: Any, tools: Any, owner_id: str) -> tuple[str, str, Any]:
-        gd_conn = store.get_remote_connection(owner_id, "gdrive", include_tokens=True)
-        transport = getattr(tools, "_remote_http_transport", None)
-        gd_tok = refresh_gdrive_access_token_if_needed(
-            gd_conn,
-            client_id=settings.google.client_id,
-            client_secret=settings.google.client_secret,
-            store=store,
-            owner_id=owner_id,
-            transport=transport,
-        )
-        gh_conn = store.get_remote_connection(owner_id, "github", include_tokens=True)
-        gh_tok = str((gh_conn or {}).get("accessToken") or "")
-        return gd_tok, gh_tok, transport
-
-    @router.get("/remote/status")
-    async def get_remote_status(request: Request) -> dict[str, Any]:
-        store, _, _, _ = _components(request)
-        owner_id, _, _ = _resolve_context(request, settings)
-        return {
-            "ok": True,
-            "connections": store.list_remote_connections(owner_id),
-            "oauth": {
-                "google": bool(settings.google.enabled),
-                "github": bool(settings.github.enabled),
-            },
-        }
-
-    @router.post("/remote/disconnect")
-    async def disconnect_remote_provider(request: Request, body: RemoteDisconnectRequest) -> dict[str, Any]:
-        store, _, _, _ = _components(request)
-        owner_id, _, _ = _resolve_context(request, settings)
-        removed = store.delete_remote_connection(owner_id, body.provider)
-        return {
-            "ok": True,
-            "removed": removed,
-            "connections": store.list_remote_connections(owner_id),
-        }
-
-    @router.get("/remote/gdrive/files")
-    async def list_remote_gdrive_files(
-        request: Request,
-        folder_id: str = Query(default="", max_length=120),
-        q: str = Query(default="", max_length=120),
-        limit: int = Query(default=25, ge=1, le=50),
-    ) -> dict[str, Any]:
-        store, tools, _, _ = _components(request)
-        owner_id, _, _ = _resolve_context(request, settings)
-        gd_tok, _, transport = _remote_tokens_and_transport(store, tools, owner_id)
-        try:
-            res = await asyncio.to_thread(
-                gdrive_list_files,
-                access_token=gd_tok,
-                folder_id=folder_id,
-                query=q,
-                limit=limit,
-                transport=transport,
-            )
-            return res
-        except RemoteSourceError as exc:
-            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
-
-    @router.post("/remote/gdrive/import")
-    async def import_remote_gdrive(request: Request, body: RemoteGDriveImportRequest) -> dict[str, Any]:
-        store, tools, _, _ = _components(request)
-        owner_id, _, _ = _resolve_context(request, settings)
-        gd_tok, _, transport = _remote_tokens_and_transport(store, tools, owner_id)
-        try:
-            res = await asyncio.to_thread(
-                gdrive_import_source,
-                url_or_id=body.urlOrId,
-                access_token=gd_tok,
-                transport=transport,
-            )
-            return res
-        except RemoteSourceError as exc:
-            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
-
-    @router.get("/remote/github/repos")
-    async def list_remote_github_repos(
-        request: Request,
-        q: str = Query(default="", max_length=120),
-        limit: int = Query(default=25, ge=1, le=50),
-    ) -> dict[str, Any]:
-        store, tools, _, _ = _components(request)
-        owner_id, _, _ = _resolve_context(request, settings)
-        _, gh_tok, transport = _remote_tokens_and_transport(store, tools, owner_id)
-        try:
-            res = await asyncio.to_thread(
-                github_list_repos,
-                access_token=gh_tok,
-                query=q,
-                limit=limit,
-                transport=transport,
-            )
-            return res
-        except RemoteSourceError as exc:
-            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
-
-    @router.post("/remote/github/import")
-    async def import_remote_github(request: Request, body: RemoteGitHubImportRequest) -> dict[str, Any]:
-        store, tools, _, _ = _components(request)
-        owner_id, _, _ = _resolve_context(request, settings)
-        _, gh_tok, transport = _remote_tokens_and_transport(store, tools, owner_id)
-        try:
-            res = await asyncio.to_thread(
-                github_import_repo,
-                repo_ref=body.repo,
-                branch=body.branch,
-                subpath=body.subpath,
-                access_token=gh_tok,
-                transport=transport,
-            )
-            return res
-        except RemoteSourceError as exc:
-            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
-
-    @router.post("/work-projects/reorder")
-    async def reorder_work_projects_route(
-        request: Request, body: ReorderItemsRequest
-    ) -> dict[str, Any]:
-        store, _, _, _ = _components(request)
-        owner_id, _, _ = _resolve_context(request, settings)
-        projects = store.reorder_work_projects(body.orderedIds, owner_id=owner_id)
-        return {"ok": True, "projects": projects}
-
-    @router.get("/work-projects/{project_id}")
-    async def get_work_project(request: Request, project_id: str) -> dict[str, Any]:
-        store, _, _, _ = _components(request)
-        owner_id, _, _ = _resolve_context(request, settings)
-        try:
-            proj = store.get_work_project(project_id, owner_id=owner_id)
-            if not proj:
-                raise LookupError(f"Проект «{project_id}» не найден.")
-            sessions = store.list_work_sessions(owner_id=owner_id, project_id=project_id)
-            return {"ok": True, "project": proj, "sessions": sessions}
-        except (LookupError, PermissionError, ValueError) as exc:
-            raise _translate_store_err(exc) from exc
-
-    @router.patch("/work-projects/{project_id}")
-    async def patch_work_project(
-        request: Request, project_id: str, body: PatchWorkProjectRequest
-    ) -> dict[str, Any]:
-        store, _, _, _ = _components(request)
-        owner_id, _, _ = _resolve_context(request, settings)
-        try:
-            proj = store.update_work_project(
-                project_id,
-                owner_id=owner_id,
-                title=body.title,
-                description=body.description,
-                instructions=body.instructions,
-                course_id=body.courseId,
-                clear_course=body.clearCourse,
-                color=body.color,
-                source_mode=body.sourceMode,
-                files=body.files,
-                remote_config=body.remoteConfig,
-                is_pinned=body.isPinned,
-            )
-            return {"ok": True, "project": proj}
-        except (LookupError, PermissionError, ValueError) as exc:
-            raise _translate_store_err(exc) from exc
-
-    @router.post("/work-projects/{project_id}/sync-remote")
-    async def sync_work_project_remote(request: Request, project_id: str) -> dict[str, Any]:
-        store, tools, _, _ = _components(request)
-        owner_id, _, _ = _resolve_context(request, settings)
-        try:
-            cur = store.get_work_project(project_id, owner_id=owner_id, include_file_contents=True)
-            if not cur:
-                raise LookupError(f"Проект «{project_id}» не найден.")
-        except (LookupError, PermissionError, ValueError) as exc:
-            raise _translate_store_err(exc) from exc
-
-        rc = dict(cur.get("remoteConfig") or {})
-        gd_tok, gh_tok, transport = _remote_tokens_and_transport(store, tools, owner_id)
-        existing_map = dict(cur.get("filesContent") or {})
-        merged: dict[str, dict[str, Any]] = {
-            name: {"name": name, "content": content, "size": len(str(content).encode("utf-8", errors="ignore"))}
-            for name, content in existing_map.items()
-        }
-        synced_any = False
-
-        if isinstance(rc.get("gdrive"), dict) and (rc["gdrive"].get("url") or rc["gdrive"].get("id")):
-            try:
-                gd_ref = str(rc["gdrive"].get("url") or rc["gdrive"].get("id"))
-                gd_res = await asyncio.to_thread(
-                    gdrive_import_source,
-                    url_or_id=gd_ref,
-                    access_token=gd_tok,
-                    transport=transport,
-                )
-                rc["gdrive"] = gd_res["source"]
-                for f in gd_res.get("files") or []:
-                    merged[f["name"]] = f
-                synced_any = True
-            except RemoteSourceError as exc:
-                raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
-
-        if isinstance(rc.get("github"), dict) and (rc["github"].get("repo") or rc["github"].get("url")):
-            try:
-                gh_ref = str(rc["github"].get("repo") or rc["github"].get("url"))
-                gh_res = await asyncio.to_thread(
-                    github_import_repo,
-                    repo_ref=gh_ref,
-                    branch=str(rc["github"].get("branch") or ""),
-                    subpath=str(rc["github"].get("subpath") or ""),
-                    access_token=gh_tok,
-                    transport=transport,
-                )
-                rc["github"] = gh_res["source"]
-                for f in gh_res.get("files") or []:
-                    merged[f["name"]] = f
-                synced_any = True
-            except RemoteSourceError as exc:
-                raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
-
-        if not synced_any:
-            raise HTTPException(status_code=400, detail="У проекта не настроены источники Google Drive или GitHub.")
-
-        updated = store.update_work_project(
-            project_id,
-            owner_id=owner_id,
-            files=list(merged.values()),
-            remote_config=rc,
-        )
-        return {"ok": True, "project": updated}
-
-    @router.delete("/work-projects/{project_id}")
-    async def delete_work_project(request: Request, project_id: str) -> dict[str, Any]:
-        store, _, _, _ = _components(request)
-        owner_id, _, _ = _resolve_context(request, settings)
-        try:
-            store.delete_work_project(project_id, owner_id=owner_id)
-            return {"ok": True, "deletedId": project_id}
-        except (LookupError, PermissionError, ValueError) as exc:
-            raise _translate_store_err(exc) from exc
 
     @router.get("/work-sessions")
     async def list_work_sessions(
@@ -1833,7 +1096,7 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
         on_event: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         sid = sess["id"]
-        if eff_model == "deepseek-harness" and not body.forceLocal and not norm_images:
+        if eff_model == "deepseek-harness" and not body.forceLocal:
             res = await _run_work_dsh_turn(
                 _dsh_worker(request, settings),
                 owner_id=owner_id,
@@ -1841,6 +1104,8 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
                 prompt=user_text,
                 attachment_text=body.attachmentText,
                 attachment_filename=body.attachmentFilename,
+                attachment_images=norm_images or None,
+                perm_mode=eff_perm,
                 project_context=proj_ctx,
                 on_event=on_event,
             )
@@ -1871,6 +1136,7 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
             force_local=body.forceLocal,
             agent_mode="work",
             perm_mode=eff_perm,
+            work_tools=body.workTools,
             project_context=proj_ctx,
             session_memory=session_mem,
             model_id=eff_model,
@@ -1890,6 +1156,7 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
         worker: Any = None,
     ) -> dict[str, Any]:
         sid = sess["id"]
+        _attach_publish_preview_version(store, owner_id, sid, res)
         reply_text = str(res.get("reply") or res.get("error") or "Готово.")
         draft_obj = res.get("draft")
         next_draft_id = draft_obj["id"] if isinstance(draft_obj, dict) and draft_obj.get("id") else None
@@ -1899,7 +1166,7 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
             owner_id=owner_id,
             role="assistant",
             content=reply_text,
-            model_label="Локально" if body.forceLocal else body.modelLabel,
+            model_label="Локально" if body.forceLocal else str(res.get("modelDisplayLabel") or body.modelLabel),
             tools_called=res.get("toolsCalled") or [],
             sources=res.get("sources") or [],
             meta=_build_assistant_meta(res, user_text, force_local=body.forceLocal),
@@ -1980,6 +1247,10 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
                 on_event=push_ev,
             ),
             finalize=lambda res: _finalize_work_turn(store, owner_id, sess, user_text, body, res, worker=worker),
+            on_cancel=lambda: (
+                worker.cancel_session_approvals(owner_id=owner_id, session_id=sess["id"]),
+                worker.cancel_session_questions(owner_id=owner_id, session_id=sess["id"]),
+            ),
         )
 
     @router.post("/work-sessions/{session_id}/upload")

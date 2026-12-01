@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import re
-import secrets
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
@@ -153,7 +152,7 @@ class FnsNpdClient:
             )
         req_date = str(request_date or datetime.now(timezone.utc).strftime("%Y-%m-%d")).strip()[:10]
 
-        if not self.cfg.npd_check_status_online and self.cfg.active_npd_provider == "demo":
+        if not self.cfg.npd_check_status_online and self.cfg.active_npd_provider not in ("partner", "lknpd"):
             return {
                 "inn": clean_inn,
                 "isSelfEmployed": True,
@@ -324,17 +323,11 @@ class FnsNpdClient:
                 "serviceName": clean_service,
             }
 
-        demo_uuid = f"NPD-{datetime.now(timezone.utc).year}-{secrets.token_hex(4).upper()}"
-        demo_print, demo_json = build_fns_receipt_urls(clean_inn, demo_uuid) if ok_inn else ("", "")
-        return {
-            "provider": "demo",
-            "status": "demo",
-            "tutorInn": clean_inn if ok_inn else "",
-            "receiptUuid": demo_uuid,
-            "receiptUrl": demo_print,
-            "receiptJsonUrl": demo_json,
-            "serviceName": clean_service,
-        }
+        raise NpdError(
+            "npd_not_configured",
+            "Провайдер ФНС НПД (Мой налог / партнёрский шлюз) не настроен на сервере.",
+            503,
+        )
 
     async def cancel_income_receipt(
         self,
@@ -380,7 +373,11 @@ class FnsNpdClient:
             )
             return {"ok": True, "provider": "lknpd", "receiptUuid": clean_uuid, "status": "canceled"}
 
-        return {"ok": True, "provider": "demo", "receiptUuid": clean_uuid, "status": "canceled"}
+        raise NpdError(
+            "npd_not_configured",
+            "Провайдер ФНС НПД не настроен на сервере.",
+            503,
+        )
 
 
 __all__ = [

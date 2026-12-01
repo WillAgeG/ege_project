@@ -328,11 +328,11 @@
         <img src="${esc(heroImg)}" alt="Ленские столбы · Якутия" class="bb-mock-hero-img">
         <div class="bb-mock-hero-scrim"></div>
         <div class="bb-mock-hero-copy">
-          <span class="bb-mock-hero-pill">Самая большая база · 2 480+ анкет</span>
-          <h3>Назначай цену сам — репетиторы дешевле рынка</h3>
-          <p class="small">Проверенные преподаватели, слоты в любое время и безопасная оплата через СБП.</p>
+          <span class="bb-mock-hero-pill">Claude Opus 5.5 · Claude Fable 5.2 · GPT-6 Astra</span>
+          <h3>Передовые ИИ-модели и репетиторы по твоей цене</h3>
+          <p class="small">В Claude Opus 5.5, Fable 5.2 и GPT-6 Astra лимитов больше, чем в ChatGPT и Claude — плюс репетиторы до 30% дешевле рынка, без VPN и с оплатой СБП.</p>
           <div class="row" style="gap:8px;flex-wrap:wrap">
-            <button type="button" class="btn sm${bb.heroSubmitted ? " is-confirmed" : ""}" style="border-radius:999px" data-a="bb-hero-submit">${bb.heroSubmitted ? "✓ Анкеты открыты" : "Найти ниже рынка"}</button>
+            <button type="button" class="btn sm${bb.heroSubmitted ? " is-confirmed" : ""}" style="border-radius:999px" data-a="bb-hero-submit">${bb.heroSubmitted ? "✓ ИИ-модели открыты" : "Открыть ИИ-модели"}</button>
           </div>
         </div>
       </div>
@@ -394,7 +394,7 @@
       <aside class="bb-mock-app-side">
         <div class="row" style="gap:8px;align-items:center">${renderMark()}<b style="font-size:14px;font-weight:500">Вектор</b></div>
         <div class="stack" style="gap:4px">
-          ${(isTutor ? ["Заявки (3)", "Календарь", "Мои ученики", "Ученики ищут", "Профиль"] : ["Тесты ЕГЭ", "Справочник", "Репетиторы", "Учёба", "Показатели"]).map((lbl, idx) => `<div class="bb-mock-side-item${idx === (isTutor ? 0 : 2) ? " is-on" : ""}">${esc(lbl)}</div>`).join("")}
+          ${(isTutor ? ["Заявки (3)", "Календарь", "Мои ученики", "Ученики ищут", "Профиль"] : ["Тесты ЕГЭ", "Курсы", "Репетиторы", "Учёба", "Показатели"]).map((lbl, idx) => `<div class="bb-mock-side-item${idx === (isTutor ? 0 : 2) ? " is-on" : ""}">${esc(lbl)}</div>`).join("")}
         </div>
         <div class="bb-mock-side-foot">
           <div class="small muted">${isTutor ? "Баланс преподавателя" : "Баланс ученика"}</div>
@@ -448,11 +448,11 @@
         <img src="${esc(heroImg)}" alt="Ленские столбы · Якутия" class="bb-mock-hero-img">
         <div class="bb-mock-hero-scrim is-mobile"></div>
         <div class="bb-mock-hero-copy is-mobile">
-          <span class="bb-mock-hero-pill">Самая большая база · 2 480+ анкет</span>
-          <h4>Назначай цену сам — репетиторы дешевле рынка</h4>
-          <p class="small">Проверенные преподаватели, слоты в любое время и безопасная оплата через СБП.</p>
+          <span class="bb-mock-hero-pill">Claude Opus 5.5 · Claude Fable 5.2 · GPT-6 Astra</span>
+          <h4>Передовые ИИ-модели и репетиторы по твоей цене</h4>
+          <p class="small">В Claude Opus 5.5, Fable 5.2 и GPT-6 Astra лимитов больше, чем в ChatGPT и Claude — плюс репетиторы до 30% дешевле рынка, без VPN и с оплатой СБП.</p>
           <div class="stack" style="gap:6px;align-items:center">
-            <button type="button" class="btn sm${bb.heroSubmitted ? " is-confirmed" : ""}" style="border-radius:999px" data-a="bb-hero-submit">${bb.heroSubmitted ? "✓ Каталог открыт" : "Найти ниже рынка"}</button>
+            <button type="button" class="btn sm${bb.heroSubmitted ? " is-confirmed" : ""}" style="border-radius:999px" data-a="bb-hero-submit">${bb.heroSubmitted ? "✓ ИИ-модели открыты" : "Открыть ИИ-модели"}</button>
           </div>
         </div>
       </div>
@@ -651,7 +651,7 @@
       outboxPending: 0
     }, null, 2);
 
-    return `<section class="land-sec" id="bb-api-contracts" aria-label="Справочник роутов vektor-api">
+    return `<section class="land-sec" id="bb-api-contracts" aria-label="Документация роутов vektor-api">
       <div class="land-sec-head">
         <div>
           <div class="eyebrow">Headless FastAPI · Порт :8771 · OpenAPI /docs</div>

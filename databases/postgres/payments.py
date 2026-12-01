@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 import uuid
 
-from databases.sqlite.store import StorageError
+from databases.common import StorageError
 
 from .schema import _iso_utc
 
@@ -287,10 +287,13 @@ class PgPaymentsMixin:
                         fee_rub = int(row.get("fee_rub") or 0)
                         clean_method = str(row.get("method") or "sbp")
                         next_plan = str(row.get("plan_id") or w.get("plan_id") or "trial5k")
+                        prov_key = str(row.get("provider") or "yookassa").strip().lower()
+                        prov_label = "Т-Касса" if prov_key == "tbank" else ("Pally" if prov_key == "pally" else "ЮKassa")
                         if next_plan == "tutor_deposit":
+                            new_bal = cur_bal + amt
                             conn.execute(
-                                "UPDATE oltp.wallets SET updated_at = NOW() WHERE user_id = %s",
-                                (uid,),
+                                "UPDATE oltp.wallets SET balance_rub = %s, updated_at = NOW() WHERE user_id = %s",
+                                (new_bal, uid),
                             )
                             conn.execute(
                                 """
@@ -301,11 +304,11 @@ class PgPaymentsMixin:
                                 (
                                     uid,
                                     amt,
-                                    cur_bal,
+                                    new_bal,
                                     fee_rub,
                                     clean_method,
                                     iid,
-                                    f"Внесение через ЮKassa ({'Карта +3%' if clean_method == 'card' else 'СБП'})",
+                                    f"Внесение через {prov_label} ({'Карта +3%' if clean_method == 'card' else 'СБП'})",
                                 ),
                             )
                             self._insert_outbox(
@@ -323,6 +326,7 @@ class PgPaymentsMixin:
                                     "amountRub": amt,
                                     "feeRub": fee_rub,
                                     "method": clean_method,
+                                    "balanceAfterRub": new_bal,
                                 },
                             )
                         else:
@@ -352,7 +356,7 @@ class PgPaymentsMixin:
                                     fee_rub,
                                     clean_method,
                                     iid,
-                                    f"Пополнение через ЮKassa ({'Карта +3%' if clean_method == 'card' else 'СБП'})",
+                                    f"Пополнение через {prov_label} ({'Карта +3%' if clean_method == 'card' else 'СБП'})",
                                 ),
                             )
                             self._insert_outbox(
@@ -430,7 +434,7 @@ class PgPaymentsMixin:
         intents = self.list_payment_intents(user_id=int(user_id), status="succeeded", limit=100)
         return [
             p for p in intents
-            if p.get("credited") and p.get("provider") == "yookassa" and p.get("providerPaymentId") and p.get("planId") != "tutor_deposit" and int(p.get("refundableRub") or 0) > 0
+            if p.get("credited") and p.get("provider") in ("yookassa", "tbank") and p.get("providerPaymentId") and p.get("planId") != "tutor_deposit" and int(p.get("refundableRub") or 0) > 0
         ]
 
     def create_wallet_refund_request(
@@ -523,7 +527,7 @@ class PgPaymentsMixin:
                         ), 0) AS refunded_rub
                         FROM oltp.payment_intents p
                         WHERE p.user_id = %s AND p.status = 'succeeded' AND p.credited = TRUE
-                          AND p.provider = 'yookassa' AND p.provider_payment_id IS NOT NULL
+                          AND p.provider IN ('yookassa', 'tbank') AND p.provider_payment_id IS NOT NULL
                           AND COALESCE(p.plan_id, '') != 'tutor_deposit'
                         ORDER BY p.created_at DESC, p.id DESC
                         """,
@@ -546,7 +550,7 @@ class PgPaymentsMixin:
                         else:
                             raise StorageError(
                                 "no_refundable_payment",
-                                f"К банковскому возврату через ЮKassa доступно {total_yk_avail} ₽ по оплаченным пополнениям.",
+                                f"К банковскому возврату доступно {total_yk_avail} ₽ по оплаченным пополнениям.",
                                 400,
                             )
 
@@ -913,3 +917,82 @@ class PgPaymentsMixin:
                     )
                 wallet_snap = self._pg_wallet_snapshot(conn, uid)
         return {"refund": self.get_payment_refund(rid), "wallet": wallet_snap, "revertedNow": reverted_now}
+
+    def admin_adjust_wallet_balance(
+        self,
+        user_id: int,
+        *,
+        delta_rub: int,
+        reason: str = "",
+        actor: str = "admin",
+    ) -> dict[str, Any]:
+        uid = int(user_id)
+        try:
+            delta = int(delta_rub)
+        except (TypeError, ValueError) as exc:
+            raise StorageError("invalid_amount", "Укажите целую сумму изменения баланса (₽).", 400) from exc
+        if delta == 0 or abs(delta) > 500_000:
+            raise StorageError("invalid_amount", "Изменение баланса должно быть от −500 000 до +500 000 ₽ (и не 0).", 400)
+        clean_reason = str(reason or "").strip()[:240]
+        clean_actor = str(actor or "admin").strip()[:64] or "admin"
+        with self._pool.connection() as conn:
+            with conn.transaction():
+                urow = conn.execute("SELECT id FROM oltp.users WHERE id = %s", (uid,)).fetchone()
+                if not urow:
+                    raise StorageError("not_found", "Пользователь не найден.", 404)
+                conn.execute(
+                    """
+                    INSERT INTO oltp.wallets (user_id, balance_rub, initial_paid, plan_id, saved_cards)
+                    VALUES (%s, 0, FALSE, 'trial5k', '[]'::jsonb)
+                    ON CONFLICT (user_id) DO NOTHING
+                    """,
+                    (uid,),
+                )
+                w = conn.execute(
+                    "SELECT balance_rub, initial_paid FROM oltp.wallets WHERE user_id = %s FOR UPDATE",
+                    (uid,),
+                ).fetchone()
+                cur_bal = int(w["balance_rub"]) if w else 0
+                new_bal = cur_bal + delta
+                if new_bal < 0:
+                    raise StorageError(
+                        "insufficient_balance",
+                        f"Недостаточно средств на балансе (доступно {cur_bal} ₽).",
+                        400,
+                    )
+                new_initial = bool(w["initial_paid"]) or new_bal >= 490
+                conn.execute(
+                    """
+                    UPDATE oltp.wallets
+                    SET balance_rub = %s, initial_paid = %s, updated_at = NOW()
+                    WHERE user_id = %s
+                    """,
+                    (new_bal, new_initial, uid),
+                )
+                kind = "admin_credit" if delta > 0 else "admin_debit"
+                default_note = "Начисление администратором" if delta > 0 else "Списание администратором"
+                conn.execute(
+                    """
+                    INSERT INTO oltp.wallet_ledger (
+                        user_id, kind, amount_rub, balance_after_rub, fee_rub, method, ref_type, ref_id, note
+                    ) VALUES (%s, %s, %s, %s, 0, 'admin', 'admin_adjust', %s, %s)
+                    """,
+                    (uid, kind, delta, new_bal, clean_actor, clean_reason or default_note),
+                )
+                self._insert_outbox(
+                    conn,
+                    topic="vektor.payments.ledger.v1",
+                    partition_key=str(uid),
+                    event_type="admin.wallet.adjusted",
+                    user_id=uid,
+                    role="admin",
+                    view="admin",
+                    payload={
+                        "userId": uid,
+                        "deltaRub": delta,
+                        "balanceAfterRub": new_bal,
+                        "reason": clean_reason or default_note,
+                        "actor": clean_actor,
+                    },
+                )
+                return self._pg_wallet_snapshot(conn, uid)

@@ -109,8 +109,11 @@ class BackgroundScheduler:
         monitor: Any | None = None,
         yookassa: Any | None = None,
         pally: Any | None = None,
+        tbank: Any | None = None,
         payout_gateway: Any | None = None,
         npd_client: Any | None = None,
+        ta_automation_runner: Any | None = None,
+        new_api_monitor: Any | None = None,
     ) -> None:
         self.settings = settings
         self.config: SchedulerConfig = settings.scheduler
@@ -122,8 +125,11 @@ class BackgroundScheduler:
         self.monitor = monitor
         self.yookassa = yookassa
         self.pally = pally
+        self.tbank = tbank
         self.payout_gateway = payout_gateway
         self.npd_client = npd_client
+        self.ta_automation_runner = ta_automation_runner
+        self.new_api_monitor = new_api_monitor
         self._run_lock = asyncio.Lock()
         self._chat_lock = asyncio.Lock()
         self._stop_event: asyncio.Event | None = None
@@ -141,6 +147,7 @@ class BackgroundScheduler:
             "refundedRub": 0,
             "reminders": 0,
             "chatAlerts": 0,
+            "taSchedulesTriggered": 0,
             "paymentsSynced": 0,
             "refundsSynced": 0,
             "payoutsSynced": 0,
@@ -339,6 +346,20 @@ class BackgroundScheduler:
                 self._totals["errors"] += len(chat_errors)
         return alerts_sent, chat_errors
 
+    async def _process_ta_automations(self, now_utc: datetime) -> int:
+        runner = self.ta_automation_runner
+        if runner is None or not hasattr(runner, "tick_due_schedules"):
+            return 0
+        try:
+            res = await runner.tick_due_schedules(now_utc=now_utc)
+            count = int((res or {}).get("triggeredCount") or 0)
+            if count > 0:
+                self._totals["taSchedulesTriggered"] += count
+            return count
+        except Exception as exc:
+            logger.warning("Teacher agent automations tick failed: %s", exc)
+            return 0
+
     async def run_chat_unanswered_once(self, *, now: datetime | None = None) -> dict[str, Any]:
         now_utc = (
             (now.astimezone(timezone.utc) if now.tzinfo else now.replace(tzinfo=timezone.utc))
@@ -346,11 +367,13 @@ class BackgroundScheduler:
             else datetime.now(timezone.utc)
         )
         alerts_sent, chat_errors = await self._process_unanswered_chats(now_utc)
+        ta_triggered = await self._process_ta_automations(now_utc)
         return {
             "ok": True,
             "ranAt": now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "chatAlertsCount": len(alerts_sent),
             "chatAlerts": alerts_sent,
+            "taSchedulesTriggered": ta_triggered,
             "errorCount": len(chat_errors),
             "errors": chat_errors,
         }
@@ -585,7 +608,7 @@ class BackgroundScheduler:
                     errors.append({"bookingId": "_backup", "error": str(exc)})
 
             payments_synced = 0
-            pay_prov = getattr(getattr(self.settings, "payments", None), "active_provider", "demo")
+            pay_prov = getattr(getattr(self.settings, "payments", None), "active_provider", "none")
             yk_ready = bool(
                 self.yookassa is not None
                 and getattr(getattr(self.settings, "payments", None), "yookassa_configured", False)
@@ -596,8 +619,18 @@ class BackgroundScheduler:
                 and getattr(getattr(self.settings, "payments", None), "pally_configured", False)
                 and pay_prov == "pally"
             )
-            if yk_ready or pl_ready:
-                from .api.payments import reconcile_pally_payment_intent, reconcile_payment_intent
+            tb_ready = bool(
+                self.tbank is not None
+                and getattr(getattr(self.settings, "payments", None), "tbank_configured", False)
+                and not getattr(self.tbank, "is_local_mock", False)
+                and pay_prov == "tbank"
+            )
+            if yk_ready or pl_ready or tb_ready:
+                from .api.payments import (
+                    reconcile_pally_payment_intent,
+                    reconcile_payment_intent,
+                    reconcile_tbank_payment_intent,
+                )
 
                 try:
                     pending_intents = self.db.list_payment_intents(status="pending", limit=200)
@@ -616,7 +649,15 @@ class BackgroundScheduler:
                     if age < timedelta(minutes=5) or age > timedelta(hours=24):
                         continue
                     try:
-                        if pi_prov == "pally":
+                        if pi_prov == "tbank":
+                            sync_res = await reconcile_tbank_payment_intent(
+                                self.db,
+                                self.tbank,
+                                pi["id"],
+                                realtime=self.realtime,
+                                telegram=self.telegram,
+                            )
+                        elif pi_prov == "pally":
                             sync_res = await reconcile_pally_payment_intent(
                                 self.db,
                                 self.pally,
@@ -745,6 +786,12 @@ class BackgroundScheduler:
             chat_alerts, chat_errors = await self._process_unanswered_chats(now_utc)
             if chat_errors:
                 errors.extend(chat_errors)
+            ta_triggered = await self._process_ta_automations(now_utc)
+            if self.new_api_monitor is not None and getattr(self.new_api_monitor, "configured", False):
+                try:
+                    await self.new_api_monitor.check_and_alert(self.telegram)
+                except Exception as exc:
+                    logger.warning("New-API channel check failed: %s", exc)
 
             self._ticks_total += 1
             self._last_run_at = started_iso
@@ -779,6 +826,7 @@ class BackgroundScheduler:
                 "reminders": reminders_sent,
                 "chatAlertsCount": len(chat_alerts),
                 "chatAlerts": chat_alerts,
+                "taSchedulesTriggered": ta_triggered,
                 "paymentsSynced": payments_synced,
                 "refundsSynced": refunds_synced,
                 "payoutsSynced": payouts_synced,

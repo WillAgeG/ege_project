@@ -12,6 +12,7 @@ import yaml
 
 from backend.config import AIConfig, GoogleOAuthConfig, Settings, load_settings
 from backend.main import create_app
+from tests.pg_test_utils import get_test_pg_url
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 
@@ -58,10 +59,20 @@ def test_compose_topology_and_152fz_isolation() -> None:
     assert app_svc["depends_on"]["migrate"]["condition"] == "service_completed_successfully"
     app_env = app_svc["environment"]
     assert "${VEKTOR_ENV:-production}" in str(app_env["VEKTOR_ENV"])
-    assert "${DEV_DEMO_MODE:-0}" in str(app_env["DEV_DEMO_MODE"])
+    assert "DEV_DEMO_MODE" not in app_env
+    assert "DB_MODE" not in app_env
+    assert "DB_PATH" not in app_env
     assert "${ADMIN_REQUIRE_AUTH:-1}" in str(app_env["ADMIN_REQUIRE_AUTH"])
-    assert "${DB_MODE:-postgres}" in str(app_env["DB_MODE"])
     assert "${DB_RUN_CONSTRAINT_DDL:-0}" in str(app_env["DB_RUN_CONSTRAINT_DDL"])
+    assert "${OTP_REQUIRE_DELIVERY:-1}" in str(app_env["OTP_REQUIRE_DELIVERY"])
+    assert "${NPD_CHECK_STATUS_ONLINE:-1}" in str(app_env["NPD_CHECK_STATUS_ONLINE"])
+    assert "${AI_KEY_VAULT_SECRET:-}" in str(app_env["AI_KEY_VAULT_SECRET"])
+    assert "${ADMIN_ALLOWED_PHONES:-}" in str(app_env["ADMIN_ALLOWED_PHONES"])
+    assert "${TA_USER_STORAGE_QUOTA_BYTES:-10737418240}" in str(app_env["TA_USER_STORAGE_QUOTA_BYTES"])
+    assert "DB_MODE" not in mig_svc["environment"]
+    assert "DB_PATH" not in mig_svc["environment"]
+    assert "DB_MODE" not in services["bot"]["environment"]
+    assert "DB_PATH" not in services["bot"]["environment"]
     assert "${WEB_CONCURRENCY:-2}" in str(app_env["WEB_CONCURRENCY"])
     assert "${LOG_FORMAT:-json}" in str(app_env["LOG_FORMAT"])
     assert "${METRICS_ENABLED:-1}" in str(app_env["METRICS_ENABLED"])
@@ -219,7 +230,8 @@ def test_proxy_https_headers_and_secure_session_cookie(tmp_path: Path, monkeypat
     assert loaded.admin_require_auth is True
 
     settings = Settings(
-        db_path=tmp_path / "prod_proxy.db",
+        data_dir=tmp_path,
+        database_url=get_test_pg_url(tmp_path / "prod_proxy"),
         env="production",
         dev_demo_mode=False,
         security_headers=True,
@@ -298,9 +310,7 @@ def test_deploy_scripts_syntax_and_preflight_validation(tmp_path: Path) -> None:
                 "POSTGRES_DB=vektor_ege",
                 "POSTGRES_USER=vektor",
                 "POSTGRES_PASSWORD=0123456789abcdef0123456789abcdef",
-                "DB_MODE=postgres",
                 "VEKTOR_ENV=production",
-                "DEV_DEMO_MODE=0",
                 "SECURITY_HEADERS=1",
                 "ADMIN_REQUIRE_AUTH=1",
                 "ADMIN_API_TOKEN=abcdef0123456789abcdef0123456789",
@@ -409,7 +419,7 @@ def test_orjson_fast_json_and_trusted_proxy_middleware(tmp_path: Path) -> None:
     with pytest.raises(std_json.JSONDecodeError):
         fast_json.loads("{bad json")
 
-    settings = Settings(db_path=tmp_path / "proxy_mw.db", env="development", dev_demo_mode=True)
+    settings = Settings(data_dir=tmp_path, database_url=get_test_pg_url(tmp_path / "proxy_mw"), env="development", dev_demo_mode=True)
     app = create_app(settings)
     assert app.router.default_response_class is FastORJSONResponse
 

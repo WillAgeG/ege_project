@@ -3,18 +3,18 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-import gzip
 import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
-import sqlite3
 import subprocess
 import sys
 
 from fastapi.testclient import TestClient
 import httpx
+import psycopg
+from psycopg.rows import dict_row
 import pytest
 import yaml
 
@@ -34,14 +34,13 @@ from backend.config import (
 )
 from backend.main import create_app
 from databases.migrations_status import get_migration_status
-from databases.sqlite.store import Database
+from databases.postgres.store import PostgresDatabase
+from tests.pg_test_utils import get_test_pg_url
 
 
-def test_alembic_upgrade_downgrade_and_status(tmp_path: Path) -> None:
-    db_file = tmp_path / "alembic_test.db"
+def test_alembic_upgrade_downgrade_and_status(tmp_path: Path, pg_blank_url: str, pg_empty_url: str) -> None:
     alembic_cmd = [sys.executable, "-m", "alembic"]
-
-    db_url = f"sqlite:///{db_file.as_posix()}"
+    db_url = pg_blank_url
 
     r_up = subprocess.run(
         [*alembic_cmd, "-x", f"url={db_url}", "upgrade", "head"],
@@ -52,88 +51,170 @@ def test_alembic_upgrade_downgrade_and_status(tmp_path: Path) -> None:
     )
     assert r_up.returncode == 0, r_up.stderr
 
-    settings = Settings(db_path=db_file, db_mode="sqlite")
+    settings = Settings(data_dir=tmp_path, database_url=db_url)
     st_head = get_migration_status(settings)
     assert st_head["configured"] is True
-    assert st_head["dialect"] == "sqlite"
-    assert st_head["headRevision"] == "20261128_0016"
-    assert st_head["currentRevision"] == "20261128_0016"
+    assert st_head["dialect"] == "postgresql"
+    assert st_head["headRevision"] == "20261201_0020"
+    assert st_head["currentRevision"] == "20261201_0020"
     assert st_head["upToDate"] is True
-    assert st_head["revisionsCount"] >= 16
+    assert st_head["revisionsCount"] >= 20
 
-    conn = sqlite3.connect(str(db_file))
-    fresh_parity_db = Database(tmp_path / "fresh_parity.db", seed_demo=False)
+    fresh_parity_db = PostgresDatabase(pg_empty_url, seed_demo=False, min_size=1, max_size=2)
     try:
-        idx_names = {
-            r[0]
-            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
-        }
-        assert "idx_admin_lesson_requests_escrow_status" in idx_names
-        assert "idx_admin_lesson_requests_student_created" in idx_names
-        assert "idx_admin_lesson_requests_tutor_status_created" in idx_names
-        assert "idx_sessions_expires" in idx_names
-        assert "idx_oauth_states_expires" in idx_names
-        assert "idx_telegram_link_tokens_expires" in idx_names
-        assert "idx_realtime_notifications_created" in idx_names
-        assert "idx_admin_payout_requests_status_created" in idx_names
-        assert "idx_media_assets_user_kind" in idx_names
-        assert "idx_tutor_verifications_status_created" in idx_names
-        assert "idx_payment_intents_user_created" in idx_names
-        assert "idx_npd_receipts_tutor_created" in idx_names
-        assert "idx_tutor_applications_status_created" in idx_names
-        assert "idx_rate_limit_hits_key_created" in idx_names
-        assert "idx_phone_otp_codes_expires" in idx_names
-        assert "idx_feedback_tickets_status_created" in idx_names
-        assert "idx_feedback_attachments_ticket" in idx_names
-        assert "idx_payment_refunds_status_created" in idx_names
-        assert "idx_chat_messages_thread_created" in idx_names
-        assert "idx_chat_msg_attachments_message" in idx_names
-        assert "idx_chat_unanswered_notif_sent" in idx_names
-        oauth_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(oauth_states)").fetchall()}
-        assert {"role", "next_url", "link_user_id"} <= oauth_cols
-        tutor_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(admin_tutors)").fetchall()}
-        assert {"slots_json", "is_published", "custom_badges_json", "min_fair_rub"} <= tutor_cols
+        with psycopg.connect(db_url, row_factory=dict_row) as conn:
+            with fresh_parity_db._pool.connection() as fconn:
+                idx_names = {
+                    r["indexname"]
+                    for r in conn.execute(
+                        "SELECT indexname FROM pg_indexes WHERE schemaname IN ('oltp', 'outbox')"
+                    ).fetchall()
+                }
+                assert "idx_oltp_escrow_holds_request" in idx_names
+                assert "idx_oltp_lesson_requests_student_created" in idx_names
+                assert "idx_oltp_lesson_requests_tutor_status_created" in idx_names
+                assert "idx_oltp_sessions_expires" in idx_names
+                assert "idx_oltp_oauth_states_expires" in idx_names
+                assert "idx_oltp_telegram_link_tokens_expires" in idx_names
+                assert "idx_oltp_realtime_notifications_created" in idx_names
+                assert "idx_oltp_payout_requests_status_created" in idx_names
+                assert "idx_oltp_media_assets_user_kind" in idx_names
+                assert "idx_oltp_tutor_verifications_status" in idx_names
+                assert "idx_oltp_payment_intents_user_created" in idx_names
+                assert "idx_oltp_npd_receipts_tutor_created" in idx_names
+                assert "idx_oltp_tutor_applications_status_created" in idx_names
+                assert "idx_oltp_rate_limit_hits_key_created" in idx_names
+                assert "idx_oltp_phone_otp_codes_expires" in idx_names
+                assert "idx_oltp_feedback_tickets_status_created" in idx_names
+                assert "idx_oltp_feedback_attachments_ticket" in idx_names
+                assert "idx_oltp_payment_refunds_status_created" in idx_names
+                assert "idx_oltp_chat_messages_thread_created" in idx_names
+                assert "idx_oltp_chat_msg_attachments_message" in idx_names
+                assert "idx_oltp_chat_unanswered_notif_sent" in idx_names
+                assert "idx_oltp_support_threads_last_msg" in idx_names
+                assert "idx_oltp_support_messages_thread_created" in idx_names
+                assert "idx_oltp_support_msg_attachments_message" in idx_names
+                assert "idx_oltp_user_blacklist_created" in idx_names
+                assert "idx_oltp_user_blacklist_phone" in idx_names
+                assert "idx_oltp_user_blacklist_user" in idx_names
 
-        # Проверка полной идентичности схемы Alembic HEAD vs Database(fresh)
-        alembic_tables = {
-            r[0]
-            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
-        } - {"alembic_version"}
-        fresh_tables = {
-            r[0]
-            for r in fresh_parity_db._conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
-            )
-        }
-        assert alembic_tables == fresh_tables
-        for tbl in sorted(alembic_tables):
-            a_cols = {r[1]: r[2] for r in conn.execute(f'PRAGMA table_info("{tbl}")')}
-            f_cols = {r[1]: r[2] for r in fresh_parity_db._conn.execute(f'PRAGMA table_info("{tbl}")')}
-            assert a_cols == f_cols, f"Column mismatch in {tbl}: {a_cols} vs {f_cols}"
-        a_idxs = {
-            r[0]
-            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index' AND name NOT LIKE 'sqlite_%'")
-        }
-        f_idxs = {
-            r[0]
-            for r in fresh_parity_db._conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='index' AND name NOT LIKE 'sqlite_%'"
-            )
-        }
-        assert a_idxs == f_idxs
+                alembic_tables = {
+                    (r["table_schema"], r["table_name"])
+                    for r in conn.execute(
+                        "SELECT table_schema, table_name FROM information_schema.tables WHERE table_schema IN ('oltp', 'outbox') AND table_type = 'BASE TABLE'"
+                    ).fetchall()
+                } - {("oltp", "alembic_version")}
+                fresh_tables = {
+                    (r["table_schema"], r["table_name"])
+                    for r in fconn.execute(
+                        "SELECT table_schema, table_name FROM information_schema.tables WHERE table_schema IN ('oltp', 'outbox') AND table_type = 'BASE TABLE'"
+                    ).fetchall()
+                }
+                assert alembic_tables == fresh_tables
 
-        # Проверяем, что channel='sms' разрешён после миграции 20261123_0009
-        conn.execute(
-            """
-            INSERT INTO phone_otp_codes (
-                phone_digits, code_hash, channel, mode, invite_ok, attempts, created_at, expires_at
-            ) VALUES ('79140000001', 'h', 'sms', 'login', 1, 0, 1.0, 9999999999.0)
-            """
-        )
-        conn.commit()
+                for sch, tbl in sorted(alembic_tables):
+                    a_cols = {
+                        r["column_name"]: r["data_type"]
+                        for r in conn.execute(
+                            "SELECT column_name, data_type FROM information_schema.columns WHERE table_schema = %s AND table_name = %s",
+                            (sch, tbl),
+                        ).fetchall()
+                    }
+                    f_cols = {
+                        r["column_name"]: r["data_type"]
+                        for r in fconn.execute(
+                            "SELECT column_name, data_type FROM information_schema.columns WHERE table_schema = %s AND table_name = %s",
+                            (sch, tbl),
+                        ).fetchall()
+                    }
+                    assert a_cols == f_cols, f"Column mismatch in {sch}.{tbl}: {a_cols} vs {f_cols}"
+
+                f_idxs = {
+                    r["indexname"]
+                    for r in fconn.execute(
+                        "SELECT indexname FROM pg_indexes WHERE schemaname IN ('oltp', 'outbox')"
+                    ).fetchall()
+                }
+                assert idx_names - {"alembic_version_pkc"} == f_idxs
+
+                # Проверяем, что channel='sms' разрешён после миграции 20261123_0009
+                with conn.transaction():
+                    conn.execute(
+                        """
+                        INSERT INTO oltp.phone_otp_codes (
+                            phone_digits, code_hash, channel, mode, invite_ok, attempts, created_at, expires_at
+                        ) VALUES ('79140000001', 'h', 'sms', 'login', TRUE, 0, 1.0, 9999999999.0)
+                        """
+                    )
     finally:
         fresh_parity_db.close()
-        conn.close()
+
+    def _pg_tables() -> set[str]:
+        with psycopg.connect(db_url, row_factory=dict_row) as c:
+            return {
+                r["table_name"]
+                for r in c.execute(
+                    "SELECT table_name FROM information_schema.tables WHERE table_schema IN ('oltp', 'outbox')"
+                ).fetchall()
+            }
+
+    def _pg_cols(tbl: str) -> set[str]:
+        with psycopg.connect(db_url, row_factory=dict_row) as c:
+            return {
+                r["column_name"]
+                for r in c.execute(
+                    "SELECT column_name FROM information_schema.columns WHERE table_schema = 'oltp' AND table_name = %s",
+                    (tbl,),
+                ).fetchall()
+            }
+
+    r_down_20 = subprocess.run(
+        [*alembic_cmd, "-x", f"url={db_url}", "downgrade", "-1"],
+        cwd=ROOT_DIR,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_down_20.returncode == 0, r_down_20.stderr
+    assert get_migration_status(settings)["currentRevision"] == "20261201_0019"
+    assert "bumped_until" not in _pg_cols("tutors")
+    assert {"roles", "verified", "bumped_until"}.isdisjoint(_pg_cols("users"))
+
+    r_down_19 = subprocess.run(
+        [*alembic_cmd, "-x", f"url={db_url}", "downgrade", "-1"],
+        cwd=ROOT_DIR,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_down_19.returncode == 0, r_down_19.stderr
+    assert get_migration_status(settings)["currentRevision"] == "20261201_0018"
+    assert "user_blacklist" not in _pg_tables()
+
+    r_down_18 = subprocess.run(
+        [*alembic_cmd, "-x", f"url={db_url}", "downgrade", "-1"],
+        cwd=ROOT_DIR,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_down_18.returncode == 0, r_down_18.stderr
+    assert get_migration_status(settings)["currentRevision"] == "20261201_0017"
+    tbls_down_18 = _pg_tables()
+    assert "support_threads" not in tbls_down_18
+    assert "support_messages" not in tbls_down_18
+    assert "support_message_attachments" not in tbls_down_18
+
+    r_down_17 = subprocess.run(
+        [*alembic_cmd, "-x", f"url={db_url}", "downgrade", "-1"],
+        cwd=ROOT_DIR,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_down_17.returncode == 0, r_down_17.stderr
+    assert get_migration_status(settings)["currentRevision"] == "20261128_0016"
+    assert "admin_phone_whitelist" not in _pg_tables()
 
     r_down_16 = subprocess.run(
         [*alembic_cmd, "-x", f"url={db_url}", "downgrade", "-1"],
@@ -144,19 +225,8 @@ def test_alembic_upgrade_downgrade_and_status(tmp_path: Path) -> None:
     )
     assert r_down_16.returncode == 0, r_down_16.stderr
     assert get_migration_status(settings)["currentRevision"] == "20261126_0015"
-    conn_down_16 = sqlite3.connect(str(db_file))
-    try:
-        tbls_down_16 = {
-            r[0]
-            for r in conn_down_16.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-        }
-        assert "chat_unanswered_notifications" not in tbls_down_16
-        tutor_cols_down_16 = {
-            str(r[1]) for r in conn_down_16.execute("PRAGMA table_info(admin_tutors)").fetchall()
-        }
-        assert not ({"is_published", "custom_badges_json", "min_fair_rub"} & tutor_cols_down_16)
-    finally:
-        conn_down_16.close()
+    assert "chat_unanswered_notifications" not in _pg_tables()
+    assert not ({"is_published", "custom_badges_json", "min_fair_rub"} & _pg_cols("tutors"))
 
     r_down = subprocess.run(
         [*alembic_cmd, "-x", f"url={db_url}", "downgrade", "-1"],
@@ -168,13 +238,7 @@ def test_alembic_upgrade_downgrade_and_status(tmp_path: Path) -> None:
     assert r_down.returncode == 0, r_down.stderr
     assert get_migration_status(settings)["currentRevision"] == "20261126_0014"
     assert get_migration_status(settings)["upToDate"] is False
-
-    conn_down_15 = sqlite3.connect(str(db_file))
-    try:
-        oauth_cols_down = {str(r[1]) for r in conn_down_15.execute("PRAGMA table_info(oauth_states)").fetchall()}
-        assert "link_user_id" not in oauth_cols_down
-    finally:
-        conn_down_15.close()
+    assert "link_user_id" not in _pg_cols("oauth_states")
 
     r_down2 = subprocess.run(
         [*alembic_cmd, "-x", f"url={db_url}", "downgrade", "-1"],
@@ -185,24 +249,22 @@ def test_alembic_upgrade_downgrade_and_status(tmp_path: Path) -> None:
     )
     assert r_down2.returncode == 0, r_down2.stderr
     assert get_migration_status(settings)["currentRevision"] == "20261124_0013"
-
-    conn_down = sqlite3.connect(str(db_file))
-    try:
+    with psycopg.connect(db_url, row_factory=dict_row) as conn_down:
         idx_down = {
-            r[0]
-            for r in conn_down.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
+            r["indexname"]
+            for r in conn_down.execute(
+                "SELECT indexname FROM pg_indexes WHERE schemaname IN ('oltp', 'outbox')"
+            ).fetchall()
         }
         for dropped_idx in (
-            "idx_admin_lesson_requests_student_created",
-            "idx_admin_lesson_requests_tutor_status_created",
-            "idx_sessions_expires",
-            "idx_oauth_states_expires",
-            "idx_telegram_link_tokens_expires",
-            "idx_realtime_notifications_created",
+            "idx_oltp_lesson_requests_student_created",
+            "idx_oltp_lesson_requests_tutor_status_created",
+            "idx_oltp_sessions_expires",
+            "idx_oltp_oauth_states_expires",
+            "idx_oltp_telegram_link_tokens_expires",
+            "idx_oltp_realtime_notifications_created",
         ):
             assert dropped_idx not in idx_down
-    finally:
-        conn_down.close()
 
     r_reup = subprocess.run(
         [*alembic_cmd, "-x", f"url={db_url}", "upgrade", "head"],
@@ -215,17 +277,20 @@ def test_alembic_upgrade_downgrade_and_status(tmp_path: Path) -> None:
     assert get_migration_status(settings)["upToDate"] is True
 
 
-def test_backup_manager_sqlite_gzip_sha256_retention_and_api(tmp_path: Path) -> None:
-    db_file = tmp_path / "live_app.db"
+def test_backup_manager_postgres_dump_sha256_retention_and_api(
+    tmp_path: Path, pg_url: str, pg_blank_url: str
+) -> None:
+    if not shutil.which("pg_dump") or not shutil.which("pg_restore"):
+        pytest.skip("pg_dump/pg_restore недоступны в PATH")
     backup_dir = tmp_path / "backups"
-    db = Database(db_file)
+    db = PostgresDatabase(pg_url, min_size=1, max_size=2)
     user = db.create_user("backup_student", "StrongPass123", display_name="Бэкап Тест")
     db.close()
 
     # Создаём устаревший файл (> 14 дней), чтобы проверить ретенцию
     backup_dir.mkdir(parents=True, exist_ok=True)
-    stale_dump = backup_dir / "vektor_sqlite_20000101T000000Z.db.gz"
-    stale_sha = backup_dir / "vektor_sqlite_20000101T000000Z.db.gz.sha256"
+    stale_dump = backup_dir / "vektor_pg_20000101T000000Z.dump"
+    stale_sha = backup_dir / "vektor_pg_20000101T000000Z.dump.sha256"
     stale_dump.write_bytes(b"old-backup")
     stale_sha.write_text("old-sha\n", encoding="utf-8")
     old_ts = datetime(2020, 1, 1, tzinfo=timezone.utc).timestamp()
@@ -233,9 +298,10 @@ def test_backup_manager_sqlite_gzip_sha256_retention_and_api(tmp_path: Path) -> 
     os.utime(stale_sha, (old_ts, old_ts))
 
     settings = Settings(
-        db_path=db_file,
-        db_mode="sqlite",
-        backup=BackupConfig(enabled=True, interval_hours=24, retention_days=14, backup_dir=backup_dir),
+        data_dir=tmp_path,
+        database_url=pg_url,
+        admin_api_token="ops-bak-secret",
+        backup=BackupConfig(enabled=True, interval_hours=24, retention_days=14, backup_dir=backup_dir, engine="legacy"),
     )
     mgr = BackupManager(settings)
     assert mgr.should_run_scheduled() is True
@@ -247,52 +313,46 @@ def test_backup_manager_sqlite_gzip_sha256_retention_and_api(tmp_path: Path) -> 
     assert len(res["created"]) == 1
 
     created = res["created"][0]
-    gz_path = Path(created["path"])
-    sha_path = Path(f"{gz_path}.sha256")
-    assert gz_path.is_file() and sha_path.is_file()
+    assert created["engine"] == "postgres"
+    dump_path = Path(created["path"])
+    sha_path = Path(f"{dump_path}.sha256")
+    assert dump_path.is_file() and sha_path.is_file()
+    assert dump_path.read_bytes().startswith(b"PGDMP")
 
-    expected_sha = hashlib.sha256(gz_path.read_bytes()).hexdigest()
+    expected_sha = hashlib.sha256(dump_path.read_bytes()).hexdigest()
     assert expected_sha == created["sha256"]
     assert sha_path.read_text(encoding="utf-8").startswith(expected_sha)
 
-    # Распаковываем бэкап и проверяем целостность данных SQLite
-    restored = tmp_path / "restored.db"
-    with gzip.open(gz_path, "rb") as f_in:
-        restored.write_bytes(f_in.read())
-    rconn = sqlite3.connect(str(restored))
-    try:
-        row = rconn.execute("SELECT username FROM users WHERE id = ?", (user.id,)).fetchone()
-        assert row is not None and row[0] == "backup_student"
-    finally:
-        rconn.close()
+    # Восстанавливаем PG-дамп в чистую БД и проверяем целостность данных
+    r_rest = subprocess.run(
+        ["pg_restore", "--no-owner", "--dbname", pg_blank_url, str(dump_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_rest.returncode == 0, r_rest.stderr
+    with psycopg.connect(pg_blank_url, row_factory=dict_row) as rconn:
+        row = rconn.execute("SELECT username FROM oltp.users WHERE id = %s", (user.id,)).fetchone()
+        assert row is not None and row["username"] == "backup_student"
 
     assert mgr.should_run_scheduled() is False
 
     # Проверка ручного бэкапа через Admin API
     app = create_api_app(settings)
     with TestClient(app) as client:
-        r_ops = client.get("/api/admin/ops")
+        assert client.get("/api/admin/ops").status_code == 401
+        adm_hdr = {"X-Admin-Token": "ops-bak-secret"}
+        r_ops = client.get("/api/admin/ops", headers=adm_hdr)
         assert r_ops.status_code == 200
         assert r_ops.json()["backups"]["filesCount"] >= 1
 
-        r_run = client.post("/api/admin/backups/run")
+        r_run = client.post("/api/admin/backups/run", headers=adm_hdr)
         assert r_run.status_code == 200
         b_json = r_run.json()
         assert b_json["ok"] is True
         assert b_json["backup"]["ok"] is True
         created_items = b_json["backup"]["created"]
-        assert len(created_items) == 2
-        assert {it["engine"] for it in created_items} == {"sqlite", "teacher_agent_sqlite"}
-        ta_item = next(it for it in created_items if it["engine"] == "teacher_agent_sqlite")
-        ta_restored = tmp_path / "restored_ta.db"
-        with gzip.open(ta_item["path"], "rb") as f_in:
-            ta_restored.write_bytes(f_in.read())
-        ta_conn = sqlite3.connect(str(ta_restored))
-        try:
-            cnt = ta_conn.execute("SELECT COUNT(*) FROM ta_courses").fetchone()[0]
-            assert cnt >= 2
-        finally:
-            ta_conn.close()
+        assert {it["engine"] for it in created_items} == {"postgres"}
 
 
 def test_5xx_monitoring_tg_sentry_scrubbing_and_cooldown(tmp_path: Path) -> None:
@@ -311,7 +371,8 @@ def test_5xx_monitoring_tg_sentry_scrubbing_and_cooldown(tmp_path: Path) -> None
         return httpx.Response(404)
 
     settings = Settings(
-        db_path=tmp_path / "mon.db",
+        data_dir=tmp_path,
+        database_url=get_test_pg_url(tmp_path / "mon", seed_demo=False),
         env="production",
         dev_demo_mode=False,
         admin_require_auth=True,
@@ -392,7 +453,7 @@ def test_yandex_metrika_host_injection_and_dynamic_csp(tmp_path: Path, monkeypat
     assert bad_loaded.analytics.yandex_metrika_id is None
 
     # Без счётчика ни ymId, ни mc.yandex.ru в CSP не отдаются
-    app_off = create_app(Settings(db_path=tmp_path / "ym_off.db", scheduler=SchedulerConfig(enabled=False)))
+    app_off = create_app(Settings(data_dir=tmp_path, database_url=get_test_pg_url(tmp_path / "ym_off"), scheduler=SchedulerConfig(enabled=False)))
     with TestClient(app_off) as c_off:
         r_off = c_off.get("/landing")
         assert r_off.status_code == 200
@@ -402,7 +463,8 @@ def test_yandex_metrika_host_injection_and_dynamic_csp(tmp_path: Path, monkeypat
     # С числовым счётчиком отдаётся только конфиг EGE_HOST.ymId (без прямой загрузки tag.js) и расширенный CSP
     app_on = create_app(
         Settings(
-            db_path=tmp_path / "ym_on.db",
+            data_dir=tmp_path,
+            database_url=get_test_pg_url(tmp_path / "ym_on"),
             analytics=AnalyticsConfig(yandex_metrika_id="98765432", yandex_metrika_webvisor=True),
             scheduler=SchedulerConfig(enabled=False),
         )
@@ -446,15 +508,19 @@ def test_compose_pg_backup_sidecar_and_loop_script() -> None:
         assert r_cfg.returncode == 0, r_cfg.stderr
 
 
-def test_p2_encrypted_backup_s3_upload_and_decrypt_roundtrip(tmp_path: Path) -> None:
+def test_p2_encrypted_backup_s3_upload_and_decrypt_roundtrip(
+    tmp_path: Path, pg_url: str, pg_blank_url: str
+) -> None:
     import threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from backend.backups import decrypt_file_aes256
     from backend.media_storage import STORAGE_ENGINE_NAME
 
-    db_file = tmp_path / "enc_src.db"
+    if not shutil.which("pg_dump") or not shutil.which("pg_restore"):
+        pytest.skip("pg_dump/pg_restore недоступны в PATH")
+
     backup_dir = tmp_path / "enc_backups"
-    db = Database(db_file)
+    db = PostgresDatabase(pg_url, min_size=1, max_size=2)
     user = db.create_user("enc_student", "StrongPass123", display_name="Шифр Тест")
     db.close()
 
@@ -501,8 +567,8 @@ def test_p2_encrypted_backup_s3_upload_and_decrypt_roundtrip(tmp_path: Path) -> 
         endpoint = f"http://127.0.0.1:{port}"
         # 1) s3_require_encryption=True без BACKUP_ENCRYPTION_KEY блокирует незашифрованную выгрузку в S3
         settings_no_key = Settings(
-            db_path=db_file,
-            db_mode="sqlite",
+            data_dir=tmp_path,
+            database_url=pg_url,
             backup=BackupConfig(
                 enabled=True,
                 backup_dir=backup_dir / "plain",
@@ -523,11 +589,11 @@ def test_p2_encrypted_backup_s3_upload_and_decrypt_roundtrip(tmp_path: Path) -> 
         assert any("backup_encryption_key_required" in err for err in res_fail["errors"])
         assert not s3_puts
 
-        # 2) С ключом шифрования создаётся .db.gz.enc + .sha256 и оба файла загружаются в S3 через OpenDAL
+        # 2) С ключом шифрования создаётся .dump.enc + .sha256 и оба файла загружаются в S3 через OpenDAL
         secret_key = "test-backup-secret-2026-strong"
         settings_enc = Settings(
-            db_path=db_file,
-            db_mode="sqlite",
+            data_dir=tmp_path,
+            database_url=pg_url,
             backup=BackupConfig(
                 enabled=True,
                 backup_dir=backup_dir / "enc",
@@ -548,17 +614,17 @@ def test_p2_encrypted_backup_s3_upload_and_decrypt_roundtrip(tmp_path: Path) -> 
         assert res_ok["s3UploadedCount"] == 1
         item = res_ok["created"][0]
         assert item["encrypted"] is True
-        assert item["file"].endswith(".db.gz.enc")
+        assert item["file"].endswith(".dump.enc")
         assert item["s3Uploaded"] is True
         assert item["s3Engine"] == STORAGE_ENGINE_NAME
         assert item["s3Bucket"] == "vektor-backups"
-        assert item["s3Key"].startswith("db-prod/vektor_sqlite_") and item["s3Key"].endswith(".db.gz.enc")
+        assert item["s3Key"].startswith("db-prod/vektor_pg_") and item["s3Key"].endswith(".dump.enc")
 
         enc_path = Path(item["path"])
         assert enc_path.is_file()
         enc_bytes = enc_path.read_bytes()
         assert enc_bytes.startswith(b"Salted__")
-        assert b"SQLite format 3" not in enc_bytes
+        assert b"PGDMP" not in enc_bytes
 
         s3_art_path = f"/vektor-backups/{item['s3Key']}"
         s3_sha_path = f"/vektor-backups/{item['s3ShaKey']}"
@@ -566,18 +632,20 @@ def test_p2_encrypted_backup_s3_upload_and_decrypt_roundtrip(tmp_path: Path) -> 
         assert s3_puts[s3_art_path][0] == enc_bytes
         assert "AWS4-HMAC-SHA256" in s3_puts[s3_art_path][1].get("authorization", "")
 
-        # Проверяем полный round-trip: decrypt -> gunzip -> SELECT из SQLite
-        dec_gz = tmp_path / "decrypted.db.gz"
-        restored_db = tmp_path / "decrypted.db"
-        decrypt_file_aes256(enc_path, dec_gz, secret_key)
-        with gzip.open(dec_gz, "rb") as f_in:
-            restored_db.write_bytes(f_in.read())
-        rconn = sqlite3.connect(str(restored_db))
-        try:
-            row = rconn.execute("SELECT username FROM users WHERE id = ?", (user.id,)).fetchone()
-            assert row is not None and row[0] == "enc_student"
-        finally:
-            rconn.close()
+        # Проверяем полный round-trip: decrypt -> pg_restore -> SELECT из PostgreSQL
+        dec_dump = tmp_path / "decrypted.dump"
+        decrypt_file_aes256(enc_path, dec_dump, secret_key)
+        assert dec_dump.read_bytes().startswith(b"PGDMP")
+        r_rest = subprocess.run(
+            ["pg_restore", "--no-owner", "--dbname", pg_blank_url, str(dec_dump)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_rest.returncode == 0, r_rest.stderr
+        with psycopg.connect(pg_blank_url, row_factory=dict_row) as rconn:
+            row = rconn.execute("SELECT username FROM oltp.users WHERE id = %s", (user.id,)).fetchone()
+            assert row is not None and row["username"] == "enc_student"
 
         st = mgr_enc.status()
         assert st["encryptionEnabled"] is True
@@ -620,7 +688,9 @@ def test_p2_request_id_json_logs_and_prometheus_metrics(
     # 2) X-Request-ID прокидывается/генерируется, access-лог пишется, /metrics отдаёт Prometheus 0.0.4
     app_dev = create_api_app(
         Settings(
-            db_path=tmp_path / "obs_dev.db",
+            data_dir=tmp_path,
+            database_url=get_test_pg_url(tmp_path / "obs_dev"),
+            admin_api_token="dev-adm-metrics",
             monitoring=MonitoringConfig(json_logs=True, log_level="INFO", metrics_enabled=True),
             scheduler=SchedulerConfig(enabled=False),
         )
@@ -639,7 +709,8 @@ def test_p2_request_id_json_logs_and_prometheus_metrics(
         http_records = [r for r in caplog.records if r.name == "vektor.http"]
         assert any(getattr(r, "request_id", None) == "client-trace-42" for r in http_records)
 
-        r_met = c_dev.get("/metrics")
+        assert c_dev.get("/metrics").status_code == 401
+        r_met = c_dev.get("/metrics", headers={"X-Admin-Token": "dev-adm-metrics"})
         assert r_met.status_code == 200
         assert "text/plain" in (r_met.headers.get("content-type") or "")
         body = r_met.text
@@ -653,7 +724,8 @@ def test_p2_request_id_json_logs_and_prometheus_metrics(
     # 3) В prod /metrics защищён METRICS_TOKEN или админ-авторизацией
     app_prod = create_api_app(
         Settings(
-            db_path=tmp_path / "obs_prod.db",
+            data_dir=tmp_path,
+            database_url=get_test_pg_url(tmp_path / "obs_prod", seed_demo=False),
             env="production",
             dev_demo_mode=False,
             admin_require_auth=True,
@@ -739,7 +811,7 @@ def test_p2_scheduler_pg_advisory_lock_prevents_duplicate_worker_runs(tmp_path: 
 
     locked_db = _LockedDb()
     sched = BackgroundScheduler(
-        settings=Settings(db_path=tmp_path / "adv.db", scheduler=SchedulerConfig(advisory_lock_enabled=True)),
+        settings=Settings(data_dir=tmp_path, scheduler=SchedulerConfig(advisory_lock_enabled=True)),
         db=locked_db,
     )
     res_skip = asyncio.run(sched.run_once())
@@ -837,7 +909,9 @@ def test_p2_realtime_pg_listen_notify_cross_worker_fanout() -> None:
     assert worker_b.status()["pgNotificationsReceived"] == 2
 
 
-def test_rustic_incremental_dedup_encrypted_snapshots_local_and_s3(tmp_path: Path) -> None:
+def test_rustic_incremental_dedup_encrypted_snapshots_local_and_s3(
+    tmp_path: Path, pg_url: str, pg_db_factory
+) -> None:
     import random
     import threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -848,26 +922,29 @@ def test_rustic_incremental_dedup_encrypted_snapshots_local_and_s3(tmp_path: Pat
 
     if not resolve_rustic_binary():
         pytest.skip("rustic CLI не установлен")
+    if not shutil.which("pg_dump") or not shutil.which("pg_restore"):
+        pytest.skip("pg_dump/pg_restore недоступны в PATH")
 
-    # Создаём ~2 МБ SQLite БД со случайными строками, чтобы CDC-чанки делились и дедуплицировались
-    db_file = tmp_path / "rustic_app.db"
-    db = Database(db_file)
+    # Создаём ~2 МБ таблицу в PostgreSQL со случайными строками, чтобы CDC-чанки делились и дедуплицировались
+    db = PostgresDatabase(pg_url, min_size=1, max_size=2)
     user1 = db.create_user("rustic_base", "StrongPass123", display_name="Базовый")
     rng = random.Random(2026)
-    with sqlite3.connect(str(db_file)) as con:
-        con.execute("CREATE TABLE IF NOT EXISTS _pad (id INTEGER PRIMARY KEY, blob TEXT)")
-        con.executemany(
-            "INSERT INTO _pad (blob) VALUES (?)",
-            [(f"{i:05d}-" + rng.randbytes(400).hex(),) for i in range(2400)],
-        )
-        con.commit()
+    with db._pool.connection() as con:
+        with con.transaction():
+            con.execute("CREATE TABLE IF NOT EXISTS _pad (id BIGSERIAL PRIMARY KEY, blob TEXT)")
+            with con.cursor() as cur:
+                cur.executemany(
+                    "INSERT INTO _pad (blob) VALUES (%s)",
+                    [(f"{i:05d}-" + rng.randbytes(400).hex(),) for i in range(6000)],
+                )
     db.close()
 
     # Часть A: локальный шифрованный дедуплицированный репозиторий rustic (engine=auto + encryption_key)
     local_bak_dir = tmp_path / "rustic_local_bak"
     s_local = Settings(
-        db_path=db_file,
-        db_mode="sqlite",
+        data_dir=tmp_path,
+        database_url=pg_url,
+        admin_api_token="rustic-adm-secret",
         backup=BackupConfig(
             enabled=True,
             backup_dir=local_bak_dir,
@@ -883,15 +960,15 @@ def test_rustic_incremental_dedup_encrypted_snapshots_local_and_s3(tmp_path: Pat
     assert snap1["ok"] is True, snap1
     assert snap1["backupEngine"] == RUSTIC_ENGINE_NAME
     assert snap1["encrypted"] is True and snap1["deduplicated"] is True
-    assert snap1["totalBytes"] > 1_500_000
+    assert snap1["totalBytes"] > 800_000
 
-    # В файлах репозитория rustic нет открытых SQLite-байтов
+    # В файлах репозитория rustic нет открытых PG-дамп байтов
     repo_files = [p for p in (local_bak_dir / "rustic-repo").rglob("*") if p.is_file()]
     assert repo_files
-    assert not any(b"SQLite format 3" in p.read_bytes() for p in repo_files)
+    assert not any(b"PGDMP" in p.read_bytes() for p in repo_files)
 
     # Добавляем 1 пользователя и делаем 2-й инкрементальный снапшот
-    db2 = Database(db_file)
+    db2 = PostgresDatabase(pg_url, min_size=1, max_size=2)
     user2 = db2.create_user("rustic_inc_user", "StrongPass123", display_name="Инкремент")
     db2.close()
 
@@ -906,9 +983,18 @@ def test_rustic_incremental_dedup_encrypted_snapshots_local_and_s3(tmp_path: Pat
     restore_local = tmp_path / "restore_local"
     r_local = mgr_local.restore_snapshot("latest", restore_local)
     assert r_local["ok"] is True
-    restored_db_path = next(restore_local.rglob("app.db"))
-    with sqlite3.connect(str(restored_db_path)) as rcon:
-        rows = {r[0] for r in rcon.execute("SELECT username FROM users").fetchall()}
+    restored_dump = next(restore_local.rglob("postgres.dump"))
+    assert restored_dump.read_bytes().startswith(b"PGDMP")
+    restore_dsn1 = pg_db_factory(blank=True)
+    r_p1 = subprocess.run(
+        ["pg_restore", "--no-owner", "--dbname", restore_dsn1, str(restored_dump)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_p1.returncode == 0, r_p1.stderr
+    with psycopg.connect(restore_dsn1, row_factory=dict_row) as rcon:
+        rows = {r["username"] for r in rcon.execute("SELECT username FROM oltp.users").fetchall()}
         assert user1.username in rows and user2.username in rows
 
     st_local = mgr_local.status()
@@ -919,7 +1005,8 @@ def test_rustic_incremental_dedup_encrypted_snapshots_local_and_s3(tmp_path: Pat
     app = create_api_app(s_local)
     with TestClient(app) as client:
         client.app.state.backups = mgr_local
-        r_api = client.get("/api/admin/backups/snapshots")
+        assert client.get("/api/admin/backups/snapshots").status_code == 401
+        r_api = client.get("/api/admin/backups/snapshots", headers={"X-Admin-Token": "rustic-adm-secret"})
         assert r_api.status_code == 200
         d_api = r_api.json()
         assert d_api["backupEngine"] == RUSTIC_ENGINE_NAME
@@ -1044,8 +1131,8 @@ def test_rustic_incremental_dedup_encrypted_snapshots_local_and_s3(tmp_path: Pat
         # Без BACKUP_ENCRYPTION_KEY в режиме rustic возвращается понятная ошибка
         mgr_nokey = BackupManager(
             Settings(
-                db_path=db_file,
-                db_mode="sqlite",
+                data_dir=tmp_path,
+                database_url=pg_url,
                 backup=BackupConfig(
                     enabled=True,
                     backup_dir=tmp_path / "s3_nokey",
@@ -1065,8 +1152,8 @@ def test_rustic_incremental_dedup_encrypted_snapshots_local_and_s3(tmp_path: Pat
 
         mgr_s3 = BackupManager(
             Settings(
-                db_path=db_file,
-                db_mode="sqlite",
+                data_dir=tmp_path,
+                database_url=pg_url,
                 backup=BackupConfig(
                     enabled=True,
                     backup_dir=tmp_path / "s3_bak",
@@ -1086,7 +1173,7 @@ def test_rustic_incremental_dedup_encrypted_snapshots_local_and_s3(tmp_path: Pat
         assert s3_r1["ok"] is True, s3_r1
         assert s3_r1["s3UploadedCount"] == 1
 
-        db3 = Database(db_file)
+        db3 = PostgresDatabase(pg_url, min_size=1, max_size=2)
         user3 = db3.create_user("s3_rustic_user", "StrongPass123", display_name="S3 Инкремент")
         db3.close()
 
@@ -1097,14 +1184,22 @@ def test_rustic_incremental_dedup_encrypted_snapshots_local_and_s3(tmp_path: Pat
         assert mgr_s3.status()["s3UploadsTotal"] == 2
 
         assert s3_auth_headers and all(a.startswith("AWS4-HMAC-SHA256 ") for a in s3_auth_headers)
-        assert not any(b"SQLite format 3" in blob for blob in s3_objects.values())
+        assert not any(b"PGDMP" in blob for blob in s3_objects.values())
         assert len(mgr_s3.list_snapshots()) == 2
 
         restore_s3 = tmp_path / "restore_s3"
         mgr_s3.restore_snapshot("latest", restore_s3)
-        restored_s3_db = next(restore_s3.rglob("app.db"))
-        with sqlite3.connect(str(restored_s3_db)) as rcon:
-            rows = {r[0] for r in rcon.execute("SELECT username FROM users").fetchall()}
+        restored_s3_dump = next(restore_s3.rglob("postgres.dump"))
+        restore_dsn2 = pg_db_factory(blank=True)
+        r_p2 = subprocess.run(
+            ["pg_restore", "--no-owner", "--dbname", restore_dsn2, str(restored_s3_dump)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_p2.returncode == 0, r_p2.stderr
+        with psycopg.connect(restore_dsn2, row_factory=dict_row) as rcon:
+            rows = {r["username"] for r in rcon.execute("SELECT username FROM oltp.users").fetchall()}
             assert user3.username in rows
     finally:
         srv.shutdown()

@@ -18,11 +18,11 @@ from fastapi.responses import FileResponse
 
 from ..config import Settings
 from ..media_storage import MediaValidationError, detect_and_validate_media
+from .auth_docs import require_user
 from ..teacher_agent import (
     AUTO_REVIEW_MODELS,
     DEFAULT_AUTO_REVIEW_MODEL_ID,
     build_auto_review_models,
-    ensure_demo_hw_submissions,
     get_upload_runtime_config,
     parse_rubric_items,
     run_homework_autocheck,
@@ -58,7 +58,7 @@ def register_file_and_homework_routes(router: APIRouter, settings: Settings) -> 
         file: UploadFile = File(...),
     ) -> dict[str, Any]:
         store, _, _, _ = _components(request)
-        _resolve_context(request, settings)
+        owner_id, _, _ = _resolve_context(request, settings)
         max_bytes = 8 * 1024 * 1024
         raw_bytes = await file.read(max_bytes + 1)
         try:
@@ -67,10 +67,13 @@ def register_file_and_homework_routes(router: APIRouter, settings: Settings) -> 
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if ext not in _EXT_TO_MIME:
             raise HTTPException(status_code=400, detail="Допустимы только PNG, JPG, WebP или GIF.")
+        mgr = _upload_mgr(request)
+        mgr.check_storage_quota(owner_id, len(raw_bytes))
         filename = f"img-{uuid.uuid4().hex[:14]}.{ext}"
-        media_dir = store.db_path.parent / "course_media"
+        media_dir = store.data_dir / "course_media"
         media_dir.mkdir(parents=True, exist_ok=True)
         (media_dir / filename).write_bytes(raw_bytes)
+        mgr.record_owner_upload(owner_id, filename, len(raw_bytes))
         return {
             "ok": True,
             "url": f"/api/teacher-agent/media/{filename}",
@@ -85,7 +88,8 @@ def register_file_and_homework_routes(router: APIRouter, settings: Settings) -> 
         if not m:
             raise HTTPException(status_code=404, detail="Изображение не найдено.")
         store, _, _, _ = _components(request)
-        file_path = store.db_path.parent / "course_media" / m.group(0)
+        require_user(request, settings)
+        file_path = store.data_dir / "course_media" / m.group(0)
         if not file_path.is_file():
             raise HTTPException(status_code=404, detail="Изображение не найдено.")
         raw = file_path.read_bytes()
@@ -94,7 +98,7 @@ def register_file_and_homework_routes(router: APIRouter, settings: Settings) -> 
             content=raw,
             media_type=mime,
             headers={
-                "Cache-Control": "public, max-age=31536000, immutable",
+                "Cache-Control": "private, max-age=3600",
                 "X-Content-Type-Options": "nosniff",
             },
         )
@@ -106,7 +110,7 @@ def register_file_and_homework_routes(router: APIRouter, settings: Settings) -> 
         scope: str = Query(default="course", max_length=24),
     ) -> dict[str, Any]:
         store, _, _, _ = _components(request)
-        _resolve_context(request, settings)
+        owner_id, _, _ = _resolve_context(request, settings)
 
         orig_base = Path(str(file.filename or "file.bin")).name.strip()
         orig_name = (orig_base or "file")[:180]
@@ -115,7 +119,12 @@ def register_file_and_homework_routes(router: APIRouter, settings: Settings) -> 
         if scope not in _ANY_FILE_SCOPES and ext in _BLOCKED_FILE_EXTS:
             raise HTTPException(status_code=400, detail="Запрещено загружать исполняемые файлы.")
 
-        files_dir = store.db_path.parent / "course_files"
+        mgr = _upload_mgr(request)
+        raw_cl = request.headers.get("content-length", "").strip()
+        if raw_cl.isdigit() and int(raw_cl) > 4096:
+            mgr.check_storage_quota(owner_id, int(raw_cl) - 4096)
+
+        files_dir = store.data_dir / "course_files"
         files_dir.mkdir(parents=True, exist_ok=True)
         uid_hex = uuid.uuid4().hex[:14]
         stored_name = f"doc-{uid_hex}.{ext}"
@@ -131,6 +140,7 @@ def register_file_and_homework_routes(router: APIRouter, settings: Settings) -> 
                     total_bytes += len(chunk)
                     if total_bytes > _MAX_COURSE_FILE_BYTES:
                         raise HTTPException(status_code=413, detail="Файл слишком большой (максимум 5 ГБ).")
+                    mgr.check_storage_quota(owner_id, total_bytes)
                     out_f.write(chunk)
         except HTTPException:
             target_path.unlink(missing_ok=True)
@@ -159,6 +169,7 @@ def register_file_and_homework_routes(router: APIRouter, settings: Settings) -> 
                 target_path.unlink(missing_ok=True)
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+        mgr.record_owner_upload(owner_id, stored_name, total_bytes)
         return {
             "ok": True,
             "url": f"/api/teacher-agent/files/{stored_name}",
@@ -180,7 +191,8 @@ def register_file_and_homework_routes(router: APIRouter, settings: Settings) -> 
         if not m:
             raise HTTPException(status_code=404, detail="Файл не найден.")
         store, _, _, _ = _components(request)
-        file_path = store.db_path.parent / "course_files" / m.group(0)
+        require_user(request, settings)
+        file_path = store.data_dir / "course_files" / m.group(0)
         if not file_path.is_file():
             raise HTTPException(status_code=404, detail="Файл не найден.")
         ext = m.group(1).lower()
@@ -192,7 +204,7 @@ def register_file_and_homework_routes(router: APIRouter, settings: Settings) -> 
             media_type=mime,
             headers={
                 "Content-Disposition": f"{disp_kind}; filename*=UTF-8''{quote(safe_dl)}",
-                "Cache-Control": "public, max-age=31536000, immutable",
+                "Cache-Control": "private, max-age=3600",
                 "X-Content-Type-Options": "nosniff",
                 "Content-Security-Policy": "sandbox",
             },
@@ -207,12 +219,13 @@ def register_file_and_homework_routes(router: APIRouter, settings: Settings) -> 
         if not m:
             raise HTTPException(status_code=404, detail="Файл не найден.")
         store, _, _, _ = _components(request)
-        file_path = store.db_path.parent / "course_files" / m.group(0)
+        require_user(request, settings)
+        file_path = store.data_dir / "course_files" / m.group(0)
         if not file_path.is_file():
             raise HTTPException(status_code=404, detail="Файл не найден.")
         ext = m.group(1).lower()
         if ext == "pdf":
-            cache_dir = store.db_path.parent / "course_files" / "_pdf_preview_220"
+            cache_dir = store.data_dir / "course_files" / "_pdf_preview_220"
             pages = await asyncio.to_thread(_render_pdf_preview_pages, file_path, cache_dir)
             if pages:
                 return {
@@ -246,10 +259,11 @@ def register_file_and_homework_routes(router: APIRouter, settings: Settings) -> 
         if not m or m.group(1).lower() != "pdf" or page < 1 or page > 20:
             raise HTTPException(status_code=404, detail="Страница PDF не найдена.")
         store, _, _, _ = _components(request)
-        file_path = store.db_path.parent / "course_files" / m.group(0)
+        require_user(request, settings)
+        file_path = store.data_dir / "course_files" / m.group(0)
         if not file_path.is_file():
             raise HTTPException(status_code=404, detail="Файл не найден.")
-        cache_dir = store.db_path.parent / "course_files" / "_pdf_preview_220"
+        cache_dir = store.data_dir / "course_files" / "_pdf_preview_220"
         page_path = cache_dir / f"{file_path.stem}-{page}.png"
         if not page_path.is_file():
             await asyncio.to_thread(_render_pdf_preview_pages, file_path, cache_dir, max(6, page))
@@ -259,7 +273,7 @@ def register_file_and_homework_routes(router: APIRouter, settings: Settings) -> 
             path=page_path,
             media_type="image/png",
             headers={
-                "Cache-Control": "public, max-age=31536000, immutable",
+                "Cache-Control": "private, max-age=3600",
                 "X-Content-Type-Options": "nosniff",
             },
         )
@@ -274,10 +288,17 @@ def register_file_and_homework_routes(router: APIRouter, settings: Settings) -> 
     async def handle_rustus_hook(request: Request) -> dict[str, Any]:
         _components(request)
         expected_secret = os.environ.get("RUSTUS_HOOK_SECRET", "").strip()
-        if expected_secret:
-            got_secret = request.headers.get("x-rustus-secret", "").strip()
-            if not hmac.compare_digest(got_secret, expected_secret):
-                raise HTTPException(status_code=403, detail="Неверный секрет Rustus webhook.")
+        if not expected_secret:
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "code": "rustus_secret_not_configured",
+                    "message": "RUSTUS_HOOK_SECRET не настроен на сервере.",
+                },
+            )
+        got_secret = request.headers.get("x-rustus-secret", "").strip()
+        if not hmac.compare_digest(got_secret, expected_secret):
+            raise HTTPException(status_code=403, detail="Неверный секрет Rustus webhook.")
 
         hook_name = (request.headers.get("hook-name") or "").strip().lower()
         body = await request.json()
@@ -307,6 +328,7 @@ def register_file_and_homework_routes(router: APIRouter, settings: Settings) -> 
                 size_bytes=size_bytes,
                 scope=scope,
                 blocked_exts=_BLOCKED_FILE_EXTS,
+                owner_id=owner_id,
             )
         if hook_name == "post-finish":
             s3_base = os.environ.get("RUSTUS_S3_PUBLIC_BASE_URL", "").strip()
@@ -404,8 +426,7 @@ def register_file_and_homework_routes(router: APIRouter, settings: Settings) -> 
         user_info: dict[str, Any] | None,
         q: str = "",
     ) -> dict[str, Any]:
-        if scope == "demo":
-            ensure_demo_hw_submissions(store, owner_id)
+        del scope
         directory = store.list_hw_directory(owner_id, q="")
         students_map = {str(x["name"]).strip().lower(): dict(x) for x in directory["students"] if x.get("name")}
         subjects_map = {str(x["name"]).strip().lower(): dict(x) for x in directory["subjects"] if x.get("name")}
@@ -502,8 +523,6 @@ def register_file_and_homework_routes(router: APIRouter, settings: Settings) -> 
     ) -> dict[str, Any]:
         store, _, _, cfg = _components(request)
         owner_id, scope, user_info = _resolve_context(request, settings)
-        if scope == "demo":
-            ensure_demo_hw_submissions(store, owner_id)
         items, stats = store.list_hw_submissions(
             owner_id,
             status=status,
@@ -570,9 +589,7 @@ def register_file_and_homework_routes(router: APIRouter, settings: Settings) -> 
         request: Request,
     ) -> dict[str, Any]:
         store, _, _, cfg = _components(request)
-        owner_id, scope, _ = _resolve_context(request, settings)
-        if scope == "demo":
-            ensure_demo_hw_submissions(store, owner_id)
+        owner_id, _, _ = _resolve_context(request, settings)
         sub = store.get_hw_submission(submission_id, owner_id=owner_id)
         if not sub:
             raise HTTPException(status_code=404, detail="Работа не найдена.")
@@ -580,7 +597,7 @@ def register_file_and_homework_routes(router: APIRouter, settings: Settings) -> 
             submission=sub,
             model_id=body.modelId,
             instructions=body.instructions,
-            course_files_dir=store.db_path.parent / "course_files",
+            course_files_dir=store.data_dir / "course_files",
             ta_cfg=cfg,
             ai_cfg=settings.ai,
             dsh_worker=_dsh_worker(request, settings),

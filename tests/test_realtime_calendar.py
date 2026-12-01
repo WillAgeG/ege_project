@@ -9,11 +9,13 @@ from fastapi.testclient import TestClient
 from backend.calendar_sync import parse_ics_busy_slots
 from backend.config import AIConfig, GoogleOAuthConfig, Settings
 from backend.main import create_app
+from tests.pg_test_utils import get_test_pg_url
 
 
 def _make_settings(tmp_path: Path) -> Settings:
     return Settings(
-        db_path=tmp_path / "rt_cal.db",
+        data_dir=tmp_path,
+        database_url=get_test_pg_url(tmp_path / "rt_cal"),
         ai=AIConfig(None, None, None, None, None),
         google=GoogleOAuthConfig(None, None),
         public_base_url="https://vektor-ege.example",
@@ -57,8 +59,8 @@ def test_health_and_storage_endpoint(tmp_path: Path) -> None:
         assert r_storage.status_code == 200
         data = r_storage.json()
         assert data["ok"] is True
-        assert data["mode"] == "sqlite"
-        assert data["sqlite"] == "ok"
+        assert data["mode"] == "postgres"
+        assert data["postgres"] == "ok"
 
 
 def test_realtime_publish_recent_and_sse_replay(tmp_path: Path) -> None:

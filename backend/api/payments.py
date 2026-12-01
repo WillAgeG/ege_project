@@ -6,13 +6,15 @@ from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 
 from ..config import Settings
 from ..pally import PallyClient, normalize_pally_status, verify_pally_signature
+from ..tbank import TBankClient, TBankError, is_tbank_webhook_ip, normalize_tbank_status, verify_tbank_token
 from ..yookassa import YooKassaClient, YooKassaError, is_yookassa_webhook_ip
-from .admin import _clamp_limit, _require_admin
-from .auth_docs import client_ip, public_base_url, require_user, sanitize_next_url
+from .admin import _clamp_limit, _extract_admin_token, _require_admin
+from .auth_docs import client_ip, current_user, public_base_url, require_user, sanitize_next_url
 from .telegram import send_telegram_to_user
 
 
@@ -41,6 +43,11 @@ class AdminReviewRefundPayload(BaseModel):
     reviewNote: str = Field(default="", max_length=400)
 
 
+class TBankSandboxSimulatePayload(BaseModel):
+    orderId: str = Field(..., min_length=1, max_length=64)
+    status: str = Field(default="CONFIRMED", max_length=32)
+
+
 def _yookassa_from(request: Request, settings: Settings) -> YooKassaClient:
     yk = getattr(request.app.state, "yookassa", None)
     if yk is None:
@@ -62,6 +69,17 @@ def _pally_from(request: Request, settings: Settings) -> PallyClient:
         )
         request.app.state.pally = pl
     return pl
+
+
+def _tbank_from(request: Request, settings: Settings) -> TBankClient:
+    tb = getattr(request.app.state, "tbank", None)
+    if tb is None:
+        tb = TBankClient(
+            settings.payments,
+            http_getter=lambda: getattr(request.app.state, "http", None),
+        )
+        request.app.state.tbank = tb
+    return tb
 
 
 def _build_payment_return_url(request: Request, settings: Settings, intent_id: str, return_path: str) -> str:
@@ -281,6 +299,67 @@ async def reconcile_pally_payment_intent(
     }
 
 
+async def reconcile_tbank_payment_intent(
+    db: Any,
+    tbank: TBankClient,
+    intent_id: str,
+    *,
+    realtime: Any | None = None,
+    telegram: Any | None = None,
+) -> dict[str, Any]:
+    """Сверяет статус платежа с Т-Касса API (/v2/GetState) и идемпотентно зачисляет баланс."""
+    intent = db.get_payment_intent(intent_id)
+    if not intent:
+        raise HTTPException(
+            status_code=404,
+            detail={"code": "payment_not_found", "message": "Платёжная сессия не найдена."},
+        )
+    if intent.get("credited") or not intent.get("providerPaymentId") or tbank.is_local_mock:
+        return {
+            "intent": intent,
+            "wallet": db.get_wallet(intent["userId"]),
+            "creditedNow": False,
+        }
+
+    remote = await tbank.get_state(str(intent["providerPaymentId"]))
+    remote_id = str(remote.get("id") or intent["providerPaymentId"]).strip()
+    remote_status = str(remote.get("status") or "pending").strip().lower()
+    amt_kopecks = int(remote.get("amountKopecks") or 0)
+    expected_kopecks = int(intent["totalRub"]) * 100
+
+    if amt_kopecks > 0 and amt_kopecks != expected_kopecks:
+        canceled = db.mark_payment_intent_canceled(intent["id"], reason="amount_mismatch")
+        return {
+            "intent": canceled,
+            "wallet": db.get_wallet(intent["userId"]),
+            "creditedNow": False,
+        }
+
+    if remote_status == "succeeded":
+        return await _complete_and_notify_payment_succeeded(
+            db,
+            intent["id"],
+            provider_payment_id=remote_id,
+            realtime=realtime,
+            telegram=telegram,
+        )
+
+    if remote_status == "canceled":
+        reason = str(remote.get("rawStatus") or "canceled").lower()
+        canceled = db.mark_payment_intent_canceled(intent["id"], reason=reason)
+        return {
+            "intent": canceled,
+            "wallet": db.get_wallet(intent["userId"]),
+            "creditedNow": False,
+        }
+
+    return {
+        "intent": intent,
+        "wallet": db.get_wallet(intent["userId"]),
+        "creditedNow": False,
+    }
+
+
 async def _notify_student_refund_tg(
     db: Any,
     telegram: Any | None,
@@ -342,10 +421,11 @@ async def reconcile_payment_refund(
     yookassa: YooKassaClient,
     refund_id: str,
     *,
+    tbank: TBankClient | None = None,
     realtime: Any | None = None,
     telegram: Any | None = None,
 ) -> dict[str, Any]:
-    """Сверяет статус возврата с ЮKassa API (GET /v3/refunds/{id}) и обновляет баланс/леджер."""
+    """Сверяет статус возврата с ЮKassa API или Т-Кассой и обновляет баланс/леджер."""
     refund = db.get_payment_refund(refund_id)
     if not refund:
         raise HTTPException(
@@ -359,9 +439,31 @@ async def reconcile_payment_refund(
             "changed": False,
         }
 
-    remote = await yookassa.get_refund(str(refund["providerRefundId"]))
-    remote_id = str(remote.get("id") or refund["providerRefundId"]).strip()
-    remote_status = str(remote.get("status") or "pending").strip().lower()
+    if refund.get("provider") == "tbank":
+        if tbank is None or tbank.is_local_mock:
+            return {
+                "refund": refund,
+                "wallet": db.get_wallet(refund["userId"]),
+                "changed": False,
+            }
+        remote_tb = await tbank.get_state(str(refund["providerRefundId"]))
+        tb_raw = str(remote_tb.get("rawStatus") or "").strip().upper()
+        if tb_raw in ("REFUNDED", "PARTIAL_REFUNDED", "REVERSED", "CANCELED", "CANCELLED"):
+            remote_status = "succeeded"
+            reason = ""
+        elif tb_raw == "REJECTED":
+            remote_status = "canceled"
+            reason = str(remote_tb.get("message") or "rejected_by_tbank")
+        else:
+            remote_status = "pending"
+            reason = ""
+        remote_id = str(remote_tb.get("id") or refund["providerRefundId"]).strip()
+    else:
+        remote = await yookassa.get_refund(str(refund["providerRefundId"]))
+        remote_id = str(remote.get("id") or refund["providerRefundId"]).strip()
+        remote_status = str(remote.get("status") or "pending").strip().lower()
+        details = remote.get("cancellation_details") if isinstance(remote.get("cancellation_details"), dict) else {}
+        reason = str(details.get("reason") or "canceled_by_provider")
 
     if remote_status == "succeeded":
         res = db.complete_payment_refund_succeeded(refund["id"], provider_refund_id=remote_id)
@@ -376,8 +478,6 @@ async def reconcile_payment_refund(
         }
 
     if remote_status == "canceled":
-        details = remote.get("cancellation_details") if isinstance(remote.get("cancellation_details"), dict) else {}
-        reason = str(details.get("reason") or "canceled_by_provider")
         res = db.cancel_or_reject_payment_refund(refund["id"], next_status="canceled", reason=reason)
         canc_ref = res["refund"]
         if res.get("revertedNow"):
@@ -402,12 +502,13 @@ async def dispatch_payment_refund(
     settings: Settings,
     refund_id: str,
     *,
+    tbank: TBankClient | None = None,
     reviewed_by: str = "",
     review_note: str = "",
     realtime: Any | None = None,
     telegram: Any | None = None,
 ) -> dict[str, Any]:
-    """Проводит банковский возврат через ЮKassa API (POST /v3/refunds) с идемпотентностью."""
+    """Проводит банковский возврат через ЮKassa или Т-Кассу с идемпотентностью."""
     refund = db.get_payment_refund(refund_id)
     if not refund:
         raise HTTPException(
@@ -425,22 +526,82 @@ async def dispatch_payment_refund(
         return {"refund": refund, "wallet": db.get_wallet(refund["userId"]), "changed": False, "mode": refund.get("provider")}
 
     if refund.get("providerRefundId"):
-        return await reconcile_payment_refund(db, yookassa, refund["id"], realtime=realtime, telegram=telegram)
+        return await reconcile_payment_refund(db, yookassa, refund["id"], tbank=tbank, realtime=realtime, telegram=telegram)
 
-    if refund.get("provider") == "demo" or (
-        not settings.payments.yookassa_configured and settings.dev_demo_mode and not refund.get("providerPaymentId")
-    ):
-        res = db.complete_payment_refund_succeeded(
+    if refund.get("provider") == "tbank":
+        if not settings.payments.tbank_configured:
+            raise HTTPException(
+                status_code=503,
+                detail={"code": "payments_not_configured", "message": "Платёжный провайдер Т-Касса не настроен на сервере."},
+            )
+        tb_client = tbank or TBankClient(settings.payments)
+        try:
+            tb_res = await tb_client.cancel_payment(
+                provider_payment_id=str(refund.get("providerPaymentId") or ""),
+                amount_rub=int(refund["amountRub"]),
+                method=str(refund.get("method") or "sbp"),
+                description=str(refund.get("reason") or ""),
+                customer_email=refund.get("receiptEmail") or None,
+                customer_phone=refund.get("receiptPhone") or None,
+            )
+        except TBankError as exc:
+            if exc.status == 400 and exc.code != "receipt_contact_required":
+                rev_res = db.cancel_or_reject_payment_refund(
+                    refund["id"],
+                    next_status="canceled",
+                    reason=exc.message,
+                    reviewed_by=reviewed_by,
+                )
+                _publish_refund_rt(db, realtime, event_type="payments.refund.canceled", title="Возврат отклонён Т-Кассой", refund=rev_res["refund"])
+                await _notify_student_refund_tg(db, telegram, rev_res["refund"], status="canceled")
+                raise
+            db.attach_provider_refund(
+                refund["id"],
+                provider_refund_id=None,
+                status="requested",
+                reviewed_by=reviewed_by,
+                review_note=review_note,
+                error_message=exc.message,
+            )
+            raise
+
+        tb_status = str(tb_res.get("status") or "pending").lower()
+        prid = str(tb_res.get("providerRefundId") or "")
+        if tb_status == "succeeded":
+            res = db.complete_payment_refund_succeeded(
+                refund["id"],
+                provider_refund_id=prid,
+                reviewed_by=reviewed_by,
+                review_note=review_note,
+            )
+            done_ref = res["refund"]
+            if res.get("changed"):
+                _publish_refund_rt(db, realtime, event_type="payments.refund.succeeded", title="Банковский возврат выполнен", refund=done_ref)
+                await _notify_student_refund_tg(db, telegram, done_ref, status="succeeded")
+            return {"refund": done_ref, "wallet": db.get_wallet(refund["userId"]), "changed": bool(res.get("changed")), "mode": "tbank"}
+
+        if tb_status == "canceled":
+            rev_res = db.cancel_or_reject_payment_refund(
+                refund["id"],
+                next_status="canceled",
+                reason=str(tb_res.get("cancellationReason") or "canceled_by_provider"),
+                reviewed_by=reviewed_by,
+            )
+            db.attach_provider_refund(refund["id"], provider_refund_id=prid, status="canceled")
+            _publish_refund_rt(db, realtime, event_type="payments.refund.canceled", title="Возврат отменён Т-Кассой", refund=rev_res["refund"])
+            await _notify_student_refund_tg(db, telegram, rev_res["refund"], status="canceled")
+            return {"refund": db.get_payment_refund(refund["id"]), "wallet": rev_res["wallet"], "changed": bool(rev_res.get("revertedNow")), "mode": "tbank"}
+
+        pending_ref = db.attach_provider_refund(
             refund["id"],
-            provider_refund_id=f"demo-ref-{refund['id']}",
+            provider_refund_id=prid,
+            status="pending",
             reviewed_by=reviewed_by,
             review_note=review_note,
+            error_message="",
         )
-        done_ref = res["refund"]
-        if res.get("changed"):
-            _publish_refund_rt(db, realtime, event_type="payments.refund.succeeded", title="Возврат выполнен (demo)", refund=done_ref)
-            await _notify_student_refund_tg(db, telegram, done_ref, status="succeeded")
-        return {"refund": done_ref, "wallet": db.get_wallet(refund["userId"]), "changed": bool(res.get("changed")), "mode": "demo"}
+        _publish_refund_rt(db, realtime, event_type="payments.refund.pending", title="Возврат отправлен в Т-Кассу", refund=pending_ref)
+        return {"refund": pending_ref, "wallet": db.get_wallet(refund["userId"]), "changed": True, "mode": "tbank"}
 
     if not settings.payments.yookassa_configured:
         raise HTTPException(
@@ -531,7 +692,7 @@ async def execute_wallet_topup(
     receipt_email: str = "",
     return_path: str = "",
 ) -> dict[str, Any]:
-    """Инициирует платёж через ЮKassa (redirect) либо выполняет демо-пополнение при DEV_DEMO_MODE."""
+    """Инициирует платёж через подключённый эквайринг (Т-Касса / Pally / ЮKassa)."""
     limiter = getattr(request.app.state, "limiter", None)
     if limiter is not None:
         limiter.check(f"pay_topup:{int(user.id)}", 20, 600)
@@ -543,6 +704,63 @@ async def execute_wallet_topup(
         )
 
     provider = settings.payments.active_provider
+    if provider == "tbank":
+        tbank = _tbank_from(request, settings)
+        intent = request.app.state.db.create_payment_intent(
+            user.id,
+            amount_rub=amount_rub,
+            method=method,
+            plan_id=plan_id,
+            provider="tbank",
+            receipt_email=clean_receipt_email,
+            return_url="",
+        )
+        return_url = _build_payment_return_url(request, settings, intent["id"], return_path)
+        fail_url = f"{return_url}{'&' if '?' in return_url else '?'}pay_status=fail"
+        notification_url = f"{public_base_url(request, settings)}/api/payments/tbank/webhook"
+        try:
+            tb_res = await tbank.create_payment(
+                order_id=intent["id"],
+                amount_rub=int(intent["totalRub"]),
+                method=intent["method"],
+                description=f"Пополнение счёта «Вектор» ({int(intent['amountRub'])} ₽)",
+                notification_url=notification_url,
+                success_url=return_url,
+                fail_url=fail_url,
+                customer_email=intent.get("receiptEmail") or user.email,
+                customer_phone=intent.get("receiptPhone") or None,
+                data={
+                    "intent_id": intent["id"],
+                    "user_id": str(user.id),
+                    "method": intent["method"],
+                    "plan_id": str(intent.get("planId") or ""),
+                },
+            )
+        except TBankError as exc:
+            request.app.state.db.mark_payment_intent_canceled(intent["id"], reason=exc.code)
+            raise
+
+        updated = request.app.state.db.attach_provider_payment(
+            intent["id"],
+            provider_payment_id=tb_res["providerPaymentId"],
+            confirmation_url=tb_res["confirmationUrl"],
+            status=tb_res["status"],
+        )
+        has_qr = intent["method"] == "sbp" and bool(tb_res.get("sbpPayload") or tb_res.get("sbpQrDataUri"))
+        return {
+            "ok": True,
+            "mode": "qr" if has_qr else "redirect",
+            "provider": "tbank",
+            "sandbox": bool(tb_res.get("sandbox")),
+            "localMock": bool(tb_res.get("localMock")),
+            "intent": updated or intent,
+            "confirmationUrl": tb_res["confirmationUrl"],
+            "paymentUrl": tb_res.get("paymentUrl") or "",
+            "sbpPayload": tb_res.get("sbpPayload") or "",
+            "sbpQrDataUri": tb_res.get("sbpQrDataUri") or "",
+            "returnUrl": return_url,
+        }
+
     if provider == "pally":
         from ..pally import PallyError
 
@@ -629,26 +847,13 @@ async def execute_wallet_topup(
             "confirmationUrl": yk_res["confirmationUrl"],
         }
 
-    if not settings.dev_demo_mode:
-        raise HTTPException(
-            status_code=503,
-            detail={
-                "code": "payments_not_configured",
-                "message": "Платёжный провайдер не настроен на сервере.",
-            },
-        )
-
-    wallet = request.app.state.db.topup_wallet(
-        user.id,
-        amount_rub=amount_rub,
-        method=method,
-        card_id=card_id,
-        plan_id=plan_id,
+    raise HTTPException(
+        status_code=503,
+        detail={
+            "code": "payments_not_configured",
+            "message": "Онлайн-пополнение временно недоступно: платёжный шлюз (СБП / карта РФ) ещё не подключён.",
+        },
     )
-    out: dict[str, Any] = {"ok": True, "mode": "demo", "provider": "demo", "wallet": wallet}
-    if (plan_id or "").strip() == "tutor_deposit":
-        out["tutorSummary"] = request.app.state.db.get_tutor_wallet_summary(user.id)
-    return out
 
 
 def create_payments_router(settings: Settings) -> APIRouter:
@@ -687,12 +892,25 @@ def create_payments_router(settings: Settings) -> APIRouter:
                 status_code=404,
                 detail={"code": "payment_not_found", "message": "Платёжная сессия не найдена."},
             )
-        is_admin = str(getattr(user, "role", "") or "").lower() == "admin"
+        is_admin = bool(getattr(user, "is_admin", False) or str(getattr(user, "role", "") or "").lower() == "admin")
         if int(intent["userId"]) != int(user.id) and not is_admin:
             raise HTTPException(
                 status_code=403,
                 detail={"code": "forbidden", "message": "Нет доступа к чужой платёжной сессии."},
             )
+
+        if intent.get("provider") == "tbank" and intent.get("status") in ("pending", "waiting_for_capture") and settings.payments.tbank_configured:
+            tbank = _tbank_from(request, settings)
+            res = await reconcile_tbank_payment_intent(
+                request.app.state.db,
+                tbank,
+                intent["id"],
+                realtime=getattr(request.app.state, "realtime", None),
+                telegram=getattr(request.app.state, "telegram", None),
+            )
+            if (intent.get("planId") or "") == "tutor_deposit":
+                res["tutorSummary"] = request.app.state.db.get_tutor_wallet_summary(int(intent["userId"]))
+            return {"ok": True, **res}
 
         if intent.get("provider") == "pally" and intent.get("status") == "pending" and settings.payments.pally_configured:
             pally = _pally_from(request, settings)
@@ -830,6 +1048,44 @@ def create_payments_router(settings: Settings) -> APIRouter:
         meta = obj.get("metadata") if isinstance(obj.get("metadata"), dict) else {}
         meta_intent_id = str(meta.get("intent_id") or "").strip()
 
+        ta_store = getattr(request.app.state, "teacher_agent_store", None)
+        sub_order = None
+        if ta_store is not None:
+            if meta_intent_id.startswith("sub-") and hasattr(ta_store, "get_subscription_order"):
+                sub_order = ta_store.get_subscription_order(meta_intent_id)
+            if sub_order is None and provider_payment_id and hasattr(ta_store, "get_subscription_order_by_provider_id"):
+                sub_order = ta_store.get_subscription_order_by_provider_id(provider_payment_id)
+        if sub_order is not None:
+            if not settings.payments.yookassa_configured:
+                return {"ok": True, "ignored": True, "status": sub_order.get("status")}
+            yookassa = _yookassa_from(request, settings)
+            remote_sub = await yookassa.get_payment(str(provider_payment_id or sub_order.get("providerPaymentId") or ""))
+            remote_status = str(remote_sub.get("status") or "pending").strip().lower()
+            amt_obj = remote_sub.get("amount") if isinstance(remote_sub.get("amount"), dict) else {}
+            try:
+                parsed_amt = float(amt_obj.get("value") or 0)
+            except (TypeError, ValueError):
+                parsed_amt = 0.0
+            currency = str(amt_obj.get("currency") or "RUB").upper()
+            if currency != "RUB" or (parsed_amt > 0 and parsed_amt + 0.01 < float(sub_order["amountRub"])):
+                ta_store.mark_subscription_order_canceled(sub_order["orderId"], reason="amount_mismatch")
+                return {"ok": True, "status": "canceled", "activatedNow": False}
+            if remote_status == "succeeded" and bool(remote_sub.get("paid")):
+                done_sub = ta_store.complete_subscription_order_succeeded(
+                    sub_order["orderId"],
+                    provider_payment_id=str(remote_sub.get("id") or provider_payment_id or ""),
+                )
+                return {
+                    "ok": True,
+                    "status": "succeeded",
+                    "subscriptionPlan": (done_sub.get("subscription") or {}).get("planId"),
+                    "activatedNow": bool(done_sub.get("activatedNow")),
+                }
+            if remote_status == "canceled":
+                ta_store.mark_subscription_order_canceled(sub_order["orderId"], reason="canceled")
+                return {"ok": True, "status": "canceled", "activatedNow": False}
+            return {"ok": True, "status": sub_order.get("status") or "pending", "activatedNow": False}
+
         intent = db.get_payment_intent_by_provider_id(provider_payment_id) if provider_payment_id else None
         if intent is None and meta_intent_id:
             intent = db.get_payment_intent(meta_intent_id)
@@ -906,6 +1162,35 @@ def create_payments_router(settings: Settings) -> APIRouter:
 
         norm_status = normalize_pally_status(raw_status)
         if inv_id.startswith("sub-"):
+            ta_store = getattr(request.app.state, "teacher_agent_store", None)
+            if ta_store is None:
+                return {"ok": True, "ignored": True}
+            order = ta_store.get_subscription_order(inv_id) if hasattr(ta_store, "get_subscription_order") else None
+            if order is None and trs_id and hasattr(ta_store, "get_subscription_order_by_provider_id"):
+                order = ta_store.get_subscription_order_by_provider_id(trs_id)
+            if order is not None:
+                try:
+                    paid_amt = float(out_sum)
+                except (TypeError, ValueError):
+                    paid_amt = 0.0
+                if currency_in != "RUB" or (paid_amt + 0.01) < float(order["amountRub"]):
+                    ta_store.mark_subscription_order_canceled(order["orderId"], reason="amount_mismatch")
+                    return {"ok": True, "ignored": True, "reason": "amount_mismatch"}
+                if norm_status == "succeeded":
+                    done = ta_store.complete_subscription_order_succeeded(
+                        order["orderId"],
+                        provider_payment_id=trs_id or str(order.get("providerPaymentId") or ""),
+                    )
+                    return {
+                        "ok": True,
+                        "status": "succeeded",
+                        "subscriptionPlan": (done.get("subscription") or {}).get("planId"),
+                        "activatedNow": bool(done.get("activatedNow")),
+                    }
+                if norm_status == "canceled":
+                    ta_store.mark_subscription_order_canceled(order["orderId"], reason=raw_status.lower() or "canceled")
+                return {"ok": True, "ignored": True, "status": norm_status}
+
             if norm_status != "succeeded":
                 return {"ok": True, "ignored": True, "status": norm_status}
             parts = custom_val.split(":")
@@ -913,8 +1198,7 @@ def create_payments_router(settings: Settings) -> APIRouter:
                 return {"ok": True, "ignored": True}
             plan_id = parts[-1].strip().lower()
             owner_id = ":".join(parts[1:-1]).strip()
-            ta_store = getattr(request.app.state, "teacher_agent_store", None)
-            if not owner_id or ta_store is None:
+            if not owner_id:
                 return {"ok": True, "ignored": True}
             from ..teacher_agent import get_plan
 
@@ -933,6 +1217,7 @@ def create_payments_router(settings: Settings) -> APIRouter:
                 price_rub=int(plan["priceRub"]),
                 provider="pally",
                 duration_days=30,
+                extend=True,
             )
             return {"ok": True, "status": "succeeded", "subscriptionPlan": plan["id"]}
 
@@ -979,6 +1264,215 @@ def create_payments_router(settings: Settings) -> APIRouter:
 
         return {"ok": True, "status": intent.get("status") or "pending", "creditedNow": False}
 
+    @router.post("/api/payments/tbank/webhook")
+    async def tbank_webhook(request: Request) -> PlainTextResponse:
+        if settings.payments.tbank_check_webhook_ip:
+            remote_ip = client_ip(request)
+            if not is_tbank_webhook_ip(remote_ip):
+                raise HTTPException(
+                    status_code=403,
+                    detail={"code": "webhook_ip_forbidden", "message": "IP-адрес не входит в allowlist Т-Банка."},
+                )
+
+        if not settings.payments.tbank_configured:
+            raise HTTPException(
+                status_code=503,
+                detail={"code": "payments_not_configured", "message": "Провайдер Т-Касса не настроен на сервере."},
+            )
+
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail={"code": "invalid_json", "message": "Invalid JSON"}) from exc
+
+        if not isinstance(body, dict):
+            return PlainTextResponse("OK", status_code=200, media_type="text/plain")
+
+        expected_term = str(settings.payments.tbank_terminal_key or "").strip()
+        incoming_term = str(body.get("TerminalKey") or "").strip()
+        if expected_term and incoming_term and incoming_term != expected_term:
+            raise HTTPException(
+                status_code=403,
+                detail={"code": "invalid_terminal", "message": "Некорректный TerminalKey Т-Кассы."},
+            )
+
+        if not verify_tbank_token(body, settings.payments.tbank_password):
+            raise HTTPException(
+                status_code=403,
+                detail={"code": "invalid_signature", "message": "Некорректная подпись webhook Т-Кассы."},
+            )
+
+        order_id = str(body.get("OrderId") or "").strip()
+        payment_id = str(body.get("PaymentId") or "").strip()
+        raw_status = str(body.get("Status") or "").strip().upper()
+        success_flag = bool(body.get("Success"))
+        try:
+            amount_kopecks = int(body.get("Amount") or 0)
+        except (TypeError, ValueError):
+            amount_kopecks = 0
+
+        norm_status = normalize_tbank_status(raw_status)
+        if order_id.startswith("sub-"):
+            ta_store = getattr(request.app.state, "teacher_agent_store", None)
+            if ta_store is None:
+                return PlainTextResponse("OK", status_code=200, media_type="text/plain")
+            order = ta_store.get_subscription_order(order_id)
+            if order is None and payment_id:
+                order = ta_store.get_subscription_order_by_provider_id(payment_id)
+            if order is None:
+                return PlainTextResponse("OK", status_code=200, media_type="text/plain")
+            if norm_status == "succeeded" and success_flag:
+                if amount_kopecks > 0 and amount_kopecks < int(order["amountRub"]) * 100:
+                    ta_store.mark_subscription_order_canceled(order["orderId"], reason="amount_mismatch")
+                else:
+                    ta_store.complete_subscription_order_succeeded(
+                        order["orderId"],
+                        provider_payment_id=payment_id,
+                    )
+            elif norm_status == "canceled":
+                ta_store.mark_subscription_order_canceled(order["orderId"], reason=raw_status.lower() or "canceled")
+            return PlainTextResponse("OK", status_code=200, media_type="text/plain")
+
+        db = request.app.state.db
+        intent = db.get_payment_intent(order_id) if order_id else None
+        if intent is None and payment_id:
+            intent = db.get_payment_intent_by_provider_id(payment_id)
+        if intent is None:
+            return PlainTextResponse("OK", status_code=200, media_type="text/plain")
+
+        if payment_id and not intent.get("providerPaymentId"):
+            intent = db.attach_provider_payment(
+                intent["id"],
+                provider_payment_id=payment_id,
+                confirmation_url=intent.get("confirmationUrl") or "",
+                status=intent.get("status") or "pending",
+            ) or intent
+
+        if norm_status == "refunded":
+            rt = getattr(request.app.state, "realtime", None)
+            tg = getattr(request.app.state, "telegram", None)
+            for ref in db.list_payment_refunds(limit=100):
+                if ref.get("status") not in ("requested", "pending"):
+                    continue
+                if ref.get("paymentIntentId") == intent["id"] or (
+                    payment_id and ref.get("providerPaymentId") == payment_id
+                ):
+                    res = db.complete_payment_refund_succeeded(
+                        ref["id"],
+                        provider_refund_id=payment_id or str(ref.get("providerRefundId") or intent["id"]),
+                    )
+                    done_ref = res["refund"]
+                    if res.get("changed"):
+                        _publish_refund_rt(
+                            db,
+                            rt,
+                            event_type="payments.refund.succeeded",
+                            title="Банковский возврат выполнен",
+                            refund=done_ref,
+                        )
+                        await _notify_student_refund_tg(db, tg, done_ref, status="succeeded")
+            return PlainTextResponse("OK", status_code=200, media_type="text/plain")
+
+        expected_kopecks = int(intent["totalRub"]) * 100
+        if amount_kopecks > 0 and amount_kopecks != expected_kopecks:
+            db.mark_payment_intent_canceled(intent["id"], reason="amount_mismatch")
+            return PlainTextResponse("OK", status_code=200, media_type="text/plain")
+
+        if norm_status == "succeeded" and success_flag:
+            await _complete_and_notify_payment_succeeded(
+                db,
+                intent["id"],
+                provider_payment_id=payment_id or str(intent.get("providerPaymentId") or intent["id"]),
+                realtime=getattr(request.app.state, "realtime", None),
+                telegram=getattr(request.app.state, "telegram", None),
+            )
+        elif norm_status == "canceled":
+            db.mark_payment_intent_canceled(intent["id"], reason=raw_status.lower() or "canceled")
+
+        return PlainTextResponse("OK", status_code=200, media_type="text/plain")
+
+    @router.post("/api/payments/tbank/sandbox/simulate")
+    async def tbank_sandbox_simulate(
+        payload: TBankSandboxSimulatePayload,
+        request: Request,
+    ) -> dict[str, Any]:
+        env_name = str(getattr(settings, "env", "development") or "development").strip().lower()
+        if env_name == "production" or not settings.payments.tbank_is_sandbox:
+            raise HTTPException(
+                status_code=403,
+                detail={"code": "sandbox_only", "message": "Симуляция доступна только в режиме Sandbox."},
+            )
+
+        import hmac as _hmac
+
+        expected_admin = str(getattr(settings, "admin_api_token", "") or "").strip()
+        cand_admin = _extract_admin_token(request)
+        has_admin_tok = bool(expected_admin and cand_admin and _hmac.compare_digest(cand_admin, expected_admin))
+        user = current_user(request, settings)
+        is_admin_user = has_admin_tok or bool(user is not None and (getattr(user, "is_admin", False) or str(getattr(user, "role", "")).lower() == "admin"))
+        if not is_admin_user and user is None:
+            raise HTTPException(status_code=401, detail={"code": "unauthorized", "message": "Требуется авторизация."})
+
+        raw_status = str(payload.status or "CONFIRMED").strip().upper()
+        if raw_status not in ("CONFIRMED", "REJECTED", "DEADLINE_EXPIRED"):
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "invalid_status", "message": "Допустимые статусы: CONFIRMED, REJECTED, DEADLINE_EXPIRED."},
+            )
+
+        order_id = str(payload.orderId or "").strip()
+        if order_id.startswith("sub-"):
+            ta_store = getattr(request.app.state, "teacher_agent_store", None)
+            if ta_store is None:
+                raise HTTPException(status_code=404, detail={"code": "order_not_found", "message": "Заказ не найден."})
+            order = ta_store.get_subscription_order(order_id)
+            if not order:
+                raise HTTPException(status_code=404, detail={"code": "order_not_found", "message": "Заказ подписки не найден."})
+            if not is_admin_user:
+                allowed_owners = set()
+                if user is not None:
+                    allowed_owners.add(f"user-{user.id}")
+                if order["ownerId"] not in allowed_owners:
+                    raise HTTPException(status_code=403, detail={"code": "forbidden", "message": "Нет доступа к чужому заказу."})
+            if raw_status == "CONFIRMED":
+                done = ta_store.complete_subscription_order_succeeded(
+                    order["orderId"],
+                    provider_payment_id=str(order.get("providerPaymentId") or f"tb-sbx-{order['orderId']}"),
+                )
+                return {"ok": True, "status": "succeeded", **done}
+            canceled = ta_store.mark_subscription_order_canceled(order["orderId"], reason=raw_status.lower())
+            return {"ok": True, "status": "canceled", "order": canceled, "activatedNow": False}
+
+        db = request.app.state.db
+        intent = db.get_payment_intent(order_id)
+        if not intent:
+            raise HTTPException(status_code=404, detail={"code": "payment_not_found", "message": "Платёжная сессия не найдена."})
+        if not is_admin_user:
+            if user is None or int(intent["userId"]) != int(user.id):
+                raise HTTPException(status_code=403, detail={"code": "forbidden", "message": "Нет доступа к чужой платёжной сессии."})
+
+        if raw_status == "CONFIRMED":
+            res = await _complete_and_notify_payment_succeeded(
+                db,
+                intent["id"],
+                provider_payment_id=str(intent.get("providerPaymentId") or f"tb-sbx-{intent['id']}"),
+                realtime=getattr(request.app.state, "realtime", None),
+                telegram=getattr(request.app.state, "telegram", None),
+            )
+            out: dict[str, Any] = {"ok": True, "status": "succeeded", **res}
+            if (intent.get("planId") or "") == "tutor_deposit":
+                out["tutorSummary"] = db.get_tutor_wallet_summary(int(intent["userId"]))
+            return out
+
+        canceled = db.mark_payment_intent_canceled(intent["id"], reason=raw_status.lower())
+        return {
+            "ok": True,
+            "status": (canceled or {}).get("status") or "canceled",
+            "intent": canceled,
+            "wallet": db.get_wallet(intent["userId"]),
+            "creditedNow": False,
+        }
+
     @router.get("/api/admin/payments")
     async def admin_list_payments(
         request: Request,
@@ -990,7 +1484,18 @@ def create_payments_router(settings: Settings) -> APIRouter:
             status=None if status in ("", "all") else status,
             limit=_clamp_limit(limit, default=100),
         )
-        return {"ok": True, "payments": items}
+        pay_cfg = settings.payments
+        active_prov = str(pay_cfg.active_provider or "none")
+        configured = active_prov in ("tbank", "pally", "yookassa")
+        return {
+            "ok": True,
+            "payments": items,
+            "paymentsGateway": {
+                "provider": active_prov if configured else "none",
+                "configured": configured,
+                "demoPaymentsAllowed": False,
+            },
+        }
 
     @router.post("/api/admin/payments/{intent_id}/sync")
     async def admin_sync_payment(intent_id: str, request: Request) -> dict[str, Any]:
@@ -1001,6 +1506,17 @@ def create_payments_router(settings: Settings) -> APIRouter:
                 status_code=404,
                 detail={"code": "payment_not_found", "message": "Платёжная сессия не найдена."},
             )
+        if intent.get("provider") == "tbank" and settings.payments.tbank_configured and intent.get("providerPaymentId"):
+            tbank = _tbank_from(request, settings)
+            res = await reconcile_tbank_payment_intent(
+                request.app.state.db,
+                tbank,
+                intent["id"],
+                realtime=getattr(request.app.state, "realtime", None),
+                telegram=getattr(request.app.state, "telegram", None),
+            )
+            return {"ok": True, **res}
+
         if intent.get("provider") == "pally" and settings.payments.pally_configured and intent.get("providerPaymentId"):
             pally = _pally_from(request, settings)
             res = await reconcile_pally_payment_intent(
@@ -1037,8 +1553,7 @@ def create_payments_router(settings: Settings) -> APIRouter:
         refunds = db.list_payment_refunds(user_id=user.id, limit=_clamp_limit(limit, default=30))
         refundable_intents = db.list_refundable_payment_intents(user.id)
         avail_yk = sum(int(p.get("refundableRub") or 0) for p in refundable_intents)
-        allow_demo = bool(settings.dev_demo_mode and settings.payments.active_provider != "yookassa")
-        refundable_rub = int(wallet["balanceRub"]) if allow_demo else min(int(wallet["balanceRub"]), avail_yk)
+        refundable_rub = min(int(wallet["balanceRub"]), avail_yk)
         return {
             "ok": True,
             "refunds": refunds,
@@ -1067,13 +1582,12 @@ def create_payments_router(settings: Settings) -> APIRouter:
                 status_code=400,
                 detail={"code": "insufficient_balance", "message": "На балансе кошелька нет доступного остатка для возврата."},
             )
-        allow_demo = bool(settings.dev_demo_mode and settings.payments.active_provider != "yookassa")
         res = db.create_wallet_refund_request(
             user.id,
             amount_rub=target_amt,
             reason=payload.reason,
             payment_intent_id=payload.paymentIntentId,
-            allow_demo_without_intent=allow_demo,
+            allow_demo_without_intent=False,
             receipt_email=clean_email,
         )
         rt = getattr(request.app.state, "realtime", None)
@@ -1143,15 +1657,17 @@ def create_payments_router(settings: Settings) -> APIRouter:
             amount_rub=target_amt,
             reason=payload.reason or f"Возврат администратором по платежу {intent_id}",
             payment_intent_id=intent_id,
-            allow_demo_without_intent=bool(settings.dev_demo_mode and not intent.get("providerPaymentId")),
+            allow_demo_without_intent=False,
         )
         created_ref = req_res["refund"]
         yookassa = _yookassa_from(request, settings)
+        tbank = _tbank_from(request, settings)
         disp_res = await dispatch_payment_refund(
             db,
             yookassa,
             settings,
             created_ref["id"],
+            tbank=tbank,
             reviewed_by=reviewer,
             review_note=payload.reason or "Инициировано администратором",
             realtime=getattr(request.app.state, "realtime", None),
@@ -1171,6 +1687,7 @@ def create_payments_router(settings: Settings) -> APIRouter:
             _yookassa_from(request, settings),
             settings,
             refund_id,
+            tbank=_tbank_from(request, settings),
             reviewed_by=reviewer,
             review_note=payload.reviewNote,
             realtime=getattr(request.app.state, "realtime", None),
@@ -1187,7 +1704,12 @@ def create_payments_router(settings: Settings) -> APIRouter:
                 status_code=404,
                 detail={"code": "refund_not_found", "message": "Заявка на возврат не найдена."},
             )
-        if not settings.payments.yookassa_configured or not ref.get("providerRefundId"):
+        prov = str(ref.get("provider") or "")
+        prov_ready = (
+            (prov == "tbank" and settings.payments.tbank_configured)
+            or (prov == "yookassa" and settings.payments.yookassa_configured)
+        )
+        if not prov_ready or not ref.get("providerRefundId"):
             return {
                 "ok": True,
                 "refund": ref,
@@ -1198,6 +1720,7 @@ def create_payments_router(settings: Settings) -> APIRouter:
             request.app.state.db,
             _yookassa_from(request, settings),
             refund_id,
+            tbank=_tbank_from(request, settings),
             realtime=getattr(request.app.state, "realtime", None),
             telegram=getattr(request.app.state, "telegram", None),
         )
@@ -1243,4 +1766,5 @@ __all__ = [
     "execute_wallet_topup",
     "reconcile_payment_intent",
     "reconcile_payment_refund",
+    "reconcile_tbank_payment_intent",
 ]

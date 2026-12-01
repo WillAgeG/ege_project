@@ -1,0 +1,71 @@
+# Локальный или продакшн-стек New-API (Go + PostgreSQL 17 + Redis) для пула из 100+ API-ключей разных провайдеров.
+# Образ calciumion/new-api:latest мультиархитектурный (поддерживает macOS ARM64 / Apple Silicon и Linux x86_64).
+# Запуск локально:
+#   docker compose -f docker-compose.new-api.yml up -d
+# После запуска откройте http://127.0.0.1:3000, настройте каналы и пропишите
+# NEW_API_BASE_URL=http://127.0.0.1:3000/v1, NEW_API_API_KEY и NEW_API_ADMIN_TOKEN в .env Вектора.
+
+services:
+  new-api:
+    image: calciumion/new-api:latest
+    container_name: vektor-new-api
+    restart: unless-stopped
+    ports:
+      - "${NEW_API_PORT:-3000}:3000"
+    environment:
+      TZ: Asia/Yakutsk
+      SQL_DSN: "postgres://newapi:${NEW_API_PG_PASSWORD:-newapi_local_pass}@new-api-postgres:5432/newapi?sslmode=disable"
+      REDIS_CONN_STRING: "redis://:${NEW_API_REDIS_PASSWORD:-newapi_redis_pass}@new-api-redis:6379/0"
+      SESSION_SECRET: "${NEW_API_SESSION_SECRET:-change_me_session_secret_32bytes}"
+      CRYPTO_SECRET: "${NEW_API_CRYPTO_SECRET:-change_me_crypto_secret_32bytes}"
+    volumes:
+      - new-api-data:/data
+    depends_on:
+      new-api-postgres:
+        condition: service_healthy
+      new-api-redis:
+        condition: service_healthy
+    networks:
+      - new-api-net
+
+  new-api-postgres:
+    image: postgres:17-alpine
+    container_name: vektor-new-api-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: newapi
+      POSTGRES_PASSWORD: "${NEW_API_PG_PASSWORD:-newapi_local_pass}"
+      POSTGRES_DB: newapi
+    volumes:
+      - new-api-pg-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U newapi -d newapi"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - new-api-net
+
+  new-api-redis:
+    image: redis:7-alpine
+    container_name: vektor-new-api-redis
+    restart: unless-stopped
+    command: ["redis-server", "--requirepass", "${NEW_API_REDIS_PASSWORD:-newapi_redis_pass}"]
+    volumes:
+      - new-api-redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${NEW_API_REDIS_PASSWORD:-newapi_redis_pass}", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - new-api-net
+
+volumes:
+  new-api-data:
+  new-api-pg-data:
+  new-api-redis-data:
+
+networks:
+  new-api-net:
+    driver: bridge

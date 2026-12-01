@@ -1,9 +1,7 @@
-"""Чтение статуса версионированных миграций Alembic (SQLite / PostgreSQL 17)."""
+"""Чтение статуса версионированных миграций Alembic (PostgreSQL 17)."""
 
 from __future__ import annotations
 
-from pathlib import Path
-import sqlite3
 from typing import Any
 
 import psycopg
@@ -39,13 +37,11 @@ def get_migration_status(settings: Settings) -> dict[str, Any]:
         except Exception:
             configured = False
 
-    mode = (settings.db_mode or "auto").strip().lower()
-    use_pg = bool(settings.database_url and mode != "sqlite")
-    dialect = "postgresql" if use_pg else "sqlite"
+    dialect = "postgresql"
     current_rev: str | None = None
     error: str | None = None
 
-    if use_pg and settings.database_url:
+    if settings.database_url:
         try:
             with psycopg.connect(settings.database_url, connect_timeout=2) as conn:
                 row = conn.execute("SELECT version_num FROM oltp.alembic_version LIMIT 1").fetchone()
@@ -56,22 +52,7 @@ def get_migration_status(settings: Settings) -> dict[str, Any]:
             if "alembic_version" not in msg.lower():
                 error = msg
     else:
-        db_file = Path(settings.db_path)
-        if db_file.is_file():
-            try:
-                conn = sqlite3.connect(str(db_file), timeout=2.0)
-                try:
-                    has_tbl = conn.execute(
-                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='alembic_version'"
-                    ).fetchone()
-                    if has_tbl:
-                        row = conn.execute("SELECT version_num FROM alembic_version LIMIT 1").fetchone()
-                        if row:
-                            current_rev = str(row[0])
-                finally:
-                    conn.close()
-            except Exception as exc:
-                error = str(exc)
+        error = "DATABASE_URL is not configured"
 
     return {
         "configured": bool(configured),

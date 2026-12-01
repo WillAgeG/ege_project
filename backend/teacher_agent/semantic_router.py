@@ -32,10 +32,10 @@ MED_PROB_THRESHOLD = 0.42
 MED_COSINE_THRESHOLD = 0.34
 
 INTENT_TO_TOOL: dict[str, tuple[str | None, str | None]] = {
-    "schedule": ("get_schedule", "@расписание"),
-    "search_course": ("search_course", "@поиск"),
+    "schedule": ("show_schedule_card", "@расписание"),
+    "search_course": ("show_course_requirements", "@поиск"),
     "create_assignment": ("prepare_assignment_proposal", "@задание"),
-    "publish_assignment": ("prepare_publish_assignment", None),
+    "publish_assignment": ("prepare_publish", None),
     "announcement": ("prepare_announcement", None),
     "slides_pptx": ("export_presentation", None),
     "review_submission": ("review_submission", None),
@@ -500,7 +500,7 @@ class VectorSemanticRouter:
         if is_publish_assignment_query(clean, active_draft_id=active_draft_id):
             return RouteDecision(
                 intent="publish_assignment",
-                tool="prepare_publish_assignment",
+                tool="prepare_publish",
                 command_alias=None,
                 probability=0.9,
                 margin=0.8,
@@ -512,10 +512,10 @@ class VectorSemanticRouter:
             )
 
         routed = select_mcp_tool_for_query(clean, agent_mode=agent_mode, has_files=has_files)
-        if routed.get("tool") == "get_schedule" or has_temporal_schedule_cue(clean):
+        if routed.get("tool") in {"show_schedule_card", "get_schedule"} or has_temporal_schedule_cue(clean):
             return RouteDecision(
                 intent="schedule",
-                tool="get_schedule",
+                tool="show_schedule_card",
                 command_alias="@расписание",
                 probability=0.88,
                 margin=0.76,
@@ -540,10 +540,10 @@ class VectorSemanticRouter:
                 duration_ms=max(1, int(round((time.monotonic() - t0) * 1000))),
             )
 
-        if routed.get("tool") == "search_course":
+        if routed.get("tool") in {"show_course_requirements", "search_course"}:
             return RouteDecision(
                 intent="search_course",
-                tool="search_course",
+                tool="show_course_requirements",
                 command_alias="@поиск",
                 probability=0.86,
                 margin=0.72,

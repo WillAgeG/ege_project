@@ -1,35 +1,27 @@
 # Контекст: Backend FastAPI (`backend/` и `vektor-api`)
 
-> [!NOTE]
-> `backend/api/` не зависит от HTML/CSS/UI-Kit и используется как в `Preparation` (`:8770`), так и в standalone репозитории `vektor-api` (`:8771`, OpenAPI `/docs`, CORS для `:8770` и `:8772`). Всегда `--workers 1` (в памяти `RateLimiter` и `RealtimeBroker`).
+> Ядро **FastAPI + Granian + `orjson`** без зависимостей от HTML/UI-Kit (`:8770` `vektor-main`, `:8771` `vektor-api`). Детали доменов: [`ai/teacher-agent.md`](ai/teacher-agent.md), [`product/marketplace-payments.md`](product/marketplace-payments.md), [`product/courses-homework.md`](product/courses-homework.md), [`infra/admin-ops.md`](infra/admin-ops.md), [`infra/deploy-security.md`](infra/deploy-security.md).
 
-## 1. Модули `backend/`
-- `backend/api/__init__.py` — `create_api_router(settings)` (подключает `auth_docs`, `realtime_calendar`, `admin`) и `create_api_app(custom_settings, enable_cors=True)` (чистый headless API без HTML/статики).
-- `backend/api/auth_docs.py` — Health (`/api/health`, `/api/health/storage`), `RateLimiter`, `/api/me`, локальная авторизация `scrypt` (`/api/auth/{register,login,logout}`), Google OAuth 2.0 PKCE `S256` (`/api/auth/google/{start,callback}`), CRUD документов `/api/docs*`, LLM-прокси `/api/ai`.
-- `backend/api/realtime_calendar.py` — Realtime SSE/WS/publish/recent + двухсторонний `.ics` / Google Calendar синк.
-- `backend/api/admin.py` — Admin REST `/api/admin/*`.
-- `backend/shell.py` — `register_shell_routes(app)`: SSR-оболочка SPA (`/`, `/index.html`, `/landing`, `/brandbook`, `/fees`, `/admin`, `/privacy`) + безопасный `static_assets` allowlist для `ux-ui/*` и `frontend/*` (все секреты, `backend/`, `databases/`, `tools/`, `docs/` отдают `404`).
-- `backend/main.py` — композитор `create_app(custom_settings)` = Lifespan (`create_store`, `httpx.AsyncClient`, `RateLimiter`, `RealtimeBroker`) + `create_api_router` + `register_shell_routes`.
-- `backend/config.py` — `Settings`, `AIConfig`, `GoogleOAuthConfig`, `resolve_db_path()`, `database_url`, `db_mode`.
-- `backend/ai.py` — SSE (`stream_ai_text`) и JSON (`complete_ai_json`) для Gemini / OpenAI / Anthropic / OpenRouter.
-- `backend/realtime.py` — `RealtimeBroker` (thread/async fanout через `asyncio.Queue` для SSE + WebSocket, `Last-Event-ID` replay, 15s heartbeat).
-- `backend/calendar_sync.py` — `resolve_timezone_info` (`UTC+9` `Asia/Yakutsk` ↔ `UTC+3` `Europe/Moscow`), RFC 5545 `generate_ics` (`VTIMEZONE` + `CRLF`), `parse_ics_busy_slots` (вкл. `Z` -> локальное `10:00–20:00`, JS `dow` `0..6`), `detect_busy_conflicts`, `build_google_calendar_urls`, `validate_public_ics_url` (SSRF-защита).
+## 1. Карта роутеров и модулей `backend/`
 
-## 2. Таблица эндпоинтов (обзор; точные строки — `python3 tools/ctx.py routes`)
-| Метод и путь | Авторизация | Назначение |
-|---|---|---|
-| `GET /api/health` | Нет | **Строго** `{"ok": True, "db": "ok", "ai": ...}` (`tests/test_server.py:48`). |
-| `GET /api/health/storage` | Нет | Статус `sqlite` / `dual` / `postgres` и `outboxPending`. |
-| `GET /api/me`, `POST /api/auth/{register,login,logout}` | Rate limit `20/15m` | Профиль сессии и `scrypt`-аутентификация (`pvm_session`). |
-| `GET /api/auth/google/{start,callback}` | PKCE `state` | OAuth 2.0 + PKCE `S256` и `upsert_oauth_user`. |
-| `GET/PATCH/PUT /api/docs` | `require_user` | Выгрузка и `deep_merge` (с удалением `null`) прогресса (`<= 2 MiB`). |
-| `POST /api/ai` | `require_user` + `50/ч` | SSE (`text/event-stream`) или `json` к ИИ. |
-| `GET /api/realtime/{stream,recent}`, `POST /api/realtime/publish`, `WS /api/realtime/ws` | Опц. кука | Live-уведомления кабинета + запись в `outbox.kafka_outbox`. |
-| `GET /api/calendar/state`, `PUT /api/calendar/sync`, `GET /api/calendar/{feed_token}.ics`, `POST /api/calendar/import-ics` | Опц. / токен фида | Двусторонний синк `.ics` / Google Calendar (`UTC+9` ↔ `UTC+3`). |
-| `GET /api/admin/{architecture,overview,users,tutors,requests,payouts,outbox}` + `POST` модерации | Нет (демо/внутр.) | Модерация ролей, анкет, заявок `±100 ₽`, выплат СБП/Мир и лента `outbox`. |
+| Модуль (`backend/`) | Роль и префиксы маршрутов |
+|---|---|
+| `main.py`, `config.py`, `fast_json.py` | `create_app()`, `Settings` (`DATABASE_URL`, `DATA_DIR`), `FastORJSONResponse` |
+| `shell.py`, `legal.py` | SSR SPA (`/`, `/student`, `/tutor`, `/teacher-agent`, `/landing`, `/market`, `/brandbook*`, `/fees`, `/design`), `/privacy`/`/terms`/`/refunds`, SEO и allowlist статики |
+| `api/__init__.py` | `create_api_router`, `create_api_app`, `CsrfOriginMiddleware` |
+| `api/auth_docs.py`, `ai.py` | `/api/health`, `/api/health/storage`, `/api/me*`, OTP, `scrypt` `/api/auth/*`, OAuth PKCE, `/api/docs*`, `/api/ai` (`50/ч`) |
+| `api/{marketplace,payments,payouts}.py` | Витрина, ставки `±50 ₽`, эскроу `94%/5%+1%`, **ЮKassa** / **Pally**, возвраты, **ФНС НПД** |
+| `api/{chat,realtime_calendar,telegram}.py` | Мессенджер `/api/chats*`, SSE/WS `/api/realtime/*`, `.ics`/GCal `/api/calendar/*`, бот `/api/telegram/*` |
+| `api/courses.py` | Каталог курсов, ДЗ, Rust-песочница `pydantic_monty.Monty` (`/api/courses/run-python`) |
+| `api/{media,feedback,admin}.py` | S3/локальные файлы WebP, фидбек, Admin REST `/api/admin/*` и `/metrics` |
+| `api/teacher_agent.py` + `ta_*.py` (`8`) | ИИ-помощник `/api/teacher-agent/*` + `backend/teacher_agent/*` (`dsh_*`, `orchestrator*`, `store*`, `automation_runner.py`, `cron_utils.py`) |
+
+## 2. Ключевые эндпоинты (`python3 tools/ctx.py routes`)
+- `GET /api/health` → строго `{"ok": True, "db": "ok", "ai": ...}`; `GET /api/health/storage` → `mode` + `outboxPending`.
+- Остальные эндпоинты разделены по `12` роутерам (см. таблицу выше и [`product/marketplace-payments.md`](product/marketplace-payments.md), [`ai/teacher-agent.md`](ai/teacher-agent.md), [`infra/admin-ops.md`](infra/admin-ops.md)).
 
 ## 3. ENV-переменные ([.env.example](../../.env.example))
-- `DB_PATH`, `DATABASE_URL` (`postgresql://postgres@127.0.0.1:5432/vektor_ege`), `DB_MODE` (`auto | sqlite | dual | postgres`)
-- `SESSION_DAYS` (`30`), `INVITE_CODE`, `MAX_USERS`, `MAX_DOC_BYTES` (`2097152`)
-- `AI_PROVIDER`, `GEMINI_API_KEY` / `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `OPENROUTER_API_KEY`, `AI_MODEL`, `AI_MODEL_COMPLEX`, `AI_BASE_URL`
-- `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `PUBLIC_BASE_URL`
+- **БД и сервер:** `DATABASE_URL` (`postgresql://postgres@127.0.0.1:5433/vektor_ege`), `DATA_DIR` (по умолчанию `.local_data`), `WEB_CONCURRENCY` (`2+` воркеров)
+- **Доступ и домен:** `ADMIN_REQUIRE_AUTH`, `ADMIN_API_TOKEN`, `METRICS_TOKEN`, `SESSION_DAYS`, `INVITE_CODE`, `PUBLIC_BASE_URL`, `CORS_ORIGINS`
+- **ИИ-провайдеры:** `AI_PROVIDER`, `GEMINI_API_KEY` / `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `OPENROUTER_API_KEY`, `CONTEST_GIGACHAT_*`, `DSH_*`, `ONEKEY_API_KEY`
+- **Платежи, медиа, боты, бэкапы:** `PAYMENTS_PROVIDER`, `YOOKASSA_*`, `PALLY_*`, `PAYOUTS_*`, `NPD_*`, `MEDIA_*`, `S3_*`, `TELEGRAM_*`, `WHATSAPP_*`, `SMS_*`, `BACKUP_*`, `RUSTUS_*`

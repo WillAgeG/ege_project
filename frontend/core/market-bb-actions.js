@@ -9,15 +9,15 @@
   const { bidBtnLabelHTML, isValidHHMM } = EGE.hh;
 
   let EGEPayments, MOTION_PRESETS, TDATA, ai, defaultMarketState, draft, go;
-  let heroMotionMeta, isDevDemoModeFn, isUserAuthenticated, mkt, notifySide, patchHeroMotionDOM, patchSavingsDOM, profile;
-  let renderModal, requireAuthForBid, saveMkt, scheduleRender, startServerTopup, stopMotionTimers, store, tile, toast, ui;
+  let heroMotionMeta, isDevDemoModeFn, isDemoPaymentsAllowedFn, isUserAuthenticated, mkt, notifySide, patchHeroMotionDOM, patchSavingsDOM, profile;
+  let renderModal, requireAuthForBid, saveMkt, scheduleRender, startServerTopup, stopSbpQrPoll, checkSbpQrIntent, simulateSbpQrSandbox, stopMotionTimers, store, tile, toast, ui;
   let updateBookingModalLive, writeHash;
 
   function isDevDemoMode() {
-    if (typeof isDevDemoModeFn === "function") return !!isDevDemoModeFn();
-    if (store && store.demoMode === false) return false;
-    if (root.EGE_HOST && root.EGE_HOST.demoMode === false) return false;
-    return true;
+    return false;
+  }
+  function isDemoPaymentsAllowed() {
+    return false;
   }
 
   function preserveLandingWhiteStage(ms) {
@@ -231,8 +231,8 @@
   function registerMarketBbActions(ctx, ACTIONS) {
     ({
       EGEPayments, MOTION_PRESETS, TDATA, ai, defaultMarketState, draft, go,
-      heroMotionMeta, isDevDemoMode: isDevDemoModeFn, isUserAuthenticated, mkt, notifySide, patchHeroMotionDOM, patchSavingsDOM, profile,
-      renderModal, requireAuthForBid, saveMkt, scheduleRender, startServerTopup, stopMotionTimers, store, tile, toast, ui,
+      heroMotionMeta, isDevDemoMode: isDevDemoModeFn, isDemoPaymentsAllowed: isDemoPaymentsAllowedFn, isUserAuthenticated, mkt, notifySide, patchHeroMotionDOM, patchSavingsDOM, profile,
+      renderModal, requireAuthForBid, saveMkt, scheduleRender, startServerTopup, stopSbpQrPoll, checkSbpQrIntent, simulateSbpQrSandbox, stopMotionTimers, store, tile, toast, ui,
       updateBookingModalLive, writeHash
     } = ctx || {});
 
@@ -312,13 +312,17 @@
       const st = mkt();
       const trialRub = (TDATA && TDATA.TRIAL_PRICE != null) ? Number(TDATA.TRIAL_PRICE) : 490;
       const targetBal = Math.max(390, Number(plan.balance) || trialRub);
-      if (isBackendAuthed() && store.payments && (store.payments.enabled || store.payments.pallyEnabled || store.payments.yookassaEnabled) && typeof startServerTopup === "function") {
+      if (isBackendAuthed() && store.payments && (store.payments.enabled || store.payments.tbankEnabled || store.payments.pallyEnabled || store.payments.yookassaEnabled) && typeof startServerTopup === "function") {
         startServerTopup({
           amount: targetBal,
           method: "sbp",
           planId: plan.id,
           pendingBooking: ui.balanceModal && ui.balanceModal.pendingBooking
         });
+        return;
+      }
+      if (store && store.backend && !isDemoPaymentsAllowed()) {
+        toast("Платёжный шлюз (СБП / карта РФ) ещё не подключён. Бесплатное/автоматическое пополнение отключено.", { tone: "bad" });
         return;
       }
       EGEPayments.createTopupIntent({ amount: targetBal, planId: plan.id });
@@ -383,12 +387,29 @@
       renderModal();
     },
     "bal-close": () => {
+      if (typeof stopSbpQrPoll === "function") stopSbpQrPoll();
       const pending = ui.balanceModal && ui.balanceModal.pendingBooking;
       const trialRub = (TDATA && TDATA.TRIAL_PRICE != null) ? Number(TDATA.TRIAL_PRICE) : 490;
       ui.cardBindModal = null;
       ui.balanceModal = null;
       if (pending && (Number(mkt().balance) || 0) >= (Number(pending.offerPrice) || trialRub)) ui.booking = pending;
       renderModal();
+    },
+    "bal-qr-back": () => {
+      if (typeof stopSbpQrPoll === "function") stopSbpQrPoll();
+      if (ui.balanceModal) {
+        ui.balanceModal.sbpQr = null;
+        ui.balanceModal.busy = false;
+        ui.balanceModal.error = "";
+      }
+      renderModal();
+    },
+    "bal-qr-check": () => {
+      const intentId = ui.balanceModal && ui.balanceModal.sbpQr && ui.balanceModal.sbpQr.intentId;
+      if (intentId && typeof checkSbpQrIntent === "function") checkSbpQrIntent(intentId);
+    },
+    "bal-qr-sim": () => {
+      if (typeof simulateSbpQrSandbox === "function") simulateSbpQrSandbox();
     },
     "bal-chip": (el) => {
       if (!ui.balanceModal) return;
@@ -476,13 +497,22 @@
       const presetPlan = el.dataset.plan || "";
       const minAmt = presetPlan === "ai390" ? 390 : (st.initialPaid ? 100 : trialRub);
       const amt = Math.max(minAmt, Math.min(200000, Math.round(Number(el.dataset.amount) || trialRub)));
-      if (isBackendAuthed() && store.payments && (store.payments.enabled || store.payments.pallyEnabled || store.payments.yookassaEnabled) && typeof startServerTopup === "function") {
+      if (isBackendAuthed() && store.payments && (store.payments.enabled || store.payments.tbankEnabled || store.payments.pallyEnabled || store.payments.yookassaEnabled) && typeof startServerTopup === "function") {
         startServerTopup({
           amount: amt,
           method: "sbp",
           planId: presetPlan || st.planId || "trial5k",
           pendingBooking: ui.balanceModal && ui.balanceModal.pendingBooking
         });
+        return;
+      }
+      if (store && store.backend && !isDemoPaymentsAllowed()) {
+        const msg = "Онлайн-оплата временно недоступна: платёжный шлюз (СБП / карта РФ) ещё не подключён.";
+        if (ui.balanceModal) {
+          ui.balanceModal.error = msg;
+          renderModal();
+        }
+        toast(msg, { tone: "bad" });
         return;
       }
       EGEPayments.createTopupIntent({ amount: amt, planId: presetPlan || st.planId || "trial5k" });
@@ -749,10 +779,10 @@
     "study-cal-ev-toggle": (el) => EGE.views.marketplace && EGE.views.marketplace.handleAction("study-cal-ev-toggle", el),
     "study-cal-ev-del": (el) => EGE.views.marketplace && EGE.views.marketplace.handleAction("study-cal-ev-del", el),
     "study-subj": (el) => { ui.studySubj = el.dataset.v || "all"; scheduleRender(); },
-    "tests-guide-chip": (el) => { ui.guideSid = "all"; ui.guideQ = el.dataset.q || ""; go("tutor"); },
     "mkt-fav": (el) => {
       const st = mkt(), id = el.dataset.id;
       if (!id) return;
+      if (!Array.isArray(st.favs)) st.favs = [];
       const i = st.favs.indexOf(id);
       if (i < 0) st.favs.push(id);
       else st.favs.splice(i, 1);

@@ -252,6 +252,9 @@
       },
       requestRefund(payload) {
         return request("/api/payments/refunds", { method: "POST", body: payload || {} });
+      },
+      simulateTbankSandbox(payload) {
+        return request("/api/payments/tbank/sandbox/simulate", { method: "POST", body: payload || {} });
       }
     },
 
@@ -540,6 +543,32 @@
           body = Object.assign({}, payload, { files });
         }
         return request("/api/feedback", { method: "POST", body });
+      }
+    },
+
+    support: {
+      messages(params) {
+        return request("/api/support/messages" + buildQuery(params), { method: "GET" });
+      },
+      send(bodyText, files) {
+        const list = Array.isArray(files) ? files.filter(Boolean) : [];
+        if (list.length && typeof FormData !== "undefined") {
+          const fd = new FormData();
+          fd.append("body", String(bodyText || ""));
+          list.forEach((f) => {
+            const rawFile = f && f.file ? f.file : f;
+            const fname = (f && f.name) || (rawFile && rawFile.name) || "attachment.bin";
+            if (rawFile) fd.append("files", rawFile, fname);
+          });
+          return request("/api/support/messages", { method: "POST", body: fd });
+        }
+        return request("/api/support/messages", {
+          method: "POST",
+          body: { body: String(bodyText || "") }
+        });
+      },
+      markRead() {
+        return request("/api/support/read", { method: "POST", body: {} });
       }
     }
   };

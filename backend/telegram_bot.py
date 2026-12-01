@@ -7,7 +7,9 @@ import asyncio
 import hashlib
 import hmac
 import html
+import json
 import logging
+import os
 import signal
 import sys
 import time
@@ -18,7 +20,7 @@ import httpx
 from .config import Settings, load_settings
 from .realtime import RealtimeBroker
 from databases.postgres.store import create_store
-from databases.sqlite.common import StorageError
+from databases.common import StorageError, _norm_tg_phone
 
 logger = logging.getLogger("vektor.telegram")
 
@@ -197,6 +199,10 @@ class TelegramBotClient:
     async def get_me(self) -> Any:
         return await self.call("getMe", {})
 
+    async def get_webhook_info(self) -> dict[str, Any]:
+        res = await self.call("getWebhookInfo", {})
+        return res if isinstance(res, dict) else {}
+
     async def get_updates(self, *, offset: int | None = None, timeout: int = 25) -> list[dict[str, Any]]:
         payload: dict[str, Any] = {
             "timeout": timeout,
@@ -238,13 +244,280 @@ class TelegramBotService:
         self.db = db
         self._realtime = realtime
         self.client = TelegramBotClient(settings.telegram.bot_token, http_getter)
+        self._poll_task: asyncio.Task[Any] | None = None
+        self._saved_webhook_url: str = ""
+        self._webhook_sync_task: asyncio.Task[Any] | None = None
 
     @property
     def enabled(self) -> bool:
         return self.client.enabled
 
+    async def ensure_production_webhook(self) -> bool:
+        """Проверяет и при необходимости восстанавливает HTTPS webhook на Railway/production."""
+        if not self.enabled:
+            return False
+        base = (self.settings.public_base_url or "").strip().rstrip("/")
+        if not base.startswith("https://"):
+            return False
+        target_url = f"{base}/api/telegram/webhook"
+        try:
+            info = await self.client.get_webhook_info()
+            if str(info.get("url") or "").strip() != target_url:
+                await self.client.set_webhook(
+                    target_url,
+                    secret_token=(self.settings.telegram.webhook_secret or "").strip() or None,
+                )
+                logger.info("Telegram production webhook synced: %s", target_url)
+                return True
+            return False
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Telegram production webhook sync failed: %s", exc)
+            return False
+
+    def start_webhook_sync_task(self) -> None:
+        """Запускает фоновую синхронизацию production webhook при старте приложения."""
+        if not self.enabled or self._webhook_sync_task is not None:
+            return
+        self._webhook_sync_task = asyncio.create_task(
+            self.ensure_production_webhook(),
+            name="vektor-telegram-webhook-sync",
+        )
+
+    def start_polling_task(self) -> None:
+        """Запускает фоновый long-polling getUpdates для локальной разработки и серверов без webhook."""
+        if not self.enabled or self._poll_task is not None:
+            return
+        self._poll_task = asyncio.create_task(self._poll_loop(), name="vektor-telegram-poll")
+
+    async def stop_polling_task(self) -> None:
+        sync_task = self._webhook_sync_task
+        self._webhook_sync_task = None
+        if sync_task is not None:
+            sync_task.cancel()
+            try:
+                await sync_task
+            except asyncio.CancelledError:
+                pass
+
+        task = self._poll_task
+        self._poll_task = None
+        if task is not None:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+        if self._saved_webhook_url:
+            restore_url = self._saved_webhook_url
+            self._saved_webhook_url = ""
+            secret = (self.settings.telegram.webhook_secret or "").strip() or None
+            try:
+                await self.client.set_webhook(restore_url, secret_token=secret)
+                if secret:
+                    logger.info("Restored Telegram webhook: %s", restore_url)
+                else:
+                    logger.warning(
+                        "Restored Telegram webhook %s without secret_token; set TELEGRAM_WEBHOOK_SECRET in local .env if production requires it",
+                        restore_url,
+                    )
+            except Exception as exc:
+                logger.warning("Failed to restore Telegram webhook %s: %s", restore_url, exc)
+
+    async def _poll_loop(self) -> None:
+        try:
+            info = await self.client.get_webhook_info()
+            prev_url = str(info.get("url") or "").strip()
+            if prev_url:
+                self._saved_webhook_url = prev_url
+                logger.info("Suspending Telegram webhook %s for local polling", prev_url)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("telegram getWebhookInfo before polling skipped: %s", exc)
+        try:
+            await self.client.delete_webhook(drop_pending_updates=False)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("telegram delete_webhook before polling skipped: %s", exc)
+        offset: int | None = None
+        while True:
+            try:
+                updates = await self.client.get_updates(offset=offset, timeout=20)
+                for upd in updates:
+                    uid = upd.get("update_id")
+                    if isinstance(uid, int):
+                        offset = uid + 1
+                    try:
+                        await self.handle_update(upd)
+                    except Exception as exc:
+                        logger.warning("telegram poll update handler failed: %s", exc)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("telegram poll get_updates error: %s", exc)
+                await asyncio.sleep(2.0)
+
+    def _mark_bot_auth_verified(
+        self,
+        auth_tok: str,
+        *,
+        phone_digits: str,
+        chat_id: str,
+        tg_uid: str,
+        tg_username: str,
+        first_name: str,
+    ) -> bool:
+        if not auth_tok or not hasattr(self.db, "get_oauth_state_data") or not hasattr(self.db, "upsert_oauth_state_by_key"):
+            return False
+        auth_rec = self.db.get_oauth_state_data(auth_tok, "telegram_bot_auth")
+        if not auth_rec:
+            return False
+        try:
+            meta = json.loads(auth_rec.get("codeVerifier") or "{}")
+            if not isinstance(meta, dict):
+                meta = {}
+        except ValueError:
+            meta = {}
+        meta.update({
+            "status": "verified",
+            "phoneDigits": str(phone_digits or ""),
+            "chatId": str(chat_id or ""),
+            "telegramUserId": str(tg_uid or ""),
+            "telegramUsername": str(tg_username or ""),
+            "firstName": str(first_name or ""),
+        })
+        self.db.upsert_oauth_state_by_key(
+            auth_tok,
+            "telegram_bot_auth",
+            json.dumps(meta, ensure_ascii=False),
+            str(auth_rec.get("redirectUri") or ""),
+            ttl_sec=300,
+            role=str(auth_rec.get("role") or "student"),
+            next_url=str(auth_rec.get("nextUrl") or "/"),
+            link_user_id=auth_rec.get("linkUserId"),
+        )
+        return True
+
     def _site_url(self) -> str:
-        return (self.settings.public_base_url or "http://127.0.0.1:8770").rstrip("/")
+        base = (self.settings.public_base_url or "").strip().rstrip("/")
+        if base:
+            return base
+        if getattr(self.settings, "is_production", False):
+            logger.warning("PUBLIC_BASE_URL is not configured in production; falling back to localhost URL")
+        port = (os.environ.get("PORT") or "8770").strip() or "8770"
+        return f"http://127.0.0.1:{port}"
+
+    def _bot_auth_open_url(self, auth_tok: str, meta: dict[str, Any] | None = None) -> str:
+        origin = str((meta or {}).get("returnOrigin") or "").strip().rstrip("/") or self._site_url()
+        return f"{origin}/api/auth/telegram/bot-session/{auth_tok}/open"
+
+    async def _send_auth_confirmed(self, chat_id: str, phone_digits: str, open_url: str) -> None:
+        if open_url.startswith("https://"):
+            text = (
+                f"✅ <b>Телефон +{self._esc(phone_digits)} подтверждён!</b>\n\n"
+                "Нажмите кнопку ниже, чтобы вернуться на сайт:"
+            )
+            reply_markup: dict[str, Any] = {
+                "inline_keyboard": [[{"text": "🌐 Вернуться на сайт Вектор", "url": open_url}]]
+            }
+        else:
+            text = (
+                f"✅ <b>Телефон +{self._esc(phone_digits)} подтверждён!</b>\n\n"
+                f"👉 Вернуться в браузер:\n{self._esc(open_url)}"
+            )
+            reply_markup = {"remove_keyboard": True}
+        await self._safe_send(chat_id, text, reply_markup=reply_markup)
+
+    def _mark_admin_bot_auth_verified(
+        self,
+        auth_tok: str,
+        *,
+        phone_digits: str,
+        chat_id: str,
+        tg_uid: str,
+        tg_username: str,
+        first_name: str,
+    ) -> tuple[bool, str]:
+        if not auth_tok or not hasattr(self.db, "get_oauth_state_data") or not hasattr(self.db, "upsert_oauth_state_by_key"):
+            return False, "expired"
+        auth_rec = self.db.get_oauth_state_data(auth_tok, "admin_telegram_bot_auth")
+        if not auth_rec:
+            return False, "expired"
+        try:
+            meta = json.loads(auth_rec.get("codeVerifier") or "{}")
+            if not isinstance(meta, dict):
+                meta = {}
+        except ValueError:
+            meta = {}
+        clean_phone = _norm_tg_phone(phone_digits)
+        expected = _norm_tg_phone(str(meta.get("expectedDigits") or ""))
+        if expected and clean_phone != expected:
+            meta.update(
+                {
+                    "status": "denied",
+                    "error": "Номер телефона в Telegram не совпадает с указанным на сайте.",
+                    "phoneDigits": clean_phone,
+                    "chatId": str(chat_id or ""),
+                }
+            )
+            self.db.upsert_oauth_state_by_key(
+                auth_tok,
+                "admin_telegram_bot_auth",
+                json.dumps(meta, ensure_ascii=False),
+                str(auth_rec.get("redirectUri") or ""),
+                ttl_sec=120,
+                role="tutor",
+                next_url="/admin",
+                link_user_id=auth_rec.get("linkUserId"),
+            )
+            return False, "phone_mismatch"
+        meta.update(
+            {
+                "status": "verified",
+                "error": "",
+                "phoneDigits": clean_phone,
+                "chatId": str(chat_id or ""),
+                "telegramUserId": str(tg_uid or ""),
+                "telegramUsername": str(tg_username or ""),
+                "firstName": str(first_name or ""),
+            }
+        )
+        self.db.upsert_oauth_state_by_key(
+            auth_tok,
+            "admin_telegram_bot_auth",
+            json.dumps(meta, ensure_ascii=False),
+            str(auth_rec.get("redirectUri") or ""),
+            ttl_sec=300,
+            role="tutor",
+            next_url="/admin",
+            link_user_id=auth_rec.get("linkUserId"),
+        )
+        return True, "ok"
+
+    def _admin_bot_auth_open_url(self, auth_tok: str, meta: dict[str, Any] | None = None) -> str:
+        origin = str((meta or {}).get("returnOrigin") or "").strip().rstrip("/") or self._site_url()
+        return f"{origin}/api/admin/auth/bot-session/{auth_tok}/open"
+
+    async def _send_admin_auth_confirmed(self, chat_id: str, phone_digits: str, open_url: str) -> None:
+        if open_url.startswith("https://"):
+            text = (
+                f"🛡️ <b>Вход в админ-панель для +{self._esc(phone_digits)} подтверждён!</b>\n\n"
+                "Нажмите кнопку ниже, чтобы вернуться в админку:"
+            )
+            reply_markup: dict[str, Any] = {
+                "inline_keyboard": [[{"text": "🛡️ Вернуться в админ-панель", "url": open_url}]]
+            }
+        else:
+            text = (
+                f"🛡️ <b>Вход в админ-панель для +{self._esc(phone_digits)} подтверждён!</b>\n\n"
+                f"👉 Вернуться в браузер:\n{self._esc(open_url)}"
+            )
+            reply_markup = {"remove_keyboard": True}
+        await self._safe_send(chat_id, text, reply_markup=reply_markup)
 
     @staticmethod
     def _esc(val: Any) -> str:
@@ -310,6 +583,18 @@ class TelegramBotService:
         text = (
             f"🔐 <b>Код подтверждения Вектор:</b> <code>{self._esc(code)}</code>\n\n"
             "Никому не передавайте этот код. Если вы не запрашивали вход — просто проигнорируйте сообщение."
+        )
+        return await self._safe_send(chat_id, text)
+
+    async def send_admin_otp_by_phone(self, phone_digits: str, code: str) -> bool:
+        if not self.client.enabled:
+            return False
+        chat_id = self.db.find_telegram_chat_by_phone(phone_digits)
+        if not chat_id:
+            return False
+        text = (
+            f"🛡️ <b>Код входа в админ-панель Вектор:</b> <code>{self._esc(code)}</code>\n\n"
+            "Никому не передавайте этот код. Если вы не запрашивали вход в админку — проигнорируйте сообщение."
         )
         return await self._safe_send(chat_id, text)
 
@@ -845,6 +1130,13 @@ class TelegramBotService:
         # 1. Пользователь поделился номером телефона через кнопку Контакта
         if isinstance(msg.get("contact"), dict):
             contact = msg["contact"]
+            contact_uid = str(contact.get("user_id") or "").strip()
+            if contact_uid and tg_uid and contact_uid != tg_uid:
+                await self._safe_send(
+                    chat_id,
+                    "⚠️ Отправьте, пожалуйста, именно <b>свой</b> контакт через кнопку «📱 Поделиться телефоном».",
+                )
+                return {"handled": True, "kind": "contact_mismatch"}
             raw_phone = str(contact.get("phone_number") or "")
             binding = self.db.upsert_telegram_binding(
                 chat_id,
@@ -853,6 +1145,59 @@ class TelegramBotService:
                 phone_digits=raw_phone,
                 first_name=first_name,
             )
+            adm_ptr = (
+                self.db.consume_oauth_state_data(f"admtgchat:{chat_id}", "admin_telegram_bot_chat")
+                if hasattr(self.db, "consume_oauth_state_data")
+                else None
+            )
+            if adm_ptr:
+                adm_tok = str(adm_ptr.get("codeVerifier") or "")
+                ok_adm, reason_adm = self._mark_admin_bot_auth_verified(
+                    adm_tok,
+                    phone_digits=str(binding.get("phoneDigits") or ""),
+                    chat_id=chat_id,
+                    tg_uid=tg_uid,
+                    tg_username=tg_username,
+                    first_name=first_name,
+                )
+                if ok_adm:
+                    auth_rec = self.db.get_oauth_state_data(adm_tok, "admin_telegram_bot_auth")
+                    try:
+                        meta = json.loads((auth_rec or {}).get("codeVerifier") or "{}")
+                    except ValueError:
+                        meta = {}
+                    open_url = self._admin_bot_auth_open_url(adm_tok, meta if isinstance(meta, dict) else None)
+                    await self._send_admin_auth_confirmed(chat_id, str(binding.get("phoneDigits") or ""), open_url)
+                    return {"handled": True, "kind": "contact_admin_auth", "binding": binding}
+                if reason_adm == "phone_mismatch":
+                    await self._safe_send(
+                        chat_id,
+                        "⚠️ Номер телефона этого Telegram-аккаунта не совпадает с номером, указанным для входа в админ-панель.",
+                        reply_markup=MAIN_REPLY_KEYBOARD,
+                    )
+                    return {"handled": True, "kind": "contact_admin_mismatch", "binding": binding}
+            chat_ptr = (
+                self.db.consume_oauth_state_data(f"tgchat:{chat_id}", "telegram_bot_chat")
+                if hasattr(self.db, "consume_oauth_state_data")
+                else None
+            )
+            if chat_ptr and self._mark_bot_auth_verified(
+                str(chat_ptr.get("codeVerifier") or ""),
+                phone_digits=str(binding.get("phoneDigits") or ""),
+                chat_id=chat_id,
+                tg_uid=tg_uid,
+                tg_username=tg_username,
+                first_name=first_name,
+            ):
+                auth_tok = str(chat_ptr.get("codeVerifier") or "")
+                auth_rec = self.db.get_oauth_state_data(auth_tok, "telegram_bot_auth")
+                try:
+                    meta = json.loads((auth_rec or {}).get("codeVerifier") or "{}")
+                except ValueError:
+                    meta = {}
+                open_url = self._bot_auth_open_url(auth_tok, meta if isinstance(meta, dict) else None)
+                await self._send_auth_confirmed(chat_id, str(binding.get("phoneDigits") or ""), open_url)
+                return {"handled": True, "kind": "contact_auth", "binding": binding}
             linked_note = (
                 "Аккаунт привязан автоматически! Теперь сюда будут приходить 4-значные коды входа и уведомления о занятиях."
                 if binding.get("userId")
@@ -884,6 +1229,133 @@ class TelegramBotService:
         if cmd == "/start":
             parts = raw_text.split(maxsplit=1)
             arg = parts[1].strip() if len(parts) > 1 else ""
+            if arg.startswith("admauth_"):
+                auth_tok = arg[8:].strip()
+                auth_rec = (
+                    self.db.get_oauth_state_data(auth_tok, "admin_telegram_bot_auth")
+                    if hasattr(self.db, "get_oauth_state_data")
+                    else None
+                )
+                if not auth_rec:
+                    await self._safe_send(
+                        chat_id,
+                        "⚠️ Ссылка для входа в админ-панель устарела. Вернитесь на сайт Вектор и запросите подтверждение ещё раз.",
+                        reply_markup=MAIN_REPLY_KEYBOARD,
+                    )
+                    return {"handled": True, "kind": "start_admin_auth_expired"}
+                binding = self.db.get_telegram_binding_by_chat(chat_id)
+                if binding and binding.get("phoneDigits"):
+                    ok_adm, reason_adm = self._mark_admin_bot_auth_verified(
+                        auth_tok,
+                        phone_digits=str(binding["phoneDigits"]),
+                        chat_id=chat_id,
+                        tg_uid=tg_uid,
+                        tg_username=tg_username,
+                        first_name=first_name,
+                    )
+                    if ok_adm:
+                        try:
+                            meta = json.loads(auth_rec.get("codeVerifier") or "{}")
+                        except ValueError:
+                            meta = {}
+                        open_url = self._admin_bot_auth_open_url(auth_tok, meta if isinstance(meta, dict) else None)
+                        await self._send_admin_auth_confirmed(chat_id, str(binding["phoneDigits"]), open_url)
+                        return {"handled": True, "kind": "start_admin_auth_verified", "binding": binding}
+                    if reason_adm == "phone_mismatch":
+                        if hasattr(self.db, "upsert_oauth_state_by_key"):
+                            self.db.upsert_oauth_state_by_key(
+                                f"admtgchat:{chat_id}",
+                                "admin_telegram_bot_chat",
+                                auth_tok,
+                                "",
+                                ttl_sec=600,
+                            )
+                        kb_retry = {
+                            "keyboard": [[{"text": "📱 Поделиться телефоном", "request_contact": True}]],
+                            "resize_keyboard": True,
+                            "one_time_keyboard": True,
+                        }
+                        await self._safe_send(
+                            chat_id,
+                            "⚠️ Привязанный к этому чату номер не совпадает с номером для входа в админ-панель. Нажмите «📱 Поделиться телефоном», чтобы обновить номер.",
+                            reply_markup=kb_retry,
+                        )
+                        return {"handled": True, "kind": "start_admin_auth_mismatch", "binding": binding}
+                if hasattr(self.db, "upsert_oauth_state_by_key"):
+                    self.db.upsert_oauth_state_by_key(
+                        f"admtgchat:{chat_id}",
+                        "admin_telegram_bot_chat",
+                        auth_tok,
+                        "",
+                        ttl_sec=600,
+                    )
+                kb = {
+                    "keyboard": [[{"text": "📱 Поделиться телефоном", "request_contact": True}]],
+                    "resize_keyboard": True,
+                    "one_time_keyboard": True,
+                }
+                await self._safe_send(
+                    chat_id,
+                    (
+                        "🛡️ <b>Вход в админ-панель Вектор</b>\n\n"
+                        "Нажмите кнопку <b>«📱 Поделиться телефоном»</b> ниже для подтверждения номера и доступа к админке."
+                    ),
+                    reply_markup=kb,
+                )
+                return {"handled": True, "kind": "start_admin_auth_need_contact"}
+            if arg.startswith("auth_"):
+                auth_tok = arg[5:].strip()
+                auth_rec = (
+                    self.db.get_oauth_state_data(auth_tok, "telegram_bot_auth")
+                    if hasattr(self.db, "get_oauth_state_data")
+                    else None
+                )
+                if not auth_rec:
+                    await self._safe_send(
+                        chat_id,
+                        "⚠️ Ссылка для входа устарела. Вернитесь на сайт Вектор и нажмите «Открыть в Telegram» ещё раз.",
+                        reply_markup=MAIN_REPLY_KEYBOARD,
+                    )
+                    return {"handled": True, "kind": "start_auth_expired"}
+                binding = self.db.get_telegram_binding_by_chat(chat_id)
+                if binding and binding.get("phoneDigits"):
+                    self._mark_bot_auth_verified(
+                        auth_tok,
+                        phone_digits=str(binding["phoneDigits"]),
+                        chat_id=chat_id,
+                        tg_uid=tg_uid,
+                        tg_username=tg_username,
+                        first_name=first_name,
+                    )
+                    try:
+                        meta = json.loads(auth_rec.get("codeVerifier") or "{}")
+                    except ValueError:
+                        meta = {}
+                    open_url = self._bot_auth_open_url(auth_tok, meta if isinstance(meta, dict) else None)
+                    await self._send_auth_confirmed(chat_id, str(binding["phoneDigits"]), open_url)
+                    return {"handled": True, "kind": "start_auth_verified", "binding": binding}
+                if hasattr(self.db, "upsert_oauth_state_by_key"):
+                    self.db.upsert_oauth_state_by_key(
+                        f"tgchat:{chat_id}",
+                        "telegram_bot_chat",
+                        auth_tok,
+                        "",
+                        ttl_sec=600,
+                    )
+                kb = {
+                    "keyboard": [[{"text": "📱 Поделиться телефоном", "request_contact": True}]],
+                    "resize_keyboard": True,
+                    "one_time_keyboard": True,
+                }
+                await self._safe_send(
+                    chat_id,
+                    (
+                        "👋 <b>Вход в Вектор</b>\n\n"
+                        "Нажмите кнопку <b>«📱 Поделиться телефоном»</b> ниже — после этого бот сразу пришлёт ссылку обратно на сайт."
+                    ),
+                    reply_markup=kb,
+                )
+                return {"handled": True, "kind": "start_auth_need_contact"}
             if arg.startswith("link_"):
                 token = arg[5:].strip()
                 uid = self.db.consume_telegram_link_token(token)

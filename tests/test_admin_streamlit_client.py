@@ -19,6 +19,7 @@ from admin_streamlit.ui_helpers import (
 )
 from backend.api import create_api_app
 from backend.config import AIConfig, GoogleOAuthConfig, Settings
+from tests.pg_test_utils import get_test_pg_url
 
 
 class _TestClientTransport(httpx.BaseTransport):
@@ -48,7 +49,8 @@ class _TestClientTransport(httpx.BaseTransport):
 
 def _make_settings(tmp_path: Path, name: str, *, admin_token: str = "") -> Settings:
     return Settings(
-        db_path=tmp_path / name,
+        data_dir=tmp_path,
+        database_url=get_test_pg_url(tmp_path / name),
         admin_api_token=admin_token,
         ai=AIConfig(None, None, None, None, None),
         google=GoogleOAuthConfig(None, None),
@@ -59,7 +61,7 @@ def test_streamlit_admin_client_full_workflow(tmp_path: Path) -> None:
     secret = "st-panel-secret-2027"
     app = create_api_app(_make_settings(tmp_path, "st_admin_full.db", admin_token=secret))
 
-    with TestClient(app) as stu_tc, TestClient(app) as api_tc:
+    with TestClient(app) as stu_tc, TestClient(app) as tut_tc, TestClient(app) as stu2_tc, TestClient(app) as api_tc:
         # 1. Токен-защита и проверка ping
         with AdminApiClient("http://testserver", transport=_TestClientTransport(api_tc)) as bad_cli:
             with pytest.raises(AdminApiError) as exc_401:
@@ -72,13 +74,38 @@ def test_streamlit_admin_client_full_workflow(tmp_path: Path) -> None:
             assert exc_403.value.status_code == 403
             assert exc_403.value.code == "invalid_admin_token"
 
-        # 2. Ученик создаёт бронь и открывает спор, чтобы проверить полный цикл в админке
+        # 2. Репетитор и ученики: реальная бронь, спор и заявка на выплату (без демо-сида и демо-пополнения)
+        assert tut_tc.post("/api/auth/register", json={"username": "st_tut", "password": "secret123", "role": "tutor"}).status_code == 200
+        r_tp = tut_tc.put(
+            "/api/tutor/profile",
+            json={"name": "Саргылана П.", "subject": "bio", "subjects": ["bio"], "city": "Якутск", "timezone": "UTC+9", "price": 1200, "published": True, "slots": {"1": ["18:00", "19:00"]}},
+        )
+        assert r_tp.status_code == 200
+        tut_tid = r_tp.json()["tutor"]["id"]
+        tut_uid = tut_tc.get("/api/me").json()["user"]["id"]
+        app.state.db.topup_wallet(tut_uid, amount_rub=2000, plan_id="tutor_deposit")
+        assert tut_tc.post(
+            "/api/tutor/payouts",
+            json={"tutorId": tut_tid, "method": "sbp", "bank": "Сбербанк", "phone": "+7 (914) 210-01-99", "amount": 500, "npdReceipt": False},
+        ).status_code == 200
+
         assert stu_tc.post("/api/auth/register", json={"username": "st_stu", "password": "secret123"}).status_code == 200
-        assert stu_tc.post("/api/wallet/topup", json={"amount": 2000, "method": "sbp"}).status_code == 200
-        r_bk = stu_tc.post("/api/bookings", json={"tutorId": "tut-ykt-bio-1", "offerPrice": 1200, "hour": "18:00"})
+        assert stu_tc.post("/api/wallet/topup", json={"amount": 2000, "method": "sbp"}).status_code == 503
+        stu_uid = stu_tc.get("/api/me").json()["user"]["id"]
+        pi_stu = app.state.db.create_payment_intent(stu_uid, amount_rub=2000, method="sbp", plan_id="wallet_topup", provider="yookassa")
+        app.state.db.complete_payment_intent_succeeded(pi_stu["id"], provider_payment_id="yk-st-stu-1")
+        r_bk = stu_tc.post("/api/bookings", json={"tutorId": tut_tid, "offerPrice": 1200, "hour": "18:00"})
         assert r_bk.status_code == 200
         bk_id = r_bk.json()["booking"]["id"]
-        assert stu_tc.post(f"/api/bookings/{bk_id}/accept", json={}).status_code == 200
+        assert stu_tc.post(f"/api/bookings/{bk_id}/accept", json={}).status_code == 403
+        assert tut_tc.post(f"/api/bookings/{bk_id}/accept", json={}).status_code == 200
+
+        assert stu2_tc.post("/api/auth/register", json={"username": "st_stu2", "password": "secret123"}).status_code == 200
+        stu2_uid = stu2_tc.get("/api/me").json()["user"]["id"]
+        app.state.db.topup_wallet(stu2_uid, amount_rub=1200, plan_id="wallet_topup")
+        r_bk2 = stu2_tc.post("/api/bookings", json={"tutorId": tut_tid, "offerPrice": 1200, "hour": "19:00"})
+        assert r_bk2.status_code == 200
+        bk2_id = r_bk2.json()["booking"]["id"]
         r_dsp = stu_tc.post(
             f"/api/bookings/{bk_id}/dispute",
             json={"reason": "first_lesson_guarantee", "comment": "Методика не подошла", "firstLessonGuarantee": True},
@@ -95,7 +122,7 @@ def test_streamlit_admin_client_full_workflow(tmp_path: Path) -> None:
 
             over = cli.overview()
             assert over["kpi"]["openDisputesCount"] >= 1
-            assert over["kpi"]["tutorsCount"] >= 6
+            assert over["kpi"]["tutorsCount"] >= 1
 
             users = cli.users()
             stu_row = next(u for u in users if u["username"] == "st_stu")
@@ -110,7 +137,7 @@ def test_streamlit_admin_client_full_workflow(tmp_path: Path) -> None:
 
             reqs = cli.requests()
             assert any(r["id"] == bk_id for r in reqs)
-            req_res = cli.set_request_status("req-1006", "accepted")
+            req_res = cli.set_request_status(bk2_id, "accepted")
             assert req_res["request"]["status"] == "accepted"
 
             disputes = cli.disputes()

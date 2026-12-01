@@ -27,6 +27,7 @@
   ];
   const SEEN_TM_NOTIFS_KEY = "vektor-ege:seen-tm-notifs";
   const _seenTmNotifIds = new Set();
+  const _supportAutoLoadIds = new Set();
   const MAX_CHAT_FILE_BYTES = 20 * 1024 * 1024;
   const MAX_CHAT_FILES = 5;
   const FORBIDDEN_CHAT_EXT_RE = /\.(html?|svg|js|mjs|exe|bat|cmd|sh|ps1|msi|dll|php|jsp|py)$/i;
@@ -94,6 +95,30 @@
     return Boolean(st && st.backend && st.user && EGE.api && EGE.api.chats);
   }
 
+  function isAdminSite() {
+    return Boolean(typeof window !== "undefined" && window.EGE_HOST && window.EGE_HOST.site === "admin");
+  }
+
+  const SUPPORT_ROLE_LABELS = {
+    student: "Ученик",
+    tutor: "Преподаватель",
+    "ai-user": "ИИ-пользователь",
+    admin: "Администратор",
+    guest: "Гость"
+  };
+
+  const SUPPORT_STATUS_LABELS = {
+    open: "Открыт",
+    in_progress: "В работе",
+    resolved: "Решён",
+    closed: "Закрыт"
+  };
+
+  function isAdminSupportThread(threadId) {
+    const clean = String(threadId || "").trim();
+    return clean.indexOf("support:") === 0 && clean !== SUPPORT_THREAD_ID;
+  }
+
   function isMobileViewport() {
     return typeof window !== "undefined" && window.innerWidth > 0 && window.innerWidth <= 899;
   }
@@ -111,6 +136,9 @@
         error: "",
         notice: "",
         serverThreads: [],
+        adminSupportThreads: [],
+        adminSupportLoaded: false,
+        userSupportThread: null,
         directThreads: {},
         unreadByThread: {},
         messagesByThread: {},
@@ -223,6 +251,79 @@
     } catch (_) {}
   }
 
+  function normalizeAdminSupportThread(t) {
+    t = t || {};
+    const tid = String(t.threadId || "").trim();
+    const code = String(t.code || "").trim() || ("SUP-" + String(t.userId || "0"));
+    const uName = String(t.userName || "Пользователь").trim() || "Пользователь";
+    const uRole = String(t.userRole || "student").trim().toLowerCase();
+    const roleLabel = SUPPORT_ROLE_LABELS[uRole] || "Пользователь";
+    const contact = String(t.contact || "").trim();
+    const st = String(t.status || "open").trim().toLowerCase();
+    return {
+      threadId: tid,
+      isSupport: true,
+      isAdminSupport: true,
+      supportCode: code,
+      userId: t.userId != null ? Number(t.userId) : null,
+      userName: uName,
+      userRole: uRole,
+      contact,
+      supportStatus: st,
+      bookingId: null,
+      tutorId: "",
+      counterpartName: uName,
+      subjectName: `Техподдержка · ${roleLabel}${contact ? " · " + contact : ""}`,
+      priceRub: 0,
+      slotLabel: "",
+      status: "direct",
+      telemostUrl: "",
+      lastMessage: String(t.lastMessage || "Открыть диалог"),
+      lastSenderRole: String(t.lastSenderRole || "user"),
+      lastReadByStudent: true,
+      lastReadByTutor: true,
+      lastAt: String(t.lastMessageAt || t.updatedAt || t.createdAt || ""),
+      lastMessageAt: String(t.lastMessageAt || t.updatedAt || t.createdAt || ""),
+      unreadCount: Math.max(0, Number(t.unreadCount || 0)),
+      messageCount: Math.max(0, Number(t.messageCount || 0))
+    };
+  }
+
+  function listAdminSupportThreads() {
+    const ms = ensureMessengerState();
+    return Array.isArray(ms.adminSupportThreads) ? ms.adminSupportThreads.slice() : [];
+  }
+
+  function getAdminSupportUnreadCount() {
+    const list = listAdminSupportThreads();
+    return list.reduce((sum, th) => sum + Math.max(0, Number(th && th.unreadCount || 0)), 0);
+  }
+
+  function isAdminSupportLoaded() {
+    const ms = ensureMessengerState();
+    return Boolean(ms.adminSupportLoaded);
+  }
+
+  function mapSupportServerMessagesToUi(list, viewerRole) {
+    const out = [defaultSupportWelcomeMsg()];
+    (Array.isArray(list) ? list : []).forEach((m) => {
+      if (!m || !m.id) return;
+      const isAdm = String(m.senderRole || "") === "admin";
+      out.push({
+        id: String(m.id),
+        threadId: SUPPORT_THREAD_ID,
+        senderRole: isAdm ? "support" : viewerRole,
+        senderName: String(m.senderName || (isAdm ? "Техподдержка Вектор" : "Вы")),
+        body: String(m.body || ""),
+        attachments: Array.isArray(m.attachments) ? m.attachments : [],
+        readByStudent: true,
+        readByTutor: true,
+        createdAt: String(m.createdAt || "")
+      });
+    });
+    return out;
+  }
+
   function getSupportThread() {
     const ms = ensureMessengerState();
     const cached = Array.isArray(ms.messagesByThread[SUPPORT_THREAD_ID])
@@ -236,14 +337,18 @@
     const preview = lastMsg
       ? (lastMsg.body || attachmentsPreviewText(lastMsg.attachments) || "Напишите нам — поможем с любым вопросом")
       : "Напишите нам — поможем с любым вопросом";
+    const srvMeta = ms.userSupportThread && typeof ms.userSupportThread === "object" ? ms.userSupportThread : null;
+    const srvCode = srvMeta && srvMeta.code ? String(srvMeta.code) : "";
+    const unread = srvMeta ? Math.max(0, Number(srvMeta.unreadCount || 0)) : 0;
     return {
       threadId: SUPPORT_THREAD_ID,
       isSupport: true,
+      supportCode: srvCode,
       pinned: true,
       bookingId: null,
       tutorId: "",
       counterpartName: "Техподдержка",
-      subjectName: "Поддержка Вектор · Ответим в чате",
+      subjectName: srvCode ? `Поддержка Вектор · Код ${srvCode}` : "Поддержка Вектор · Ответим в чате",
       priceRub: 0,
       slotLabel: "",
       status: "direct",
@@ -254,7 +359,7 @@
       lastReadByTutor: true,
       lastAt: lastMsg ? String(lastMsg.createdAt || "") : "",
       lastMessageAt: lastMsg ? String(lastMsg.createdAt || "") : "",
-      unreadCount: 0,
+      unreadCount: unread,
       messageCount: nonWelcome.length
     };
   }
@@ -813,6 +918,12 @@
     if (!q) return threads;
     return threads.filter((th) => {
       const hay = [
+        th.supportCode,
+        th.userName,
+        th.contact,
+        th.userRole ? (SUPPORT_ROLE_LABELS[th.userRole] || th.userRole) : "",
+        th.supportStatus ? (SUPPORT_STATUS_LABELS[th.supportStatus] || th.supportStatus) : "",
+        th.threadId,
         th.counterpartName,
         th.subjectName,
         th.slotLabel,
@@ -861,8 +972,47 @@
     return [];
   }
 
+  function hydrateAdminSupportThreads(force) {
+    if (!isAdminSite() || !EGE.api || !EGE.api.admin || typeof EGE.api.admin.supportThreads !== "function") {
+      return Promise.resolve([]);
+    }
+    const ms = ensureMessengerState();
+    if (!force && ms.adminSupportLoaded) return Promise.resolve(ms.adminSupportThreads || []);
+    return EGE.api.admin.supportThreads({ status: "all", limit: 200 }).then((res) => {
+      if (res && Array.isArray(res.threads)) {
+        ms.adminSupportThreads = res.threads.map(normalizeAdminSupportThread);
+        ms.adminSupportLoaded = true;
+        triggerRender(true);
+      }
+      return ms.adminSupportThreads || [];
+    }).catch(() => ms.adminSupportThreads || []);
+  }
+
+  function hydrateUserSupportThread() {
+    if (isAdminSite() || !isBackendAuthed() || !EGE.api || !EGE.api.support || typeof EGE.api.support.messages !== "function") {
+      return Promise.resolve(null);
+    }
+    const ui = getUi();
+    const ms = ensureMessengerState();
+    const viewerRole = ui.role === "tutor" ? "tutor" : "student";
+    return EGE.api.support.messages({ mark_read: 0, limit: 120 }).then((res) => {
+      if (!res || !res.ok) return null;
+      if (res.thread && typeof res.thread === "object") {
+        ms.userSupportThread = res.thread;
+      }
+      if (Array.isArray(res.messages) && res.messages.length) {
+        const mapped = mapSupportServerMessagesToUi(res.messages, viewerRole);
+        ms.messagesByThread[SUPPORT_THREAD_ID] = mapped;
+        writeSupportMessages(mapped);
+      }
+      triggerRender(true);
+      return res;
+    }).catch(() => null);
+  }
+
   function hydrateFromBackend(force) {
-    if (!isBackendAuthed()) return Promise.resolve([]);
+    const admPromise = isAdminSite() ? hydrateAdminSupportThreads(force) : hydrateUserSupportThread();
+    if (!isBackendAuthed()) return admPromise;
     const ui = getUi();
     const ms = ensureMessengerState();
     const viewerRole = ui.role === "tutor" ? "tutor" : "student";
@@ -872,40 +1022,45 @@
       ms.activeThreadId = "";
       ms.loadedOnce = false;
     }
-    if (!force && ms.loadedOnce && ms.loadedRole === viewerRole) return Promise.resolve(ms.serverThreads);
-    return EGE.api.chats.list({ role: viewerRole, limit: 50 }).then((res) => {
-      const curRole = ui.role === "tutor" ? "tutor" : "student";
-      if (curRole !== viewerRole) return ms.serverThreads;
-      if (res && Array.isArray(res.threads)) {
-        ms.serverThreads = res.threads;
-        if (ms.unreadByThread) {
-          res.threads.forEach((th) => {
-            if (th && th.threadId) delete ms.unreadByThread[th.threadId];
-          });
-        }
-        ms.loadedRole = viewerRole;
-        ms.loadedOnce = true;
-        ms.error = "";
-        if (viewerRole === "tutor" && typeof _ctx.pushNotification === "function") {
-          const unreadThreads = res.threads
-            .filter((th) => th && Number(th.unreadCount || 0) > 0)
-            .slice()
-            .reverse();
-          unreadThreads.forEach((th) => {
-            const who = String(th.counterpartName || "Ученик").trim() || "Ученик";
-            const preview = String(th.lastMessage || "Новое сообщение").trim();
-            _ctx.pushNotification("Сообщение от ученика: " + who, preview, {
-              threadId: th.threadId,
-              bookingId: th.bookingId || "",
-              kind: "chat",
-              silent: true
+    if (!force && ms.loadedOnce && ms.loadedRole === viewerRole) {
+      return Promise.resolve(ms.serverThreads);
+    }
+    return Promise.all([
+      EGE.api.chats.list({ role: viewerRole, limit: 50 }).then((res) => {
+        const curRole = ui.role === "tutor" ? "tutor" : "student";
+        if (curRole !== viewerRole) return ms.serverThreads;
+        if (res && Array.isArray(res.threads)) {
+          ms.serverThreads = res.threads;
+          if (ms.unreadByThread) {
+            res.threads.forEach((th) => {
+              if (th && th.threadId) delete ms.unreadByThread[th.threadId];
             });
-          });
+          }
+          ms.loadedRole = viewerRole;
+          ms.loadedOnce = true;
+          ms.error = "";
+          if (viewerRole === "tutor" && !isAdminSite() && typeof _ctx.pushNotification === "function") {
+            const unreadThreads = res.threads
+              .filter((th) => th && Number(th.unreadCount || 0) > 0)
+              .slice()
+              .reverse();
+            unreadThreads.forEach((th) => {
+              const who = String(th.counterpartName || "Ученик").trim() || "Ученик";
+              const preview = String(th.lastMessage || "Новое сообщение").trim();
+              _ctx.pushNotification("Сообщение от ученика: " + who, preview, {
+                threadId: th.threadId,
+                bookingId: th.bookingId || "",
+                kind: "chat",
+                silent: true
+              });
+            });
+          }
+          triggerRender(true);
         }
-        triggerRender(true);
-      }
-      return ms.serverThreads;
-    }).catch(() => ms.serverThreads);
+        return ms.serverThreads;
+      }).catch(() => ms.serverThreads),
+      admPromise
+    ]).then(([threads]) => threads);
   }
 
   function markThreadRead(threadId) {
@@ -952,7 +1107,64 @@
     const ms = ensureMessengerState();
     const ui = getUi();
     if (!threadId) return Promise.resolve([]);
+    if (isAdminSupportThread(threadId)) {
+      if (!isAdminSite() || !EGE.api || !EGE.api.admin || typeof EGE.api.admin.supportMessages !== "function") {
+        triggerRender(true);
+        return Promise.resolve(ms.messagesByThread[threadId] || []);
+      }
+      ms.loading = true;
+      triggerRender(true);
+      return EGE.api.admin.supportMessages(threadId, 200).then((res) => {
+        ms.loading = false;
+        ms.error = "";
+        if (res && Array.isArray(res.messages)) {
+          ms.messagesByThread[threadId] = res.messages;
+        }
+        if (res && res.thread) {
+          const norm = normalizeAdminSupportThread(res.thread);
+          norm.unreadCount = 0;
+          const idx = (ms.adminSupportThreads || []).findIndex((x) => x && x.threadId === threadId);
+          if (idx >= 0) ms.adminSupportThreads[idx] = norm;
+          else if (Array.isArray(ms.adminSupportThreads)) ms.adminSupportThreads.unshift(norm);
+        } else {
+          (ms.adminSupportThreads || []).forEach((x) => {
+            if (x && x.threadId === threadId) x.unreadCount = 0;
+          });
+        }
+        triggerRender(true);
+        return ms.messagesByThread[threadId] || [];
+      }).catch((err) => {
+        ms.loading = false;
+        ms.error = (err && err.message) || "Не удалось загрузить обращение";
+        triggerRender(true);
+        return ms.messagesByThread[threadId] || [];
+      });
+    }
     if (isSupportThread(threadId)) {
+      if (!isAdminSite() && isBackendAuthed() && EGE.api && EGE.api.support && typeof EGE.api.support.messages === "function") {
+        ms.loading = true;
+        triggerRender(true);
+        const viewerRole = ui.role === "tutor" ? "tutor" : "student";
+        return EGE.api.support.messages({ mark_read: 1, limit: 120 }).then((res) => {
+          ms.loading = false;
+          ms.error = "";
+          if (res && res.thread) {
+            ms.userSupportThread = Object.assign({}, res.thread, { unreadCount: 0 });
+          }
+          if (res && Array.isArray(res.messages)) {
+            const list = mapSupportServerMessagesToUi(res.messages, viewerRole);
+            ms.messagesByThread[SUPPORT_THREAD_ID] = list;
+            writeSupportMessages(list);
+          }
+          triggerRender(true);
+          return ms.messagesByThread[SUPPORT_THREAD_ID] || [];
+        }).catch(() => {
+          ms.loading = false;
+          const list = getThreadMessages(SUPPORT_THREAD_ID);
+          triggerRender(true);
+          return list;
+        });
+      }
       const list = getThreadMessages(SUPPORT_THREAD_ID);
       triggerRender(true);
       return Promise.resolve(list);
@@ -1199,7 +1411,97 @@
 
     ms.error = "";
     ms.notice = "";
+    if (isAdminSupportThread(cleanTid)) {
+      if (!isAdminSite() || !EGE.api || !EGE.api.admin || typeof EGE.api.admin.supportSend !== "function") {
+        return Promise.resolve(null);
+      }
+      ms.busy = true;
+      triggerRender(false);
+      let reqPayload;
+      if (pending.length && typeof FormData !== "undefined") {
+        const fd = new FormData();
+        fd.append("body", body.slice(0, 2000));
+        pending.forEach((p) => {
+          if (p && p.file) fd.append("files", p.file, p.name || "attachment.bin");
+        });
+        reqPayload = fd;
+      } else {
+        reqPayload = { body: body.slice(0, 2000) };
+      }
+      return EGE.api.admin.supportSend(cleanTid, reqPayload).then((res) => {
+        ms.busy = false;
+        ms.draft = "";
+        ms.pendingFiles = [];
+        ms.error = "";
+        if (res && res.message) {
+          const cur = (ms.messagesByThread[cleanTid] || []).slice();
+          if (!cur.some((m) => m && m.id === res.message.id)) cur.push(res.message);
+          ms.messagesByThread[cleanTid] = cur;
+        }
+        if (res && res.thread) {
+          const norm = normalizeAdminSupportThread(res.thread);
+          norm.unreadCount = 0;
+          const idx = (ms.adminSupportThreads || []).findIndex((x) => x && x.threadId === cleanTid);
+          if (idx >= 0) ms.adminSupportThreads[idx] = norm;
+          else if (Array.isArray(ms.adminSupportThreads)) ms.adminSupportThreads.unshift(norm);
+        }
+        triggerRender(true);
+        return (res && res.message) || null;
+      }).catch((err) => {
+        ms.busy = false;
+        ms.error = (err && err.message) || "Не удалось отправить ответ";
+        triggerRender(false);
+        return null;
+      });
+    }
     if (isSupportThread(cleanTid)) {
+      if (!isAdminSite() && isBackendAuthed() && EGE.api && EGE.api.support && typeof EGE.api.support.send === "function") {
+        ms.busy = true;
+        triggerRender(false);
+        return EGE.api.support.send(body.slice(0, 2000), pending).then((res) => {
+          ms.busy = false;
+          ms.draft = "";
+          ms.pendingFiles = [];
+          ms.error = "";
+          if (res && res.thread) {
+            ms.userSupportThread = Object.assign({}, res.thread, { unreadCount: 0 });
+          }
+          if (res && res.message) {
+            const cur = getThreadMessages(SUPPORT_THREAD_ID).slice();
+            const srvMsg = Object.assign({}, res.message, {
+              threadId: SUPPORT_THREAD_ID,
+              senderRole: viewerRole
+            });
+            if (!cur.some((m) => m && m.id === srvMsg.id)) cur.push(srvMsg);
+            const hasAdmOrAck = cur.some((m) => m && m.id !== "support-welcome" && m.senderRole === "support");
+            if (!hasAdmOrAck) {
+              const supCode = res.thread && res.thread.code ? String(res.thread.code) : "";
+              cur.push({
+                id: "support-ack-" + Date.now() + "-" + Math.floor(Math.random() * 1000),
+                threadId: SUPPORT_THREAD_ID,
+                senderRole: "support",
+                senderName: "Техподдержка Вектор",
+                body: supCode
+                  ? `Спасибо! Обращение ${supCode} передано в техподдержку Вектор. Ответим вам прямо в этом чате.`
+                  : "Спасибо! Ваше обращение передано в техподдержку Вектор. Ответим вам в этом чате.",
+                attachments: [],
+                readByStudent: true,
+                readByTutor: true,
+                createdAt: new Date().toISOString()
+              });
+            }
+            ms.messagesByThread[SUPPORT_THREAD_ID] = cur;
+            writeSupportMessages(cur);
+          }
+          triggerRender(true);
+          return (res && res.message) || null;
+        }).catch((err) => {
+          ms.busy = false;
+          ms.error = (err && err.message) || "Не удалось отправить сообщение в техподдержку";
+          triggerRender(false);
+          return null;
+        });
+      }
       const localAtts = pending.map((p, idx) => ({
         id: p.id || ("sup-att-" + Date.now() + "-" + idx),
         filename: p.name || "Файл",
@@ -1751,6 +2053,50 @@
       triggerRender(true);
       return;
     }
+    if (evt.eventType === "support.message") {
+      if (evt._catchup) return;
+      const p = evt.payload || {};
+      const msg = p.message;
+      const tid = String(p.threadId || "").trim();
+      if (isAdminSite()) {
+        hydrateAdminSupportThreads(true);
+        if (tid && ms.activeThreadId === tid) {
+          loadThreadMessages(tid);
+        }
+        return;
+      }
+      const curStore = getStore();
+      if (String(p.senderRole || "") === "admin" && msg && msg.id && curStore && curStore.user && String(p.targetUserId) === String(curStore.user.id)) {
+        const cur = getThreadMessages(SUPPORT_THREAD_ID).slice();
+        if (!cur.some((m) => m && m.id === msg.id)) {
+          cur.push({
+            id: String(msg.id),
+            threadId: SUPPORT_THREAD_ID,
+            senderRole: "support",
+            senderName: String(msg.senderName || "Техподдержка Вектор"),
+            body: String(msg.body || ""),
+            attachments: Array.isArray(msg.attachments) ? msg.attachments : [],
+            readByStudent: true,
+            readByTutor: true,
+            createdAt: String(msg.createdAt || "")
+          });
+          ms.messagesByThread[SUPPORT_THREAD_ID] = cur;
+          writeSupportMessages(cur);
+        }
+        const viewingSup = ms.activeThreadId === SUPPORT_THREAD_ID && (ms.open || ui.view === "home");
+        if (!ms.userSupportThread) {
+          ms.userSupportThread = { threadId: tid, code: String(p.code || ""), unreadCount: 0 };
+        }
+        if (!viewingSup) {
+          ms.userSupportThread.unreadCount = Math.max(1, Number(ms.userSupportThread.unreadCount || 0) + 1);
+        } else if (EGE.api && EGE.api.support && typeof EGE.api.support.markRead === "function") {
+          ms.userSupportThread.unreadCount = 0;
+          EGE.api.support.markRead().catch(() => {});
+        }
+        triggerRender(true);
+      }
+      return;
+    }
     if (evt.eventType !== "chat.message") return;
     if (evt._catchup) return;
     const p = evt.payload || {};
@@ -1858,6 +2204,7 @@
   function renderThreadItemHTML(th, activeId, compact, actionName) {
     const isAct = activeId && activeId === th.threadId;
     const isSup = Boolean(th && th.isSupport);
+    const isAdmSup = Boolean(th && th.isAdminSupport);
     const unread = Math.max(0, Number(th.unreadCount || 0));
     const ui = getUi();
     const viewerRole = ui.role === "tutor" ? "tutor" : "student";
@@ -1872,22 +2219,29 @@
     const listTime = formatThreadListTime(th);
     const previewText = String(th.lastMessage || "Нажмите, чтобы написать").replace(/^Запрос:\s*/i, "");
     const openAct = String(actionName || "mc-open-thread");
-    const starHTML = isSup ? '<span class="mc-support-star" title="Закреплённый чат техподдержки" aria-label="Закреплён со звёздочкой">★</span>' : "";
+    const starHTML = (isSup && !isAdmSup) ? '<span class="mc-support-star" title="Закреплённый чат техподдержки" aria-label="Закреплён со звёздочкой">★</span>' : "";
     const avatarHTML = isSup
       ? `<span class="avatar is-support" aria-hidden="true">${SUPPORT_AVATAR_SVG}</span>`
       : `<span class="avatar" aria-hidden="true">${esc(initials(th.counterpartName || "П"))}</span>`;
     const unreadBadgeHTML = unread > 0
       ? `<span class="mc-avatar-unread num" aria-hidden="true">${unread > 99 ? "99+" : unread}</span>`
       : "";
-    return `<button type="button" class="mc-thread-item${isSup ? " is-support" : ""}${isAct ? " is-active" : ""}${unread > 0 ? " is-unread" : ""}" data-a="${esc(openAct)}" data-thread-id="${esc(th.threadId)}"${th.bookingId ? ` data-booking-id="${esc(th.bookingId)}"` : ""}${compact ? ' data-mc-mode="page"' : ""}>
+    const codeBadgeHTML = (isAdmSup && th.supportCode)
+      ? `<span class="mc-sup-code-badge num">${esc(th.supportCode)}</span>`
+      : "";
+    const supStatusHTML = (isAdmSup && th.supportStatus && th.supportStatus !== "open")
+      ? `<span class="mc-sup-mini-st">${esc(SUPPORT_STATUS_LABELS[th.supportStatus] || th.supportStatus)}</span>`
+      : "";
+    return `<button type="button" class="mc-thread-item${isSup ? " is-support" : ""}${isAdmSup ? " is-admin-support" : ""}${isAct ? " is-active" : ""}${unread > 0 ? " is-unread" : ""}" data-a="${esc(openAct)}" data-thread-id="${esc(th.threadId)}"${th.bookingId ? ` data-booking-id="${esc(th.bookingId)}"` : ""}${compact ? ' data-mc-mode="page"' : ""}>
       <span class="mc-avatar-wrap">${avatarHTML}${unreadBadgeHTML}</span>
       <span class="mc-thread-copy">
         <span class="mc-thread-top">
-          <b class="mc-thread-name">${esc(th.counterpartName || "Диалог")}</b>
+          <span class="mc-sup-top-title">${codeBadgeHTML}<b class="mc-thread-name">${esc(th.counterpartName || "Диалог")}</b></span>
           <span class="mc-thread-time-wrap">${starHTML}${listReceiptHTML}${listTime ? `<span class="mc-thread-time num">${esc(listTime)}</span>` : ""}</span>
         </span>
         <span class="mc-thread-bottom">
           <span class="mc-thread-prev">${esc(previewText)}</span>
+          ${supStatusHTML}
           ${unread > 0 ? `<span class="mc-thread-badge num">${unread}</span>` : ""}
         </span>
       </span>
@@ -2105,41 +2459,50 @@
     const effFileId = fileInputId || "mc-files";
     const msgs = getThreadMessages(th.threadId);
     const isDirectChat = th.status === "direct" || !th.bookingId;
+    const isSup = Boolean(th && th.isSupport);
+    const isAdmSup = Boolean(th && th.isAdminSupport);
     const bubblesHTML = msgs.length
       ? msgs.map((m) => {
-          const isMe = String(m.senderRole || "") === viewerRole;
+          const isMe = isAdmSup
+            ? String(m.senderRole || "") === "admin"
+            : String(m.senderRole || "") === viewerRole;
           const timeStr = formatTimeShort(m.createdAt);
           const atts = Array.isArray(m.attachments) ? m.attachments : [];
           const attHTML = renderMessageAttachmentsHTML(atts);
           const hasText = Boolean(String(m.body || "").trim());
           const mediaOnly = !hasText && atts.length > 0;
-          const receiptHTML = isMe ? renderReadReceiptHTML(isMessageReadByOther(m, viewerRole), false) : "";
+          const receiptHTML = (isMe && !isAdmSup) ? renderReadReceiptHTML(isMessageReadByOther(m, viewerRole), false) : "";
+          const senderTagHTML = (isAdmSup && !isMe)
+            ? `<div class="mc-sup-sender-tag"><span class="num">${esc(th.supportCode || "")}</span><span>${esc(m.senderName || th.counterpartName || "Пользователь")}</span></div>`
+            : "";
           const metaHTML = (timeStr || receiptHTML)
             ? `<span class="mc-msg-meta">${timeStr ? `<span class="mc-msg-time num">${esc(timeStr)}</span>` : ""}${receiptHTML}</span>`
             : "";
           return `<div class="mc-msg ${isMe ? "is-me" : "is-them"}">
+            ${senderTagHTML}
             <div class="mc-msg-bubble${mediaOnly ? " is-media-only" : ""}">${attHTML}${hasText ? `<div class="mc-msg-text">${esc(m.body)}</div>` : ""}</div>
             ${metaHTML}
           </div>`;
         }).join("")
       : `<div class="mc-empty-thread">
-          <b>Начните переписку с ${esc(th.counterpartName || "собеседником")}</b>
+          <b>${isAdmSup ? `Обращение ${esc(th.supportCode || "")} · ${esc(th.counterpartName || "Пользователь")}` : `Начните переписку с ${esc(th.counterpartName || "собеседником")}`}</b>
           <span class="small muted">${isDirectChat
             ? "Напишите сообщение или прикрепите файл (фото или документ до 20 МБ)."
             : `Договоритесь о темах урока, прикрепите задание (фото или файл до 20 МБ)${viewerRole === "student" ? " или отправьте автонапоминание ниже" : " или выберите быстрый вопрос ниже"}.`}</span>
         </div>`;
 
-    const isSup = Boolean(th && th.isSupport);
     const hasMessages = msgs.length > 0 || Number(th.messageCount || 0) > 0;
-    const hasUserSupportMsg = isSup && msgs.some((m) => m && m.senderRole === viewerRole);
+    const hasUserSupportMsg = isSup && !isAdmSup && msgs.some((m) => m && m.senderRole === viewerRole);
     const remindChipHTML = (viewerRole === "student" && !isSup)
       ? `<button type="button" class="mc-quick-pill is-remind" data-a="mc-remind-lesson" data-thread-id="${esc(th.threadId)}"${ms.busy ? " disabled" : ""} title="Отправить напоминание в чат и уведомить преподавателя в мессенджерах через платформу">${icon("bell")}<span>Напомнить об уроке · уведомить</span></button>`
       : "";
-    const quickChipsHTML = isSup
-      ? (hasUserSupportMsg ? "" : (viewerRole === "tutor" ? SUPPORT_QUICK_REPLIES_TUTOR : SUPPORT_QUICK_REPLIES_STUDENT).map(([lbl, fullTxt]) => `<button type="button" class="mc-quick-pill" data-a="mc-quick-reply" data-thread-id="${esc(th.threadId)}" data-text="${esc(fullTxt)}">${esc(lbl)}</button>`).join(""))
-      : ((hasMessages || isDirectChat)
-        ? ""
-        : QUICK_REPLIES.map(([lbl, fullTxt]) => `<button type="button" class="mc-quick-pill" data-a="mc-quick-reply" data-thread-id="${esc(th.threadId)}" data-text="${esc(fullTxt)}">${esc(lbl)}</button>`).join(""));
+    const quickChipsHTML = isAdmSup
+      ? ""
+      : (isSup
+        ? (hasUserSupportMsg ? "" : (viewerRole === "tutor" ? SUPPORT_QUICK_REPLIES_TUTOR : SUPPORT_QUICK_REPLIES_STUDENT).map(([lbl, fullTxt]) => `<button type="button" class="mc-quick-pill" data-a="mc-quick-reply" data-thread-id="${esc(th.threadId)}" data-text="${esc(fullTxt)}">${esc(lbl)}</button>`).join(""))
+        : ((hasMessages || isDirectChat)
+          ? ""
+          : QUICK_REPLIES.map(([lbl, fullTxt]) => `<button type="button" class="mc-quick-pill" data-a="mc-quick-reply" data-thread-id="${esc(th.threadId)}" data-text="${esc(fullTxt)}">${esc(lbl)}</button>`).join("")));
     const quickHTML = (remindChipHTML || quickChipsHTML)
       ? `<div class="mc-quick-row" role="group" aria-label="Быстрые автосообщения">${remindChipHTML}${quickChipsHTML}</div>`
       : "";
@@ -2179,7 +2542,7 @@
         <label class="mc-attach-btn" for="${esc(effFileId)}" title="Прикрепить фото или файл (до 20 МБ)" aria-label="Прикрепить фото или файл">${icon("plus")}</label>
         <input class="sr" id="${esc(effFileId)}" type="file" multiple accept="${CHAT_ACCEPT}">
         <label class="sr" for="${esc(inputId)}">Сообщение</label>
-        <input class="input mc-input" id="${esc(inputId)}" type="text" maxlength="2000" autocomplete="off" placeholder="${isSup ? "Напишите в техподдержку…" : "Напишите сообщение…"}" value="${esc(ms.draft || "")}">
+        <input class="input mc-input" id="${esc(inputId)}" type="text" maxlength="2000" autocomplete="off" placeholder="${isAdmSup ? `Ответить ${th.supportCode || ""} (${th.counterpartName || "Пользователь"})…` : (isSup ? "Напишите в техподдержку…" : "Напишите сообщение…")}" value="${esc(ms.draft || "")}">
         <button type="submit" class="btn mc-send-btn" aria-label="Отправить сообщение"${ms.busy ? " disabled" : ""}>${icon("send")}</button>
       </form>`;
   }
@@ -2199,7 +2562,7 @@
     </button>`;
     if (!ms.open) return `${fabHTML}${renderLightboxHTML(false)}`;
 
-    const guestGate = Boolean(st && st.backend && !st.user && !ui.guest && !ui.demoAuthed) && !isSupportThread(ms.activeThreadId);
+    const guestGate = Boolean(st && st.backend && !st.user) && !isSupportThread(ms.activeThreadId);
     let panelBody = "";
     if (guestGate) {
       panelBody = `<div class="mc-panel-head">
@@ -2287,6 +2650,7 @@
 
   function renderCommPaneHTML(activeTh, filtered, viewerRole, opts) {
     opts = opts || {};
+    const ms = ensureMessengerState();
     const list = Array.isArray(filtered) ? filtered : [];
     const backAction = String(opts.backAction || "mc-back");
     const openAction = String(opts.openAction || "mc-open-thread");
@@ -2297,9 +2661,12 @@
           const chipAva = th.isSupport
             ? `<span class="avatar is-support" aria-hidden="true">${SUPPORT_AVATAR_SVG}</span>`
             : `<span class="avatar" aria-hidden="true">${esc(initials(th.counterpartName || "П"))}</span>`;
+          const chipLabel = th.isAdminSupport
+            ? `${th.supportCode || ""} · ${shortCounterpartLabel(th.counterpartName)}`
+            : (th.isSupport ? "★ Техподдержка" : shortCounterpartLabel(th.counterpartName));
           return `<button type="button" class="comm-mobile-chip${isAct ? " is-active" : ""}" data-a="${esc(openAction)}" data-mc-mode="page" data-thread-id="${esc(th.threadId)}"${th.bookingId ? ` data-booking-id="${esc(th.bookingId)}"` : ""} aria-pressed="${isAct}">
             ${chipAva}
-            <span class="comm-mobile-chip-name">${esc(th.isSupport ? "★ Техподдержка" : shortCounterpartLabel(th.counterpartName))}</span>
+            <span class="comm-mobile-chip-name">${esc(chipLabel)}</span>
             ${unreadCnt > 0 ? `<span class="comm-mobile-chip-dot num" aria-label="Непрочитанных: ${unreadCnt}">${unreadCnt > 9 ? "9+" : unreadCnt}</span>` : ""}
           </button>`;
         }).join("")}</div>`
@@ -2327,11 +2694,22 @@
     }
 
     const isSupActive = Boolean(activeTh.isSupport);
+    const isAdmSupActive = Boolean(activeTh.isAdminSupport);
+    if (isAdmSupActive && isAdminSite() && !Array.isArray(ms.messagesByThread[activeTh.threadId]) && !_supportAutoLoadIds.has(activeTh.threadId)) {
+      _supportAutoLoadIds.add(activeTh.threadId);
+      Promise.resolve().then(() => { loadThreadMessages(activeTh.threadId); });
+    }
     const statusChipHTML = (!isSupActive && activeTh.status && activeTh.status !== "direct" && STATUS_LABELS[activeTh.status])
       ? `<span class="chip" style="flex:none">${esc(STATUS_LABELS[activeTh.status])}</span>`
       : "";
     let favBtnHTML = "";
-    if (isSupActive) {
+    if (isAdmSupActive) {
+      const supSt = String(activeTh.supportStatus || "open");
+      const isClosed = supSt === "resolved" || supSt === "closed";
+      const nextSt = isClosed ? "open" : "resolved";
+      favBtnHTML = `<span class="mc-sup-status-pill is-${esc(supSt)}">${esc(SUPPORT_STATUS_LABELS[supSt] || supSt)}</span>`
+        + `<button type="button" class="btn ${isClosed ? "ghost" : "soft"} sm" data-a="mc-support-status" data-thread-id="${esc(activeTh.threadId)}" data-status="${esc(nextSt)}">${isClosed ? "Открыть снова" : "Решён"}</button>`;
+    } else if (isSupActive) {
       favBtnHTML = `<span class="mc-support-pin-pill" title="Закреплённый чат техподдержки"><span class="mc-support-star" aria-hidden="true">★</span><span>Закреплён</span></span>`;
     } else if (viewerRole === "tutor") {
       const tcApi = EGE.views && EGE.views.tutorCabinet;
@@ -2349,6 +2727,9 @@
     const paneAvatarHTML = isSupActive
       ? `<span class="avatar is-support" aria-hidden="true">${SUPPORT_AVATAR_SVG}</span>`
       : `<span class="avatar" aria-hidden="true">${esc(initials(activeTh.counterpartName || "П"))}</span>`;
+    const paneTitleInnerHTML = (isAdmSupActive && activeTh.supportCode)
+      ? `<span class="mc-sup-head-title"><span class="mc-sup-code-badge is-lg num">${esc(activeTh.supportCode)}</span><span>${esc(activeTh.counterpartName || "Пользователь")}</span></span>`
+      : esc(activeTh.counterpartName || "Диалог");
 
     return `<div class="comm-chat-pane">
       ${mobileRailHTML}
@@ -2359,13 +2740,13 @@
             ? `<button type="button" class="comm-head-profile-btn" data-a="mc-open-bid-profile" data-booking-id="${esc(activeTh.bookingId || "")}" data-tutor-id="${esc(activeTh.tutorId || "")}" title="Открыть профиль в «Откликах»">
             ${paneAvatarHTML}
             <span class="comm-head-profile-copy">
-              <b class="mc-head-title">${esc(activeTh.counterpartName || "Диалог")}</b>
+              <b class="mc-head-title">${paneTitleInnerHTML}</b>
               <span class="mc-head-sub">${esc(activeTh.subjectName || "Занятие")}${activeTh.slotLabel ? ` · ${esc(activeTh.slotLabel)}` : ""}</span>
             </span>
           </button>`
             : `${paneAvatarHTML}
           <div class="stack" style="gap:1px;min-width:0">
-            <b class="mc-head-title">${esc(activeTh.counterpartName || "Диалог")}</b>
+            <b class="mc-head-title">${paneTitleInnerHTML}</b>
             <span class="mc-head-sub">${esc(activeTh.subjectName || "Занятие")}${activeTh.slotLabel ? ` · ${esc(activeTh.slotLabel)}` : ""}</span>
           </div>`}
         </div>
@@ -2401,23 +2782,26 @@
     }
 
     const baseFiltered = filterThreads(threads, ms.query);
+    const admSupUnread = (opts.unreadOnly && isAdminSite())
+      ? filterThreads(listAdminSupportThreads().filter((t) => Math.max(0, Number(t.unreadCount || 0)) > 0), ms.query)
+      : [];
     const favOnly = Boolean(opts.favOnly);
     const favSet = favOnly ? new Set(getFavoriteThreadIds()) : null;
     let filtered = baseFiltered;
     if (opts.unreadOnly) {
-      filtered = baseFiltered.filter((t) => Math.max(0, Number(t.unreadCount || 0)) > 0);
+      filtered = admSupUnread.concat(baseFiltered.filter((t) => Math.max(0, Number(t.unreadCount || 0)) > 0));
     } else if (favOnly && favSet) {
       filtered = baseFiltered.filter((t) => favSet.has(t.threadId));
     }
     const filterActive = Boolean(opts.unreadOnly || favOnly);
-    const includeSupport = viewerRole === "student" && !filterActive;
+    const includeSupport = !isAdminSite() && viewerRole === "student" && !filterActive;
     const supportTh = includeSupport ? getSupportThread() : null;
     const showSupport = Boolean(supportTh && matchesSupportQuery(ms.query, supportTh));
     const displayList = (showSupport && supportTh) ? [supportTh].concat(filtered) : filtered;
     let activeTh = ms.activeThreadId
       ? (isSupportThread(ms.activeThreadId) && showSupport
         ? supportTh
-        : (filterActive ? filtered.find((t) => t.threadId === ms.activeThreadId) : threads.find((t) => t.threadId === ms.activeThreadId)))
+        : (filterActive ? filtered.find((t) => t.threadId === ms.activeThreadId) : (threads.find((t) => t.threadId === ms.activeThreadId) || (isAdminSite() ? listAdminSupportThreads().find((t) => t.threadId === ms.activeThreadId) : null))))
       : null;
     if (!activeTh && !isMobileViewport()) {
       activeTh = filtered.length ? filtered[0] : (showSupport ? supportTh : null);
@@ -2600,6 +2984,9 @@
       const rawTab = (el && el.dataset && el.dataset.tab) || "chats";
       const validTabs = ["chats", "bids", "fav", "unread"];
       ui.commTab = validTabs.includes(rawTab) ? rawTab : "chats";
+      if (ui.commTab === "bids" && isMobileViewport()) {
+        ui.activeBidId = "";
+      }
       if (ui.commTab !== "bids" && !isMobileViewport()) {
         const list = listThreads();
         let scoped = list;
@@ -2619,6 +3006,22 @@
     };
     ACTIONS["mc-open-support"] = () => {
       openThread(SUPPORT_THREAD_ID, { openDock: true });
+    };
+    ACTIONS["mc-support-status"] = (el) => {
+      if (!isAdminSite() || !EGE.api || !EGE.api.admin || typeof EGE.api.admin.supportStatus !== "function") return;
+      const d = (el && el.dataset) || {};
+      const tid = String(d.threadId || "").trim();
+      const nextSt = String(d.status || "resolved").trim().toLowerCase();
+      if (!tid) return;
+      EGE.api.admin.supportStatus(tid, nextSt).then((res) => {
+        const ms = ensureMessengerState();
+        if (res && res.thread) {
+          const norm = normalizeAdminSupportThread(res.thread);
+          const idx = (ms.adminSupportThreads || []).findIndex((x) => x && x.threadId === tid);
+          if (idx >= 0) ms.adminSupportThreads[idx] = norm;
+        }
+        triggerRender(false);
+      }).catch(() => {});
     };
     ACTIONS["mc-thread-fav-toggle"] = (el) => {
       const tid = el && el.dataset ? String(el.dataset.threadId || "").trim() : "";
@@ -2645,6 +3048,7 @@
       ms.open = false;
       ui.commTab = "bids";
       ui.homeBidFilter = "all";
+      ui.activeBidId = targetBookingId;
       const seq = (Number(ui.highlightBidSeq) || 0) + 1;
       ui.highlightBidSeq = seq;
       ui.highlightBidId = targetBookingId;
@@ -2695,12 +3099,27 @@
         }, 1700);
       }
     };
-    ACTIONS["learn-tab"] = (el) => {
+    ACTIONS["home-bid-select"] = (el) => {
       const ui = getUi();
-      const tab = (el && el.dataset && el.dataset.tab) || "subjects";
-      ui.learnTab = tab === "guide" ? "guide" : (tab === "courses" ? "courses" : "subjects");
-      if (ui.view !== "tests" && typeof _ctx.go === "function") {
-        _ctx.go("tests", { keepLearnTab: true });
+      const bid = String((el && el.dataset && el.dataset.bookingId) || "").trim();
+      if (!bid) return;
+      ui.activeBidId = bid;
+      ui.telemostEditId = "";
+      ui.telemostError = "";
+      if (typeof _ctx.scheduleRender === "function") _ctx.scheduleRender(false);
+    };
+    ACTIONS["home-bid-back"] = () => {
+      const ui = getUi();
+      ui.activeBidId = "";
+      ui.telemostEditId = "";
+      ui.telemostError = "";
+      if (typeof _ctx.scheduleRender === "function") _ctx.scheduleRender(false);
+    };
+    ACTIONS["learn-tab"] = () => {
+      const ui = getUi();
+      ui.learnTab = "subjects";
+      if (typeof _ctx.go === "function") {
+        _ctx.go("tutor-courses");
         return;
       }
       if (typeof _ctx.scheduleRender === "function") _ctx.scheduleRender(false);
@@ -2767,6 +3186,9 @@
     }
     if (name === "unread") {
       return `<svg viewBox="0 0 24 24" width="26" height="26" fill="currentColor"><path d="M4 6a3 3 0 0 1 3-3h8.2a4.5 4.5 0 0 0 4.8 4.8V14a3 3 0 0 1-3 3H9.3L5.2 20a.6.6 0 0 1-1-.5V6Z"/><circle cx="18.5" cy="5.5" r="3"/></svg>`;
+    }
+    if (name === "support") {
+      return `<svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 13v-1a8 8 0 0 1 16 0v1"/><path d="M4 14a2 2 0 0 1 2-2h1a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1H6a2 2 0 0 1-2-2v-2Z"/><path d="M20 14a2 2 0 0 0-2-2h-1a1 1 0 0 0-1 1v4a1 1 0 0 0 1 1h1a2 2 0 0 0 2-2v-2Z"/><path d="M18 18v1a3 3 0 0 1-3 3h-3"/></svg>`;
     }
     return "";
   }
@@ -3011,6 +3433,10 @@
     bindCommSidebarResizer,
     SUPPORT_THREAD_ID,
     isSupportThread,
+    isAdminSupportThread,
+    listAdminSupportThreads,
+    getAdminSupportUnreadCount,
+    isAdminSupportLoaded,
     getSupportThread,
     matchesSupportQuery,
     configure,

@@ -13,7 +13,7 @@ from backend import fast_json as json
 import psycopg
 from psycopg.types.json import Jsonb
 
-from databases.sqlite.common import (
+from databases.common import (
     StorageError,
     _normalize_dow,
     _normalize_tz,
@@ -36,6 +36,7 @@ from databases.sqlite.common import (
     validate_schedule_plan,
     validate_telemost_url,
 )
+from .admin import _is_row_in_top, _to_utc_dt
 from .schema import _doc_outbox_meta, _iso_utc, _row_to_user, _utc_now
 
 _PG_TO_MKT_STATUS = {
@@ -150,9 +151,10 @@ class PgMarketplaceMixin:
                         raise StorageError("card_not_found", "Указанная карта не найдена.", 404)
                 fee_rub = ((amt * 3 + 50) // 100) if clean_method == "card" else 0
                 if is_tutor_deposit:
+                    new_bal = cur_bal + amt
                     conn.execute(
-                        "UPDATE oltp.wallets SET updated_at = NOW() WHERE user_id = %s",
-                        (uid,),
+                        "UPDATE oltp.wallets SET balance_rub = %s, updated_at = NOW() WHERE user_id = %s",
+                        (new_bal, uid),
                     )
                     conn.execute(
                         """
@@ -163,10 +165,10 @@ class PgMarketplaceMixin:
                         (
                             uid,
                             amt,
-                            cur_bal,
+                            new_bal,
                             fee_rub,
                             clean_method,
-                            f"Внесение на баланс преподавателя ({'Карта +3%' if clean_method == 'card' else 'СБП'})",
+                            f"Внесение на баланс ({'Карта +3%' if clean_method == 'card' else 'СБП'})",
                         ),
                     )
                     self._insert_outbox(
@@ -177,7 +179,7 @@ class PgMarketplaceMixin:
                         user_id=uid,
                         role="tutor",
                         view="cabinet",
-                        payload={"amountRub": amt, "feeRub": fee_rub, "method": clean_method},
+                        payload={"amountRub": amt, "feeRub": fee_rub, "method": clean_method, "balanceAfterRub": new_bal},
                     )
                     return self._pg_wallet_snapshot(conn, uid)
                 new_bal = cur_bal + amt
@@ -316,7 +318,8 @@ class PgMarketplaceMixin:
             "firstLessonGuarantee": bool(r.get("first_lesson_guarantee", True)),
             "hasPhoto": bool(r.get("has_photo", True)),
             "verified": bool(r.get("verified", True)),
-            "bumpedToday": bool(r.get("bumped_today", False)),
+            "bumpedToday": _is_row_in_top(r)[0],
+            "bumpedUntil": (_iso_utc(t_until) if (t_until := _is_row_in_top(r)[1]) is not None else None),
             "published": bool(r.get("is_published", True)),
             "customBadges": clean_custom_badges(r.get("custom_badges_json")),
             "minFair": int(r["min_fair_rub"]) if int(r.get("min_fair_rub") or 0) > 0 else 0,
@@ -350,7 +353,15 @@ class PgMarketplaceMixin:
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         with self._pool.connection() as conn:
             rows = conn.execute(
-                f"SELECT * FROM oltp.tutors {where} ORDER BY bumped_today DESC, rating DESC, id ASC LIMIT %s",
+                f"""
+                SELECT * FROM oltp.tutors {where}
+                ORDER BY (
+                    CASE WHEN (bumped_until IS NOT NULL AND bumped_until > NOW())
+                              OR (bumped_until IS NULL AND bumped_today = TRUE)
+                         THEN 1 ELSE 0 END
+                ) DESC, rating DESC, id ASC
+                LIMIT %s
+                """,
                 (*params, lim),
             ).fetchall()
         return [self._pg_tutor_to_public_dict(r) for r in rows]
@@ -441,7 +452,7 @@ class PgMarketplaceMixin:
                     (uid,),
                 ).fetchone()
                 u_row = conn.execute(
-                    "SELECT display_name, city, avatar_url FROM oltp.users WHERE id = %s",
+                    "SELECT display_name, city, avatar_url, verified, bumped_until FROM oltp.users WHERE id = %s",
                     (uid,),
                 ).fetchone()
                 cnt_row = conn.execute(
@@ -492,8 +503,21 @@ class PgMarketplaceMixin:
                 tariff_id = str(payload.get("tariffId") or (own["tariff_id"] if own else (sibling["tariff_id"] if sibling else "free")))
                 if tariff_id not in ("free", "trial5k", "month10k"):
                     tariff_id = "free"
-                bumped_today = bool(own.get("bumped_today")) if own else False
-                verified = bool(own.get("verified", False)) if own else (bool(sibling.get("verified", False)) if sibling else False)
+                u_bumped_dt = _to_utc_dt(u_row.get("bumped_until")) if u_row else None
+                u_in_top = bool(u_bumped_dt is not None and u_bumped_dt > _utc_now())
+                if own:
+                    own_top, own_until = _is_row_in_top(own)
+                    bumped_today = own_top or u_in_top
+                    bumped_until = own_until or (u_bumped_dt if u_in_top else None)
+                else:
+                    bumped_today = u_in_top
+                    bumped_until = u_bumped_dt if u_in_top else None
+                u_verified = bool(u_row.get("verified", False)) if u_row else False
+                verified = (
+                    (bool(own.get("verified", False)) or u_verified)
+                    if own
+                    else ((bool(sibling.get("verified", False)) if sibling else False) or u_verified)
+                )
                 inn_val = str(own.get("inn") or "") if own else (str(sibling.get("inn") or "") if sibling else "")
                 npd_ver = bool(own.get("npd_verified", False)) if own else (bool(sibling.get("npd_verified", False)) if sibling else False)
                 npd_at = own.get("npd_checked_at") if own else (sibling.get("npd_checked_at") if sibling else None)
@@ -519,14 +543,14 @@ class PgMarketplaceMixin:
                     INSERT INTO oltp.tutors (
                         id, user_id, full_name, subject, city, timezone, base_rate_rub, market_rate_rub,
                         source_channel, tariff_id, whatsapp_phone, telegram_handle, max_handle,
-                        has_photo, verified, bumped_today, rating, reviews_count,
+                        has_photo, verified, bumped_today, bumped_until, rating, reviews_count,
                         photo_url, headline, bio, education, exp_years, avg_score,
                         subjects_json, exams_json, formats_json, custom_skills, first_lesson_guarantee, slots_json,
                         inn, npd_verified, npd_checked_at,
                         is_published, custom_badges_json, min_fair_rub
                     ) VALUES (
                         %s, %s, %s, %s, %s, %s, %s, %s, 'platform', %s, %s, %s, %s,
-                        %s, %s, %s, 4.90, 12, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s, 4.90, 12, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
                         %s, %s, %s, %s, %s, %s
                     )
                     ON CONFLICT (id) DO UPDATE SET
@@ -575,6 +599,7 @@ class PgMarketplaceMixin:
                         has_photo,
                         verified,
                         bumped_today,
+                        bumped_until,
                         photo_url,
                         str(payload.get("headline") or "").strip()[:120],
                         str(payload.get("bio") or "").strip()[:600],
@@ -607,7 +632,19 @@ class PgMarketplaceMixin:
                                 """,
                                 (tid, int(dow_str), h),
                             )
-                conn.execute("UPDATE oltp.users SET role = 'tutor' WHERE id = %s AND role = 'student'", (uid,))
+                conn.execute(
+                    """
+                    UPDATE oltp.users
+                    SET role = CASE WHEN role = 'student' THEN 'tutor' ELSE role END,
+                        roles = CASE
+                            WHEN NOT ('tutor' = ANY(COALESCE(roles, ARRAY[role]::text[])))
+                                THEN array_append(COALESCE(roles, ARRAY[role]::text[]), 'tutor')
+                            ELSE COALESCE(roles, ARRAY[role]::text[])
+                        END
+                    WHERE id = %s
+                    """,
+                    (uid,),
+                )
                 self._insert_outbox(
                     conn,
                     topic="vektor.tutors.raw.v1",
@@ -779,10 +816,9 @@ class PgMarketplaceMixin:
                     SET display_name = %s,
                         city = %s,
                         avatar_url = %s,
-                        role = CASE WHEN role = 'student' THEN 'tutor' ELSE role END,
-                        updated_at = NOW()
+                        role = CASE WHEN role = 'student' THEN 'tutor' ELSE role END
                     WHERE id = %s
-                    RETURNING id, username, display_name, email, avatar_url, auth_provider, role
+                    RETURNING id, username, display_name, email, avatar_url, auth_provider, role, roles, phone, contact_verified
                     """,
                     (clean_name, norm_city, photo_url or None, uid),
                 ).fetchone()
@@ -867,12 +903,24 @@ class PgMarketplaceMixin:
                 updated = conn.execute(
                     """
                     UPDATE oltp.tutors
-                    SET bumped_today = TRUE, last_bumped_at = NOW(), updated_at = NOW()
+                    SET bumped_today = TRUE,
+                        bumped_until = GREATEST(COALESCE(bumped_until, NOW()), NOW() + INTERVAL '24 hours'),
+                        last_bumped_at = NOW(),
+                        updated_at = NOW()
                     WHERE id = %s
                     RETURNING *
                     """,
                     (tid,),
                 ).fetchone()
+                if row.get("user_id") is not None:
+                    conn.execute(
+                        """
+                        UPDATE oltp.users
+                        SET bumped_until = GREATEST(COALESCE(bumped_until, NOW()), %s)
+                        WHERE id = %s
+                        """,
+                        (updated.get("bumped_until"), int(row["user_id"])),
+                    )
                 self._insert_outbox(
                     conn,
                     topic="vektor.market.bids.v1",
@@ -1197,6 +1245,50 @@ class PgMarketplaceMixin:
             raise StorageError("forbidden", "Нет доступа к этой заявке.", 403)
         return row, is_student, is_tutor
 
+    def _pg_credit_tutor_wallet_for_capture(
+        self,
+        conn: psycopg.Connection[Any],
+        *,
+        tutor_id: str,
+        booking_id: str,
+        payout_rub: int,
+    ) -> None:
+        if int(payout_rub or 0) <= 0:
+            return
+        trow = conn.execute(
+            "SELECT user_id FROM oltp.tutors WHERE id = %s",
+            (str(tutor_id),),
+        ).fetchone()
+        tutor_uid = int(trow["user_id"]) if (trow and trow.get("user_id") is not None) else None
+        if tutor_uid is None:
+            return
+        amt = int(payout_rub)
+        conn.execute(
+            """
+            INSERT INTO oltp.wallets (user_id, balance_rub, initial_paid, plan_id, saved_cards)
+            VALUES (%s, 0, FALSE, 'trial5k', '[]'::jsonb)
+            ON CONFLICT (user_id) DO NOTHING
+            """,
+            (tutor_uid,),
+        )
+        w = conn.execute(
+            "SELECT balance_rub FROM oltp.wallets WHERE user_id = %s FOR UPDATE",
+            (tutor_uid,),
+        ).fetchone()
+        new_bal = (int(w["balance_rub"]) if w else 0) + amt
+        conn.execute(
+            "UPDATE oltp.wallets SET balance_rub = %s, updated_at = NOW() WHERE user_id = %s",
+            (new_bal, tutor_uid),
+        )
+        conn.execute(
+            """
+            INSERT INTO oltp.wallet_ledger (
+                user_id, kind, amount_rub, balance_after_rub, fee_rub, method, ref_type, ref_id, note
+            ) VALUES (%s, 'lesson_earning', %s, %s, 0, 'escrow', 'booking', %s, %s)
+            """,
+            (tutor_uid, amt, new_bal, str(booking_id), f"Начисление за урок {booking_id} (+{amt} ₽)"),
+        )
+
     def _pg_upsert_escrow(
         self,
         conn: psycopg.Connection[Any],
@@ -1211,9 +1303,10 @@ class PgMarketplaceMixin:
             return
         fee, payout = calc_fee_split(gross_rub)
         existing = conn.execute(
-            "SELECT id FROM oltp.escrow_holds WHERE request_id = %s LIMIT 1",
+            "SELECT id, status FROM oltp.escrow_holds WHERE request_id = %s LIMIT 1 FOR UPDATE",
             (booking_id,),
         ).fetchone()
+        prev_status = str(existing.get("status") or "").lower() if existing else ""
         settled_expr = "NOW()" if status in ("captured", "refunded") else "NULL"
         if existing:
             conn.execute(
@@ -1237,6 +1330,13 @@ class PgMarketplaceMixin:
                 ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, {settled_expr})
                 """,
                 (f"esc-{booking_id}", booking_id, tutor_id, student_uid, gross_rub, fee, payout, status),
+            )
+        if status == "captured" and prev_status != "captured":
+            self._pg_credit_tutor_wallet_for_capture(
+                conn,
+                tutor_id=tutor_id,
+                booking_id=booking_id,
+                payout_rub=payout,
             )
 
     def transition_booking(
@@ -1746,11 +1846,14 @@ class PgMarketplaceMixin:
         if row is None and all_rows:
             row = all_rows[0]
         if not row:
+            w_snap = self._pg_wallet_snapshot(conn, uid)
             dep_row = conn.execute(
                 "SELECT COALESCE(SUM(amount_rub), 0) AS deposited FROM oltp.wallet_ledger WHERE user_id = %s AND kind = 'tutor_deposit'",
                 (uid,),
             ).fetchone()
             deposited = int(dep_row["deposited"]) if dep_row else 0
+            wallet_bal = int(w_snap["balanceRub"])
+            stu_frozen = int(w_snap["frozenRub"])
             return {
                 "tutorId": None,
                 "tutor": None,
@@ -1759,14 +1862,17 @@ class PgMarketplaceMixin:
                 "npdVerified": False,
                 "earnedNetRub": 0,
                 "earned30dNetRub": 0,
-                "frozenNetRub": 0,
+                "frozenNetRub": stu_frozen,
+                "studentFrozenRub": stu_frozen,
+                "walletBalanceRub": wallet_bal,
                 "depositedRub": deposited,
                 "withdrawnRub": 0,
-                "availableRub": max(0, deposited),
+                "availableRub": max(0, wallet_bal),
                 "completedLessonsCount": 0,
                 "completedLessons30dCount": 0,
                 "minPayoutRub": 500,
                 "payouts": [],
+                "ledger": w_snap["ledger"],
             }
         tid = str(row["id"])
         deposit_uid = int(row["user_id"]) if row.get("user_id") is not None else None
@@ -1838,6 +1944,17 @@ class PgMarketplaceMixin:
         withdrawn = int(wd["withdrawn"]) if wd else 0
         completed_total = int(les_agg["completed_total"]) if les_agg else 0
         completed_30d = int(les_agg["completed_30d"]) if les_agg else 0
+        if deposit_uid is not None:
+            w_snap = self._pg_wallet_snapshot(conn, deposit_uid)
+            wallet_bal = int(w_snap["balanceRub"])
+            stu_frozen = int(w_snap["frozenRub"])
+            avail_rub = max(0, wallet_bal)
+            ledger_rows = w_snap["ledger"]
+        else:
+            wallet_bal = 0
+            stu_frozen = 0
+            avail_rub = max(0, earned - withdrawn)
+            ledger_rows = []
         return {
             "tutorId": tid,
             "tutor": self._pg_tutor_to_public_dict(row),
@@ -1847,13 +1964,17 @@ class PgMarketplaceMixin:
             "earnedNetRub": earned,
             "earned30dNetRub": earned_30d,
             "frozenNetRub": frozen,
+            "studentFrozenRub": stu_frozen,
+            "totalFrozenRub": frozen + stu_frozen,
+            "walletBalanceRub": wallet_bal,
             "depositedRub": deposited,
             "withdrawnRub": withdrawn,
-            "availableRub": max(0, earned + deposited - withdrawn),
+            "availableRub": avail_rub,
             "completedLessonsCount": completed_total,
             "completedLessons30dCount": completed_30d,
             "minPayoutRub": 500,
             "payouts": [self._admin_payout_row_to_dict(r) for r in p_rows],
+            "ledger": ledger_rows,
         }
 
     def get_tutor_wallet_summary(self, user_id: int, tutor_id: str | None = None) -> dict[str, Any]:
@@ -1945,13 +2066,47 @@ class PgMarketplaceMixin:
                     raise StorageError("not_found", "Анкета преподавателя не найдена.", 404)
                 tid = str(row["id"])
                 eff_inn = tutor_inn or str(row.get("inn") or "").strip()[:16]
-                sum_tid = None if (row.get("user_id") is not None and int(row["user_id"]) == uid) else tid
+                owner_uid = int(row["user_id"]) if row.get("user_id") is not None else None
+                sum_tid = None if (owner_uid is not None and owner_uid == uid) else tid
                 summary = self._pg_tutor_summary_on_conn(conn, uid, tutor_id=sum_tid)
                 if summary["availableRub"] < amount:
                     raise StorageError(
                         "insufficient_payout_balance",
                         f"Доступно к выводу {summary['availableRub']} ₽.",
                         400,
+                    )
+                if owner_uid is not None:
+                    conn.execute(
+                        """
+                        INSERT INTO oltp.wallets (user_id, balance_rub, initial_paid, plan_id, saved_cards)
+                        VALUES (%s, 0, FALSE, 'trial5k', '[]'::jsonb)
+                        ON CONFLICT (user_id) DO NOTHING
+                        """,
+                        (owner_uid,),
+                    )
+                    w_out = conn.execute(
+                        "SELECT balance_rub FROM oltp.wallets WHERE user_id = %s FOR UPDATE",
+                        (owner_uid,),
+                    ).fetchone()
+                    cur_wbal = int(w_out["balance_rub"]) if w_out else 0
+                    if cur_wbal < amount:
+                        raise StorageError(
+                            "insufficient_payout_balance",
+                            f"Доступно к выводу {cur_wbal} ₽.",
+                            400,
+                        )
+                    new_wbal = cur_wbal - amount
+                    conn.execute(
+                        "UPDATE oltp.wallets SET balance_rub = %s, updated_at = NOW() WHERE user_id = %s",
+                        (new_wbal, owner_uid),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO oltp.wallet_ledger (
+                            user_id, kind, amount_rub, balance_after_rub, fee_rub, method, ref_type, ref_id, note
+                        ) VALUES (%s, 'payout', %s, %s, 0, %s, 'payout', %s, %s)
+                        """,
+                        (owner_uid, -amount, new_wbal, method, pid, f"Вывод средств ({bank})"),
                     )
                 conn.execute(
                     """

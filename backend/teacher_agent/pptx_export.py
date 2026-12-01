@@ -165,8 +165,11 @@ def _default_slides_from_context(
         "footer": f"Источники: {source_label}",
     }
 
-    # Слайд 2: Цели и план занятия (90 минут)
+    # Слайд 2: Цели и план занятия
     plan_items = (draft or {}).get("plan") or []
+    plan_total = sum(int(step.get("minutes") or 0) for step in plan_items) if plan_items else 0
+    if plan_total <= 0:
+        plan_total = int((lesson or {}).get("durationMin") or 90)
     if plan_items:
         plan_lines = [
             f"• {step.get('stage', 'Этап')} — {step.get('minutes', 0)} мин: {step.get('activity', '')}"
@@ -180,7 +183,7 @@ def _default_slides_from_context(
             "• Разбор типовых ошибок и постановка ДЗ — 10 мин",
         ]
     slide2 = {
-        "kicker": "Цели и структура пары (90 минут)",
+        "kicker": f"Цели и структура пары ({plan_total} минут)",
         "title": f"Цели занятия и план по теме «{topic}»",
         "bullets": [
             f"Цель: научиться применять {topic} для объединения таблиц и анализа несовпадений.",
@@ -1716,12 +1719,14 @@ def build_course_pptx(
     module_title: str = "",
     module_subtitle: str = "",
     topics: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
+    materials: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
     media_dir: Path | None = None,
     persist: bool = True,
 ) -> dict[str, Any]:
-    """Собирает редактируемый PPTX-файл для конкретной темы или всего модуля конструктора курса."""
+    """Собирает редактируемый PPTX-файл для конкретной темы или модуля курса со ссылками на материалы."""
     course_title = str(course.get("title") or "Учебный курс").strip() or "Учебный курс"
     course_subject = str(course.get("subject") or "").strip()
+    course_code = str(course.get("code") or "").strip()
     tone = str(course.get("tone") or "blue").strip().lower()
     accent, soft_bg, badge_bg = _TONE_PALETTES.get(tone, _TONE_PALETTES["blue"])
     groups = course.get("groups") or []
@@ -1729,6 +1734,44 @@ def build_course_pptx(
 
     topic_list = [t for t in topics if isinstance(t, dict)]
     mod_label = f"Модуль {module_number}" + (f" · {module_title}" if module_title else "")
+    mat_list = [m for m in (materials or ()) if isinstance(m, dict) and not m.get("isInjectionDoc")]
+    real_sources: list[dict[str, str]] = []
+    seen_src: set[tuple[str, str]] = set()
+    for m in mat_list:
+        doc_t = str(m.get("docTitle") or course_title).strip()
+        sec = str(m.get("section") or m.get("title") or "").strip()
+        ttl = str(m.get("title") or sec or doc_t).strip()
+        if (doc_t, sec) in seen_src:
+            continue
+        seen_src.add((doc_t, sec))
+        real_sources.append({
+            "docId": str(m.get("docId") or f"course:{course.get('id') or ''}"),
+            "docTitle": doc_t,
+            "section": sec,
+            "title": ttl,
+        })
+    if not real_sources:
+        real_sources = [{
+            "docId": f"course:{course.get('id') or ''}",
+            "docTitle": course_title,
+            "section": mod_label,
+            "title": (str(topic_list[0].get("title") or "") if (scope_type == "topic" and topic_list) else mod_label) or course_title,
+        }]
+    primary_src_lbl = (
+        f"{real_sources[0]['docTitle']} — раздел «{real_sources[0]['section']}»"
+        if real_sources[0].get("section")
+        else real_sources[0]["docTitle"]
+    )
+    footer_src = f"{course_title} · {primary_src_lbl}" if mat_list else course_title
+    source_bullets = [
+        f"• {s['docTitle']}"
+        + (f" — раздел «{s['section']}»" if s.get("section") else "")
+        + (f" ({s['title']})" if s.get("title") and s.get("title") != s.get("section") else "")
+        for s in real_sources[:3]
+    ]
+    if course_code:
+        source_bullets.append(f"• Курс «{course_title}» (код {course_code})")
+
     slide_specs: list[dict[str, Any]] = []
     all_highlights: list[str] = []
 
@@ -1751,8 +1794,9 @@ def build_course_pptx(
             "bullets": [
                 *( [f"Направление: {course_subject}"] if course_subject else [] ),
                 f"Структура темы ({len(steps)} шагов): {counts_line}",
+                *( [f"Источники и материалы: {primary_src_lbl}"] if mat_list else [] ),
             ],
-            "footer": course_title,
+            "footer": footer_src,
         })
 
         if len(steps) >= 2:
@@ -1765,7 +1809,7 @@ def build_course_pptx(
                 "kicker": f"{mod_label} · Навигация",
                 "title": f"План темы «{t_title}»",
                 "entries": agenda_entries,
-                "footer": course_title,
+                "footer": footer_src,
             })
 
         hw_notes: list[str] = []
@@ -1773,7 +1817,7 @@ def build_course_pptx(
             step_slides, hl = _build_step_slide_specs(
                 st,
                 kicker_prefix=t_title,
-                footer_prefix=f"{course_title} · {t_title}",
+                footer_prefix=footer_src,
                 media_dir=media_dir,
             )
             slide_specs.extend(step_slides)
@@ -1797,13 +1841,16 @@ def build_course_pptx(
             summary_entries.append((True, "Важно запомнить:"))
             for h in all_highlights[:2]:
                 summary_entries.append((False, f"• {h}"))
+        summary_entries.append((True, "Материалы курса и ссылки:"))
+        for sb in source_bullets:
+            summary_entries.append((False, sb))
 
         slide_specs.append({
             "layout": "summary",
             "kicker": f"{mod_label} · Завершение темы",
             "title": f"Итоги темы «{t_title}»",
             "entries": summary_entries,
-            "footer": course_title,
+            "footer": footer_src,
         })
         deck_title = t_title
         slug_name = f"tema_{_safe_pptx_slug(t_title, 'tema')}"
@@ -1812,15 +1859,16 @@ def build_course_pptx(
         m_title = str(module_title or f"Модуль {module_number}").strip()
         slide_specs.append({
             "layout": "cover",
-            "badge": f"МОДУЛЬ {module_number}",
+            "badge": f"МОДУЛЬ {module_number}" if module_title else "ПРАКТИКУМ",
             "kicker": course_title,
             "title": m_title,
             "bullets": [
                 *( [module_subtitle] if module_subtitle else [] ),
                 *( [f"Направление: {course_subject}"] if course_subject else [] ),
-                f"Состав модуля: {len(topic_list)} тем · {total_steps} учебных шагов",
+                f"Состав: {len(topic_list)} тем · {total_steps} учебных шагов",
+                *( [f"Источники и материалы: {primary_src_lbl}"] if mat_list else [] ),
             ],
-            "footer": course_title,
+            "footer": footer_src,
         })
 
         roadmap_entries: list[tuple[bool, str]] = []
@@ -1830,10 +1878,10 @@ def build_course_pptx(
             roadmap_entries.append((False, f"{ti + 1}. {t_name} ({len(t_steps)} ш.)"))
         slide_specs.append({
             "layout": "agenda",
-            "kicker": f"{course_title} · Структура модуля {module_number}",
+            "kicker": f"{course_title} · Программа",
             "title": f"Программа модуля {module_number}",
             "entries": roadmap_entries or [(False, "В модуле пока нет заполненных тем.")],
-            "footer": mod_label,
+            "footer": footer_src,
         })
 
         mod_hw: list[str] = []
@@ -1849,13 +1897,13 @@ def build_course_pptx(
                 "badge": f"ТЕМА {ti + 1:02d}",
                 "title": t_name,
                 "bullets": divider_bullets,
-                "footer": mod_label,
+                "footer": footer_src,
             })
             for st in t_steps:
                 step_slides, hl = _build_step_slide_specs(
                     st,
-                    kicker_prefix=f"Модуль {module_number} · Тема {ti + 1}: {t_name}",
-                    footer_prefix=f"{course_title} · {mod_label}",
+                    kicker_prefix=f"{m_title} · Тема {ti + 1}: {t_name}",
+                    footer_prefix=footer_src,
                     media_dir=media_dir,
                 )
                 slide_specs.extend(step_slides)
@@ -1864,22 +1912,25 @@ def build_course_pptx(
                         mod_hw.append(f"{t_name}: {h}")
 
         mod_summary: list[tuple[bool, str]] = [
-            (True, f"Изученные темы модуля ({len(topic_list)}):"),
+            (True, f"Изученные темы ({len(topic_list)}):"),
             *[(False, f"• {str(t.get('title') or f'Тема {ti + 1}').strip()}") for ti, t in enumerate(topic_list[:6])],
         ]
         if mod_hw:
-            mod_summary.append((True, "Контрольные задания по модулю:"))
+            mod_summary.append((True, "Контрольные задания:"))
             for hw in mod_hw[:3]:
                 mod_summary.append((False, f"• {hw}"))
+        mod_summary.append((True, "Материалы курса и ссылки:"))
+        for sb in source_bullets:
+            mod_summary.append((False, sb))
 
         slide_specs.append({
             "layout": "summary",
             "kicker": f"{course_title} · Итог",
-            "title": f"Итоги модуля {module_number}: {m_title}",
+            "title": f"Итоги модуля {module_number}",
             "entries": mod_summary,
-            "footer": mod_label,
+            "footer": footer_src,
         })
-        deck_title = mod_label
+        deck_title = m_title if (module_title and not str(module_title).lower().startswith("модуль")) else mod_label
         slug_name = f"modul-{module_number}_{_safe_pptx_slug(m_title, 'modul')}"
 
     prs = Presentation()
@@ -1914,7 +1965,7 @@ def build_course_pptx(
             filename=filename,
             file_path=file_path,
             slides=[{"kicker": s.get("kicker", ""), "title": s.get("title", "")} for s in slide_specs],
-            sources=[],
+            sources=real_sources,
         )
         return {
             "presentationId": saved["id"],
@@ -1924,6 +1975,7 @@ def build_course_pptx(
             "slideCount": total_slides,
             "scopeType": scope_type,
             "title": deck_title,
+            "sources": real_sources,
         }
 
     buf = io.BytesIO()
@@ -1935,5 +1987,6 @@ def build_course_pptx(
         "slideCount": total_slides,
         "scopeType": scope_type,
         "title": deck_title,
+        "sources": real_sources,
         "dataBase64": b64,
     }

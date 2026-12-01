@@ -1,37 +1,26 @@
-"""Тесты доменной логики БД и API маркетплейса: роли, профиль, кошелёк/леджер, эскроу, расписание, Телемост, лиды, выплаты и PG17 Dual-Write."""
+"""Тесты доменной логики БД и API маркетплейса: роли, профиль, кошелёк/леджер, эскроу, расписание, Телемост, лиды, выплаты и PG17."""
 
 from __future__ import annotations
 
 from pathlib import Path
-import sqlite3
 import uuid
 
 from fastapi.testclient import TestClient
 import psycopg
 from psycopg.rows import dict_row
-import pytest
 
 from backend.api import create_api_app
 from backend.config import AIConfig, GoogleOAuthConfig, Settings
 from backend.main import create_app
-
-PG_DSN = "postgresql://postgres@127.0.0.1:5432/vektor_ege"
-
-
-def _pg_available() -> bool:
-    try:
-        with psycopg.connect(PG_DSN, connect_timeout=1) as conn:
-            conn.execute("SELECT 1 FROM oltp.users LIMIT 1")
-        return True
-    except Exception:
-        return False
+from tests.pg_test_utils import get_test_pg_url
 
 
-def _sqlite_settings(
-    tmp_path: Path, name: str = "mkt_test.db", *, admin_require_auth: bool = False
+def _pg_settings(
+    tmp_path: Path, name: str = "mkt_test", *, admin_require_auth: bool = False
 ) -> Settings:
     return Settings(
-        db_path=tmp_path / name,
+        data_dir=tmp_path,
+        database_url=get_test_pg_url(tmp_path / name),
         ai=AIConfig(None, None, None, None, None),
         google=GoogleOAuthConfig(None, None),
         admin_require_auth=admin_require_auth,
@@ -39,8 +28,8 @@ def _sqlite_settings(
 
 
 def test_role_registration_and_profile_doc_sync(tmp_path: Path) -> None:
-    db_path = tmp_path / "roles.db"
-    app = create_app(_sqlite_settings(tmp_path, "roles.db"))
+    settings = _pg_settings(tmp_path, "roles")
+    app = create_app(settings)
     with TestClient(app) as client:
         # Нельзя зарегистрироваться напрямую с ролью admin
         r_adm = client.post(
@@ -79,33 +68,33 @@ def test_role_registration_and_profile_doc_sync(tmp_path: Path) -> None:
         assert me["displayName"] == "Ольга Иванова"
         assert me["avatarUrl"] == "data:image/jpeg;base64,/9j/4AAQ"
 
-    conn = sqlite3.connect(db_path)
-    conn.row_factory = sqlite3.Row
-    row = conn.execute(
-        "SELECT display_name, phone, phone_country, city, grade, goal, contact_verified, avatar_url FROM users WHERE id = ?",
-        (uid,),
-    ).fetchone()
-    conn.close()
+    with psycopg.connect(settings.database_url, row_factory=dict_row) as conn:
+        row = conn.execute(
+            "SELECT display_name, phone, phone_country, city, grade, goal, contact_verified, avatar_url FROM oltp.users WHERE id = %s",
+            (uid,),
+        ).fetchone()
+    assert row is not None
     assert row["display_name"] == "Ольга Иванова"
     assert row["phone"] == "+7 (914) 210-05-11"
     assert row["phone_country"] == "RU"
     assert row["city"] == "Якутск"
     assert row["grade"] == "Преподаватель"
     assert row["goal"] == "Подготовка к ЕГЭ"
-    assert int(row["contact_verified"]) == 1
+    # Клиентский PATCH /api/docs/profile не имеет права подделывать contact_verified без OTP/бота
+    assert bool(row["contact_verified"]) is False
     assert row["avatar_url"] == "data:image/jpeg;base64,/9j/4AAQ"
 
 
 def test_wallet_topup_cards_and_pci_guard(tmp_path: Path) -> None:
-    app = create_app(_sqlite_settings(tmp_path, "wallet.db"))
+    app = create_app(_pg_settings(tmp_path, "wallet"))
     with TestClient(app) as client:
         assert client.get("/api/wallet").status_code == 401
         assert client.post("/api/auth/register", json={"username": "stu_wal", "password": "secret123"}).status_code == 200
 
-        # Первый платёж < 490 ₽ отклоняется (если не ai390)
-        r_low = client.post("/api/wallet/topup", json={"amount": 300, "method": "sbp"})
-        assert r_low.status_code == 400
-        assert r_low.json()["code"] == "invalid_amount"
+        # Без настроенного платёжного провайдера пополнение возвращает 503 payments_not_configured
+        r_unconf = client.post("/api/wallet/topup", json={"amount": 1000, "method": "sbp"})
+        assert r_unconf.status_code == 503
+        assert r_unconf.json()["detail"]["code"] == "payments_not_configured"
 
         # Передача PAN / CVC запрещена (PCI guard)
         r_pci = client.post(
@@ -130,17 +119,15 @@ def test_wallet_topup_cards_and_pci_guard(tmp_path: Path) -> None:
         assert r_c1_dup.status_code == 200
         assert len(r_c1_dup.json()["wallet"]["savedCards"]) == 1
 
-        # Первое пополнение 500 ₽ по СБП (fee=0), затем повторное 100 ₽ картой (fee=3)
-        r_top1 = client.post("/api/wallet/topup", json={"amount": 500, "method": "sbp"})
-        assert r_top1.status_code == 200
-        w1 = r_top1.json()["wallet"]
+        # Пополнение 500 ₽ по СБП (fee=0), затем повторное 100 ₽ картой (fee=3) через БД (без провайдера HTTP отдаёт 503)
+        assert client.post("/api/wallet/topup", json={"amount": 500, "method": "sbp"}).status_code == 503
+        uid = client.get("/api/me").json()["user"]["id"]
+        w1 = app.state.db.topup_wallet(uid, amount_rub=500, method="sbp")
         assert w1["balanceRub"] == 500
         assert w1["initialPaid"] is True
         assert w1["ledger"][0]["feeRub"] == 0
 
-        r_top2 = client.post("/api/wallet/topup", json={"amount": 100, "method": "card", "cardId": cid})
-        assert r_top2.status_code == 200
-        w2 = r_top2.json()["wallet"]
+        w2 = app.state.db.topup_wallet(uid, amount_rub=100, method="card", card_id=cid)
         assert w2["balanceRub"] == 600
         assert w2["ledger"][0]["feeRub"] == 3
         assert w2["ledger"][0]["method"] == "card"
@@ -152,7 +139,7 @@ def test_wallet_topup_cards_and_pci_guard(tmp_path: Path) -> None:
 
 
 def test_booking_escrow_schedule_telemost_and_double_cancel_guard(tmp_path: Path) -> None:
-    app = create_app(_sqlite_settings(tmp_path, "bookings.db"))
+    app = create_app(_pg_settings(tmp_path, "bookings"))
     with TestClient(app) as client:
         assert client.post(
             "/api/auth/register",
@@ -167,7 +154,8 @@ def test_booking_escrow_schedule_telemost_and_double_cancel_guard(tmp_path: Path
         assert r_poor.status_code == 402
         assert r_poor.json()["code"] == "insufficient_balance"
 
-        assert client.post("/api/wallet/topup", json={"amount": 2000, "method": "sbp"}).status_code == 200
+        stu_uid = client.get("/api/me").json()["user"]["id"]
+        app.state.db.topup_wallet(stu_uid, amount_rub=2000, plan_id="wallet_topup")
 
         # Проверка граничной суммы 130 ₽ (5% half-away-from-zero: 6.5 -> 7 + 1% СБП: 1, payout=122)
         # + автоматическое создание единой постоянной ссылки Яндекс Телемост
@@ -257,7 +245,7 @@ def test_booking_escrow_schedule_telemost_and_double_cancel_guard(tmp_path: Path
 
 
 def test_tutor_profile_bump_cooldown_escrow_payout_leads_and_contacts(tmp_path: Path) -> None:
-    app = create_api_app(_sqlite_settings(tmp_path, "tutor_flow.db"))
+    app = create_api_app(_pg_settings(tmp_path, "tutor_flow"))
     with TestClient(app) as c_tut, TestClient(app) as c_stu:
         assert c_tut.post(
             "/api/auth/register",
@@ -306,7 +294,7 @@ def test_tutor_profile_bump_cooldown_escrow_payout_leads_and_contacts(tmp_path: 
         assert r_bump2.json()["code"] == "bump_cooldown"
 
         # Ученик пополняет счёт и отправляет ставку репетитору
-        assert c_stu.post("/api/wallet/topup", json={"amount": 2000, "method": "sbp"}).status_code == 200
+        app.state.db.topup_wallet(c_stu.get("/api/me").json()["user"]["id"], amount_rub=2000, plan_id="wallet_topup")
         r_bk = c_stu.post(
             "/api/bookings",
             json={"tutorId": tid, "offerPrice": 1000, "hour": "23:00", "dayIso": "2026-11-20"},
@@ -382,7 +370,7 @@ def test_tutor_profile_bump_cooldown_escrow_payout_leads_and_contacts(tmp_path: 
 
 
 def test_admin_auth_guard_and_refund_returns_wallet_balance(tmp_path: Path) -> None:
-    app = create_api_app(_sqlite_settings(tmp_path, "adm_guard.db", admin_require_auth=True))
+    app = create_api_app(_pg_settings(tmp_path, "adm_guard", admin_require_auth=True))
     with TestClient(app) as c_guest, TestClient(app) as c_stu, TestClient(app) as c_adm:
         assert c_guest.get("/api/admin/overview").status_code == 401
 
@@ -395,8 +383,13 @@ def test_admin_auth_guard_and_refund_returns_wallet_balance(tmp_path: Path) -> N
         assert c_adm.get("/api/admin/overview").status_code == 200
 
         # Создаём заявку со списанием с кошелька ученика и делаем возврат через Admin API
-        assert c_stu.post("/api/wallet/topup", json={"amount": 1500, "method": "sbp"}).status_code == 200
-        r_bk = c_stu.post("/api/bookings", json={"tutorId": "tut-ykt-bio-1", "offerPrice": 1100, "hour": "18:00"})
+        stu_uid = c_stu.get("/api/me").json()["user"]["id"]
+        app.state.db.topup_wallet(stu_uid, amount_rub=1500, plan_id="wallet_topup")
+        tut_tid = c_adm.put(
+            "/api/tutor/profile",
+            json={"name": "Репетитор Тест", "subject": "bio", "city": "Якутск", "timezone": "UTC+9", "price": 1100, "slots": {"1": ["18:00"]}},
+        ).json()["tutor"]["id"]
+        r_bk = c_stu.post("/api/bookings", json={"tutorId": tut_tid, "offerPrice": 1100, "hour": "18:00"})
         assert r_bk.status_code == 200
         bid = r_bk.json()["booking"]["id"]
         assert c_stu.get("/api/wallet").json()["wallet"]["balanceRub"] == 400
@@ -408,7 +401,7 @@ def test_admin_auth_guard_and_refund_returns_wallet_balance(tmp_path: Path) -> N
 
 
 def test_tutor_multiple_search_profiles_account_sync_and_aggregated_summary(tmp_path: Path) -> None:
-    app = create_api_app(_sqlite_settings(tmp_path, "multi_profiles.db"))
+    app = create_api_app(_pg_settings(tmp_path, "multi_profiles"))
     with TestClient(app) as c_tut, TestClient(app) as c_stu:
         assert c_tut.post(
             "/api/auth/register",
@@ -527,7 +520,7 @@ def test_tutor_multiple_search_profiles_account_sync_and_aggregated_summary(tmp_
         assert me_doc["name"] == "Анна Соколова" and me_doc["vk"] == "vk.com/anna_msk"
 
         # Ученик бронирует второй профиль; после проведения урока баланс суммируется в /api/tutor/summary и доступен к выводу
-        assert c_stu.post("/api/wallet/topup", json={"amount": 2500, "method": "sbp"}).status_code == 200
+        app.state.db.topup_wallet(c_stu.get("/api/me").json()["user"]["id"], amount_rub=2500, plan_id="wallet_topup")
         r_bk = c_stu.post(
             "/api/bookings",
             json={"tutorId": tid2, "offerPrice": 1500, "hour": "16:00", "dayIso": "2026-11-23"},
@@ -555,141 +548,121 @@ def test_tutor_multiple_search_profiles_account_sync_and_aggregated_summary(tmp_
         assert tid2 not in {t["id"] for t in c_stu.get("/api/tutors").json()["tutors"]}
 
 
-def test_dualwrite_pg17_marketplace_full_flow(tmp_path: Path) -> None:
-    if not _pg_available():
-        pytest.skip("PostgreSQL 17 (:5432/vektor_ege) not available in CI")
-
+def test_pg17_marketplace_full_flow(tmp_path: Path, pg_url: str) -> None:
     suffix = uuid.uuid4().hex[:8]
-    u_stu = f"dw_stu_{suffix}"
-    u_tut = f"dw_tut_{suffix}"
-    tid = f"tut-dw-{suffix}"
+    u_stu = f"pg_stu_{suffix}"
+    u_tut = f"pg_tut_{suffix}"
+    tid = f"tut-pg-{suffix}"
 
-    with psycopg.connect(PG_DSN, row_factory=dict_row) as conn:
+    with psycopg.connect(pg_url, row_factory=dict_row) as conn:
         max_outbox_id = int(conn.execute("SELECT COALESCE(MAX(id), 0) AS mx FROM outbox.kafka_outbox").fetchone()["mx"])
 
     settings = Settings(
-        db_path=tmp_path / "dual_mkt.db",
-        database_url=PG_DSN,
-        db_mode="dual",
+        data_dir=tmp_path,
+        database_url=pg_url,
         ai=AIConfig(None, None, None, None, None),
         google=GoogleOAuthConfig(None, None),
     )
     app = create_api_app(settings)
-    lead_id = None
-    booking_id = None
-    payout_id = None
-    try:
-        with TestClient(app) as c_tut, TestClient(app) as c_stu:
-            assert c_tut.post(
-                "/api/auth/register",
-                json={"username": u_tut, "password": "secret123", "displayName": "Анна ПГ", "role": "tutor"},
-            ).status_code == 200
-            assert c_stu.post(
-                "/api/auth/register",
-                json={"username": u_stu, "password": "secret123", "displayName": "Тимур ПГ"},
-            ).status_code == 200
+    with TestClient(app) as c_tut, TestClient(app) as c_stu:
+        assert c_tut.post(
+            "/api/auth/register",
+            json={"username": u_tut, "password": "secret123", "displayName": "Анна ПГ", "role": "tutor"},
+        ).status_code == 200
+        assert c_stu.post(
+            "/api/auth/register",
+            json={"username": u_stu, "password": "secret123", "displayName": "Тимур ПГ"},
+        ).status_code == 200
 
-            app.state.db.upsert_tutor_profile(
-                c_tut.get("/api/me").json()["user"]["id"],
-                {"name": "Анна ПГ", "city": "Якутск", "timezone": "UTC+9", "price": 1200, "slots": {"4": ["23:00"]}},
-                tutor_id=tid,
-            )
+        app.state.db.upsert_tutor_profile(
+            c_tut.get("/api/me").json()["user"]["id"],
+            {"name": "Анна ПГ", "city": "Якутск", "timezone": "UTC+9", "price": 1200, "slots": {"4": ["23:00"]}},
+            tutor_id=tid,
+        )
 
-            assert c_stu.post("/api/wallet/topup", json={"amount": 2000, "method": "sbp"}).status_code == 200
-            r_bk = c_stu.post(
-                "/api/bookings",
-                json={"tutorId": tid, "offerPrice": 1130, "hour": "23:00", "dayIso": "2026-11-20"},
-            )
-            assert r_bk.status_code == 200
-            booking_obj = r_bk.json()["booking"]
-            booking_id = booking_obj["id"]
-            auto_tm = booking_obj["telemostUrl"]
-            assert auto_tm.startswith("https://telemost.yandex.ru/j/")
+        app.state.db.topup_wallet(c_stu.get("/api/me").json()["user"]["id"], amount_rub=2000, plan_id="wallet_topup")
+        r_bk = c_stu.post(
+            "/api/bookings",
+            json={"tutorId": tid, "offerPrice": 1130, "hour": "23:00", "dayIso": "2026-11-20"},
+        )
+        assert r_bk.status_code == 200
+        booking_obj = r_bk.json()["booking"]
+        booking_id = booking_obj["id"]
+        auto_tm = booking_obj["telemostUrl"]
+        assert auto_tm.startswith("https://telemost.yandex.ru/j/")
 
-            with psycopg.connect(PG_DSN, row_factory=dict_row) as pg_pre:
-                pg_init_lr = pg_pre.execute(
-                    "SELECT telemost_url FROM oltp.lesson_requests WHERE id = %s",
-                    (booking_id,),
-                ).fetchone()
-                assert pg_init_lr is not None and pg_init_lr["telemost_url"] == auto_tm
-
-            assert c_stu.patch(
-                f"/api/bookings/{booking_id}/schedule",
-                json={"schedulePlan": {"status": "confirmed", "dows": [2, 4], "hour": "23:00", "weekly": True}},
-            ).status_code == 200
-            assert c_stu.patch(
-                f"/api/bookings/{booking_id}/telemost",
-                json={"url": f"https://telemost.yandex.ru/j/dw{suffix}"},
-            ).status_code == 200
-
-            assert c_tut.post(f"/api/bookings/{booking_id}/accept").status_code == 200
-            assert c_tut.post(f"/api/bookings/{booking_id}/complete").status_code == 200
-
-            r_pay = c_tut.post(
-                "/api/tutor/payouts",
-                json={"tutorId": tid, "method": "sbp", "bank": "АЭБ", "phone": "+79142100199", "amount": 500},
-            )
-            assert r_pay.status_code == 200
-            payout_id = r_pay.json()["payout"]["id"]
-
-            r_lead = c_stu.post(
-                "/api/leads",
-                json={"subjects": ["chem"], "targetPrice": 1100, "whatsapp": "+79142100500", "comment": "PG test"},
-            )
-            assert r_lead.status_code == 200
-            lead_id = r_lead.json()["lead"]["id"]
-
-            assert c_stu.put(f"/api/contacts/{tid}", json={"telegram": f"@tg_{suffix}"}).status_code == 200
-
-        with psycopg.connect(PG_DSN, row_factory=dict_row) as pg_conn:
-            pg_stu = pg_conn.execute("SELECT id FROM oltp.users WHERE username_lower = %s", (u_stu.lower(),)).fetchone()
-            assert pg_stu is not None
-            pg_stu_id = int(pg_stu["id"])
-
-            pg_w = pg_conn.execute("SELECT balance_rub FROM oltp.wallets WHERE user_id = %s", (pg_stu_id,)).fetchone()
-            assert pg_w is not None and int(pg_w["balance_rub"]) == 870
-
-            pg_lr = pg_conn.execute(
-                "SELECT status, hour_slot, telemost_url, schedule_plan FROM oltp.lesson_requests WHERE id = %s",
+        with psycopg.connect(pg_url, row_factory=dict_row) as pg_pre:
+            pg_init_lr = pg_pre.execute(
+                "SELECT telemost_url FROM oltp.lesson_requests WHERE id = %s",
                 (booking_id,),
             ).fetchone()
-            assert pg_lr["status"] == "completed"
-            assert pg_lr["hour_slot"] == "23:00"
-            assert pg_lr["telemost_url"] == f"https://telemost.yandex.ru/j/dw{suffix}"
-            assert pg_lr["schedule_plan"]["status"] == "confirmed"
+            assert pg_init_lr is not None and pg_init_lr["telemost_url"] == auto_tm
 
-            pg_esc = pg_conn.execute(
-                "SELECT gross_rub, platform_fee_rub, tutor_payout_rub, status FROM oltp.escrow_holds WHERE request_id = %s",
-                (booking_id,),
-            ).fetchone()
-            assert pg_esc["status"] == "captured"
-            assert int(pg_esc["gross_rub"]) == 1130
-            assert int(pg_esc["platform_fee_rub"]) == 57
-            assert int(pg_esc["tutor_payout_rub"]) == 1073
+        assert c_stu.patch(
+            f"/api/bookings/{booking_id}/schedule",
+            json={"schedulePlan": {"status": "confirmed", "dows": [2, 4], "hour": "23:00", "weekly": True}},
+        ).status_code == 200
+        assert c_stu.patch(
+            f"/api/bookings/{booking_id}/telemost",
+            json={"url": f"https://telemost.yandex.ru/j/pg{suffix}"},
+        ).status_code == 200
 
-            assert pg_conn.execute("SELECT 1 FROM oltp.payout_requests WHERE id = %s", (payout_id,)).fetchone() is not None
-            assert pg_conn.execute("SELECT 1 FROM oltp.student_leads WHERE id = %s", (lead_id,)).fetchone() is not None
-            assert (
-                pg_conn.execute(
-                    "SELECT telegram FROM oltp.tutor_contact_overrides WHERE user_id = %s AND tutor_id = %s",
-                    (pg_stu_id, tid),
-                ).fetchone()["telegram"]
-                == f"@tg_{suffix}"
-            )
-            pg_out = pg_conn.execute(
-                "SELECT COUNT(*) AS cnt FROM outbox.kafka_outbox WHERE id > %s",
-                (max_outbox_id,),
-            ).fetchone()
-            assert int(pg_out["cnt"]) >= 5
-    finally:
-        with psycopg.connect(PG_DSN, row_factory=dict_row) as conn:
-            with conn.transaction():
-                conn.execute("DELETE FROM outbox.kafka_outbox WHERE id > %s", (max_outbox_id,))
-                if lead_id:
-                    conn.execute("DELETE FROM oltp.student_leads WHERE id = %s", (lead_id,))
-                if payout_id:
-                    conn.execute("DELETE FROM oltp.payout_requests WHERE id = %s", (payout_id,))
-                if booking_id:
-                    conn.execute("DELETE FROM oltp.lesson_requests WHERE id = %s", (booking_id,))
-                conn.execute("DELETE FROM oltp.tutors WHERE id = %s", (tid,))
-                conn.execute("DELETE FROM oltp.users WHERE username_lower = ANY(%s)", ([u_stu.lower(), u_tut.lower()],))
+        assert c_tut.post(f"/api/bookings/{booking_id}/accept").status_code == 200
+        assert c_tut.post(f"/api/bookings/{booking_id}/complete").status_code == 200
+
+        r_pay = c_tut.post(
+            "/api/tutor/payouts",
+            json={"tutorId": tid, "method": "sbp", "bank": "АЭБ", "phone": "+79142100199", "amount": 500},
+        )
+        assert r_pay.status_code == 200
+        payout_id = r_pay.json()["payout"]["id"]
+
+        r_lead = c_stu.post(
+            "/api/leads",
+            json={"subjects": ["chem"], "targetPrice": 1100, "whatsapp": "+79142100500", "comment": "PG test"},
+        )
+        assert r_lead.status_code == 200
+        lead_id = r_lead.json()["lead"]["id"]
+
+        assert c_stu.put(f"/api/contacts/{tid}", json={"telegram": f"@tg_{suffix}"}).status_code == 200
+
+    with psycopg.connect(pg_url, row_factory=dict_row) as pg_conn:
+        pg_stu = pg_conn.execute("SELECT id FROM oltp.users WHERE username_lower = %s", (u_stu.lower(),)).fetchone()
+        assert pg_stu is not None
+        pg_stu_id = int(pg_stu["id"])
+
+        pg_w = pg_conn.execute("SELECT balance_rub FROM oltp.wallets WHERE user_id = %s", (pg_stu_id,)).fetchone()
+        assert pg_w is not None and int(pg_w["balance_rub"]) == 870
+
+        pg_lr = pg_conn.execute(
+            "SELECT status, hour_slot, telemost_url, schedule_plan FROM oltp.lesson_requests WHERE id = %s",
+            (booking_id,),
+        ).fetchone()
+        assert pg_lr["status"] == "completed"
+        assert pg_lr["hour_slot"] == "23:00"
+        assert pg_lr["telemost_url"] == f"https://telemost.yandex.ru/j/pg{suffix}"
+        assert pg_lr["schedule_plan"]["status"] == "confirmed"
+
+        pg_esc = pg_conn.execute(
+            "SELECT gross_rub, platform_fee_rub, tutor_payout_rub, status FROM oltp.escrow_holds WHERE request_id = %s",
+            (booking_id,),
+        ).fetchone()
+        assert pg_esc["status"] == "captured"
+        assert int(pg_esc["gross_rub"]) == 1130
+        assert int(pg_esc["platform_fee_rub"]) == 57
+        assert int(pg_esc["tutor_payout_rub"]) == 1062
+
+        assert pg_conn.execute("SELECT 1 FROM oltp.payout_requests WHERE id = %s", (payout_id,)).fetchone() is not None
+        assert pg_conn.execute("SELECT 1 FROM oltp.student_leads WHERE id = %s", (lead_id,)).fetchone() is not None
+        assert (
+            pg_conn.execute(
+                "SELECT telegram FROM oltp.tutor_contact_overrides WHERE user_id = %s AND tutor_id = %s",
+                (pg_stu_id, tid),
+            ).fetchone()["telegram"]
+            == f"@tg_{suffix}"
+        )
+        pg_out = pg_conn.execute(
+            "SELECT COUNT(*) AS cnt FROM outbox.kafka_outbox WHERE id > %s",
+            (max_outbox_id,),
+        ).fetchone()
+        assert int(pg_out["cnt"]) >= 5

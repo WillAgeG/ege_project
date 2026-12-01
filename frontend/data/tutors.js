@@ -1548,15 +1548,13 @@
 
   var DEMO_LIST = LIST.slice();
   var DEMO_CATALOG_TOTAL = CATALOG_TOTAL;
-  var _demoMode = !(typeof window !== "undefined" && window.EGE_HOST && window.EGE_HOST.demoMode === false);
+  var _demoMode = false;
   var _serverTutorsLoaded = false;
-  var _serverTutorsLoading = !_demoMode;
+  var _serverTutorsLoading = true;
   var _serverLeads = null;
 
-  if (!_demoMode) {
-    LIST.splice(0, LIST.length);
-    CATALOG_TOTAL = 0;
-  }
+  LIST.splice(0, LIST.length);
+  CATALOG_TOTAL = 0;
 
   var SOURCE_CHANNEL_MAP = {
     platform: "Вектор",
@@ -1683,32 +1681,27 @@
   }
 
   function setDemoMode(enabled) {
-    var next = !!enabled;
-    var prev = _demoMode;
-    _demoMode = next;
-    if (EGE.tutors) EGE.tutors.DEMO_MODE = next;
-    if (!next) {
-      for (var i = LIST.length - 1; i >= 0; i--) {
-        if (!LIST[i] || !LIST[i].fromServer) LIST.splice(i, 1);
-      }
-      CATALOG_TOTAL = LIST.length;
-      _serverTutorsLoading = !_serverTutorsLoaded;
-      if (EGE.tutors) {
-        EGE.tutors.CATALOG_TOTAL = CATALOG_TOTAL;
-        EGE.tutors.serverLoading = _serverTutorsLoading;
-        EGE.tutors.serverLoaded = _serverTutorsLoaded;
-      }
-    } else if (next && !prev && !_serverTutorsLoaded && !LIST.length) {
-      DEMO_LIST.forEach(function (item) { LIST.push(item); });
-      CATALOG_TOTAL = DEMO_CATALOG_TOTAL;
-      if (EGE.tutors) EGE.tutors.CATALOG_TOTAL = CATALOG_TOTAL;
+    del_unused_param(enabled);
+    _demoMode = false;
+    if (EGE.tutors) EGE.tutors.DEMO_MODE = false;
+    for (var i = LIST.length - 1; i >= 0; i--) {
+      if (!LIST[i] || !LIST[i].fromServer) LIST.splice(i, 1);
     }
-    return _demoMode;
+    CATALOG_TOTAL = LIST.length;
+    _serverTutorsLoading = !_serverTutorsLoaded;
+    if (EGE.tutors) {
+      EGE.tutors.CATALOG_TOTAL = CATALOG_TOTAL;
+      EGE.tutors.serverLoading = _serverTutorsLoading;
+      EGE.tutors.serverLoaded = _serverTutorsLoaded;
+    }
+    return false;
   }
+
+  function del_unused_param() {}
 
   function syncServerTutors(rawList, opts) {
     opts = opts || {};
-    var replace = opts.replace != null ? !!opts.replace : !_demoMode;
+    var replace = opts.replace != null ? !!opts.replace : true;
     var incoming = Array.isArray(rawList) ? rawList.filter(function (x) { return x && x.id; }) : [];
     var mapped = incoming.map(function (item, idx) {
       return normalizeTutor(serverTutorToCard(item), idx);
@@ -1724,7 +1717,7 @@
         if (existIdx >= 0) LIST[existIdx] = card;
         else LIST.unshift(card);
       }
-      CATALOG_TOTAL = Math.max(DEMO_CATALOG_TOTAL, LIST.length);
+      CATALOG_TOTAL = LIST.length;
     }
     _serverTutorsLoaded = true;
     _serverTutorsLoading = false;

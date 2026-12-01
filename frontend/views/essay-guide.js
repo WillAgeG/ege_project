@@ -1,4 +1,4 @@
-/* Справочник без ИИ, подбор аргументов и тренажёр «Сочинение 27». */
+/* Подбор аргументов и тренажёр «Сочинение 27». */
 (function () {
   "use strict";
 
@@ -21,135 +21,6 @@
       CONTENT, SUBJ, ai, hash, store, ui, profile, selectedContentSubjects,
       go, markPlanPrep, patchDoc, scheduleRender, toast
     } = ctx || {});
-  }
-
-  // ---------- справочник без ИИ и репетитор ----------
-  function tableBlockHTML(tb) {
-    return `<div class="small muted">${rich(tb.title)}</div><div class="qtbl-wrap"><table class="qtbl">${tb.rows.map((r, i) => `<tr>${r.map((c, j) => (i === 0 || (tb.head1 && j === 0) ? `<th>${esc(c)}</th>` : `<td>${esc(c)}</td>`)).join("")}</tr>`).join("")}</table></div>${tb.note ? `<div class="small muted">${rich(tb.note)}</div>` : ""}`;
-  }
-  function guideQuickChips(sid, pool) {
-    const bySub = {
-      bio: ["митоз", "фотосинтез", "мейоз", "генетический код", "кровообращение"],
-      rus: ["ударения", "н и нн", "запятые", "причастный оборот", "клише", "аргументы"],
-      chem: ["овр", "гидролиз", "электролиз", "изомерия", "степень окисления"],
-      all: ["митоз", "фотосинтез", "ударения", "запятые", "гидролиз", "овр", "клише"]
-    };
-    if (sid !== "all" || !Array.isArray(pool) || !pool.length) return (bySub[sid] || bySub.all);
-    const out = [];
-    pool.forEach((s) => {
-      (bySub[s.id] || []).slice(0, 3).forEach((w) => {
-        if (!out.includes(w)) out.push(w);
-      });
-    });
-    return out.length ? out : bySub.all;
-  }
-  function guideMatchEssay(terms) {
-    const E = EGE.essay;
-    if (!E) return "";
-    const clicheHits = (E.cliches || []).filter((c) => terms.every((w) => norm(c.part + " " + c.items.join(" ")).includes(w)));
-    const argHits = (E.args || []).filter((g) => terms.every((w) => norm(g.theme + " " + g.items.map((x) => x.src + " " + x.text).join(" ")).includes(w)));
-    if (!clicheHits.length && !argHits.length && !terms.every((w) => norm("сочинение задание 27 план клише аргументы").includes(w))) return "";
-    return `<article class="card guide-card">
-      <div class="guide-meta"><span class="eyebrow">Русский язык · Задание 27</span><button type="button" class="btn soft sm" data-a="go" data-v="essay">Тренажёр сочинения</button></div>
-      <h2 class="h2">Сочинение: клише и аргументы</h2>
-      ${clicheHits.slice(0, 2).map((c) => `<div class="stack" style="gap:4px"><div class="label">${esc(c.part)}</div><ul class="theory">${c.items.slice(0, 3).map((x) => `<li>${esc(x)}</li>`).join("")}</ul></div>`).join("")}
-      ${argHits.slice(0, 2).map((g) => `<div class="stack" style="gap:4px"><div class="label">${esc(g.theme)}</div><ul class="theory">${g.items.slice(0, 2).map((x) => `<li><b>${esc(x.src)}:</b> ${esc(x.text)}</li>`).join("")}</ul></div>`).join("")}
-    </article>`;
-  }
-  function guideOverview(sid, pool) {
-    const src = Array.isArray(pool) ? pool : CONTENT;
-    const list = sid === "all" ? src : src.filter((s) => s.id === sid);
-    const cards = list.map((s) => {
-      const topics = (s.content && s.content.topicList) || [];
-      const withTables = topics.filter((t) => t.tables && t.tables.length);
-      const sample = (withTables.length ? withTables : topics).slice(0, 8);
-      return `<section class="card stack">
-        <div class="row between"><span class="row" style="gap:8px"><i class="dot" style="background:var(--c-${s.id})"></i><h2 class="h2">${esc(s.name)}</h2></span><button type="button" class="link-btn" data-a="go" data-v="subject" data-sid="${s.id}">Все темы · ${topics.length}</button></div>
-        <div class="suggest">${sample.map((t) => `<button type="button" data-a="open-topic" data-id="${t.id}">${esc(t.title)}</button>`).join("")}</div>
-      </section>`;
-    }).join("");
-    const hasRus = src.some((s) => s.id === "rus");
-    const essayCard = (sid === "all" || sid === "rus") && hasRus && EGE.essay
-      ? `<section class="card stack">
-          <div class="row between"><h2 class="h2">Сочинение ЕГЭ · памятка</h2><button type="button" class="btn soft sm" data-a="go" data-v="essay">Открыть тренажёр</button></div>
-          <p class="small ink2">План на 200–250 слов, готовые клише по критериям К1–К3, образец сочинения и банк литературных аргументов.</p>
-        </section>`
-      : "";
-    return cards + essayCard;
-  }
-  function viewGuide(opts) {
-    opts = opts || {};
-    const selectedPool = typeof selectedContentSubjects === "function" ? selectedContentSubjects() : CONTENT;
-    const searchPool = selectedPool.length ? selectedPool : CONTENT;
-    const qNorm = norm(ui.guideQ);
-    const terms = qNorm ? qNorm.split(/\s+/).filter(Boolean) : [];
-    const searchBox = `<div class="search-wrap guide-search-only">
-      <span class="guide-search-ico" aria-hidden="true">${icon("search")}</span>
-      <label class="sr" for="guide-q">Поиск по справочнику</label>
-      <input class="input" type="search" id="guide-q" value="${esc(ui.guideQ)}" placeholder="Поиск по правилам, терминам, формулам и исключениям…">
-      ${ui.guideQ ? `<button type="button" class="search-clear" data-a="guide-clear" aria-label="Очистить поиск">${icon("x")}</button>` : ""}
-    </div>`;
-    let body = "";
-    if (!terms.length) {
-      body = guideOverview("all", searchPool);
-    } else {
-      const hits = [];
-      for (const s of searchPool) {
-        const secs = (s.content && s.content.sections) || [];
-        for (const sec of secs) {
-          for (const t of sec.topics) {
-            const titleText = norm(t.title + " " + t.code + " " + sec.title);
-            const matchTables = (t.tables || []).filter((tb) => terms.every((w) => norm(tb.title + " " + tb.rows.map((r) => r.join(" ")).join(" ") + " " + (tb.note || "")).includes(w)));
-            const matchBullets = (t.theory || []).filter((line) => !line.startsWith("## ") && terms.every((w) => norm(line).includes(w)));
-            const fullText = titleText + " " + norm((t.theory || []).join(" ")) + " " + norm((t.tables || []).map((tb) => tb.title + " " + tb.rows.map((r) => r.join(" ")).join(" ")).join(" "));
-            if (!terms.every((w) => fullText.includes(w))) continue;
-            const score = (terms.every((w) => titleText.includes(w)) ? 4 : 0) + (matchTables.length ? 2 : 0) + (matchBullets.length ? 1 : 0);
-            hits.push({ s, sec, t, matchTables, matchBullets, score });
-          }
-        }
-      }
-      hits.sort((a, b) => b.score - a.score);
-      const essayHit = searchPool.some((s) => s.id === "rus") ? guideMatchEssay(terms) : "";
-      const cards = hits.slice(0, 12).map(({ s, sec, t, matchTables, matchBullets }) => {
-        const bullets = (matchBullets.length ? matchBullets : (t.theory || []).filter((x) => !x.startsWith("## "))).slice(0, 4);
-        const tb = matchTables[0] || (t.tables && t.tables[0]) || null;
-        return `<article class="card guide-card">
-          <div class="guide-meta">
-            <span class="row small muted" style="gap:6px"><i class="dot" style="background:var(--c-${s.id})"></i>${esc(s.name)} · ${esc(sec.title)}</span>
-            <span class="row" style="gap:6px">
-              <button type="button" class="btn soft sm" data-a="open-topic" data-id="${t.id}">Конспект</button>
-              ${t.qids.length ? `<button type="button" class="btn ghost sm" data-a="quiz-topic" data-id="${t.id}">Тест</button>` : ""}
-            </span>
-          </div>
-          <h2 class="h2">${esc(t.title)}</h2>
-          ${bullets.length ? `<ul class="theory">${bullets.map((x) => `<li>${rich(x)}</li>`).join("")}</ul>` : ""}
-          ${tb ? tableBlockHTML(tb) : ""}
-        </article>`;
-      }).join("");
-      body = (essayHit + cards) || `<div class="empty"><b>По запросу «${esc(ui.guideQ)}» ничего не найдено</b><span>Попробуй более короткое слово: например, «митоз», «гидролиз» или «запятые».</span><button type="button" class="btn ghost sm" data-a="guide-clear">Очистить поиск</button></div>`;
-    }
-    return `${searchBox}
-      ${body}`;
-  }
-
-  function viewTutor(opts) {
-    opts = opts || {};
-    if (ai.state !== "ready") return viewGuide(opts);
-    const c = ui.chat;
-    const head = "";
-    const sugg = subjectAI(c.sid).suggest || [];
-    const switcher = CONTENT.length > 1
-      ? `<div class="switch" role="group" aria-label="Предмет">${CONTENT.map((s) => `<button type="button" data-a="chat-subject" data-sid="${s.id}" aria-pressed="${s.id === c.sid}">${esc(s.name)}</button>`).join("")}</div>`
-      : "";
-    const bubbles = c.turns.map((t) => `<div class="bubble ${t.role === "user" ? "me" : "ai"}"${t.streaming ? ' id="chat-stream"' : ""}>${t.role === "user" ? esc(t.content) : t.content ? fmtAI(t.content) : '<span class="muted">Думаю…</span>'}</div>`).join("");
-    return head + switcher + `${c.turns.length ? `<section class="chat" aria-live="polite">${bubbles}</section>` : `<div class="suggest">${sugg.map((s) => `<button type="button" data-a="chat-suggest" data-text="${esc(s)}">${esc(s)}</button>`).join("")}</div>`}
-      ${c.error ? `<div class="notice">${esc(c.error)}</div>` : ""}
-      <form class="composer" data-f="chat">
-        <label class="sr" for="chat-input">Вопрос репетитору</label>
-        <textarea class="textarea" id="chat-input" rows="2" maxlength="6000" placeholder="Напиши вопрос ${esc(SUBJ[c.sid] ? SUBJ[c.sid].po : "")} или вставь сочинение…">${esc(c.draft)}</textarea>
-        ${c.busy ? `<button class="btn ghost" type="button" data-a="chat-stop">${icon("stop")}Стоп</button>` : `<button class="btn" type="submit">Отправить</button>`}
-      </form>
-      ${c.turns.length && !c.busy ? '<div><button type="button" class="link-btn" data-a="chat-clear">Начать новый разговор</button></div>' : ""}`;
   }
 
   // ---------- сочинение ----------
@@ -368,9 +239,6 @@
 
   function registerActions(ACTIONS) {
     Object.assign(ACTIONS, {
-    "guide-sid": (el) => { ui.guideSid = el.dataset.sid || "all"; scheduleRender(); },
-    "guide-clear": () => { ui.guideQ = ""; ui.focusNext = "guide-q"; scheduleRender(); },
-    "guide-chip": (el) => { ui.guideQ = el.dataset.q || ""; scheduleRender(); },
     "essay-tab": (el) => { essayState().tab = el.dataset.tab; scheduleRender(true); },
     "essay-text": (el) => { const e = essayState(); if (e.tid === el.dataset.id) return; e.tid = el.dataset.id; e.editId = null; e.showPos = false; e.ai = null; essayDraftLater(); scheduleRender(); },
     "essay-pos": () => { essayState().showPos = true; scheduleRender(); },
@@ -410,8 +278,6 @@
     essays,
     paintEssayCount,
     saveEssay,
-    viewEssay,
-    viewGuide,
-    viewTutor
+    viewEssay
   };
 })();

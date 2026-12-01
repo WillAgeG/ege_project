@@ -18,6 +18,7 @@ from backend.main import create_app
 from backend.realtime import RealtimeBroker
 from backend.scheduler import BackgroundScheduler
 from backend.yookassa import YooKassaClient, is_yookassa_webhook_ip
+from tests.pg_test_utils import get_test_pg_url
 
 
 class _TestClientTransport(httpx.BaseTransport):
@@ -47,7 +48,8 @@ class _TestClientTransport(httpx.BaseTransport):
 
 def _yk_settings(tmp_path: Path, name: str = "yk.db", *, shop_id: str = "987654", secret: str = "test_secret_key", admin_token: str = "") -> Settings:
     return Settings(
-        db_path=tmp_path / name,
+        data_dir=tmp_path,
+        database_url=get_test_pg_url(tmp_path / name),
         admin_api_token=admin_token,
         public_base_url="https://vektor-ege.example.com",
         payments=PaymentsConfig(
@@ -248,7 +250,8 @@ def test_yookassa_sbp_card_54fz_webhook_and_idempotency(tmp_path: Path) -> None:
 def test_prod_guard_blocks_demo_topup_without_yookassa_keys(tmp_path: Path) -> None:
     app = create_api_app(
         Settings(
-            db_path=tmp_path / "prod_no_yk.db",
+            data_dir=tmp_path,
+            database_url=get_test_pg_url(tmp_path / "prod_no_yk"),
             env="production",
             dev_demo_mode=False,
             payments=PaymentsConfig(provider="auto"),
@@ -316,13 +319,21 @@ def test_scheduler_reconcile_and_admin_client_payments(tmp_path: Path) -> None:
         iid = r_up.json()["intent"]["id"]
 
         # Откатываем created_at на 10 минут назад и запускаем сверку в планировщике
-        ten_min_ago = (datetime.now(timezone.utc) - timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        app.state.db._conn.execute("UPDATE payment_intents SET created_at = ? WHERE id = ?", (ten_min_ago, iid))
-        app.state.db._conn.commit()
+        with app.state.db._pool.connection() as conn:
+            with conn.transaction():
+                conn.execute(
+                    "UPDATE oltp.payment_intents SET created_at = NOW() - INTERVAL '10 minutes' WHERE id = %s",
+                    (iid,),
+                )
 
         yk_client = YooKassaClient(settings.payments, http_getter=lambda: app.state.http)
         sched = BackgroundScheduler(
-            settings=Settings(db_path=settings.db_path, scheduler=SchedulerConfig(), payments=settings.payments),
+            settings=Settings(
+                data_dir=settings.data_dir,
+                database_url=settings.database_url,
+                scheduler=SchedulerConfig(),
+                payments=settings.payments,
+            ),
             db=app.state.db,
             realtime=RealtimeBroker(),
             yookassa=yk_client,
@@ -394,7 +405,7 @@ def test_yookassa_wallet_refund_full_lifecycle_webhook_and_idempotency(tmp_path:
             return httpx.Response(200, json=remote_refunds[prid])
         return httpx.Response(404)
 
-    with TestClient(app) as client, TestClient(app) as adm_cli, TestClient(app) as wh_cli:
+    with TestClient(app) as client, TestClient(app) as tut_cli, TestClient(app) as adm_cli, TestClient(app) as wh_cli:
         app.state.http = httpx.AsyncClient(transport=httpx.MockTransport(yk_handler))
 
         async def _fake_safe_send(chat_id: str | int, text: str, **kwargs) -> bool:
@@ -424,10 +435,23 @@ def test_yookassa_wallet_refund_full_lifecycle_webhook_and_idempotency(tmp_path:
         assert client.get("/api/wallet").json()["wallet"]["balanceRub"] == 2000
 
         # Тратим 800 ₽ на занятие -> остаётся 1200 ₽ неиспользованного остатка
-        r_bk = client.post("/api/bookings", json={"tutorId": "tut-ykt-bio-1", "offerPrice": 800, "hour": "18:00"})
+        assert (
+            tut_cli.post(
+                "/api/auth/register",
+                json={"username": "tut_ref_1", "password": "secret123", "displayName": "Саргылана П.", "role": "tutor"},
+            ).status_code
+            == 200
+        )
+        tid = tut_cli.put(
+            "/api/tutor/profile",
+            json={"name": "Саргылана П.", "subject": "bio", "city": "Якутск", "timezone": "UTC+9", "price": 800, "slots": {"1": ["18:00"]}},
+        ).json()["tutor"]["id"]
+
+        r_bk = client.post("/api/bookings", json={"tutorId": tid, "offerPrice": 800, "hour": "18:00"})
         assert r_bk.status_code == 200
         bk_id = r_bk.json()["booking"]["id"]
-        assert client.post(f"/api/bookings/{bk_id}/accept", json={}).status_code == 200
+        assert client.post(f"/api/bookings/{bk_id}/accept", json={}).status_code == 403
+        assert tut_cli.post(f"/api/bookings/{bk_id}/accept", json={}).status_code == 200
         assert client.get("/api/wallet").json()["wallet"]["balanceRub"] == 1200
 
         # Ученик запрашивает банковский возврат остатка 1200 ₽
@@ -617,7 +641,7 @@ def test_yookassa_admin_direct_payment_refund_and_scheduler_sync(tmp_path: Path)
     with TestClient(app) as client, TestClient(app) as adm_cli:
         app.state.http = httpx.AsyncClient(transport=httpx.MockTransport(yk_handler))
         assert client.get("/refunds").status_code == 200
-        assert "POST /v3/refunds" in client.get("/refunds").text
+        assert "ЗоЗПП" in client.get("/refunds").text and "СБП" in client.get("/refunds").text
 
         assert client.post("/api/auth/register", json={"username": "stu_dir", "password": "secret123"}).status_code == 200
         iid = client.post(
@@ -640,13 +664,21 @@ def test_yookassa_admin_direct_payment_refund_and_scheduler_sync(tmp_path: Path)
         assert client.get("/api/wallet").json()["wallet"]["balanceRub"] == 1400
 
         # Фоновый планировщик сверяет pending-возврат и переводит в succeeded
-        ten_min_ago = (datetime.now(timezone.utc) - timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        app.state.db._conn.execute("UPDATE payment_refunds SET created_at = ? WHERE id = ?", (ten_min_ago, rf["id"]))
-        app.state.db._conn.commit()
+        with app.state.db._pool.connection() as conn:
+            with conn.transaction():
+                conn.execute(
+                    "UPDATE oltp.payment_refunds SET created_at = NOW() - INTERVAL '10 minutes' WHERE id = %s",
+                    (rf["id"],),
+                )
 
         yk_client = YooKassaClient(settings.payments, http_getter=lambda: app.state.http)
         sched = BackgroundScheduler(
-            settings=Settings(db_path=settings.db_path, scheduler=SchedulerConfig(), payments=settings.payments),
+            settings=Settings(
+                data_dir=settings.data_dir,
+                database_url=settings.database_url,
+                scheduler=SchedulerConfig(),
+                payments=settings.payments,
+            ),
             db=app.state.db,
             realtime=RealtimeBroker(),
             yookassa=yk_client,

@@ -605,7 +605,7 @@ def create_media_storage(
     use_s3 = (mode == "s3" and cfg.s3_configured) or (mode == "auto" and cfg.s3_configured)
     if use_s3:
         return OpenDALObjectStorage(driver="s3", cfg=cfg)
-    local_root = cfg.local_dir or (Path(settings.db_path).resolve().parent / "media")
+    local_root = cfg.local_dir or (Path(settings.data_dir).resolve() / "media")
     return OpenDALObjectStorage(driver="local", cfg=cfg, base_dir=local_root)
 
 

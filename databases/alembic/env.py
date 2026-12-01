@@ -1,4 +1,4 @@
-"""Окружение Alembic для версионированных миграций SQLite и PostgreSQL 17."""
+"""Окружение Alembic для версионированных миграций PostgreSQL 17."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ ROOT_DIR = Path(__file__).resolve().parents[2]
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from backend.config import resolve_db_path  # noqa: E402
+from backend.config import _read_local_dotenv  # noqa: E402
 
 config = context.config
 if config.config_file_name is not None:
@@ -43,27 +43,28 @@ def _resolve_database_url() -> str:
     if alembic_url:
         return _normalize_sa_url(alembic_url)
 
-    db_mode = os.environ.get("DB_MODE", "auto").strip().lower()
     pg_url = os.environ.get("DATABASE_URL", "").strip()
-    if pg_url and db_mode != "sqlite":
+    if pg_url:
         return _normalize_sa_url(pg_url)
 
-    db_path = resolve_db_path()
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    return f"sqlite:///{db_path.as_posix()}"
+    dotenv = _read_local_dotenv()
+    dotenv_url = dotenv.get("DATABASE_URL", "").strip()
+    if dotenv_url:
+        return _normalize_sa_url(dotenv_url)
+
+    raise RuntimeError("DATABASE_URL or ALEMBIC_DATABASE_URL is required (PostgreSQL only)")
 
 
 def run_migrations_offline() -> None:
     url = _resolve_database_url()
-    is_pg = url.startswith("postgresql")
     context.configure(
         url=url,
         target_metadata=None,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
         version_table="alembic_version",
-        version_table_schema="oltp" if is_pg else None,
-        render_as_batch=not is_pg,
+        version_table_schema="oltp",
+        render_as_batch=False,
     )
     with context.begin_transaction():
         context.run_migrations()
@@ -71,7 +72,6 @@ def run_migrations_offline() -> None:
 
 def run_migrations_online() -> None:
     url = _resolve_database_url()
-    is_pg = url.startswith("postgresql")
     cfg_section = dict(config.get_section(config.config_ini_section) or {})
     cfg_section["sqlalchemy.url"] = url
 
@@ -82,17 +82,17 @@ def run_migrations_online() -> None:
     )
 
     with connectable.connect() as connection:
-        if is_pg:
-            connection.execute(text("CREATE SCHEMA IF NOT EXISTS oltp"))
-            connection.execute(text("CREATE SCHEMA IF NOT EXISTS outbox"))
-            connection.commit()
+        connection.execute(text("CREATE SCHEMA IF NOT EXISTS oltp"))
+        connection.execute(text("CREATE SCHEMA IF NOT EXISTS outbox"))
+        connection.execute(text("CREATE SCHEMA IF NOT EXISTS teacher_agent"))
+        connection.commit()
 
         context.configure(
             connection=connection,
             target_metadata=None,
             version_table="alembic_version",
-            version_table_schema="oltp" if is_pg else None,
-            render_as_batch=not is_pg,
+            version_table_schema="oltp",
+            render_as_batch=False,
         )
         with context.begin_transaction():
             context.run_migrations()

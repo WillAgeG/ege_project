@@ -811,11 +811,11 @@
           { ico: "search", label: "Ученики ищут" },
           { ico: "sliders", label: "Профиль" },
           { ico: "wallet", label: "Выплаты" },
-          { ico: "book", label: "Справочник" }
+          { ico: "spark", label: "ИИ" }
         ]
       : [
           { ico: "list", label: "Тесты", active: true },
-          { ico: "book", label: "Справочник" },
+          { ico: "video", label: "Курсы" },
           { ico: "search", label: "Репетиторы" },
           { ico: "cal", label: "Учёба" },
           { ico: "chart", label: "Показатели" }
@@ -830,7 +830,7 @@
         ]
       : [
           { ico: "list", label: "Тесты", active: true },
-          { ico: "book", label: "Справочник" },
+          { ico: "video", label: "Курсы" },
           { ico: "search", label: "Репетиторы" },
           { ico: "cal", label: "Учёба" },
           { ico: "chart", label: "Показатели" }
@@ -1008,9 +1008,9 @@
           primaryActive: !!bb.heroSubmitted
         })}
         <div class="row" style="gap:8px;flex-wrap:wrap;align-items:center">
-          <span class="bb-spec-pill">.hero-float-card × 4 · 4 живые фотографии без плашек + параллакс</span>
-          <span class="bb-spec-pill confirm">Пилюля CTA: «Найти ниже рынка» (.hero-cta-primary)</span>
-          <span class="bb-spec-pill">30% дешевле рынка · 2 480+ анкет · 24/7 (анимация счёта)</span>
+          <span class="bb-spec-pill">.hero-float-card × 4 · 4 живые карточки с параллаксом</span>
+          <span class="bb-spec-pill confirm">Пилюля CTA: «Открыть ИИ-модели» (.hero-cta-primary)</span>
+          <span class="bb-spec-pill">Лимиты больше 20$ ChatGPT · −30% репетиторы · Без VPN: ChatGPT, Claude, Gemini</span>
         </div>
       </section>`;
     }
@@ -3061,7 +3061,7 @@
               </div>
               <div class="bb-phone-tabs" aria-hidden="true">
                 <div class="bb-phone-tab">${icon("list")}<span>Тесты</span></div>
-                <div class="bb-phone-tab">${icon("book")}<span>Справочник</span></div>
+                <div class="bb-phone-tab">${icon("video")}<span>Курсы</span></div>
                 <div class="bb-phone-tab on">${icon("users")}<span>Репетиторы</span></div>
                 <div class="bb-phone-tab">${icon("cal")}<span>Учёба</span><span class="bb-notif-badge">3</span></div>
                 <div class="bb-phone-tab">${icon("chart")}<span>Показатели</span></div>
@@ -3158,7 +3158,7 @@
             <div class="card pad stack" style="gap:4px;box-shadow:none">
               <span class="bb-spec-pill confirm">Tablet 681–1080 px</span>
               <b>2-колоночный планшет</b>
-              <p class="small muted">Тарифы, анкеты, карточки и справочник перестраиваются в 2 равные колонки без пустых дыр.</p>
+              <p class="small muted">Тарифы, анкеты, карточки и курсы перестраиваются в 2 равные колонки без пустых дыр.</p>
             </div>
             <div class="card pad stack" style="gap:4px;box-shadow:none">
               <span class="bb-spec-pill pro">Desktop ≥ 1360 px</span>

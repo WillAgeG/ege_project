@@ -22,10 +22,10 @@
 
 ## Серверная песочница Python (`POST /api/courses/run-python`)
 - Бэкенд-роутер: `backend/api/courses.py`.
-- Многоуровневая изоляция:
+- Многоуровневая изоляция на базе **Rust-песочницы Pydantic Monty (`pydantic_monty.Monty`)**:
   1. Rate-limit `20` запусков в минуту на IP.
-  2. AST-валидатор разрешает только безопасные модули (`math`, `itertools`, `functools`, `collections`, `string`, `re`, `bisect`, `heapq`, `fractions`, `decimal`, `statistics`, `random`, `operator`) и блокирует dunder-атрибуты (`__class__`, `__globals__`, …), `open`, `exec`, `eval`, `os`, `sys`, `subprocess` и т. д.
-  3. Выполнение в отдельном процессе `python3 -I` с белым списком `__builtins__`, отдельным временным каталогом и жёстким таймаутом `2.0` сек на тест.
+  2. AST-валидатор разрешает только безопасные модули (`math`, `itertools`, `functools`, `collections`, `string`, `re`, `bisect`, `heapq`, `fractions`, `decimal`, `statistics`, `random`, `operator`) и блокирует dunder-атрибуты (`__class__`, `__globals__`, …) и опасные вызовы (`open`, `exec`, `eval`, `compile`, `__import__`, `getattr` и т. д.).
+  3. Выполнение в изолированном Rust-интерпретаторе **Pydantic Monty** (`_MAX_EXEC_SECS = 2.0` сек, `_MAX_MEMORY_BYTES = 64 МБ`, `_MAX_RECURSION_DEPTH = 250`, `_MAX_STDOUT_CHARS = 8192` символов на тест) без доступа к ФС, сети и переменным окружения сервера.
   4. Для тестов с `hidden: true` в ответ не передаются `stdin`, `expected` и `actual` — только статус `passed` и время.
 
 ---

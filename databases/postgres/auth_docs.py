@@ -12,7 +12,7 @@ from backend import fast_json as json
 import psycopg
 from psycopg.types.json import Jsonb
 
-from databases.sqlite.common import (
+from databases.common import (
     StorageError,
     User,
     deep_merge,
@@ -31,7 +31,13 @@ from .schema import _doc_outbox_meta, _iso_utc, _row_to_user, _utc_now
 
 class PgAuthDocsMixin:
     def _sync_user_profile_from_doc(
-        self, conn: psycopg.Connection[Any], user_id: int, doc: dict[str, Any], changed_keys: set[str]
+        self,
+        conn: psycopg.Connection[Any],
+        user_id: int,
+        doc: dict[str, Any],
+        changed_keys: set[str],
+        *,
+        allow_phone_sync: bool = True,
     ) -> None:
         sets: list[str] = []
         params: list[Any] = []
@@ -44,10 +50,10 @@ class PgAuthDocsMixin:
             raw_photo = str(doc.get("photo") or "").strip()
             sets.append("avatar_url = %s")
             params.append(raw_photo[:220_000] if raw_photo else None)
-        if "phone" in changed_keys:
+        if allow_phone_sync and "phone" in changed_keys:
             sets.append("phone = %s")
             params.append(str(doc.get("phone") or "").strip()[:32])
-        if "phoneCountry" in changed_keys:
+        if allow_phone_sync and "phoneCountry" in changed_keys:
             sets.append("phone_country = %s")
             params.append(str(doc.get("phoneCountry") or "RU").strip().upper()[:12] or "RU")
         if "city" in changed_keys:
@@ -59,9 +65,6 @@ class PgAuthDocsMixin:
         if "goal" in changed_keys:
             sets.append("goal = %s")
             params.append(str(doc.get("goal") or "").strip()[:320])
-        if "contactVerified" in changed_keys:
-            sets.append("contact_verified = %s")
-            params.append(bool(doc.get("contactVerified")))
         if sets:
             params.append(int(user_id))
             conn.execute(f"UPDATE oltp.users SET {', '.join(sets)} WHERE id = %s", tuple(params))
@@ -110,11 +113,11 @@ class PgAuthDocsMixin:
                         """
                         INSERT INTO oltp.users (
                             username, username_lower, password_hash, display_name,
-                            email, email_lower, avatar_url, auth_provider, role
-                        ) VALUES (%s, %s, %s, %s, %s, %s, NULL, 'local', %s)
-                        RETURNING id, username, display_name, email, avatar_url, auth_provider, role
+                            email, email_lower, avatar_url, auth_provider, role, roles
+                        ) VALUES (%s, %s, %s, %s, %s, %s, NULL, 'local', %s, ARRAY[%s]::text[])
+                        RETURNING id, username, display_name, email, avatar_url, auth_provider, role, roles, phone, contact_verified
                         """,
-                        (username, username.lower(), pw_hash, clean_display, clean_email, email_lower, clean_role),
+                        (username, username.lower(), pw_hash, clean_display, clean_email, email_lower, clean_role, clean_role),
                     ).fetchone()
                 except psycopg.errors.UniqueViolation as exc:
                     msg = str(exc).lower()
@@ -143,110 +146,6 @@ class PgAuthDocsMixin:
                 )
                 return _row_to_user(row)
 
-    def ensure_user_from_sqlite(
-        self,
-        sqlite_row: dict[str, Any],
-        *,
-        emit_outbox: bool = True,
-    ) -> int:
-        """Находит пользователя в oltp.users по username_lower или зеркалирует его без коллизии ID."""
-        username = str(sqlite_row["username"])
-        username_lower = str(sqlite_row.get("username_lower") or username.lower())
-        password_hash = str(sqlite_row.get("password_hash") or "")
-        display_name = str(sqlite_row.get("display_name") or "")
-        email = sqlite_row.get("email")
-        email_lower = sqlite_row.get("email_lower") or (email.lower() if isinstance(email, str) and email else None)
-        avatar_url = sqlite_row.get("avatar_url")
-        auth_provider = str(sqlite_row.get("auth_provider") or "local")
-        raw_role = str(sqlite_row.get("role") or "student").strip().lower()
-        role = raw_role if raw_role in ("student", "tutor", "admin") else "student"
-
-        with self._pool.connection() as conn:
-            with conn.transaction():
-                existing = conn.execute(
-                    "SELECT id FROM oltp.users WHERE username_lower = %s",
-                    (username_lower,),
-                ).fetchone()
-                if existing:
-                    pg_uid = int(existing["id"])
-                    conn.execute(
-                        """
-                        UPDATE oltp.users
-                        SET display_name = COALESCE(NULLIF(%s, ''), display_name),
-                            avatar_url = COALESCE(%s, avatar_url)
-                        WHERE id = %s
-                        """,
-                        (display_name, avatar_url, pg_uid),
-                    )
-                    return pg_uid
-
-                # Если email уже занят другим пользователем в PG (например при старых сидах), избегаем падения.
-                eff_email = email
-                eff_email_lower = email_lower
-                if eff_email_lower and conn.execute(
-                    "SELECT 1 FROM oltp.users WHERE email_lower = %s",
-                    (eff_email_lower,),
-                ).fetchone():
-                    eff_email = None
-                    eff_email_lower = None
-
-                row = conn.execute(
-                    """
-                    INSERT INTO oltp.users (
-                        username, username_lower, password_hash, display_name,
-                        email, email_lower, avatar_url, auth_provider, role
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-                    ON CONFLICT (username_lower) DO UPDATE SET
-                        display_name = EXCLUDED.display_name
-                    RETURNING id
-                    """,
-                    (
-                        username,
-                        username_lower,
-                        password_hash,
-                        display_name,
-                        eff_email,
-                        eff_email_lower,
-                        avatar_url,
-                        auth_provider,
-                        role,
-                    ),
-                ).fetchone()
-                pg_uid = int(row["id"])
-                if password_hash:
-                    conn.execute(
-                        """
-                        INSERT INTO oltp.user_identities (provider, provider_subject, user_id, email)
-                        VALUES ('local', %s, %s, %s)
-                        ON CONFLICT (provider, provider_subject) DO NOTHING
-                        """,
-                        (username_lower, pg_uid, eff_email),
-                    )
-                if emit_outbox:
-                    self._insert_outbox(
-                        conn,
-                        topic="vektor.user.clickstream.v1",
-                        partition_key=str(pg_uid),
-                        event_type="auth.user.registered",
-                        user_id=pg_uid,
-                        role=role,
-                        view="auth",
-                        payload={"username": username, "authProvider": auth_provider, "role": role},
-                    )
-                return pg_uid
-
-    def mirror_oauth_identity(self, provider: str, subject: str, pg_user_id: int, email: str | None) -> None:
-        with self._pool.connection() as conn:
-            with conn.transaction():
-                conn.execute(
-                    """
-                    INSERT INTO oltp.user_identities (provider, provider_subject, user_id, email)
-                    VALUES (%s, %s, %s, %s)
-                    ON CONFLICT (provider, provider_subject) DO NOTHING
-                    """,
-                    (provider, subject, pg_user_id, email),
-                )
-
     def authenticate(self, raw_login: str, raw_password: str) -> User | None:
         login_val = (raw_login or "").strip().lower()
         if not login_val or not isinstance(raw_password, str):
@@ -254,7 +153,7 @@ class PgAuthDocsMixin:
         with self._pool.connection() as conn:
             row = conn.execute(
                 """
-                SELECT id, username, password_hash, display_name, email, avatar_url, auth_provider, role
+                SELECT id, username, password_hash, display_name, email, avatar_url, auth_provider, role, roles, phone, contact_verified
                 FROM oltp.users
                 WHERE username_lower = %s OR (email_lower IS NOT NULL AND email_lower = %s)
                 """,
@@ -317,6 +216,72 @@ class PgAuthDocsMixin:
             link_user_id=link_user_id,
         )
         return raw_state
+
+    def upsert_oauth_state_by_key(
+        self,
+        raw_state: str,
+        provider: str,
+        code_verifier: str,
+        redirect_uri: str = "",
+        ttl_sec: int = 600,
+        *,
+        role: str = "student",
+        next_url: str = "/",
+        link_user_id: int | None = None,
+    ) -> None:
+        if not raw_state:
+            return
+        sh = hash_token(raw_state)
+        clean_role = validate_registration_role(role)
+        clean_next = str(next_url or "/").strip()[:256] or "/"
+        clean_link_uid = int(link_user_id) if link_user_id is not None else None
+        expires_at = _utc_now() + timedelta(seconds=max(30, int(ttl_sec)))
+        with self._pool.connection() as conn:
+            with conn.transaction():
+                conn.execute("DELETE FROM oltp.oauth_states WHERE expires_at <= NOW()")
+                conn.execute(
+                    """
+                    INSERT INTO oltp.oauth_states (
+                        state_hash, provider, code_verifier, redirect_uri, role, next_url, link_user_id, expires_at
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (state_hash) DO UPDATE SET
+                        provider = excluded.provider,
+                        code_verifier = excluded.code_verifier,
+                        redirect_uri = excluded.redirect_uri,
+                        role = excluded.role,
+                        next_url = excluded.next_url,
+                        link_user_id = excluded.link_user_id,
+                        expires_at = excluded.expires_at
+                    """,
+                    (sh, provider, code_verifier, redirect_uri, clean_role, clean_next, clean_link_uid, expires_at),
+                )
+
+    def get_oauth_state_data(self, raw_state: str, provider: str) -> dict[str, Any] | None:
+        if not raw_state:
+            return None
+        sh = hash_token(raw_state)
+        with self._pool.connection() as conn:
+            row = conn.execute(
+                """
+                SELECT code_verifier, redirect_uri, role, next_url, link_user_id, expires_at
+                FROM oltp.oauth_states
+                WHERE state_hash = %s AND provider = %s
+                """,
+                (sh, provider),
+            ).fetchone()
+        if not row or row["expires_at"] <= _utc_now():
+            return None
+        role_val = "tutor" if str(row.get("role") or "").strip().lower() == "tutor" else "student"
+        next_val = str(row.get("next_url") or "/").strip()[:256] or "/"
+        link_uid = int(row["link_user_id"]) if row.get("link_user_id") is not None else None
+        return {
+            "codeVerifier": str(row["code_verifier"]),
+            "redirectUri": str(row["redirect_uri"]),
+            "role": role_val,
+            "nextUrl": next_val,
+            "linkUserId": link_uid,
+        }
 
     def consume_oauth_state_data(self, raw_state: str, provider: str) -> dict[str, Any] | None:
         if not raw_state:
@@ -390,27 +355,35 @@ class PgAuthDocsMixin:
             with conn.transaction():
                 id_row = conn.execute(
                     """
-                    SELECT u.id, u.username, u.display_name, u.email, u.avatar_url, u.auth_provider, u.role
+                    SELECT u.id, u.username, u.display_name, u.email, u.avatar_url, u.auth_provider, u.role, u.roles, u.phone, u.contact_verified
                     FROM oltp.user_identities ui
                     JOIN oltp.users u ON u.id = ui.user_id
                     WHERE ui.provider = %s AND ui.provider_subject = %s
                     """,
                     (provider, subject),
                 ).fetchone()
+                is_phone_subj = bool(provider == "phone" or str(subject).startswith("phone:"))
+                subj_digits = re.sub(r"\D+", "", str(subject)) if is_phone_subj else ""
+                if len(subj_digits) == 11 and subj_digits.startswith("8"):
+                    subj_digits = "7" + subj_digits[1:]
+                subj_phone = f"+{subj_digits}" if subj_digits else ""
                 if id_row:
                     uid = int(id_row["id"])
                     next_display = clean_display or str(id_row["display_name"] or "")
                     next_avatar = clean_avatar or id_row["avatar_url"]
                     next_email = clean_email if (clean_email and email_verified) else id_row["email"]
                     next_email_lower = next_email.lower() if next_email else None
+                    next_phone = (str(id_row.get("phone") or "").strip() or subj_phone) if is_phone_subj else str(id_row.get("phone") or "")
+                    next_cv = True if is_phone_subj else bool(id_row.get("contact_verified") or False)
                     refreshed = conn.execute(
                         """
                         UPDATE oltp.users
-                        SET display_name = %s, avatar_url = %s, email = %s, email_lower = %s
+                        SET display_name = %s, avatar_url = %s, email = %s, email_lower = %s,
+                            phone = %s, contact_verified = %s
                         WHERE id = %s
-                        RETURNING id, username, display_name, email, avatar_url, auth_provider, role
+                        RETURNING id, username, display_name, email, avatar_url, auth_provider, role, roles, phone, contact_verified
                         """,
-                        (next_display, next_avatar, next_email, next_email_lower, uid),
+                        (next_display, next_avatar, next_email, next_email_lower, next_phone, next_cv, uid),
                     ).fetchone()
                     self._insert_outbox(
                         conn,
@@ -427,7 +400,7 @@ class PgAuthDocsMixin:
                 if email_lower and email_verified:
                     email_row = conn.execute(
                         """
-                        SELECT id, username, display_name, email, avatar_url, auth_provider, role
+                        SELECT id, username, display_name, email, avatar_url, auth_provider, role, roles, phone, contact_verified
                         FROM oltp.users
                         WHERE email_lower = %s
                         """,
@@ -442,7 +415,7 @@ class PgAuthDocsMixin:
                             UPDATE oltp.users
                             SET display_name = %s, avatar_url = %s
                             WHERE id = %s
-                            RETURNING id, username, display_name, email, avatar_url, auth_provider, role
+                            RETURNING id, username, display_name, email, avatar_url, auth_provider, role, roles, phone, contact_verified
                             """,
                             (next_display, next_avatar, uid),
                         ).fetchone()
@@ -475,19 +448,22 @@ class PgAuthDocsMixin:
                             403,
                         )
 
-                phone_digits = re.sub(r"\D+", "", subject) if provider in ("phone", "telegram") else ""
+                phone_digits = subj_digits or (re.sub(r"\D+", "", subject) if provider in ("phone", "telegram") else "")
                 phone_hint = f"u_{phone_digits[-4:]}" if len(phone_digits) >= 4 else ""
                 hint = (clean_email.split("@", 1)[0] if clean_email else "") or phone_hint or clean_display or "user"
                 username = self._generate_unique_username(conn, hint)
                 stored_email = clean_email if email_verified else None
                 stored_email_lower = email_lower if email_verified else None
+                init_phone = subj_phone if is_phone_subj else ""
+                init_cv = bool(is_phone_subj and subj_digits)
                 row = conn.execute(
                     """
                     INSERT INTO oltp.users (
                         username, username_lower, password_hash, display_name,
-                        email, email_lower, avatar_url, auth_provider, role
-                    ) VALUES (%s, %s, '', %s, %s, %s, %s, %s, %s)
-                    RETURNING id, username, display_name, email, avatar_url, auth_provider, role
+                        email, email_lower, avatar_url, auth_provider, role, roles,
+                        phone, contact_verified
+                    ) VALUES (%s, %s, '', %s, %s, %s, %s, %s, %s, ARRAY[%s]::text[], %s, %s)
+                    RETURNING id, username, display_name, email, avatar_url, auth_provider, role, roles, phone, contact_verified
                     """,
                     (
                         username,
@@ -498,6 +474,9 @@ class PgAuthDocsMixin:
                         clean_avatar,
                         provider,
                         clean_role,
+                        clean_role,
+                        init_phone,
+                        init_cv,
                     ),
                 ).fetchone()
                 uid = int(row["id"])
@@ -590,7 +569,7 @@ class PgAuthDocsMixin:
         with self._pool.connection() as conn:
             with conn.transaction():
                 u_row = conn.execute(
-                    "SELECT id, username, display_name, email, email_lower, avatar_url, auth_provider, role FROM oltp.users WHERE id = %s FOR UPDATE",
+                    "SELECT id, username, display_name, email, email_lower, avatar_url, auth_provider, role, roles, phone, contact_verified FROM oltp.users WHERE id = %s FOR UPDATE",
                     (uid,),
                 ).fetchone()
                 if not u_row:
@@ -643,7 +622,7 @@ class PgAuthDocsMixin:
                     conn.execute(f"UPDATE oltp.users SET {', '.join(sets)} WHERE id = %s", tuple(params))
 
                 refreshed = conn.execute(
-                    "SELECT id, username, display_name, email, avatar_url, auth_provider, role FROM oltp.users WHERE id = %s",
+                    "SELECT id, username, display_name, email, avatar_url, auth_provider, role, roles, phone, contact_verified FROM oltp.users WHERE id = %s",
                     (uid,),
                 ).fetchone()
                 self._insert_outbox(
@@ -655,6 +634,128 @@ class PgAuthDocsMixin:
                     role=str(refreshed.get("role") or "student"),
                     view="auth",
                     payload={"username": str(refreshed["username"]), "authProvider": prov, "action": "linked_explicit"},
+                )
+                return _row_to_user(refreshed)
+
+    def mark_phone_verified(
+        self,
+        user_id: int,
+        phone: str,
+        *,
+        phone_digits: str,
+        phone_country: str = "RU",
+        channel: str = "wa",
+    ) -> User:
+        """Серверно привязывает подтверждённый телефон к пользователю, запрещая дубли на других аккаунтах."""
+        uid = int(user_id)
+        digits = re.sub(r"\D+", "", str(phone_digits or ""))
+        if len(digits) == 11 and digits.startswith("8"):
+            digits = "7" + digits[1:]
+        if not (7 <= len(digits) <= 15):
+            raise StorageError("invalid_phone", "Введи корректный номер телефона.", 400)
+        clean_phone = (str(phone or "").strip() or f"+{digits}")[:32]
+        clean_country = (str(phone_country or "RU").strip().upper()[:12] or "RU")
+        ch_label = {"wa": "WhatsApp", "sms": "SMS", "tg": "Telegram", "direct": "Телефон"}.get(str(channel or "").strip().lower(), "Телефон")
+        subj = f"phone:{digits}"
+
+        with self._pool.connection() as conn:
+            with conn.transaction():
+                u_row = conn.execute(
+                    "SELECT id, role FROM oltp.users WHERE id = %s FOR UPDATE",
+                    (uid,),
+                ).fetchone()
+                if not u_row:
+                    raise StorageError("not_found", "Пользователь не найден.", 404)
+
+                dup_id = conn.execute(
+                    """
+                    SELECT user_id FROM oltp.user_identities
+                    WHERE provider IN ('phone', 'telegram') AND provider_subject = %s AND user_id <> %s
+                    LIMIT 1
+                    """,
+                    (subj, uid),
+                ).fetchone()
+                if dup_id:
+                    raise StorageError(
+                        "phone_already_linked",
+                        "Этот номер телефона уже привязан к другому аккаунту.",
+                        409,
+                    )
+                dup_user = conn.execute(
+                    """
+                    SELECT id FROM oltp.users
+                    WHERE contact_verified = TRUE
+                      AND id <> %s
+                      AND regexp_replace(COALESCE(phone, ''), '\\D', '', 'g') = %s
+                    LIMIT 1
+                    """,
+                    (uid, digits),
+                ).fetchone()
+                if dup_user:
+                    raise StorageError(
+                        "phone_already_linked",
+                        "Этот номер телефона уже привязан к другому аккаунту.",
+                        409,
+                    )
+
+                conn.execute(
+                    "DELETE FROM oltp.user_identities WHERE user_id = %s AND provider = 'phone' AND provider_subject <> %s",
+                    (uid, subj),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO oltp.user_identities (provider, provider_subject, user_id, email)
+                    VALUES ('phone', %s, %s, NULL)
+                    ON CONFLICT (provider, provider_subject) DO NOTHING
+                    """,
+                    (subj, uid),
+                )
+                refreshed = conn.execute(
+                    """
+                    UPDATE oltp.users
+                    SET phone = %s,
+                        phone_country = %s,
+                        contact_verified = TRUE
+                    WHERE id = %s
+                    RETURNING id, username, display_name, email, avatar_url, auth_provider, role, roles, phone, contact_verified
+                    """,
+                    (clean_phone, clean_country, uid),
+                ).fetchone()
+
+                doc_row = conn.execute(
+                    "SELECT data FROM oltp.docs WHERE user_id = %s AND name = 'profile' FOR UPDATE",
+                    (uid,),
+                ).fetchone()
+                cur_prof = doc_row["data"] if (doc_row and isinstance(doc_row["data"], dict)) else {}
+                next_prof = deep_merge(
+                    cur_prof,
+                    {
+                        "phone": clean_phone,
+                        "phoneCountry": clean_country,
+                        "contactVerified": True,
+                        "messengerContact": clean_phone,
+                        "messengerApp": ch_label,
+                    },
+                )
+                conn.execute(
+                    """
+                    INSERT INTO oltp.docs (user_id, name, data, updated_at)
+                    VALUES (%s, 'profile', %s, NOW())
+                    ON CONFLICT (user_id, name) DO UPDATE SET
+                        data = EXCLUDED.data,
+                        updated_at = NOW()
+                    """,
+                    (uid, Jsonb(next_prof)),
+                )
+                self._insert_outbox(
+                    conn,
+                    topic="vektor.user.clickstream.v1",
+                    partition_key=str(uid),
+                    event_type="auth.phone.verified",
+                    user_id=uid,
+                    role=str(refreshed.get("role") or "student"),
+                    view="auth",
+                    payload={"phoneDigitsTail": digits[-4:], "channel": channel},
                 )
                 return _row_to_user(refreshed)
 
@@ -685,7 +786,7 @@ class PgAuthDocsMixin:
         with self._pool.connection() as conn:
             row = conn.execute(
                 """
-                SELECT u.id, u.username, u.display_name, u.email, u.avatar_url, u.auth_provider, u.role, s.expires_at
+                SELECT u.id, u.username, u.display_name, u.email, u.avatar_url, u.auth_provider, u.role, u.roles, u.phone, u.contact_verified, s.expires_at
                 FROM oltp.sessions s
                 JOIN oltp.users u ON u.id = s.user_id
                 WHERE s.token_hash = %s
@@ -745,6 +846,19 @@ class PgAuthDocsMixin:
                 ).fetchone()
                 current = row["data"] if row and isinstance(row["data"], dict) else {}
                 merged = deep_merge(current, patch)
+                allow_phone_sync = True
+                if name == "profile":
+                    u_prof = conn.execute(
+                        "SELECT phone, contact_verified FROM oltp.users WHERE id = %s FOR UPDATE",
+                        (user_id,),
+                    ).fetchone()
+                    db_verified = bool(u_prof and u_prof.get("contact_verified"))
+                    db_phone = str((u_prof and u_prof.get("phone")) or "").strip()
+                    allow_phone_sync = not db_verified
+                    if db_verified or "contactVerified" in merged:
+                        merged["contactVerified"] = db_verified
+                    if db_verified and db_phone:
+                        merged["phone"] = db_phone
                 self._serialize_checked(merged, max_bytes)
                 conn.execute(
                     """
@@ -757,7 +871,9 @@ class PgAuthDocsMixin:
                     (user_id, name, Jsonb(merged)),
                 )
                 if name == "profile":
-                    self._sync_user_profile_from_doc(conn, user_id, merged, set(patch.keys()))
+                    self._sync_user_profile_from_doc(
+                        conn, user_id, merged, set(patch.keys()), allow_phone_sync=allow_phone_sync
+                    )
                 self._insert_outbox(
                     conn,
                     topic=topic,
@@ -775,8 +891,23 @@ class PgAuthDocsMixin:
             raise StorageError("invalid_body", "Ожидался JSON-объект.", 400)
         self._serialize_checked(data, max_bytes)
         topic, role, view = _doc_outbox_meta(name)
+        stored_data = dict(data)
         with self._pool.connection() as conn:
             with conn.transaction():
+                allow_phone_sync = True
+                if name == "profile":
+                    u_prof = conn.execute(
+                        "SELECT phone, contact_verified FROM oltp.users WHERE id = %s FOR UPDATE",
+                        (user_id,),
+                    ).fetchone()
+                    db_verified = bool(u_prof and u_prof.get("contact_verified"))
+                    db_phone = str((u_prof and u_prof.get("phone")) or "").strip()
+                    allow_phone_sync = not db_verified
+                    if db_verified or "contactVerified" in stored_data:
+                        stored_data["contactVerified"] = db_verified
+                    if db_verified and db_phone:
+                        stored_data["phone"] = db_phone
+                self._serialize_checked(stored_data, max_bytes)
                 conn.execute(
                     """
                     INSERT INTO oltp.docs (user_id, name, data, updated_at)
@@ -785,10 +916,12 @@ class PgAuthDocsMixin:
                         data = EXCLUDED.data,
                         updated_at = NOW()
                     """,
-                    (user_id, name, Jsonb(data)),
+                    (user_id, name, Jsonb(stored_data)),
                 )
                 if name == "profile":
-                    self._sync_user_profile_from_doc(conn, user_id, data, set(data.keys()))
+                    self._sync_user_profile_from_doc(
+                        conn, user_id, stored_data, set(stored_data.keys()), allow_phone_sync=allow_phone_sync
+                    )
                 self._insert_outbox(
                     conn,
                     topic=topic,
@@ -816,7 +949,7 @@ class PgAuthDocsMixin:
         with self._pool.connection() as conn:
             u = conn.execute(
                 """
-                SELECT id, username, display_name, email, avatar_url, auth_provider, role,
+                SELECT id, username, display_name, email, avatar_url, auth_provider, role, roles,
                        phone, phone_country, city, grade, goal, contact_verified, created_at
                 FROM oltp.users WHERE id = %s
                 """,
@@ -906,6 +1039,7 @@ class PgAuthDocsMixin:
                 "avatarUrl": u["avatar_url"],
                 "authProvider": str(u["auth_provider"] or "local"),
                 "role": str(u["role"] or "student"),
+                "roles": list(u["roles"]) if isinstance(u.get("roles"), (list, tuple)) and u.get("roles") else [str(u["role"] or "student")],
                 "phone": str(u["phone"] or ""),
                 "phoneCountry": str(u["phone_country"] or "RU"),
                 "city": str(u["city"] or ""),

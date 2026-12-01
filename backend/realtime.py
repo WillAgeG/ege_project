@@ -282,7 +282,7 @@ class RealtimeBroker:
                     conn.execute(f"LISTEN {safe_ch}")
                     self._pg_listener_connected = True
                     self._pg_listener_error = None
-                    for notify in conn.notifies(timeout=2.0):
+                    for notify in conn.notifies(timeout=0.25):
                         if self._pg_listener_stop.is_set():
                             break
                         if notify is not None and getattr(notify, "payload", None):
@@ -300,7 +300,7 @@ class RealtimeBroker:
                         except Exception:
                             pass
                 if not self._pg_listener_stop.is_set():
-                    self._pg_listener_stop.wait(2.0)
+                    self._pg_listener_stop.wait(0.5)
 
         t = threading.Thread(target=_worker, name="vektor-rt-pg-listen", daemon=True)
         self._pg_listener_thread = t

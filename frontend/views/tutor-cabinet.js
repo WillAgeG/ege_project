@@ -228,20 +228,125 @@
     </article>`;
   }
 
+  let _slotPaintBound = false;
+  let _slotPaintSuppressClickUntil = 0;
+
+  function commitProfileSlots(st, p, rtSummary, toastMsg) {
+    syncProfileMirror(st);
+    syncPublishedTutor(st);
+    saveState();
+    if (!st.creatingSearchProfile && typeof isServerProfileId === "function" && isServerProfileId(p.id)) {
+      if (typeof persistTutorProfileToServer === "function") persistTutorProfileToServer(st, p, { silent: true });
+    }
+    publishRtUpdate("calendar.slot.updated", "Обновлено окно в расписании", rtSummary, { tutorId: p.id || "" });
+    syncTutorCalendar(st);
+    if (toastMsg && typeof getCtx().toast === "function") getCtx().toast(toastMsg);
+    if (typeof getCtx().scheduleRender === "function") getCtx().scheduleRender();
+  }
+
+  function ensureSlotPaintBound() {
+    if (_slotPaintBound || typeof document === "undefined" || typeof document.addEventListener !== "function") return;
+    _slotPaintBound = true;
+    let drag = null;
+    const setBtnPreview = (btn, on) => {
+      if (!btn || !btn.classList) return;
+      btn.classList.toggle("on", Boolean(on));
+      if (typeof btn.setAttribute === "function") btn.setAttribute("aria-pressed", on ? "true" : "false");
+      if (typeof btn.querySelector === "function") {
+        const cnt = btn.querySelector(".hr-cnt");
+        if (cnt) cnt.textContent = on ? "✓" : "—";
+      }
+    };
+    const findHrBtn = (ev) => {
+      let node = null;
+      if (typeof document.elementFromPoint === "function" && Number.isFinite(ev.clientX) && Number.isFinite(ev.clientY)) {
+        node = document.elementFromPoint(ev.clientX, ev.clientY);
+      }
+      if (!node) node = ev.target;
+      if (!node || typeof node.closest !== "function") return null;
+      const box = node.closest("#tc-sp-slots-box");
+      if (!box) return null;
+      return node.closest('.hr-cir[data-a="tc-slot-toggle"]');
+    };
+    document.addEventListener("pointerdown", (e) => {
+      if (e.button !== undefined && e.button !== 0) return;
+      const btn = findHrBtn(e);
+      if (!btn || !btn.dataset || !btn.dataset.hour) return;
+      drag = {
+        active: true,
+        dragged: false,
+        targetOn: !btn.classList.contains("on"),
+        startHour: String(btn.dataset.hour),
+        hours: new Set([String(btn.dataset.hour)]),
+        startBtn: btn
+      };
+    });
+    document.addEventListener("pointermove", (e) => {
+      if (!drag || !drag.active) return;
+      const btn = findHrBtn(e);
+      if (!btn || !btn.dataset || !btn.dataset.hour) return;
+      const h = String(btn.dataset.hour);
+      if (!drag.dragged && h === drag.startHour) return;
+      if (!drag.dragged) {
+        drag.dragged = true;
+        setBtnPreview(drag.startBtn, drag.targetOn);
+      }
+      if (!drag.hours.has(h)) drag.hours.add(h);
+      setBtnPreview(btn, drag.targetOn);
+    });
+    const finishDrag = () => {
+      if (!drag || !drag.active) {
+        drag = null;
+        return;
+      }
+      const cur = drag;
+      drag = null;
+      if (!cur.dragged || !cur.hours.size) return;
+      _slotPaintSuppressClickUntil = Date.now() + 120;
+      const st = tState();
+      const dow = st.activeDow || "6";
+      const p = getEditingSearchProfile(st);
+      p.slots = normalizeSlotsMap(p.slots);
+      const set = new Set(Array.isArray(p.slots[dow]) ? p.slots[dow] : []);
+      cur.hours.forEach((h) => {
+        if (cur.targetOn) set.add(h);
+        else set.delete(h);
+      });
+      p.slots[dow] = Array.from(set).sort();
+      commitProfileSlots(st, p, `${dow}: ${p.slots[dow].length} ч`);
+    };
+    document.addEventListener("pointerup", finishDrag);
+    document.addEventListener("pointercancel", finishDrag);
+    document.addEventListener("click", (e) => {
+      if (Date.now() < _slotPaintSuppressClickUntil && e.target && typeof e.target.closest === "function" && e.target.closest('#tc-sp-slots-box .hr-cir[data-a="tc-slot-toggle"]')) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    }, true);
+  }
+
   function renderSlotsPanelHTML(st, TDATA, sp) {
+    ensureSlotPaintBound();
     const targetSp = sp || getEditingSearchProfile(st);
     const activeDayObj = DAY_LIST.find((d) => d.dow === st.activeDow) || DAY_LIST[5];
     const slotsMap = normalizeSlotsMap(targetSp && targetSp.slots);
     const daySlots = Array.isArray(slotsMap[activeDayObj.dow]) ? slotsMap[activeDayObj.dow] : [];
     const totalSlotsCount = countSlots(slotsMap);
     const hours = Array.isArray(HOURS_24) && HOURS_24.length ? HOURS_24 : Array.from({ length: 24 }, (_, h) => `${String(h).padStart(2, "0")}:00`);
+    const MORNING_HRS = ["08:00", "09:00", "10:00", "11:00", "12:00"];
+    const AFTERNOON_HRS = ["13:00", "14:00", "15:00", "16:00", "17:00"];
+    const EVENING_HRS = ["18:00", "19:00", "20:00", "21:00", "22:00"];
+    const hasAll = (arr) => arr.every((h) => daySlots.includes(h));
+    const isDayAll = hours.length > 0 && daySlots.length >= hours.length;
+    const isWeekAll = totalSlotsCount >= hours.length * DAY_LIST.length;
+    const wdShort = activeDayObj.wd;
     return `<div class="stack tc-sp-slots-box" id="tc-sp-slots-box" role="region" aria-label="Свободные окна профиля 00:00–23:00">
       <div class="row between" style="gap:8px;flex-wrap:wrap;align-items:center">
         <div>
           <div class="eyebrow">4. Свободные окна профиля · 00:00–23:00</div>
           <h3 class="h2">Свободные окна (${totalSlotsCount})</h3>
         </div>
-        <span class="chip accent num">${esc(activeDayObj.wd)}: ${daySlots.length} ч</span>
+        <span class="chip accent num">${esc(wdShort)}: ${daySlots.length} ч</span>
       </div>
       <div class="cal-days is-7days" aria-label="День недели">
         ${DAY_LIST.map((d) => {
@@ -253,6 +358,23 @@
           </button>`;
         }).join("")}
       </div>
+      <div class="tc-slots-toolbar" role="group" aria-label="Быстрый выбор окон">
+        <div class="tc-slots-tool-row">
+          <span class="tc-slots-tool-lbl">На ${esc(wdShort)}:</span>
+          <button type="button" class="tc-slot-preset${isDayAll ? " on" : ""}" data-a="tc-slot-bulk" data-mode="day-all">Весь день</button>
+          <button type="button" class="tc-slot-preset${hasAll(MORNING_HRS) ? " on" : ""}" data-a="tc-slot-bulk" data-mode="day-morning">Утро 08–12</button>
+          <button type="button" class="tc-slot-preset${hasAll(AFTERNOON_HRS) ? " on" : ""}" data-a="tc-slot-bulk" data-mode="day-afternoon">День 13–17</button>
+          <button type="button" class="tc-slot-preset${hasAll(EVENING_HRS) ? " on" : ""}" data-a="tc-slot-bulk" data-mode="day-evening">Вечер 18–22</button>
+          <button type="button" class="tc-slot-preset is-danger" data-a="tc-slot-bulk" data-mode="day-clear"${daySlots.length ? "" : " disabled"}>Очистить</button>
+        </div>
+        <div class="tc-slots-tool-row">
+          <span class="tc-slots-tool-lbl">На неделю:</span>
+          <button type="button" class="tc-slot-preset" data-a="tc-slot-bulk" data-mode="copy-all"${daySlots.length ? "" : " disabled"}>Как в ${esc(wdShort)} → все дни</button>
+          <button type="button" class="tc-slot-preset" data-a="tc-slot-bulk" data-mode="copy-weekdays"${daySlots.length ? "" : " disabled"}>Как в ${esc(wdShort)} → Пн–Пт</button>
+          <button type="button" class="tc-slot-preset${isWeekAll ? " on" : ""}" data-a="tc-slot-bulk" data-mode="week-all">Вся неделя 24/7</button>
+          <button type="button" class="tc-slot-preset is-danger" data-a="tc-slot-bulk" data-mode="week-clear"${totalSlotsCount ? "" : " disabled"}>Сбросить всё</button>
+        </div>
+      </div>
       <div class="hour-circles" aria-label="Часы на день">
         ${hours.map((h) => {
           const on = daySlots.includes(h);
@@ -262,7 +384,7 @@
           </button>`;
         }).join("")}
       </div>
-      <span class="small muted">Слоты относятся к этому профилю поиска. Нажмите на час, чтобы открыть или закрыть запись на ${esc(activeDayObj.full.toLowerCase())}.</span>
+      <span class="small muted">Нажмите или проведите мышкой по часам, чтобы быстро отметить интервал на ${esc(activeDayObj.full.toLowerCase())}.</span>
     </div>`;
   }
 
@@ -329,7 +451,6 @@
         <span>${isProd ? "Сбросьте фильтр или обновите список заявок." : "Сбросьте фильтр или обновите пример заявок."}</span>
         <div class="row" style="gap:8px;flex-wrap:wrap;justify-content:center">
           <button type="button" class="btn soft sm" data-a="tc-req-tbl-filter" data-v="all">Показать все заявки</button>
-          ${isProd ? "" : `<button type="button" class="btn ghost sm" data-a="tc-reset-demo">Сбросить демо</button>`}
         </div>
       </div>`;
     }
@@ -422,44 +543,73 @@
     const canUnlinkTg = Boolean(tgLinked && (tgBotConnected || hasManualTg || !tgOAuthLinked));
     const tgBotUsername = String(ctxStore.telegramBotUsername || "").trim().replace(/^@+/, "");
     const canLinkTgBot = Boolean(ctxStore.backend && ctxStore.user && tgBotUsername && EGE.api && EGE.api.telegram);
+    const ctxMkt = typeof getCtx().mkt === "function" ? getCtx().mkt() : null;
+    const vc = ctxMkt && ctxMkt.verifiedContact;
+    const authed = Boolean(ctxStore.backend && ctxStore.user);
+    const heroPhoto = acc.photo
+      ? String(acc.photo)
+      : (acc.hasPhoto === false && !profDoc.photo ? "" : String(profDoc.photo || (ctxUser && ctxUser.avatarUrl) || ""));
+    const heroName = String((ctxUser && (!acc.name || acc.name === "Анна Соколова"))
+      ? (profDoc.name || ctxUser.displayName || ctxUser.username || acc.name || "Преподаватель")
+      : (acc.name || profDoc.name || (ctxUser && (ctxUser.displayName || ctxUser.username)) || "Преподаватель")).trim() || "Преподаватель";
+    const curTzOpt = TZ_OPTIONS.find((tz) => tz.id === (acc.timezone || "UTC+3"));
+    const heroSub = (curTzOpt && curTzOpt.label) || String(acc.city || acc.timezone || "Москва, Стамбул (UTC+3)");
+    const heroAvatarEl = heroPhoto
+      ? `<img class="stu-profile-avatar" src="${esc(heroPhoto)}" alt="Фото профиля">`
+      : `<span class="stu-profile-avatar is-fallback" aria-hidden="true">${esc(initials(heroName || "П"))}</span>`;
 
     const accountSectionHTML = `<section class="stack tc-account-section" id="tc-account-section">
-      <div class="tc-photo-row">
-        <div class="tc-photo-top">
-          ${avHTML}
-          <div class="stack" style="gap:4px;min-width:0">
-            <b>${accPhoto ? "Фото загружено в аккаунт" : "Сейчас отображается «Без фото»"}</b>
-            <span class="small muted">Загрузите своё фото — оно обновится во всех ваших анкетах в поиске, либо выберите «Без фото».</span>
+      <section class="card stu-hero-card" aria-label="Карточка профиля">
+        <div class="stu-hero-top">
+          <label class="stu-avatar-trigger" for="tc-photo-file" title="${heroPhoto ? "Изменить фото" : "Добавить фото"}">
+            ${heroAvatarEl}
+            <span class="stu-avatar-cam" aria-hidden="true">${icon("upload")}</span>
+          </label>
+          <div class="stu-hero-meta">
+            <h2 class="stu-hero-name">${esc(heroName)}</h2>
+            <div class="stu-hero-sub small muted">${esc(heroSub)}</div>
+            <div class="stu-profile-head-chips">
+              <span class="chip gold">Преподаватель</span>
+              ${vc && vc.value ? `<span class="chip good">Телефон подтверждён ✓</span>` : ""}
+            </div>
           </div>
         </div>
-        <div class="tc-photo-actions">
-          <label class="btn soft sm" for="tc-photo-file" style="cursor:pointer">${icon("upload")}<span>Загрузить фото</span></label>
-          <input type="file" id="tc-photo-file" accept="image/*" data-tc-photo="1" class="sr">
-          <button type="button" class="btn ghost sm" data-a="tc-photo-clear"${accPhoto ? "" : " disabled"}>Без фото</button>
+        <div class="stu-hero-foot">
+          <label class="btn soft sm stu-photo-btn" for="tc-photo-file" style="cursor:pointer">${icon("upload")}<span>${heroPhoto ? "Изменить фото" : "Добавить фото"}</span></label>
+          <input type="file" id="tc-photo-file" accept="image/*" data-tc-photo="1" hidden>
+          <button type="button" class="btn ${st.accountEditOpen ? "ghost" : ""} sm stu-edit-acc-btn" data-a="tc-account-edit" aria-expanded="${st.accountEditOpen ? "true" : "false"}">${icon("sliders")}<span>${st.accountEditOpen ? "Свернуть" : "Редактировать"}</span></button>
+          ${heroPhoto ? `<button type="button" class="btn ghost sm" data-a="tc-photo-clear">Удалить фото</button>` : ""}
+          ${authed ? `<button type="button" class="btn ghost sm stu-hero-logout-btn tc-prof-logout-btn" data-a="auth-logout">${icon("logout")}<span>Выйти</span></button>` : ""}
         </div>
-      </div>
+        ${st.accountEditOpen ? `<div class="stu-acc-edit-form" id="tc-account-edit-form">
+          <fieldset class="stu-notch-field">
+            <legend><label for="tc-hh-name">Имя и фамилия</label></legend>
+            <input class="stu-notch-input" id="tc-hh-name" name="name" data-tc="name" value="${esc(heroName)}" maxlength="48" placeholder="${isDevDemoMode() ? "Анна Соколова" : "Имя и фамилия"}">
+          </fieldset>
+          <fieldset class="stu-notch-field is-select">
+            <legend>Часовой пояс (UTC)</legend>
+            ${typeof hhSelectHTML === "function"
+              ? hhSelectHTML({
+                  id: "tc-timezone",
+                  options: TZ_OPTIONS,
+                  value: acc.timezone || "UTC+3",
+                  open: !!st.tzMenuOpen,
+                  toggleAction: "tc-tz-toggle",
+                  pickAction: "tc-tz-pick",
+                  ariaLabel: "Часовой пояс"
+                })
+              : `<select class="stu-notch-select" id="tc-timezone" data-tc="timezone">${TZ_OPTIONS.map((tz) => `<option value="${esc(tz.id)}"${(acc.timezone || "UTC+3") === tz.id ? " selected" : ""}>${esc(tz.label)}</option>`).join("")}</select>`}
+          </fieldset>
+          <div class="stu-acc-edit-actions">
+            <button type="button" class="btn sm" data-a="tc-account-edit-save">${icon("check")}<span>Сохранить аккаунт</span></button>
+            <button type="button" class="btn ghost sm" data-a="tc-account-edit-cancel">Отмена</button>
+          </div>
+        </div>` : ""}
+      </section>
 
-      <fieldset class="stu-notch-field">
-        <legend><label for="tc-hh-name">Имя и фамилия</label></legend>
-        <input class="stu-notch-input" id="tc-hh-name" name="name" data-tc="name" value="${esc(acc.name)}" maxlength="48" placeholder="${isDevDemoMode() ? "Анна Соколова" : "Имя и фамилия"}">
-      </fieldset>
+      ${EGE.ui && typeof EGE.ui.workspaceModeCardHTML === "function" ? EGE.ui.workspaceModeCardHTML() : ""}
 
-      <fieldset class="stu-notch-field is-select">
-        <legend>Часовой пояс (UTC)</legend>
-        ${typeof hhSelectHTML === "function"
-          ? hhSelectHTML({
-              id: "tc-timezone",
-              options: TZ_OPTIONS,
-              value: acc.timezone || "UTC+3",
-              open: !!st.tzMenuOpen,
-              toggleAction: "tc-tz-toggle",
-              pickAction: "tc-tz-pick",
-              ariaLabel: "Часовой пояс"
-            })
-          : `<select class="stu-notch-select" id="tc-timezone" data-tc="timezone">${TZ_OPTIONS.map((tz) => `<option value="${esc(tz.id)}"${(acc.timezone || "UTC+3") === tz.id ? " selected" : ""}>${esc(tz.label)}</option>`).join("")}</select>`}
-      </fieldset>
-
-      <div class="tc-messengers-box stu-linked-card" id="tc-linked-accounts" role="group" aria-label="Привязанные аккаунты">
+      <section class="card pad stu-linked-card tc-messengers-box" id="tc-linked-accounts" role="group" aria-label="Привязанные аккаунты">
         <h2 class="h2">Привязанные аккаунты</h2>
         <div class="stu-link-list tc-link-list">
           <div class="stu-link-row${googleLinked ? " is-linked" : ""}${!googleLinked && openCh === "google" ? " is-editing" : ""}" data-ch="google">
@@ -549,7 +699,7 @@
             </div>
           </div>` : ""}
         </div>
-      </div>
+      </section>
     </section>`;
 
     const activeSubjLabel = subjectNameOf(p.subjects && p.subjects.length ? p.subjects : [p.subject || "bio"]);
@@ -1277,7 +1427,15 @@
       ? mApi.filterThreads(baseThreads, q)
       : baseThreads;
 
-    const supportTh = (!isFavMode && mApi && typeof mApi.getSupportThread === "function")
+    const isAdminSite = Boolean(typeof window !== "undefined" && window.EGE_HOST && window.EGE_HOST.site === "admin");
+    const adminSupportThreads = (isAdminSite && !isFavMode && mApi && typeof mApi.listAdminSupportThreads === "function")
+      ? mApi.listAdminSupportThreads()
+      : [];
+    const visibleAdminSupport = (q && mApi && typeof mApi.filterThreads === "function")
+      ? mApi.filterThreads(adminSupportThreads, q)
+      : adminSupportThreads;
+
+    const supportTh = (!isAdminSite && !isFavMode && mApi && typeof mApi.getSupportThread === "function")
       ? mApi.getSupportThread()
       : null;
     const showSupport = Boolean(
@@ -1285,12 +1443,17 @@
     );
 
     const activeTid = mApi && typeof mApi.getActiveThreadId === "function" ? mApi.getActiveThreadId() : "";
+    const activeAdminSup = (isAdminSite && activeTid && !isFavMode)
+      ? (visibleAdminSupport.find((t) => t.threadId === activeTid) || adminSupportThreads.find((t) => t.threadId === activeTid) || null)
+      : null;
     const isSupportActive = Boolean(
-      activeTid && showSupport && supportTh && mApi && typeof mApi.isSupportThread === "function" && mApi.isSupportThread(activeTid)
+      activeAdminSup || (activeTid && showSupport && supportTh && mApi && typeof mApi.isSupportThread === "function" && mApi.isSupportThread(activeTid))
     );
-    let selectedThread = isSupportActive
-      ? supportTh
-      : (activeTid ? visibleThreads.find((t) => t.threadId === activeTid) : null);
+    let selectedThread = activeAdminSup
+      ? activeAdminSup
+      : (isSupportActive
+        ? supportTh
+        : (activeTid ? visibleThreads.find((t) => t.threadId === activeTid) : null));
     let selectedGroup = st.activeGroupKey ? visibleGroups.find((g) => g.key === st.activeGroupKey) : null;
     let resolvedKind = "";
 
@@ -1303,7 +1466,10 @@
     } else if (!st.allActiveKind && selectedGroup) {
       resolvedKind = "group";
     } else if (!isMobile) {
-      if (visibleThreads.length) {
+      if (isAdminSite && visibleAdminSupport.length) {
+        selectedThread = selectedThread || visibleAdminSupport[0];
+        resolvedKind = "student";
+      } else if (visibleThreads.length) {
         selectedThread = selectedThread || visibleThreads[0];
         resolvedKind = "student";
       } else if (visibleGroups.length) {
@@ -1319,16 +1485,19 @@
     const activeGroupKey = resolvedKind === "group" && selectedGroup ? selectedGroup.key : "";
     const hasActive = Boolean(resolvedKind);
 
-    const supportItemHTML = (showSupport && supportTh && mApi && typeof mApi.renderThreadItemHTML === "function")
-      ? mApi.renderThreadItemHTML(supportTh, activeThreadId, true, "tc-tg-open-thread")
+    const adminSupportItemsHTML = (visibleAdminSupport.length && mApi && typeof mApi.renderThreadItemHTML === "function")
+      ? visibleAdminSupport.map((th) => mApi.renderThreadItemHTML(th, activeThreadId, true, "tc-tg-open-thread")).join("")
       : "";
+    const supportItemHTML = adminSupportItemsHTML || ((showSupport && supportTh && mApi && typeof mApi.renderThreadItemHTML === "function")
+      ? mApi.renderThreadItemHTML(supportTh, activeThreadId, true, "tc-tg-open-thread")
+      : "");
     const groupItemsHTML = visibleGroups.map((g) => renderGroupItemHTML(g, g.key === activeGroupKey, favGroups.includes(g.key), mApi)).join("");
     const threadItemsHTML = visibleThreads.map((th) => (
       mApi && typeof mApi.renderThreadItemHTML === "function"
         ? mApi.renderThreadItemHTML(th, activeThreadId, true, "tc-tg-open-thread")
         : ""
     )).join("");
-    const hasAnyVisible = showSupport || visibleGroups.length > 0 || visibleThreads.length > 0;
+    const hasAnyVisible = visibleAdminSupport.length > 0 || showSupport || visibleGroups.length > 0 || visibleThreads.length > 0;
 
     const emptySidebarHTML = isFavMode
       ? `<div class="empty"><b>В избранном пока пусто</b><span>Нажмите ☆ в чате ученика или рядом с группой, чтобы закрепить диалог здесь.</span><button type="button" class="btn sm" data-a="tc-comm-mode" data-v="all">Все чаты</button></div>`
@@ -1370,8 +1539,67 @@
     });
   }
 
+  function renderCommSupportAdminHTML(st, mApi) {
+    const isMobile = typeof window !== "undefined" && window.innerWidth > 0 && window.innerWidth <= 899;
+    const allSup = mApi && typeof mApi.listAdminSupportThreads === "function" ? mApi.listAdminSupportThreads() : [];
+    const supFilter = st.supStatusFilter || "all";
+    const supQuery = String(st.supSearchQuery || "").trim().toLowerCase();
+    const byStatus = allSup.filter((t) => {
+      if (!t) return false;
+      if (supFilter === "open") return t.supportStatus === "open" || t.supportStatus === "in_progress";
+      if (supFilter === "resolved") return t.supportStatus === "resolved" || t.supportStatus === "closed";
+      return true;
+    });
+    const visibleSup = (supQuery && mApi && typeof mApi.filterThreads === "function")
+      ? mApi.filterThreads(byStatus, supQuery)
+      : byStatus;
+    const activeTid = mApi && typeof mApi.getActiveThreadId === "function" ? mApi.getActiveThreadId() : "";
+    let selectedSup = (activeTid && mApi && typeof mApi.isAdminSupportThread === "function" && mApi.isAdminSupportThread(activeTid))
+      ? (visibleSup.find((t) => t.threadId === activeTid) || allSup.find((t) => t.threadId === activeTid) || null)
+      : null;
+    if (!selectedSup && !isMobile && visibleSup.length) {
+      selectedSup = visibleSup[0];
+    }
+    const activeSupId = selectedSup ? selectedSup.threadId : "";
+    const hasActive = Boolean(selectedSup);
+
+    const filterPillsHTML = `<div class="mc-sup-filters" role="group" aria-label="Статус обращений">
+      ${[["all", "Все"], ["open", "Открытые"], ["resolved", "Решённые"]].map(([val, lbl]) => `<button type="button" class="mc-sup-filter-btn" data-a="tc-sup-filter" data-v="${val}" aria-pressed="${supFilter === val ? "true" : "false"}">${lbl}</button>`).join("")}
+    </div>`;
+
+    const sidebarHTML = `<div class="comm-chat-sidebar tc-tg-unified-sidebar">
+      <div class="mc-search-wrap">
+        <span class="mc-search-ico">${icon("search")}</span>
+        <input class="input mc-search-inp" id="tc-sup-search" data-tc="sup-search" type="search" autocomplete="off" placeholder="Поиск по коду или имени…" value="${esc(st.supSearchQuery || "")}">
+      </div>
+      ${filterPillsHTML}
+      ${visibleSup.length
+        ? `<div class="mc-thread-list is-full tc-tg-list">${visibleSup.map((th) => mApi.renderThreadItemHTML(th, activeSupId, true, "tc-tg-open-thread")).join("")}</div>`
+        : `<div class="empty"><b>Обращений в техподдержку нет</b><span>Когда пользователи напишут в техподдержку, диалоги появятся здесь с кодом и именем.</span></div>`}
+    </div>`;
+
+    const paneHTML = selectedSup && mApi && typeof mApi.renderCommPaneHTML === "function"
+      ? mApi.renderCommPaneHTML(selectedSup, visibleSup, "tutor", { backAction: "tc-tg-back", openAction: "tc-tg-open-thread" })
+      : `<div class="comm-chat-pane is-empty">
+          <div class="empty"><b>Выберите обращение слева</b><span>У каждого диалога отображается код обращения и имя пользователя, чтобы отвечать точно адресату.</span></div>
+        </div>`;
+
+    const lightboxHTML = mApi && typeof mApi.renderLightboxHTML === "function" ? mApi.renderLightboxHTML(true) : "";
+    return renderCommGridSectionHTML({
+      id: "tc-comm-support",
+      extraCls: "tc-tg-unified-grid",
+      label: "Техподдержка",
+      hasActive,
+      sidebarHTML,
+      paneHTML,
+      afterHTML: lightboxHTML,
+      mApi
+    });
+  }
+
   function renderCommTab(st) {
     const cur = st || tState();
+    const isAdminSite = Boolean(typeof window !== "undefined" && window.EGE_HOST && window.EGE_HOST.site === "admin");
     const groups = (EGE.views && EGE.views.teacherAgent && typeof EGE.views.teacherAgent.getGroupsCatalog === "function")
       ? EGE.views.teacherAgent.getGroupsCatalog()
       : [];
@@ -1379,32 +1607,52 @@
     if (mApi && typeof mApi.hydrateFromBackend === "function") {
       mApi.hydrateFromBackend(false);
     }
-    const validModes = ["all", "students", "groups", "fav", "unread"];
+    const validModes = isAdminSite
+      ? ["support", "all", "students", "groups", "fav", "unread"]
+      : ["all", "students", "groups", "fav", "unread"];
     const commMode = validModes.includes(cur.commMode) ? cur.commMode : "students";
     const threads = mApi && typeof mApi.listThreads === "function" ? mApi.listThreads() : [];
+    const supportThreads = (isAdminSite && mApi && typeof mApi.listAdminSupportThreads === "function")
+      ? mApi.listAdminSupportThreads()
+      : [];
+    const unreadSupportCount = (isAdminSite && mApi && typeof mApi.getAdminSupportUnreadCount === "function")
+      ? Math.max(0, Number(mApi.getAdminSupportUnreadCount() || 0))
+      : 0;
+    const openSupportCount = supportThreads.filter((t) => t && (t.supportStatus === "open" || t.supportStatus === "in_progress")).length;
     const unreadThreadsCount = threads.filter((t) => t && Math.max(0, Number(t.unreadCount || 0)) > 0).length;
     const unreadGroupsCount = groups.filter((g) => g && Math.max(0, Number(g.unreadCount || 0)) > 0).length;
-    const unreadAllCount = unreadThreadsCount + unreadGroupsCount;
+    const unreadAllCount = unreadThreadsCount + unreadGroupsCount + unreadSupportCount;
     const favGroups = Array.isArray(cur.favoriteGroups) ? cur.favoriteGroups : [];
     const favThreads = Array.isArray(cur.favoriteThreads) ? cur.favoriteThreads : [];
     const unreadFavCount =
       groups.filter((g) => g && favGroups.includes(g.key) && Math.max(0, Number(g.unreadCount || 0)) > 0).length +
       threads.filter((t) => t && favThreads.includes(t.threadId) && Math.max(0, Number(t.unreadCount || 0)) > 0).length;
 
-    const folders = [
-      { id: "all", label: "Все чаты", ico: "all", count: unreadAllCount, accent: unreadAllCount > 0 },
-      { id: "students", label: "Ученики", ico: "students", count: unreadThreadsCount, accent: unreadThreadsCount > 0 },
-      { id: "groups", label: "Группы", ico: "groups", count: unreadGroupsCount, accent: unreadGroupsCount > 0 },
-      { id: "fav", label: "Избранное", ico: "fav", count: unreadFavCount, accent: unreadFavCount > 0 },
-      { id: "unread", label: "Непрочитанные", ico: "unread", count: unreadAllCount, accent: unreadAllCount > 0 }
-    ];
+    const folders = isAdminSite
+      ? [
+          { id: "support", label: "Поддержка", ico: "support", count: unreadSupportCount || openSupportCount, accent: (unreadSupportCount || openSupportCount) > 0 },
+          { id: "all", label: "Все чаты", ico: "all", count: unreadAllCount, accent: unreadAllCount > 0 },
+          { id: "students", label: "Ученики", ico: "students", count: unreadThreadsCount, accent: unreadThreadsCount > 0 },
+          { id: "groups", label: "Группы", ico: "groups", count: unreadGroupsCount, accent: unreadGroupsCount > 0 },
+          { id: "fav", label: "Избранное", ico: "fav", count: unreadFavCount, accent: unreadFavCount > 0 },
+          { id: "unread", label: "Непрочитанные", ico: "unread", count: unreadAllCount, accent: unreadAllCount > 0 }
+        ]
+      : [
+          { id: "all", label: "Все чаты", ico: "all", count: unreadAllCount, accent: unreadAllCount > 0 },
+          { id: "students", label: "Ученики", ico: "students", count: unreadThreadsCount, accent: unreadThreadsCount > 0 },
+          { id: "groups", label: "Группы", ico: "groups", count: unreadGroupsCount, accent: unreadGroupsCount > 0 },
+          { id: "fav", label: "Избранное", ico: "fav", count: unreadFavCount, accent: unreadFavCount > 0 },
+          { id: "unread", label: "Непрочитанные", ico: "unread", count: unreadAllCount, accent: unreadAllCount > 0 }
+        ];
 
     const railHTML = mApi && typeof mApi.renderTgFolderRailHTML === "function"
       ? mApi.renderTgFolderRailHTML({ folders, activeId: commMode, action: "tc-comm-mode", attrName: "data-v" })
       : "";
 
     let mainHTML = "";
-    if (commMode === "groups") {
+    if (isAdminSite && commMode === "support") {
+      mainHTML = renderCommSupportAdminHTML(cur, mApi);
+    } else if (commMode === "groups") {
       mainHTML = renderCommGroupsHTML(cur, groups);
     } else if (commMode === "all" || commMode === "fav") {
       mainHTML = renderCommUnifiedHTML(cur, groups, mApi, commMode);
@@ -1862,11 +2110,53 @@
       if (!st.account || typeof st.account !== "object") st.account = {};
       st.account.photo = "";
       st.account.hasPhoto = false;
+      const ctx = getCtx();
+      const ctxDocs = ctx.store && ctx.store.docs;
+      if (typeof ctx.patchDoc === "function" && ctxDocs && ctxDocs.profile && ctxDocs.profile.photo) {
+        ctx.patchDoc("profile", { photo: "" });
+      }
       syncProfileMirror(st);
       syncPublishedTutor(st);
       saveState();
       persistTutorAccountToServer(st, { silent: true });
+      if (typeof ctx.scheduleRender === "function") ctx.scheduleRender();
+      return true;
+    }
+
+    if (act === "tc-account-edit") {
+      st.accountEditOpen = !st.accountEditOpen;
+      if (!st.accountEditOpen) st.tzMenuOpen = false;
       if (typeof getCtx().scheduleRender === "function") getCtx().scheduleRender();
+      return true;
+    }
+
+    if (act === "tc-account-edit-cancel") {
+      st.accountEditOpen = false;
+      st.tzMenuOpen = false;
+      if (typeof getCtx().scheduleRender === "function") getCtx().scheduleRender();
+      return true;
+    }
+
+    if (act === "tc-account-edit-save") {
+      if (!st.account || typeof st.account !== "object") st.account = {};
+      const ctx = getCtx();
+      if (typeof document !== "undefined" && typeof document.getElementById === "function") {
+        const nameEl = document.getElementById("tc-hh-name");
+        if (nameEl && typeof nameEl.value === "string") st.account.name = nameEl.value.trim().slice(0, 48);
+      }
+      if (String(st.account.name || "").trim().length < 2) {
+        if (typeof ctx.toast === "function") ctx.toast("Укажите имя и фамилию преподавателя (минимум 2 символа)");
+        return true;
+      }
+      if (typeof ctx.patchDoc === "function") ctx.patchDoc("profile", { name: st.account.name });
+      syncProfileMirror(st);
+      syncPublishedTutor(st);
+      saveState();
+      persistTutorAccountToServer(st, { silent: true });
+      st.accountEditOpen = false;
+      st.tzMenuOpen = false;
+      if (typeof ctx.toast === "function") ctx.toast("Данные аккаунта сохранены");
+      if (typeof ctx.scheduleRender === "function") ctx.scheduleRender();
       return true;
     }
 
@@ -1894,6 +2184,7 @@
 
     if (act === "tc-tz-toggle") {
       st.tzMenuOpen = !st.tzMenuOpen;
+      if (st.tzMenuOpen) st.accountEditOpen = true;
       if (typeof getCtx().scheduleRender === "function") getCtx().scheduleRender();
       return true;
     }
@@ -2626,8 +2917,14 @@
     }
 
     if (act === "tc-cal-close-add") {
+      if (st.calAddDraft && st.calAddDraft.editKey && st.calSelectedEvent === st.calAddDraft.editKey) {
+        st.calSelectedEvent = "";
+      }
       st.calAddOpen = false;
       st.calAddDraft = null;
+      if (EGE.views && EGE.views.tutorSchedule && typeof EGE.views.tutorSchedule.resetGcalPopPos === "function") {
+        EGE.views.tutorSchedule.resetGcalPopPos();
+      }
       if (typeof getCtx().scheduleRender === "function") getCtx().scheduleRender();
       return true;
     }
@@ -2658,14 +2955,47 @@
     if (act === "tc-cal-add-student-pick") {
       if (!st.calAddDraft || typeof st.calAddDraft !== "object") st.calAddDraft = {};
       st.calAddDraft.title = String(d.name || "").trim();
+      st.calAddDraft.studentPickerOpen = false;
+      st.calAddDraft.studentPickerQ = "";
       if (typeof getCtx().scheduleRender === "function") getCtx().scheduleRender();
+      return true;
+    }
+
+    if (act === "tc-cal-add-student-more") {
+      if (!st.calAddDraft || typeof st.calAddDraft !== "object") st.calAddDraft = {};
+      st.calAddDraft.studentPickerOpen = !st.calAddDraft.studentPickerOpen;
+      if (!st.calAddDraft.studentPickerOpen) st.calAddDraft.studentPickerQ = "";
+      if (typeof getCtx().scheduleRender === "function") getCtx().scheduleRender();
+      return true;
+    }
+
+    if (act === "tc-add-price-step") {
+      const delta = Number(d.delta) || 0;
+      const inp = typeof document !== "undefined" && typeof document.getElementById === "function"
+        ? document.getElementById("tc-add-price")
+        : null;
+      const cur = inp ? (Number(inp.value) || 0) : (Number(st.profile && st.profile.price) || 1200);
+      const next = Math.max(500, Math.min(15000, Math.round(cur + delta)));
+      if (inp) inp.value = String(next);
+      if (st.calAddDraft && typeof st.calAddDraft === "object") st.calAddDraft.offerPrice = next;
+      if (typeof document !== "undefined" && typeof document.getElementById === "function") {
+        const noteEl = document.getElementById("tc-add-fee-note");
+        if (noteEl) {
+          const fee1 = Math.round(next * 0.01);
+          const net98 = Math.max(0, next - fee1 - fee1);
+          noteEl.innerHTML = `На руки 98%: <b class="num" style="color:var(--confirm)">${net98.toLocaleString("ru-RU")} ₽</b> · сбор 1% + 1% СБП (${(fee1 + fee1).toLocaleString("ru-RU")} ₽)`;
+        }
+      }
       return true;
     }
 
     if (act === "tc-cal-add-telemost") {
       if (!st.calAddDraft || typeof st.calAddDraft !== "object") st.calAddDraft = {};
-      st.calAddDraft.videoUrl = st.telemostUrl || "https://telemost.yandex.ru/j/vektor-tutor";
-      if (typeof getCtx().scheduleRender === "function") getCtx().scheduleRender();
+      const savedTm = String(st.savedTelemostUrl || "").trim();
+      if (savedTm) {
+        st.calAddDraft.videoUrl = savedTm;
+        if (typeof getCtx().scheduleRender === "function") getCtx().scheduleRender();
+      }
       return true;
     }
 
@@ -2695,9 +3025,41 @@
         st.calSelectedEvent = "";
         st.calInspectorOpen = false;
       }
+      if (st.calAddDraft && st.calAddDraft.editKey === "ev:" + evId) {
+        st.calAddOpen = false;
+        st.calAddDraft = null;
+        if (EGE.views && EGE.views.tutorSchedule && typeof EGE.views.tutorSchedule.resetGcalPopPos === "function") {
+          EGE.views.tutorSchedule.resetGcalPopPos();
+        }
+      }
       saveState();
       if (typeof getCtx().scheduleRender === "function") getCtx().scheduleRender();
       if (typeof getCtx().toast === "function") getCtx().toast("Событие удалено");
+      return true;
+    }
+
+    if (act === "tc-cal-req-del") {
+      const reqId = String(d.id || "");
+      const req = findReq(reqId);
+      if (req && (req.manualStudent || String(req.id || "").startsWith("tc-man-"))) {
+        st.requests = (Array.isArray(st.requests) ? st.requests : []).filter((r) => r && String(r.id) !== reqId);
+      } else if (req) {
+        updateReq(reqId, (rec) => { rec.status = "cancelled"; });
+      }
+      if (st.calSelectedEvent === "req:" + reqId) {
+        st.calSelectedEvent = "";
+        st.calInspectorOpen = false;
+      }
+      if (st.calAddDraft && st.calAddDraft.editKey === "req:" + reqId) {
+        st.calAddOpen = false;
+        st.calAddDraft = null;
+        if (EGE.views && EGE.views.tutorSchedule && typeof EGE.views.tutorSchedule.resetGcalPopPos === "function") {
+          EGE.views.tutorSchedule.resetGcalPopPos();
+        }
+      }
+      saveState();
+      if (typeof getCtx().scheduleRender === "function") getCtx().scheduleRender();
+      if (typeof getCtx().toast === "function") getCtx().toast("Занятие удалено");
       return true;
     }
 
@@ -2726,6 +3088,99 @@
     if (act === "tc-gcal-select") {
       if (d.dow && DAY_LIST.some((x) => x.dow === d.dow)) st.activeDow = d.dow;
       const evKey = String(d.evKey || "");
+      if (evKey.startsWith("req:")) {
+        const req = findReq(evKey.slice(4));
+        if (req) {
+          st.calSelectedEvent = evKey;
+          st.calInspectorOpen = false;
+          const sp = req.schedulePlan;
+          const sHour = (sp && sp.hour) || req.hour || "14:00";
+          const startMin = d.startMin != null && Number.isFinite(Number(d.startMin))
+            ? Number(d.startMin)
+            : parseTimeToMinutes(sHour, 14 * 60);
+          const endMin = d.endMin != null && Number.isFinite(Number(d.endMin))
+            ? Number(d.endMin)
+            : (req.endHour
+                ? parseTimeToMinutes(req.endHour, startMin + 60) + (req.endNextDay ? 1440 : 0)
+                : startMin + Math.max(15, Number(req.durationMin) || 60));
+          openCalAddDraft({
+            editKey: evKey,
+            type: "lesson",
+            dow: d.dow || req.dow || st.activeDow,
+            dayIso: d.evIso || req.dayIso || "",
+            startMin,
+            endMin,
+            title: req.studentName || "",
+            videoUrl: req.telemostUrl || "",
+            location: req.format || "",
+            note: req.note || "",
+            weekly: Boolean(sp ? sp.weekly !== false : !req.dayIso),
+            color: req.color || "blue",
+            offerPrice: Number(req.counterPrice || req.offerPrice || (st.profile && st.profile.price) || 1200)
+          });
+          saveState();
+          return true;
+        }
+      }
+      if (evKey.startsWith("ev:")) {
+        const ev = (Array.isArray(st.calEvents) ? st.calEvents : []).find((x) => x && ("ev:" + x.id) === evKey);
+        if (ev) {
+          st.calSelectedEvent = evKey;
+          st.calInspectorOpen = false;
+          const startMin = d.startMin != null && Number.isFinite(Number(d.startMin))
+            ? Number(d.startMin)
+            : parseTimeToMinutes(ev.startTime || "14:00", 14 * 60);
+          const endMin = d.endMin != null && Number.isFinite(Number(d.endMin))
+            ? Number(d.endMin)
+            : parseTimeToMinutes(ev.endTime || "15:00", startMin + 60) + (ev.endNextDay ? 1440 : 0);
+          openCalAddDraft({
+            editKey: evKey,
+            type: ev.eventType === "task" ? "task" : "event",
+            dow: d.dow || ev.dow || st.activeDow,
+            dayIso: d.evIso || ev.dayIso || "",
+            startMin,
+            endMin,
+            title: ev.title || "",
+            videoUrl: ev.videoUrl || "",
+            location: ev.location || "",
+            note: ev.note || "",
+            weekly: Boolean(ev.weekly),
+            color: ev.color || "blue"
+          });
+          saveState();
+          return true;
+        }
+      }
+      if (evKey.startsWith("uni:")) {
+        st.calSelectedEvent = evKey;
+        st.calInspectorOpen = false;
+        const startMin = d.startMin != null && Number.isFinite(Number(d.startMin))
+          ? Number(d.startMin)
+          : 14 * 60;
+        const endMin = d.endMin != null && Number.isFinite(Number(d.endMin))
+          ? Number(d.endMin)
+          : startMin + 90;
+        const cancelKey = `${evKey.slice(4)}::${d.evIso || ""}`;
+        const isCancelled = Boolean(st.uniCancelledMap && st.uniCancelledMap[cancelKey]);
+        openCalAddDraft({
+          editKey: evKey,
+          type: "event",
+          dow: d.dow || st.activeDow,
+          dayIso: d.evIso || "",
+          startMin,
+          endMin,
+          title: d.evTitle || "Пара",
+          location: d.evLoc || "",
+          note: d.evNote || "",
+          weekly: true,
+          color: "amber",
+          uniSlotKey: d.slotKey || "",
+          uniCancelKey: cancelKey,
+          uniCancelled: isCancelled
+        });
+        saveState();
+        return true;
+      }
       if (st.calInspectorOpen && evKey && st.calSelectedEvent === evKey) {
         st.calInspectorOpen = false;
         st.calSelectedEvent = "";
@@ -2794,15 +3249,55 @@
       else list.push(hour);
       list.sort();
       p.slots[dow] = list;
-      syncProfileMirror(st);
-      syncPublishedTutor(st);
-      saveState();
-      if (!st.creatingSearchProfile && isServerProfileId(p.id)) {
-        persistTutorProfileToServer(st, p, { silent: true });
+      commitProfileSlots(st, p, `${dow}: ${hour}`);
+      return true;
+    }
+
+    if (act === "tc-slot-bulk") {
+      const mode = String(d.mode || "").trim();
+      if (!mode) return true;
+      const dow = st.activeDow || "6";
+      const p = getEditingSearchProfile(st);
+      p.slots = normalizeSlotsMap(p.slots);
+      const hours = Array.isArray(HOURS_24) && HOURS_24.length ? HOURS_24 : Array.from({ length: 24 }, (_, h) => `${String(h).padStart(2, "0")}:00`);
+      const curList = Array.isArray(p.slots[dow]) ? p.slots[dow].slice() : [];
+      const toggleRange = (rangeHrs) => {
+        const allOn = rangeHrs.every((h) => curList.includes(h));
+        const set = new Set(curList);
+        rangeHrs.forEach((h) => {
+          if (allOn) set.delete(h);
+          else set.add(h);
+        });
+        return Array.from(set).sort();
+      };
+      let toastMsg = "";
+      if (mode === "day-all") {
+        p.slots[dow] = curList.length >= hours.length ? [] : hours.slice();
+      } else if (mode === "day-morning") {
+        p.slots[dow] = toggleRange(["08:00", "09:00", "10:00", "11:00", "12:00"]);
+      } else if (mode === "day-afternoon") {
+        p.slots[dow] = toggleRange(["13:00", "14:00", "15:00", "16:00", "17:00"]);
+      } else if (mode === "day-evening") {
+        p.slots[dow] = toggleRange(["18:00", "19:00", "20:00", "21:00", "22:00"]);
+      } else if (mode === "day-clear") {
+        p.slots[dow] = [];
+      } else if (mode === "copy-all") {
+        DAY_LIST.forEach((dayObj) => { p.slots[dayObj.dow] = curList.slice(); });
+        toastMsg = "Слоты скопированы на все 7 дней";
+      } else if (mode === "copy-weekdays") {
+        ["1", "2", "3", "4", "5"].forEach((wdDow) => { p.slots[wdDow] = curList.slice(); });
+        toastMsg = "Слоты скопированы на будни (Пн–Пт)";
+      } else if (mode === "week-all") {
+        const allOpen = countSlots(p.slots) >= hours.length * DAY_LIST.length;
+        DAY_LIST.forEach((dayObj) => { p.slots[dayObj.dow] = allOpen ? [] : hours.slice(); });
+        toastMsg = allOpen ? "Все окна очищены" : "Открыты все окна на неделю (168 ч)";
+      } else if (mode === "week-clear") {
+        DAY_LIST.forEach((dayObj) => { p.slots[dayObj.dow] = []; });
+        toastMsg = "Все окна очищены";
+      } else {
+        return true;
       }
-      publishRtUpdate("calendar.slot.updated", "Обновлено окно в расписании", `${dow}: ${hour}`, { dow, hour, tutorId: p.id || "" });
-      syncTutorCalendar(st);
-      if (typeof getCtx().scheduleRender === "function") getCtx().scheduleRender();
+      commitProfileSlots(st, p, `bulk:${mode}`, toastMsg);
       return true;
     }
 
@@ -3165,6 +3660,14 @@
       }
       st.editingUniTimeId = "";
       st.uniTimeDraft = null;
+      if (st.calAddDraft && String(st.calAddDraft.editKey || "").startsWith("uni:")) {
+        st.calAddOpen = false;
+        st.calAddDraft = null;
+        st.calSelectedEvent = "";
+        if (EGE.views && EGE.views.tutorSchedule && typeof EGE.views.tutorSchedule.resetGcalPopPos === "function") {
+          EGE.views.tutorSchedule.resetGcalPopPos();
+        }
+      }
       saveState();
       if (typeof getCtx().scheduleRender === "function") getCtx().scheduleRender();
       if (typeof getCtx().toast === "function") getCtx().toast("Пара отменена");
@@ -3178,6 +3681,14 @@
       }
       st.editingUniTimeId = "";
       st.uniTimeDraft = null;
+      if (st.calAddDraft && String(st.calAddDraft.editKey || "").startsWith("uni:")) {
+        st.calAddOpen = false;
+        st.calAddDraft = null;
+        st.calSelectedEvent = "";
+        if (EGE.views && EGE.views.tutorSchedule && typeof EGE.views.tutorSchedule.resetGcalPopPos === "function") {
+          EGE.views.tutorSchedule.resetGcalPopPos();
+        }
+      }
       saveState();
       if (typeof getCtx().scheduleRender === "function") getCtx().scheduleRender();
       if (typeof getCtx().toast === "function") getCtx().toast("Пара восстановлена ✓");
@@ -3185,16 +3696,24 @@
     }
 
     if (act === "tc-comm-mode") {
-      const validModes = ["all", "students", "groups", "fav", "unread"];
+      const validModes = ["support", "all", "students", "groups", "fav", "unread"];
       st.commMode = validModes.includes(d.v) ? d.v : "students";
       const isMob = typeof window !== "undefined" && window.innerWidth > 0 && window.innerWidth <= 899;
-      if (isMob && (st.commMode === "groups" || st.commMode === "all" || st.commMode === "fav")) {
+      if (isMob && (st.commMode === "support" || st.commMode === "groups" || st.commMode === "all" || st.commMode === "fav")) {
         st.activeGroupKey = "";
         st.allActiveKind = "";
-        if ((st.commMode === "all" || st.commMode === "fav") && EGE.views && EGE.views.messenger && typeof EGE.views.messenger.clearActiveThread === "function") {
+        if ((st.commMode === "support" || st.commMode === "all" || st.commMode === "fav") && EGE.views && EGE.views.messenger && typeof EGE.views.messenger.clearActiveThread === "function") {
           EGE.views.messenger.clearActiveThread();
         }
       }
+      saveState();
+      if (typeof getCtx().scheduleRender === "function") getCtx().scheduleRender();
+      return true;
+    }
+
+    if (act === "tc-sup-filter") {
+      const nextF = ["all", "open", "resolved"].includes(d.v) ? d.v : "all";
+      st.supStatusFilter = nextF;
       saveState();
       if (typeof getCtx().scheduleRender === "function") getCtx().scheduleRender();
       return true;
@@ -3472,16 +3991,6 @@
       return true;
     }
 
-    if (act === "tc-reset-demo") {
-      if (!isDevDemoMode()) return true;
-      const def = defaultState();
-      st.filter = "all";
-      st.requests = def.requests;
-      saveState();
-      if (typeof getCtx().scheduleRender === "function") getCtx().scheduleRender();
-      return true;
-    }
-
     return false;
   }
 
@@ -3525,6 +4034,7 @@
     }
     if (act === "tc-add-price") {
       const num = Math.max(0, Math.min(99999, Math.round(Number(el.value) || 0)));
+      if (st.calAddDraft && typeof st.calAddDraft === "object") st.calAddDraft.offerPrice = num;
       const fee1 = Math.round(num * 0.01);
       const sbp1 = Math.round(num * 0.01);
       const net98 = Math.max(0, num - fee1 - sbp1);
@@ -3620,7 +4130,21 @@
       } else if (key === "calAddLocation") {
         st.calAddDraft.location = val.slice(0, 80);
       } else {
-        st.calAddDraft.note = val.slice(0, 140);
+        st.calAddDraft.note = val.slice(0, 500);
+        if (EGE.gcal && typeof EGE.gcal.autoResizeGcalNote === "function") EGE.gcal.autoResizeGcalNote(el);
+      }
+      return true;
+    }
+    if (key === "calAddStudentQ") {
+      if (!st.calAddDraft || typeof st.calAddDraft !== "object") st.calAddDraft = {};
+      const rawQ = String(el.value || "").slice(0, 64);
+      st.calAddDraft.studentPickerQ = rawQ;
+      const q = rawQ.trim().toLowerCase();
+      if (typeof document !== "undefined" && typeof document.querySelectorAll === "function") {
+        document.querySelectorAll("#tc-gcal-student-picker .tc-gcal-student-opt").forEach((node) => {
+          const hay = String((node.dataset && node.dataset.q) || "").toLowerCase();
+          node.hidden = Boolean(q && !hay.includes(q));
+        });
       }
       return true;
     }
@@ -3656,6 +4180,12 @@
     }
     if (key === "all-search") {
       st.allSearchQuery = String(el.value || "").slice(0, 64);
+      saveState();
+      if (typeof getCtx().scheduleRender === "function") getCtx().scheduleRender();
+      return true;
+    }
+    if (key === "sup-search") {
+      st.supSearchQuery = String(el.value || "").slice(0, 64);
       saveState();
       if (typeof getCtx().scheduleRender === "function") getCtx().scheduleRender();
       return true;
@@ -4066,9 +4596,140 @@
       const rangeTxt = typeof gApi.formatRangeLabel === "function" ? gApi.formatRangeLabel(startMin, endMin) : `${hour}–${endHour}`;
       const videoUrl = els.videoUrl ? String(els.videoUrl.value || "").trim().slice(0, 180) : String(draft.videoUrl || "").trim();
       const location = els.location ? String(els.location.value || "").trim().slice(0, 80) : String(draft.location || "").trim();
-      const note = els.note ? String(els.note.value || "").trim().slice(0, 140) : String(draft.note || "").trim();
+      const note = els.note ? String(els.note.value || "").trim().slice(0, 500) : String(draft.note || "").trim().slice(0, 500);
       const chosenClr = ["blue", "amber", "green", "purple", "rose"].includes(draft.color) ? draft.color : "blue";
       const effTz = (st.account && st.account.timezone) || (st.profile && st.profile.timezone) || "UTC+3";
+      if (/^https:\/\/telemost\.yandex\.(ru|com)\//i.test(videoUrl)) {
+        st.savedTelemostUrl = videoUrl;
+      }
+
+      const editKey = String(draft.editKey || "").trim();
+      if (editKey.startsWith("uni:")) {
+        const uniId = editKey.slice(4);
+        const slotKey = String(draft.uniSlotKey || "").trim();
+        if (!st.uniTimeOverrides || typeof st.uniTimeOverrides !== "object") st.uniTimeOverrides = {};
+        const timeOv = { startTime: hour, endTime: endHour, endNextDay, tz: effTz };
+        if (uniId) st.uniTimeOverrides[uniId] = timeOv;
+        if (slotKey) st.uniTimeOverrides[slotKey] = Object.assign({}, timeOv);
+        if (location) {
+          if (!st.uniVenueOverrides || typeof st.uniVenueOverrides !== "object") st.uniVenueOverrides = {};
+          let bldg = location;
+          let room = "";
+          if (location.includes("·")) {
+            const parts = location.split("·");
+            bldg = String(parts[0] || "").trim() || location;
+            room = String(parts.slice(1).join("·") || "").trim();
+          }
+          const venueOv = { building: bldg, room };
+          if (uniId) st.uniVenueOverrides[uniId] = venueOv;
+          if (slotKey) st.uniVenueOverrides[slotKey] = Object.assign({}, venueOv);
+        }
+        st.calAddOpen = false;
+        st.calAddDraft = null;
+        st.calSelectedEvent = "";
+        if (EGE.views && EGE.views.tutorSchedule && typeof EGE.views.tutorSchedule.resetGcalPopPos === "function") {
+          EGE.views.tutorSchedule.resetGcalPopPos();
+        }
+        saveState();
+        if (typeof getCtx().scheduleRender === "function") getCtx().scheduleRender();
+        if (typeof getCtx().toast === "function") getCtx().toast("Пара обновлена ✓");
+        return true;
+      }
+      if (editKey.startsWith("ev:")) {
+        const evId = editKey.slice(3);
+        const existingEv = (Array.isArray(st.calEvents) ? st.calEvents : []).find((x) => x && String(x.id) === evId);
+        if (existingEv) {
+          if (draftType === "lesson") {
+            st.calEvents = (Array.isArray(st.calEvents) ? st.calEvents : []).filter((x) => x && String(x.id) !== evId);
+            st.calSelectedEvent = "";
+          } else {
+            const titleRaw = (els.title && String(els.title.value || "")) || (els.studentName && String(els.studentName.value || "")) || String(draft.title || "");
+            existingEv.eventType = draftType === "task" ? "task" : "event";
+            existingEv.title = titleRaw.trim().slice(0, 80) || "(Без названия)";
+            existingEv.dow = dowObj.dow;
+            existingEv.dayIso = draft.weekly ? "" : String(st.calAddDayIso || existingEv.dayIso || "");
+            existingEv.weekly = Boolean(draft.weekly);
+            existingEv.startTime = hour;
+            existingEv.endTime = endHour;
+            existingEv.endNextDay = endNextDay;
+            existingEv.tz = effTz;
+            existingEv.videoUrl = videoUrl;
+            existingEv.location = location;
+            existingEv.note = note;
+            existingEv.color = chosenClr;
+            st.calAddOpen = false;
+            st.calAddDraft = null;
+            st.calSelectedEvent = "";
+            if (EGE.views && EGE.views.tutorSchedule && typeof EGE.views.tutorSchedule.resetGcalPopPos === "function") {
+              EGE.views.tutorSchedule.resetGcalPopPos();
+            }
+            saveState();
+            if (typeof getCtx().scheduleRender === "function") getCtx().scheduleRender();
+            if (typeof getCtx().toast === "function") getCtx().toast("Сохранено ✓");
+            return true;
+          }
+        }
+      }
+      if (editKey.startsWith("req:")) {
+        const reqId = editKey.slice(4);
+        const existingReq = findReq(reqId);
+        if (existingReq) {
+          if (draftType === "event" || draftType === "task") {
+            if (existingReq.manualStudent || String(existingReq.id || "").startsWith("tc-man-")) {
+              st.requests = (Array.isArray(st.requests) ? st.requests : []).filter((r) => r && String(r.id) !== reqId);
+            } else {
+              updateReq(reqId, (rec) => { rec.status = "cancelled"; });
+            }
+            st.calSelectedEvent = "";
+          } else {
+            const sName = els.studentName ? String(els.studentName.value || "").trim().slice(0, 60) : String(draft.title || "").trim().slice(0, 60);
+            if (!sName) return true;
+            const rateRaw = els.offerPrice != null ? Number(els.offerPrice.value) : NaN;
+            const rate = Number.isFinite(rateRaw) ? Math.max(0, Math.min(99999, Math.round(rateRaw))) : Number(existingReq.counterPrice || existingReq.offerPrice || st.profile.price);
+            updateReq(reqId, (rec) => {
+              rec.studentName = sName;
+              rec.dow = dowObj.dow;
+              rec.dayIso = draft.weekly ? "" : String(st.calAddDayIso || rec.dayIso || "");
+              rec.dayLabel = `${dowObj.wd}, ${hour}`;
+              rec.hour = hour;
+              rec.endHour = endHour;
+              rec.endNextDay = endNextDay;
+              rec.durationMin = endMin - startMin;
+              rec.tz = effTz;
+              rec.format = location || rec.format || (st.profile.formats && st.profile.formats[0]) || "Онлайн";
+              rec.telemostUrl = videoUrl;
+              rec.note = note;
+              rec.color = chosenClr;
+              rec.offerPrice = rate;
+              rec.counterPrice = rate;
+              if (draft.weekly) {
+                const prevPlan = rec.schedulePlan && typeof rec.schedulePlan === "object" ? rec.schedulePlan : null;
+                const prevDows = prevPlan && Array.isArray(prevPlan.dows) ? prevPlan.dows.map(String) : [];
+                const nextDows = prevDows.includes(String(dowObj.dow)) ? prevDows : [dowObj.dow];
+                rec.schedulePlan = Object.assign({}, prevPlan || {}, {
+                  status: (prevPlan && prevPlan.status) || "confirmed",
+                  dows: nextDows,
+                  hour,
+                  weekly: true
+                });
+              } else {
+                rec.schedulePlan = null;
+              }
+            });
+            st.calAddOpen = false;
+            st.calAddDraft = null;
+            st.calSelectedEvent = "";
+            if (EGE.views && EGE.views.tutorSchedule && typeof EGE.views.tutorSchedule.resetGcalPopPos === "function") {
+              EGE.views.tutorSchedule.resetGcalPopPos();
+            }
+            saveState();
+            syncTutorCalendar(st);
+            if (typeof getCtx().scheduleRender === "function") getCtx().scheduleRender();
+            if (typeof getCtx().toast === "function") getCtx().toast("Занятие обновлено ✓");
+            return true;
+          }
+        }
+      }
 
       if (draftType === "event" || draftType === "task") {
         const titleRaw = (els.title && String(els.title.value || "")) || (els.studentName && String(els.studentName.value || "")) || String(draft.title || "");
@@ -4094,6 +4755,9 @@
         st.calEvents.unshift(evObj);
         st.calAddOpen = false;
         st.calAddDraft = null;
+        if (EGE.views && EGE.views.tutorSchedule && typeof EGE.views.tutorSchedule.resetGcalPopPos === "function") {
+          EGE.views.tutorSchedule.resetGcalPopPos();
+        }
         saveState();
         if (typeof getCtx().scheduleRender === "function") getCtx().scheduleRender();
         if (typeof getCtx().notifySide === "function") {
@@ -4154,6 +4818,9 @@
       }
       st.calAddOpen = false;
       st.calAddDraft = null;
+      if (EGE.views && EGE.views.tutorSchedule && typeof EGE.views.tutorSchedule.resetGcalPopPos === "function") {
+        EGE.views.tutorSchedule.resetGcalPopPos();
+      }
       saveState();
       publishRtUpdate("calendar.lesson.created", "Ученик записан в календарь", `${sName} · ${dowObj.wd} в ${hour}–${endHour}`, { studentName: sName, dow: dowObj.dow, hour, endHour });
       syncTutorCalendar(st);
@@ -4270,6 +4937,12 @@
     pendingCount,
     getTab,
     setTab,
+    setCommMode(mode) {
+      const st = tState();
+      const validModes = ["support", "all", "students", "groups", "fav", "unread"];
+      st.commMode = validModes.includes(mode) ? mode : "all";
+      saveState();
+    },
     getStudentsSubView,
     setStudentsSubView,
     closeMenus,

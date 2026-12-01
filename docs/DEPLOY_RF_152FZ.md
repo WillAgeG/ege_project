@@ -3,7 +3,8 @@
 Руководство по развёртыванию изолированного прод-стека:
 
 - **Обратный прокси + TLS:** `Caddy 2.9` (по умолчанию, авто-HTTPS Let's Encrypt, HTTP/2 + HTTP/3, без буферизации для SSE и стриминга ИИ) либо альтернативный профиль `Nginx 1.27 + Certbot`.
-- **Веб-приложение и API (`app`):** FastAPI (`uvicorn --workers ${WEB_CONCURRENCY:-2}` — мультиворкерная координация через PostgreSQL `pg_try_advisory_lock` в `BackgroundScheduler`, `LISTEN/NOTIFY` в `RealtimeBroker` и персистентные `RateLimiter`/`PhoneOtpStore`; автомиграции `alembic upgrade head` выполняются одноразовым контейнером `migrate` до запуска `app`, а `DB_RUN_CONSTRAINT_DDL=0` отключает блокирующие `DROP/ADD CONSTRAINT` на старте).
+- **Веб-приложение и API (`app`):** FastAPI под **Granian** (`granian --interface asgi --host 0.0.0.0 --port ${PORT:-8000} --workers ${WEB_CONCURRENCY:-2} --http auto --ws --respawn-failed-workers backend.main:app`) — мультиворкерная координация через PostgreSQL `pg_try_advisory_lock` в `BackgroundScheduler`, `LISTEN/NOTIFY` в `RealtimeBroker` и персистентные `RateLimiter`/`PhoneOtpStore`; автомиграции `alembic upgrade head` выполняются одноразовым контейнером `migrate` до запуска `app`, а `DB_RUN_CONSTRAINT_DDL=0` отключает блокирующие `DROP/ADD CONSTRAINT` на старте. В [`Dockerfile`](../Dockerfile) также включены **`rustic` 0.12.0**, `ffmpeg` и предзагрузка **LibreOffice Kit** (`DSH_RESOURCE_CACHE=/app/.dsh-cache`) для предпросмотра документов `/teacher-agent`.
+- **Опциональный приём больших файлов (`rustus`, профиль `--profile rustus`):** высокопроизводительный Rust-сервер TUS 1.0.0 (`ghcr.io/s3rius/rustus`) за Caddy/Nginx (`/tus*`) для потоковой загрузки файлов до **5 ГБ** мимо Python-воркеров с вебхуком `/api/teacher-agent/uploads/rustus-hook`.
 - **База данных (`postgres`):** `PostgreSQL 17` в полностью изолированной внутренней Docker-сети `backend_internal` (`internal: true`), без проброса порта `5432` на хост.
 - **Операционная панель (`admin`):** `Streamlit`-админка на отдельном поддомене (`https://admin.<домен>`) за двойной защитой: **Basic Auth** на уровне прокси (`Caddy`/`Nginx`) + **`ADMIN_API_TOKEN`** в Headless Admin API (`/api/admin/*`) и заголовком `X-Robots-Tag: noindex, nofollow`.
 
@@ -176,7 +177,7 @@ docker compose -f docker-compose.yml -f deploy/nginx/docker-compose.nginx.yml \
 
 ### Версионированные миграции Alembic
 
-Схема SQLite и PostgreSQL 17 описана в ревизиях `databases/alembic/versions/` (`20261123_0001_baseline_schema` … **`20261126_0014_p1_indexes_escrow_check`**). В `docker-compose.yml` перед запуском `app` автоматически отрабатывает сервис `migrate` (`alembic upgrade head`):
+Схема SQLite и PostgreSQL 17 описана в ревизиях `databases/alembic/versions/` (`20261123_0001_baseline_schema` … **`20261128_0016_chat_unanswered_and_tutor_catalog_cols`**). В `docker-compose.yml` перед запуском `app` автоматически отрабатывает сервис `migrate` (`alembic upgrade head`):
 
 ```bash
 # Проверка текущей ревизии и ручное применение миграций в контейнере app
@@ -184,10 +185,10 @@ docker compose --env-file .env.prod exec app alembic current
 docker compose --env-file .env.prod exec app alembic upgrade head
 ```
 
-### Автоматическое и ручное резервное копирование (AES-256 + S3 РФ)
+### Автоматическое и ручное резервное копирование (`rustic` / AES-256 + S3 РФ)
 
 - В основном `docker-compose.yml` включён изолированный sidecar **`pg-backup`** (`postgres:17-alpine` в сети `backend_internal`): раз в `BACKUP_INTERVAL_HOURS` часов (`24 ч`) он создаёт `custom`-дамп в том `pg_backups`, при заданном `BACKUP_ENCRYPTION_KEY` шифрует его в `.dump.enc` (`AES-256-CBC PBKDF2`), генерирует `.sha256` и очищает архивы старше `BACKUP_RETENTION_DAYS` (`14` дней).
-- В контейнере `app` встроенный `BackupManager` (вызывается `BackgroundScheduler` и кнопкой в Streamlit-админке) также шифрует бэкапы по `BACKUP_ENCRYPTION_KEY` и выгружает `.enc` + `.sha256` по AWS SigV4 в S3 РФ (`BACKUP_S3_BUCKET`, `BACKUP_S3_ENDPOINT_URL`, `BACKUP_S3_REQUIRE_ENCRYPTION=1`).
+- В контейнере `app` встроенный `BackupManager` (вызывается `BackgroundScheduler` и кнопкой в Streamlit-админке; опционально движок дедупликации `BACKUP_ENGINE=rustic` через предустановленный бинарник `rustic`) также шифрует бэкапы по `BACKUP_ENCRYPTION_KEY` и выгружает `.enc` + `.sha256` по AWS SigV4 в S3 РФ (`BACKUP_S3_BUCKET`, `BACKUP_S3_ENDPOINT_URL`, `BACKUP_S3_REQUIRE_ENCRYPTION=1`).
 - Скрипт [deploy/scripts/backup_postgres.sh](../deploy/scripts/backup_postgres.sh) поддерживает шифрованный дамп и восстановление (если задан `BACKUP_ENCRYPTION_KEY`):
 
 ```bash
@@ -225,16 +226,16 @@ bash deploy/scripts/backup_postgres.sh restore backups/vektor_ege_20261126T12000
 - **WhatsApp (`channel="wa"`):** поддерживается **WhatsApp Business Cloud API** (`WHATSAPP_PROVIDER=cloud`, `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_ACCESS_TOKEN`, Authentication-шаблон `WHATSAPP_TEMPLATE_NAME`) и партнерский BSP HTTP webhook (`WHATSAPP_PROVIDER=webhook`, `WHATSAPP_WEBHOOK_URL`).
 - **SMS-шлюзы РФ и авто-фоллбэк (`channel="sms"` / `OTP_SMS_FALLBACK=1`):** поддержаны **SMS.ru** (`SMS_RU_API_ID`), **SMSC.ru** (`SMSC_LOGIN`, `SMSC_PASSWORD`) и универсальный HTTP webhook (`SMS_WEBHOOK_URL`). Если основной мессенджер недоступен, код автоматически отправляется по SMS (`fallbackUsed: true`). При включении `OTP_REQUIRE_DELIVERY=1` в `DEV_DEMO_MODE=0` недоставленный код вернёт HTTP `503`.
 
-### Эквайринг ЮKassa API v3 (СБП 0%, карты РФ +3%, чеки 54-ФЗ)
+### Эквайринг Т-Банк (Т-Касса API v2), ЮKassa API v3 и Pally (СБП 0%, карты РФ +3%, чеки 54-ФЗ)
 
-- Заполните в `.env.prod` переменные `PAYMENTS_PROVIDER=yookassa` (или `auto`), `YOOKASSA_SHOP_ID`, `YOOKASSA_SECRET_KEY`, `YOOKASSA_VAT_CODE` (по умолчанию `1` — без НДС) и `YOOKASSA_TAX_SYSTEM_CODE` (например `2` для УСН доходы).
-- В личном кабинете ЮKassa укажите URL входящих уведомлений: `https://<APP_DOMAIN>/api/payments/yookassa/webhook` (события `payment.succeeded`, `payment.canceled`).
-- Caddy и Nginx уже ограничивают этот URL официальными IPv4/IPv6-сетями ЮKassa (`185.71.76.0/27`, `185.71.77.0/27`, `77.75.153.0/25`, `77.75.154.128/25`, `77.75.156.11`, `77.75.156.35`, `2a02:5180::/32`), а FastAPI дополнительно перепроверяет каждый платёж запросом `GET /v3/payments/{id}` перед зачислением баланса.
+- **Т-Банк (Т-Касса API v2 — прямой СБП 0,4–0,7% + карты РФ):** заполните в `.env.prod` переменные `PAYMENTS_PROVIDER=tbank` (или `auto`), `TBANK_TERMINAL_KEY`, `TBANK_PASSWORD`, `TBANK_CHECK_WEBHOOK_IP=1` (подсети Т-Банка), а также `TBANK_RECEIPT_ENABLED=0` для ИП на НПД («Мой налог») или `TBANK_RECEIPT_ENABLED=1` (`TBANK_TAXATION`, `TBANK_TAX`, `TBANK_FFD_VERSION`) для ИП на УСН с облачной кассой. URL HTTP-нотификаций в ЛК Т-Кассы: `https://<APP_DOMAIN>/api/payments/tbank/webhook` (сервер проверяет SHA-256 `Token`, отвечает `200 OK` и допроверяет статус через `/v2/GetState`).
+- **ЮKassa API v3:** заполните в `.env.prod` переменные `PAYMENTS_PROVIDER=yookassa` (или `auto`), `YOOKASSA_SHOP_ID`, `YOOKASSA_SECRET_KEY`, `YOOKASSA_VAT_CODE` (по умолчанию `1` — без НДС) и `YOOKASSA_TAX_SYSTEM_CODE` (например `2` для УСН доходы). URL входящих уведомлений: `https://<APP_DOMAIN>/api/payments/yookassa/webhook` (`payment.succeeded`, `payment.canceled`). Caddy и Nginx ограничивают webhook-маршруты официальными IPv4/IPv6-сетями ЮKassa, а FastAPI дополнительно перепроверяет каждый платёж запросом `GET /v3/payments/{id}` перед зачислением баланса.
+- **Pally (`pally.info` / `pal24.pro`):** альтернативно укажите `PAYMENTS_PROVIDER=pally` (или `auto`), `PALLY_SHOP_ID`, `PALLY_API_TOKEN`, опционально `PALLY_VERIFICATION_CODE` (для `/shop-verification-{token}.txt`) и webhook `https://<APP_DOMAIN>/api/payments/pally/webhook`.
 
-### Автовыплаты репетиторам (ЮKassa Payouts API v3) и чеки НПД (ФНС «Мой налог»)
+### Автовыплаты репетиторам (ЮKassa Payouts API v3 / Pally) и чеки НПД (ФНС «Мой налог»)
 
-- Заполните в `.env.prod` переменные шлюза выплат `PAYOUTS_PROVIDER=yookassa` (или `auto`), `YOOKASSA_PAYOUT_AGENT_ID`, `YOOKASSA_PAYOUT_SECRET_KEY`, а также пороги антифрода `PAYOUTS_AUTO_DISPATCH=1`, `PAYOUTS_AUTO_MAX_RUB=15000`, `PAYOUTS_ANTIFRAUD_MIN_LESSONS=1`.
-- В ЛК ЮKassa Выплат подключите webhook `https://<APP_DOMAIN>/api/payouts/yookassa/webhook` (события `payout.succeeded`, `payout.canceled`); Caddy и Nginx фильтруют этот маршрут тем же allowlist IP ЮKassa, а сервер сверяет выплату по `GET /v3/payouts/{id}` (полные номера карт PAN не сохраняются в БД).
+- Заполните в `.env.prod` переменные шлюза выплат `PAYOUTS_PROVIDER=yookassa` / `pally` (или `auto`), `YOOKASSA_PAYOUT_AGENT_ID`, `YOOKASSA_PAYOUT_SECRET_KEY` (либо `PALLY_PAYOUT_API_TOKEN`), а также пороги антифрода `PAYOUTS_AUTO_DISPATCH=1`, `PAYOUTS_AUTO_MAX_RUB=15000`, `PAYOUTS_ANTIFRAUD_MIN_LESSONS=1`.
+- В ЛК ЮKassa Выплат подключите webhook `https://<APP_DOMAIN>/api/payouts/yookassa/webhook` (для Pally — `/api/payouts/pally/webhook`); Caddy и Nginx фильтруют маршрут ЮKassa по allowlist IP, а сервер сверяет выплату по `GET /v3/payouts/{id}` (полные номера карт PAN не сохраняются в БД).
 - Для автоматической регистрации чеков самозанятых (`4–6%`) настройте `NPD_PROVIDER=partner` (`NPD_PARTNER_API_URL`, `NPD_PARTNER_API_KEY`) или `NPD_PROVIDER=lknpd` (`NPD_LKNPD_TOKEN`), укажите реквизиты платформы `NPD_PLATFORM_INN` / `NPD_PLATFORM_NAME` и при необходимости включите онлайн-проверку статуса самозанятого по ИНН (`NPD_CHECK_STATUS_ONLINE=1`).
 
 ---

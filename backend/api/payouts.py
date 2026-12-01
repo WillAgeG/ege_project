@@ -188,7 +188,7 @@ async def register_payout_npd_receipt(
         details["id"],
         tutor_id=details["tutorId"],
         tutor_inn=reg.get("tutorInn") or eff_inn,
-        provider=reg.get("provider") or "demo",
+        provider=reg.get("provider") or "manual",
         receipt_uuid=reg.get("receiptUuid") or "",
         receipt_url=reg.get("receiptUrl") or "",
         receipt_json_url=reg.get("receiptJsonUrl") or "",
@@ -484,7 +484,7 @@ async def execute_tutor_payout(
             "provider": active_provider,
             "antifraudHold": antifraud_hold,
             "antifraudReason": antifraud_reason,
-            "npdMode": "live" if active_npd in ("partner", "lknpd") else "demo",
+            "npdMode": "live" if active_npd in ("partner", "lknpd") else "manual",
         }
     )
     res = db.create_tutor_payout(user.id, create_payload, actor_role=user.role)
@@ -819,7 +819,7 @@ def create_payouts_router(settings: Settings) -> APIRouter:
             details["id"],
             tutor_id=details["tutorId"],
             tutor_inn=str(tutor_inn),
-            provider=str(provider or "demo"),
+            provider=str(provider or "manual"),
             receipt_uuid=str(receipt_uuid),
             receipt_url="",
             receipt_json_url="",

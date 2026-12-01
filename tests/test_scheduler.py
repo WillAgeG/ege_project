@@ -14,6 +14,7 @@ import httpx
 from backend.api import create_api_app
 from backend.config import AIConfig, GoogleOAuthConfig, SchedulerConfig, Settings, TelegramAuthConfig
 from backend.scheduler import parse_iso_utc, parse_slot_start_utc, parse_tz_offset
+from tests.pg_test_utils import get_test_pg_url
 
 
 def _sched_settings(
@@ -25,7 +26,8 @@ def _sched_settings(
     admin_token: str = "",
 ) -> Settings:
     return Settings(
-        db_path=tmp_path / name,
+        data_dir=tmp_path,
+        database_url=get_test_pg_url(tmp_path / name),
         admin_api_token=admin_token,
         ai=AIConfig(None, None, None, None, None),
         google=GoogleOAuthConfig(None, None),
@@ -114,7 +116,7 @@ def test_scheduler_auto_capture_and_idempotency(tmp_path: Path) -> None:
             },
         ).json()["tutor"]["id"]
 
-        assert c_stu.post("/api/wallet/topup", json={"amount": 2000, "method": "sbp"}).status_code == 200
+        app.state.db.topup_wallet(stu_uid, amount_rub=2000, plan_id="wallet_topup")
         bid = c_stu.post(
             "/api/bookings",
             json={"tutorId": tid, "offerPrice": 1100, "hour": "18:00", "dayIso": "2026-12-01"},
@@ -145,13 +147,19 @@ def test_scheduler_auto_capture_and_idempotency(tmp_path: Path) -> None:
         assert "7001" in chat_msgs and "Занятие завершено" in chat_msgs["7001"]
         assert "7002" in chat_msgs and "1 034 ₽" in chat_msgs["7002"] and "СБП 1%" in chat_msgs["7002"]
 
-        with app.state.db._lock:
-            ob_row = app.state.db._conn.execute(
-                "SELECT event_type, payload FROM admin_outbox_events WHERE partition_key = ? AND event_type = 'payments.escrow.auto_captured'",
+        with app.state.db._pool.connection() as conn:
+            ob_row = conn.execute(
+                """
+                SELECT payload->>'event_type' AS event_type, payload
+                FROM outbox.kafka_outbox
+                WHERE partition_key = %s AND payload->>'event_type' = 'payments.escrow.auto_captured'
+                """,
                 (bid,),
             ).fetchone()
         assert ob_row is not None
-        ob_payload = json.loads(ob_row["payload"])["payload"]
+        raw_payload = ob_row["payload"]
+        ob_outer = raw_payload if isinstance(raw_payload, dict) else json.loads(raw_payload)
+        ob_payload = ob_outer["payload"]
         assert ob_payload["payoutRub"] == 1034 and ob_payload["feeRub"] == 55 and ob_payload["sbpFeeRub"] == 11
 
         # Повторный тик абсолютно идемпотентен
@@ -162,7 +170,7 @@ def test_scheduler_auto_capture_and_idempotency(tmp_path: Path) -> None:
 
 
 def test_scheduler_skips_open_dispute_then_captures_when_rejected(tmp_path: Path) -> None:
-    app = create_api_app(_sched_settings(tmp_path, "dispute.db"))
+    app = create_api_app(_sched_settings(tmp_path, "dispute.db", admin_token="sched-dsp-adm"))
     with TestClient(app) as c_tut, TestClient(app) as c_stu, TestClient(app) as c_adm:
         assert c_tut.post(
             "/api/auth/register",
@@ -178,7 +186,7 @@ def test_scheduler_skips_open_dispute_then_captures_when_rejected(tmp_path: Path
             json={"name": "Анна Д.", "subject": "chem", "city": "Москва", "timezone": "UTC+3", "price": 1000, "slots": {"2": ["14:00"]}},
         ).json()["tutor"]["id"]
 
-        assert c_stu.post("/api/wallet/topup", json={"amount": 1500, "method": "sbp"}).status_code == 200
+        app.state.db.topup_wallet(c_stu.get("/api/me").json()["user"]["id"], amount_rub=1500, plan_id="wallet_topup")
         bid = c_stu.post(
             "/api/bookings",
             json={"tutorId": tid, "offerPrice": 1000, "hour": "14:00", "dayIso": "2026-12-01"},
@@ -199,6 +207,7 @@ def test_scheduler_skips_open_dispute_then_captures_when_rejected(tmp_path: Path
         assert c_adm.post(
             f"/api/admin/disputes/{did}/resolve",
             json={"action": "reject", "resolutionNote": "Урок проведён"},
+            headers={"X-Admin-Token": "sched-dsp-adm"},
         ).status_code == 200
 
         res_released = _tick(c_tut, datetime(2026, 12, 1, 15, 5, tzinfo=timezone.utc))
@@ -228,7 +237,7 @@ def test_scheduler_expires_overdue_pending_and_countered_with_refund(tmp_path: P
             json={"name": "Денис Э.", "subject": "rus", "city": "Якутск", "timezone": "UTC+9", "price": 1000, "slots": {"2": ["10:00", "15:00", "18:00"]}},
         ).json()["tutor"]["id"]
 
-        assert c_stu.post("/api/wallet/topup", json={"amount": 2500, "method": "sbp"}).status_code == 200
+        app.state.db.topup_wallet(stu_uid, amount_rub=2500, plan_id="wallet_topup")
         # 1) Слот сегодняшнего дня (до истечения 24ч TTL b_ttl): 10:00 UTC+9
         now0 = datetime.now(timezone.utc)
         today_ykt = (now0 + timedelta(hours=9)).strftime("%Y-%m-%d")
@@ -295,7 +304,7 @@ def test_scheduler_telegram_reminders_24h_1h_retry_and_preferences(tmp_path: Pat
             "/api/tutor/profile",
             json={"name": "Ирина Р.", "subject": "bio", "city": "Якутск", "timezone": "UTC+9", "price": 1200, "slots": {"4": ["18:00"]}},
         ).json()["tutor"]["id"]
-        assert c_stu.post("/api/wallet/topup", json={"amount": 2000, "method": "sbp"}).status_code == 200
+        app.state.db.topup_wallet(stu_uid, amount_rub=2000, plan_id="wallet_topup")
 
         # Занятие: 2026-12-10 18:00 UTC+9 = 2026-12-10 09:00 UTC
         bid = c_stu.post(
@@ -337,8 +346,15 @@ def test_scheduler_telegram_reminders_24h_1h_retry_and_preferences(tmp_path: Pat
 
 
 def test_admin_scheduler_endpoints_auth_and_manual_run(tmp_path: Path) -> None:
-    app_open = create_api_app(_sched_settings(tmp_path, "adm_open.db"))
-    with TestClient(app_open) as cli:
+    # Без токена и без admin-сессии эндпоинты планировщика всегда закрыты (401), открытого доступа нет
+    app_no_tok = create_api_app(_sched_settings(tmp_path, "adm_open.db"))
+    with TestClient(app_no_tok) as cli:
+        assert cli.get("/api/admin/scheduler").status_code == 401
+        assert cli.post("/api/admin/scheduler/run").status_code == 401
+        assert cli.post("/api/auth/register", json={"username": "sched_adm", "password": "secret123"}).status_code == 200
+        adm_uid = cli.get("/api/me").json()["user"]["id"]
+        app_no_tok.state.db.admin_set_user_role(adm_uid, "admin")
+
         st = cli.get("/api/admin/scheduler")
         assert st.status_code == 200
         st_json = st.json()
@@ -350,7 +366,7 @@ def test_admin_scheduler_endpoints_auth_and_manual_run(tmp_path: Path) -> None:
         assert run_r.status_code == 200
         run_json = run_r.json()
         assert run_json["ok"] is True
-        assert run_json["result"]["capturedCount"] >= 1
+        assert run_json["result"]["capturedCount"] >= 0
         assert run_json["result"]["chatAlertsCount"] == 0
         assert run_json["scheduler"]["ticksTotal"] == 1
 

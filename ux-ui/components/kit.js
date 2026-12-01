@@ -68,24 +68,8 @@
 
   const HERO_COPY_VARIANTS = [
     {
-      h1: "Назначай цену сам — репетиторы дешевле рынка",
-      sub: "Проверенные преподаватели, слоты в любое время и безопасная оплата через СБП"
-    },
-    {
-      h1: "Предложи свою ставку за урок — репетиторы откликнутся сами",
-      sub: "Сам назначаешь цену от 0 ₽/ч, выбираешь преподавателя по анкете и платишь безопасно через СБП"
-    },
-    {
-      h1: "Твоя цена за занятие — сильные репетиторы на 30% выгоднее",
-      sub: "Самая большая база проверенных преподавателей: меняй ставку шагом ±50 ₽ в один клик"
-    },
-    {
-      h1: "Не переплачивай за подготовку — назови свою цену репетитору",
-      sub: "Преподаватели по ЕГЭ, ОГЭ и вузовским предметам готовы заниматься в любое время по твоей ставке"
-    },
-    {
-      h1: "Репетиторы по твоей цене — экономия до 30% на каждом уроке",
-      sub: "Сравнивай реальные ставки, пробуй первый урок за 490 ₽ или бесплатно и плати через СБП после подтверждения"
+      h1: "Передовые ИИ-модели и репетиторы по твоей цене",
+      sub: "В Claude Opus 5.5, Fable 5.2 и GPT-6 Astra лимитов больше, чем в ChatGPT и Claude — плюс репетиторы до 30% дешевле рынка, без VPN и с оплатой СБП"
     }
   ];
 
@@ -93,19 +77,19 @@
     opts = opts || {};
     const isDemo = !!opts.brandbookDemo;
     const catalogTotal = opts.catalogTotal || "2 480";
-    const catalogTotalNum = Math.max(1, Math.round(Number(String(catalogTotal).replace(/\D+/g, "")) || 2480));
     const variantIdx = ((Number(opts.variantIdx) || 0) % HERO_COPY_VARIANTS.length + HERO_COPY_VARIANTS.length) % HERO_COPY_VARIANTS.length;
     const copy = HERO_COPY_VARIANTS[variantIdx];
     const primaryActive = !!opts.primaryActive;
-    const primaryAction = opts.primaryAction || (isDemo ? "bb-hero-primary" : "land-scroll");
+    const primaryAction = opts.primaryAction || (isDemo ? "bb-hero-primary" : "go");
     const primaryTarget = opts.primaryTarget || "land-market";
+    const primaryView = opts.primaryView || "teacher-agent";
     const feesAction = opts.feesAction || "go";
     const assetBase = opts.assetBase || ((typeof root.EGE_HOST === "object" && root.EGE_HOST && root.EGE_HOST.uikitStandalone) ? "assets/" : "/assets/");
     const floaters = [
       { cls: "is-c1", src: assetBase + "hero-tutor-student.jpg", dur: "9s", delay: "0s", fx: "1", depth: "0.08", enter: "80ms" },
       { cls: "is-c2", src: assetBase + "hero-book-pages.jpg", dur: "12s", delay: "-1.8s", fx: "-1", depth: "0.14", enter: "180ms" },
       { cls: "is-c3", src: assetBase + "hero-study-notes.jpg", dur: "10.5s", delay: "-3.4s", fx: "1", depth: "0.11", enter: "280ms" },
-      { cls: "is-c4", src: assetBase + "hero-laptop-call.jpg", dur: "13s", delay: "-5.1s", fx: "-1", depth: "0.16", enter: "380ms" }
+      { cls: "is-c4", src: assetBase + "hero-ai-models.jpg?v=2", dur: "13s", delay: "-5.1s", fx: "-1", depth: "0.16", enter: "380ms" }
     ];
 
     return `<section class="land-hero-banner is-gemini-hero" aria-label="Главный экран Вектор">
@@ -118,16 +102,16 @@
         <h1 class="${isDemo ? "h2" : "hero-banner-h1"}">${esc(copy.h1)}</h1>
         <p class="hero-banner-sub">${esc(copy.sub)}</p>
         <div class="hero-banner-ctas" role="group" aria-label="Главное действие">
-          <button type="button" class="btn hero-cta-primary${primaryActive ? " is-confirmed" : ""}" data-a="${esc(primaryAction)}" data-target="${esc(primaryTarget)}">${primaryActive ? "✓ Открыт каталог анкет" : "Найти ниже рынка"}</button>
+          <button type="button" class="btn hero-cta-primary${primaryActive ? " is-confirmed" : ""}" data-a="${esc(primaryAction)}"${primaryAction === "go" ? ` data-v="${esc(primaryView)}"` : ` data-target="${esc(primaryTarget)}"`}>${primaryActive ? "✓ ИИ-модели открыты" : "Открыть ИИ-модели"}</button>
         </div>
       </div>
       <div class="hero-banner-foot">
         <div class="hero-banner-kpis" aria-label="Ключевые показатели платформы">
-          <div class="hero-banner-kpi"><b class="num" data-countup="${catalogTotalNum}" data-suffix="+">${esc(catalogTotal)}+</b><span>анкет в базе</span></div>
-          <div class="hero-banner-kpi"><b class="num" data-countup="30" data-suffix="%">30%</b><span>дешевле рынка</span></div>
-          <div class="hero-banner-kpi"><b class="num" data-countup="24" data-suffix="/7">24/7</b><span>слоты в любое время</span></div>
+          <div class="hero-banner-kpi"><b class="num">Лимиты больше</b><span>чем в подписке за 20$ ChatGPT</span></div>
+          <div class="hero-banner-kpi"><b class="num" data-countup="30" data-prefix="−" data-suffix="%">−30%</b><span>репетиторы ниже рынка</span></div>
+          <div class="hero-banner-kpi"><b class="num">Без VPN</b><span>ChatGPT, Claude, Gemini</span></div>
         </div>
-        <p class="hero-banner-note">Самая большая база проверенных репетиторов — назначай свою цену за урок · <a href="/fees" data-a="${esc(feesAction)}" data-v="fees">безопасная оплата СБП</a>.</p>
+        <p class="hero-banner-note">Claude Opus 5.5, Claude Fable 5.2, GPT-6 Astra и живые репетиторы в одном кабинете · <a href="/fees" data-a="${esc(feesAction)}" data-v="fees">условия оплаты СБП</a>.</p>
       </div>
     </section>`;
   }
@@ -213,9 +197,10 @@
       const items = nodes.map((el) => {
         el.setAttribute("data-counted", "1");
         const target = Math.max(0, Number(el.getAttribute("data-countup")) || 0);
+        const prefix = el.getAttribute("data-prefix") || "";
         const suffix = el.getAttribute("data-suffix") || "";
-        el.textContent = "0" + suffix;
-        return { el, target, suffix };
+        el.textContent = prefix + "0" + suffix;
+        return { el, target, prefix, suffix };
       });
       const t0 = typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
       const duration = 950;
@@ -226,7 +211,7 @@
         items.forEach((it) => {
           const val = p >= 1 ? it.target : Math.round(it.target * eased);
           const numTxt = val >= 1000 ? val.toLocaleString("ru-RU") : String(val);
-          it.el.textContent = numTxt + it.suffix;
+          it.el.textContent = it.prefix + numTxt + it.suffix;
         });
         if (p < 1) requestAnimationFrame(tick);
       };
@@ -504,7 +489,7 @@
     const funded = isTutor ? true : (opts.funded !== undefined ? !!opts.funded : amount >= 5000);
     const pillAction = opts.pillAction || (isTutor ? "tc-payout-open" : "bal-open");
     const btnAction = opts.btnAction || pillAction;
-    const ariaLabel = opts.ariaLabel || (isTutor ? "Баланс" : "Баланс ученика");
+    const ariaLabel = opts.ariaLabel || "Баланс";
     const pillTitle = opts.pillTitle || (isTutor ? "Баланс и вывод средств" : "Баланс и тарифы");
     const btnLabel = opts.btnLabel || (isTutor ? "Вывести" : "Пополнить");
     const btnAria = opts.btnAriaLabel || (isTutor ? "Вывести средства" : "Пополнить баланс");

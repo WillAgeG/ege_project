@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import base64
 import calendar
 from datetime import date, datetime, timedelta
+from pathlib import Path
 import time
 from typing import Any, Callable
-from zoneinfo import ZoneInfo
+import uuid
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .. import fast_json as json
 from ..config import load_google_oauth_config
@@ -22,10 +25,12 @@ from .course_advisor import (
     extract_requirements_for_query,
 )
 from .mcp_registry import (
-    LLM_ALLOWED_TOOL_NAMES,
+    DISPATCH_ALLOWED_TOOL_NAMES,
+    LLM_ALLOWED_TOOL_NAMES as LLM_ALLOWED_TOOL_NAMES,
     READ_ONLY_TOOL_NAMES as READ_ONLY_TOOL_NAMES,
     build_openai_tool_schemas,
 )
+from .pdf_export import build_course_pdf, build_document_pdf
 from .pptx_export import build_course_pptx, build_presentation_pptx, extract_course_hierarchy
 from .remote_sources import (
     RemoteSourceError,
@@ -43,7 +48,7 @@ from .temporal import classify_horizon, format_date_ru
 # В схеме инструментов для LLM намеренно ОТСУТСТВУЮТ confirm_publish / apply_course_proposal!
 # Схемы строятся централизованно из mcp_registry.MCP_TOOL_DEFINITIONS.
 OPENAI_TOOL_SCHEMAS: list[dict[str, Any]] = build_openai_tool_schemas(agent_mode="work")
-_LLM_ALLOWED_TOOL_NAMES = LLM_ALLOWED_TOOL_NAMES
+_LLM_ALLOWED_TOOL_NAMES = DISPATCH_ALLOWED_TOOL_NAMES
 OPENAI_CHAT_TOOL_SCHEMAS: list[dict[str, Any]] = build_openai_tool_schemas(agent_mode="chat")
 
 
@@ -54,6 +59,11 @@ class TeacherAgentTools:
         self.store = store
         self.config = config
         self._remote_http_transport: Any = None
+        self.automation_runner: Any = None
+
+    def attach_automation_runner(self, runner: Any) -> None:
+        """Привязывает серверный раннер расписаний и фоновых задач."""
+        self.automation_runner = runner
 
     def _stand_now(self) -> datetime:
         state = self.store.get_stand_state()
@@ -184,6 +194,45 @@ class TeacherAgentTools:
             if l["courseId"] in owned_ids
         ]
 
+    def get_current_time(
+        self,
+        *,
+        owner_id: str = "demo-teacher",
+        request_id: str = "req-direct",
+        trace_id: str = "tr-direct",
+    ) -> dict[str, Any]:
+        """Возвращает текущее локальное время, дату и часовой пояс (data-only, без UI-виджетов)."""
+        def _run() -> tuple[dict[str, Any], str, list[str]]:
+            eff_tz = str(self.config.tz_name or "Asia/Yakutsk").strip() or "Asia/Yakutsk"
+            try:
+                now_local = datetime.now(ZoneInfo(eff_tz))
+            except (ZoneInfoNotFoundError, ValueError):
+                now_local = datetime.now().astimezone()
+                eff_tz = now_local.tzname() or eff_tz
+            stand_dt = self._stand_now()
+            raw_off = now_local.strftime("%z") or "+0000"
+            utc_offset = f"{raw_off[:3]}:{raw_off[3:]}" if len(raw_off) == 5 and raw_off[0] in "+-" else raw_off
+            payload = {
+                "ok": True,
+                "currentTimeIso": now_local.isoformat(timespec="seconds"),
+                "time": now_local.strftime("%H:%M:%S"),
+                "timeShort": now_local.strftime("%H:%M"),
+                "dateIso": now_local.date().isoformat(),
+                "dateLabel": format_date_ru(now_local.date()),
+                "timezone": eff_tz,
+                "utcOffset": utc_offset,
+                "standDateIso": stand_dt.date().isoformat(),
+            }
+            return payload, "ok", []
+
+        return self._traced(
+            owner_id=owner_id,
+            tool_name="get_current_time",
+            request_id=request_id,
+            trace_id=trace_id,
+            fn=_run,
+        )
+
     def get_schedule(
         self,
         *,
@@ -201,6 +250,8 @@ class TeacherAgentTools:
         ranges: list[dict[str, Any]] | None = None,
         course: str | None = None,
         group: str | None = None,
+        include_ui_card: bool = False,
+        _trace_tool_name: str = "get_schedule",
         request_id: str = "req-local",
         trace_id: str = "trace-local",
     ) -> dict[str, Any]:
@@ -329,13 +380,6 @@ class TeacherAgentTools:
                     else:
                         summary_parts.append(f"{s_label} ({s_rlabel or ''}): {s_empty_msg}")
 
-                sched_card = build_schedule_card_payload(
-                    lessons=combined_lessons,
-                    period="custom",
-                    stand_now_iso=now_dt.isoformat(),
-                    custom_sections=custom_sections,
-                    period_label_override=str(range_label or "Выбранные даты"),
-                )
                 refs = [f"schedule:{l['id']}" for l in combined_lessons]
                 out_multi: dict[str, Any] = {
                     "ok": True,
@@ -346,11 +390,20 @@ class TeacherAgentTools:
                     "dateTo": custom_sections[-1].get("rangeLabel") if custom_sections else None,
                     "lessons": combined_lessons,
                     "empty": len(combined_lessons) == 0,
-                    "scheduleCard": sched_card,
                     "workspaceSummary": workspace_summary,
-                    "triggeredCommand": "@расписание",
                     "message": " ".join(summary_parts) if summary_parts else "За выбранные периоды занятий не найдено.",
                 }
+                if include_ui_card:
+                    sched_card = build_schedule_card_payload(
+                        lessons=combined_lessons,
+                        period="custom",
+                        stand_now_iso=now_dt.isoformat(),
+                        custom_sections=custom_sections,
+                        period_label_override=str(range_label or "Выбранные даты"),
+                    )
+                    out_multi["scheduleCard"] = sched_card
+                    out_multi["uiBlock"] = {"type": "schedule", "data": sched_card}
+                    out_multi["triggeredCommand"] = "@расписание"
                 return (out_multi, "empty" if not combined_lessons else "ok", refs)
 
             d_from: str | None = None
@@ -388,32 +441,31 @@ class TeacherAgentTools:
                         if eff_horizon == "past"
                         else f"На «{period_label_override}» занятий в расписании пока не запланировано."
                     )
-                sched_card = build_schedule_card_payload(
-                    lessons=[],
-                    period="custom",
-                    stand_now_iso=now_dt.isoformat(),
-                    period_label_override=period_label_override,
-                    range_label_override=range_label_override,
-                    empty_message_override=empty_message_override,
-                )
-                return (
-                    {
-                        "ok": True,
-                        "standNowIso": now_dt.isoformat(),
-                        "period": "custom",
-                        "horizon": eff_horizon,
-                        "dateFrom": None,
-                        "dateTo": None,
-                        "lessons": [],
-                        "empty": True,
-                        "scheduleCard": sched_card,
-                        "workspaceSummary": workspace_summary,
-                        "triggeredCommand": "@расписание",
-                        "message": empty_message_override,
-                    },
-                    "empty",
-                    [],
-                )
+                out_oor: dict[str, Any] = {
+                    "ok": True,
+                    "standNowIso": now_dt.isoformat(),
+                    "period": "custom",
+                    "horizon": eff_horizon,
+                    "dateFrom": None,
+                    "dateTo": None,
+                    "lessons": [],
+                    "empty": True,
+                    "workspaceSummary": workspace_summary,
+                    "message": empty_message_override,
+                }
+                if include_ui_card:
+                    sched_card = build_schedule_card_payload(
+                        lessons=[],
+                        period="custom",
+                        stand_now_iso=now_dt.isoformat(),
+                        period_label_override=period_label_override,
+                        range_label_override=range_label_override,
+                        empty_message_override=empty_message_override,
+                    )
+                    out_oor["scheduleCard"] = sched_card
+                    out_oor["uiBlock"] = {"type": "schedule", "data": sched_card}
+                    out_oor["triggeredCommand"] = "@расписание"
+                return (out_oor, "empty", [])
 
             if date_from or date_to:
                 d_from = (date_from or date_to or today_iso).strip()[:10]
@@ -574,19 +626,21 @@ class TeacherAgentTools:
                     empty_message_override = f"На {lbl_hint} занятий в расписании пока не запланировано."
 
             refs = [f"schedule:{l['id']}" for l in lessons]
-            sched_card = build_schedule_card_payload(
-                lessons=lessons,
-                period=per,
-                stand_now_iso=now_dt.isoformat(),
-                week0_lessons=week0_lessons,
-                week1_lessons=week1_lessons,
-                week0_range=week0_range,
-                week1_range=week1_range,
-                month_weeks=month_weeks,
-                period_label_override=period_label_override,
-                range_label_override=range_label_override,
-                empty_message_override=empty_message_override,
-            )
+            sched_card: dict[str, Any] | None = None
+            if include_ui_card:
+                sched_card = build_schedule_card_payload(
+                    lessons=lessons,
+                    period=per,
+                    stand_now_iso=now_dt.isoformat(),
+                    week0_lessons=week0_lessons,
+                    week1_lessons=week1_lessons,
+                    week0_range=week0_range,
+                    week1_range=week1_range,
+                    month_weeks=month_weeks,
+                    period_label_override=period_label_override,
+                    range_label_override=range_label_override,
+                    empty_message_override=empty_message_override,
+                )
             if not lessons:
                 out_empty: dict[str, Any] = {
                     "ok": True,
@@ -597,11 +651,13 @@ class TeacherAgentTools:
                     "dateTo": d_to,
                     "lessons": [],
                     "empty": True,
-                    "scheduleCard": sched_card,
                     "workspaceSummary": workspace_summary,
-                    "triggeredCommand": "@расписание",
                     "message": empty_message_override or "В расписании на выбранный период и фильтры занятий не найдено.",
                 }
+                if include_ui_card and sched_card is not None:
+                    out_empty["scheduleCard"] = sched_card
+                    out_empty["uiBlock"] = {"type": "schedule", "data": sched_card}
+                    out_empty["triggeredCommand"] = "@расписание"
                 if per == "two_weeks":
                     out_empty["thisWeekLessons"] = []
                     out_empty["nextWeekLessons"] = []
@@ -618,11 +674,13 @@ class TeacherAgentTools:
                 "dateTo": d_to,
                 "lessons": lessons,
                 "empty": False,
-                "scheduleCard": sched_card,
                 "workspaceSummary": workspace_summary,
-                "triggeredCommand": "@расписание",
                 "message": f"Найдено занятий: {len(lessons)}.",
             }
+            if include_ui_card and sched_card is not None:
+                out_ok["scheduleCard"] = sched_card
+                out_ok["uiBlock"] = {"type": "schedule", "data": sched_card}
+                out_ok["triggeredCommand"] = "@расписание"
             if per == "two_weeks":
                 out_ok["thisWeekLessons"] = week0_lessons or []
                 out_ok["nextWeekLessons"] = week1_lessons or []
@@ -630,7 +688,49 @@ class TeacherAgentTools:
                 out_ok["nextWeekRange"] = week1_range
             return (out_ok, "ok", refs)
 
-        return self._traced(owner_id=owner_id, tool_name="get_schedule", request_id=request_id, trace_id=trace_id, fn=_run)
+        return self._traced(owner_id=owner_id, tool_name=_trace_tool_name, request_id=request_id, trace_id=trace_id, fn=_run)
+
+    def show_schedule_card(
+        self,
+        *,
+        owner_id: str,
+        period: str = "today",
+        date_iso: str | None = None,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        range_label: str | None = None,
+        label: str | None = None,
+        horizon: str | None = None,
+        empty_message: str | None = None,
+        allow_weekly_mirror: bool | None = None,
+        out_of_range: bool = False,
+        ranges: list[dict[str, Any]] | None = None,
+        course: str | None = None,
+        group: str | None = None,
+        request_id: str = "req-local",
+        trace_id: str = "trace-local",
+    ) -> dict[str, Any]:
+        """Презентационный инструмент: возвращает расписание и явно строит карточку `scheduleCard` / `uiBlock`."""
+        return self.get_schedule(
+            owner_id=owner_id,
+            period=period,
+            date_iso=date_iso,
+            date_from=date_from,
+            date_to=date_to,
+            range_label=range_label,
+            label=label,
+            horizon=horizon,
+            empty_message=empty_message,
+            allow_weekly_mirror=allow_weekly_mirror,
+            out_of_range=out_of_range,
+            ranges=ranges,
+            course=course,
+            group=group,
+            include_ui_card=True,
+            _trace_tool_name="show_schedule_card",
+            request_id=request_id,
+            trace_id=trace_id,
+        )
 
     def search_course(
         self,
@@ -640,6 +740,8 @@ class TeacherAgentTools:
         course: str | None = None,
         scope: str | None = None,
         include_proposal: bool = False,
+        include_ui_card: bool = False,
+        _trace_tool_name: str = "search_course",
         request_id: str = "req-local",
         trace_id: str = "trace-local",
     ) -> dict[str, Any]:
@@ -747,7 +849,7 @@ class TeacherAgentTools:
             proposal: dict[str, Any] | None = None
             proposal_decision: dict[str, Any] | None = None
 
-            if (eff_scope or include_proposal) and not needs_clarification and not has_conflict:
+            if not needs_clarification and not has_conflict:
                 scope_arg = eff_scope if eff_scope in {"own", "department", "all"} else "department"
                 requirements, search_scope_label = extract_requirements_for_query(
                     store=self.store,
@@ -756,69 +858,123 @@ class TeacherAgentTools:
                     scope=scope_arg,
                     limit=3,
                 )
+                if course_id:
+                    course_reqs = [r for r in requirements if r.get("courseId") == course_id]
+                    if course_reqs:
+                        requirements = course_reqs
+                    elif formatted:
+                        fm0 = formatted[0]
+                        fm_rub = fm0.get("rubric") or []
+                        requirements = [
+                            {
+                                "id": fm0.get("id") or "",
+                                "sourceType": "material",
+                                "courseId": fm0.get("courseId") or course_id,
+                                "courseTitle": fm0.get("courseTitle") or "",
+                                "courseScope": "own",
+                                "scopeLabel": "Мой курс",
+                                "docId": fm0.get("docId") or "",
+                                "docTitle": fm0.get("docTitle") or "",
+                                "section": fm0.get("section") or "",
+                                "title": fm0.get("title") or "",
+                                "deliverableFormat": fm0.get("deliverableFormat") or "",
+                                "deadline": fm0.get("deadline"),
+                                "rubric": fm_rub,
+                                "rubricSummary": "; ".join(
+                                    f"{int(r.get('maxPoints') or 0)} б. — {r.get('name') or 'Критерий'}"
+                                    for r in fm_rub
+                                    if isinstance(r, dict)
+                                ),
+                                "contentMd": fm0.get("excerpt") or "",
+                            }
+                        ]
+
                 rag_results: list[dict[str, Any]] = []
                 corpus_count = len(owned_courses)
-                try:
-                    from .rag_search import _build_fts_query, _detect_intent_kinds, _get_rag_index
+                engine_name = "materials"
+                if include_ui_card:
+                    try:
+                        from .rag_search import _build_fts_query, _detect_intent_kinds, _get_rag_index
 
-                    rag_idx = _get_rag_index(self.store)
-                    rag_idx.ensure_synced(self.store, None)
-                    corpus_count = rag_idx.count_accessible(owner_id)
-                    fts_q = _build_fts_query(query)
-                    intent_kinds = _detect_intent_kinds(query)
-                    engine_name, raw_rag = rag_idx.query_hybrid(
-                        owner_id=owner_id,
-                        fts_q=fts_q,
-                        q_vec=None,
-                        intent_kinds=intent_kinds,
-                        limit=8,
-                    )
-                    for it in raw_rag[:8]:
-                        row = it["row"]
-                        rag_results.append({
-                            "id": row["id"],
-                            "kind": row["kind"],
-                            "kindLabel": row["kindLabel"],
-                            "title": row["title"],
-                            "source": row["source"],
-                            "snippet": row["snippet"],
-                            "courseId": row["courseId"],
-                            "topicId": row["topicId"],
-                            "tab": row["tab"],
-                            "downloadUrl": row["downloadUrl"],
-                            "courseScope": "own" if row.get("owner_id") == owner_id else "department",
-                            "scopeLabel": "Мой курс" if row.get("owner_id") == owner_id else "Кафедра",
-                            "score": round(float(it.get("final") or 0.0), 3),
-                        })
-                except Exception:
-                    engine_name = "materials"
+                        rag_idx = _get_rag_index(self.store)
+                        rag_idx.ensure_synced(self.store, None)
+                        corpus_count = rag_idx.count_accessible(owner_id)
+                        fts_q = _build_fts_query(query)
+                        intent_kinds = _detect_intent_kinds(query)
+                        engine_name, raw_rag = rag_idx.query_hybrid(
+                            owner_id=owner_id,
+                            fts_q=fts_q,
+                            q_vec=None,
+                            intent_kinds=intent_kinds,
+                            limit=8,
+                        )
+                        for it in raw_rag[:8]:
+                            row = it["row"]
+                            rag_results.append({
+                                "id": row["id"],
+                                "kind": row["kind"],
+                                "kindLabel": row["kindLabel"],
+                                "title": row["title"],
+                                "source": row["source"],
+                                "snippet": row["snippet"],
+                                "courseId": row["courseId"],
+                                "topicId": row["topicId"],
+                                "tab": row["tab"],
+                                "downloadUrl": row["downloadUrl"],
+                                "courseScope": "own" if row.get("owner_id") == owner_id else "department",
+                                "scopeLabel": "Мой курс" if row.get("owner_id") == owner_id else "Кафедра",
+                                "score": round(float(it.get("final") or 0.0), 3),
+                            })
+                    except Exception:
+                        engine_name = "materials"
 
-                if not rag_results and requirements:
-                    for rq in requirements:
-                        rag_results.append({
-                            "id": f"material:{rq['id']}",
-                            "kind": "material",
-                            "kindLabel": "Методичка",
-                            "title": rq["title"],
-                            "source": f"{rq['courseTitle']} · {rq['section']}",
-                            "snippet": str(rq.get("excerpt") or "")[:150],
-                            "courseId": rq["courseId"],
-                            "topicId": "",
-                            "tab": "materials",
-                            "downloadUrl": "",
-                            "courseScope": rq.get("courseScope", "own"),
-                            "scopeLabel": rq.get("scopeLabel", "Мой курс"),
-                            "score": rq.get("score", 1.0),
-                        })
+                    if not rag_results and requirements:
+                        for rq in requirements:
+                            rag_results.append({
+                                "id": f"material:{rq['id']}",
+                                "kind": "material",
+                                "kindLabel": "Методичка",
+                                "title": rq["title"],
+                                "source": f"{rq['courseTitle']} · {rq['section']}",
+                                "snippet": str(rq.get("excerpt") or "")[:150],
+                                "courseId": rq["courseId"],
+                                "topicId": "",
+                                "tab": "materials",
+                                "downloadUrl": "",
+                                "courseScope": rq.get("courseScope", "own"),
+                                "scopeLabel": rq.get("scopeLabel", "Мой курс"),
+                                "score": rq.get("score", 1.0),
+                            })
 
-                if include_proposal:
-                    proposal, proposal_decision = build_search_enrichment_proposal(
-                        store=self.store,
-                        owner_id=owner_id,
-                        query=query,
-                        requirements=requirements,
-                        rag_results=rag_results,
-                    )
+                    if requirements and len(rag_results) > 2:
+                        top_score = float(rag_results[0].get("score") or 0.0)
+                        if top_score > 0:
+                            min_score = top_score * 0.45
+                            filtered_rag = [
+                                item for item in rag_results if float(item.get("score") or 0.0) >= min_score
+                            ]
+                            rag_results = (filtered_rag if len(filtered_rag) >= 2 else rag_results[:2])[:5]
+                        else:
+                            rag_results = rag_results[:5]
+
+                    if include_proposal:
+                        proposal, proposal_decision = build_search_enrichment_proposal(
+                            store=self.store,
+                            owner_id=owner_id,
+                            query=query,
+                            requirements=requirements,
+                            rag_results=rag_results,
+                        )
+
+                    search_card = {
+                        "query": query,
+                        "engine": engine_name,
+                        "embeddingsModel": "",
+                        "corpusCount": corpus_count,
+                        "searchScopeLabel": search_scope_label,
+                        "requirements": requirements,
+                        "results": rag_results,
+                    }
 
                 if not formatted and requirements:
                     for rq in requirements:
@@ -833,47 +989,67 @@ class TeacherAgentTools:
                             "docTitle": rq["docTitle"],
                             "section": rq["section"],
                             "title": rq["title"],
-                            "excerpt": rq["excerpt"],
+                            "excerpt": rq.get("excerpt") or rq.get("contentMd") or "",
                             "deliverableFormat": rq["deliverableFormat"],
                             "deadline": rq["deadline"],
                             "rubric": rq["rubric"],
                             "isConflictDoc": False,
-                            "sourceRef": rq["sourceRef"],
+                            "sourceRef": rq.get("sourceRef") or f"{rq['docTitle']} — {rq['section']}",
                         })
 
-                search_card = {
-                    "query": query,
-                    "engine": engine_name,
-                    "embeddingsModel": "",
-                    "corpusCount": corpus_count,
-                    "searchScopeLabel": search_scope_label,
-                    "requirements": requirements,
-                    "results": rag_results,
-                }
-
             status = "conflict" if has_conflict else ("empty" if not formatted and not requirements else "ok")
-            return (
-                {
-                    "ok": True,
-                    "matches": formatted,
-                    "needsClarification": needs_clarification,
-                    "courseChoices": distinct_courses if needs_clarification else [],
-                    "hasConflict": has_conflict,
-                    "conflictSources": conflict_sources,
-                    "missingFields": missing_fields,
-                    "quarantinedInjectionsCount": len(injections),
-                    "requirements": requirements,
-                    "searchScopeLabel": search_scope_label,
-                    "searchCard": search_card,
-                    "courseProposal": proposal,
-                    "proposalDecision": proposal_decision,
-                    "triggeredCommand": "@поиск",
-                },
-                status,
-                refs,
-            )
+            out_dict: dict[str, Any] = {
+                "ok": True,
+                "matches": formatted,
+                "needsClarification": needs_clarification,
+                "courseChoices": distinct_courses if needs_clarification else [],
+                "hasConflict": has_conflict,
+                "conflictSources": conflict_sources,
+                "missingFields": missing_fields,
+                "quarantinedInjectionsCount": len(injections),
+                "requirements": requirements,
+                "searchScopeLabel": search_scope_label,
+            }
+            if include_ui_card:
+                ui_blocks: list[dict[str, Any]] = []
+                if search_card is not None:
+                    out_dict["searchCard"] = search_card
+                    ui_blocks.append({"type": "search", "data": search_card})
+                if proposal is not None:
+                    out_dict["courseProposal"] = proposal
+                    ui_blocks.append({"type": "course_proposal", "data": proposal})
+                if proposal_decision is not None:
+                    out_dict["proposalDecision"] = proposal_decision
+                if ui_blocks:
+                    out_dict["uiBlocks"] = ui_blocks
+                out_dict["triggeredCommand"] = "@поиск"
+            return (out_dict, status, refs)
 
-        return self._traced(owner_id=owner_id, tool_name="search_course", request_id=request_id, trace_id=trace_id, fn=_run)
+        return self._traced(owner_id=owner_id, tool_name=_trace_tool_name, request_id=request_id, trace_id=trace_id, fn=_run)
+
+    def show_course_requirements(
+        self,
+        *,
+        owner_id: str,
+        query: str,
+        course: str | None = None,
+        scope: str | None = "department",
+        include_proposal: bool = True,
+        request_id: str = "req-local",
+        trace_id: str = "trace-local",
+    ) -> dict[str, Any]:
+        """Презентационный инструмент: поиск по материалам курса с выводом UI-карточки `@поиск`."""
+        return self.search_course(
+            owner_id=owner_id,
+            query=query,
+            course=course,
+            scope=scope or "department",
+            include_proposal=include_proposal,
+            include_ui_card=True,
+            _trace_tool_name="show_course_requirements",
+            request_id=request_id,
+            trace_id=trace_id,
+        )
 
     def prepare_assignment_proposal(
         self,
@@ -883,6 +1059,10 @@ class TeacherAgentTools:
         topic: str | None = None,
         group_name: str | None = None,
         course_query: str = "",
+        duration_min: int | None = None,
+        topics: list[dict[str, Any]] | None = None,
+        homework: dict[str, Any] | bool | None = None,
+        save_as_draft: bool = False,
         request_id: str = "req-local",
         trace_id: str = "trace-local",
     ) -> dict[str, Any]:
@@ -900,6 +1080,9 @@ class TeacherAgentTools:
                 owner_id=owner_id,
                 query=eff_query,
                 course_query=str(course_query or "").strip(),
+                duration_min=duration_min,
+                topics=topics,
+                homework=homework,
             )
             reqs = out.get("requirements") or []
             sources = [
@@ -918,15 +1101,16 @@ class TeacherAgentTools:
             plan_summary = None
             if tp_list:
                 plan_summary = {
-                    "totalMinutes": int(dc.get("totalPlanMinutes") or 90),
+                    "totalMinutes": int(dc.get("totalPlanMinutes") or 0),
                     "planTopicsCount": int(dc.get("planTopicsCount") or sum(1 for t in tp_list if not t.get("isHomeworkDraft"))),
-                    "hasHomeworkDraftTopic": bool(dc.get("hasHomeworkDraftTopic", True)),
+                    "hasHomeworkDraftTopic": bool(dc.get("hasHomeworkDraftTopic", False)),
                     "homeworkRubric": str(dc.get("rubricText") or ""),
                     "deliverableFormat": str(dc.get("deliverableFormat") or ""),
                     "topics": [
                         {
                             "title": str(t.get("title") or ""),
                             "minutes": int(t.get("minutes") or 0),
+                            "summary": str(t.get("summary") or ""),
                             "isHomeworkDraft": bool(t.get("isHomeworkDraft")),
                             "hidden": bool(t.get("hidden")),
                             "stepsCount": len(t.get("steps") or []),
@@ -934,17 +1118,44 @@ class TeacherAgentTools:
                         for t in tp_list
                     ],
                 }
+            out_res: dict[str, Any] = {
+                "ok": True,
+                "summary": out.get("summary") or "",
+                "requirements": reqs,
+                "searchScopeLabel": out.get("searchScopeLabel") or "Свои курсы и кафедра",
+                "matchedLesson": out.get("matchedLesson"),
+                "courseProposal": prop_obj,
+                "uiBlock": {"type": "course_proposal", "data": prop_obj},
+                "planSummary": plan_summary,
+                "sources": sources,
+                "triggeredCommand": "@задание",
+            }
+            if save_as_draft and isinstance(prop_obj, dict):
+                dc_save = prop_obj.get("draftContent") if isinstance(prop_obj.get("draftContent"), dict) else {}
+                courses_cand = prop_obj.get("courses") if isinstance(prop_obj.get("courses"), list) else []
+                target_cid = str(
+                    prop_obj.get("recommendedCourseId")
+                    or (courses_cand[0].get("courseId") if courses_cand and isinstance(courses_cand[0], dict) else "")
+                    or ""
+                ).strip()
+                if target_cid and self._resolve_course(owner_id, target_cid):
+                    saved_dr = self.save_draft(
+                        owner_id=owner_id,
+                        kind="homework",
+                        course_id=target_cid,
+                        group_name=str(group_name or prop_obj.get("groupName") or "ИС-21"),
+                        title=str(dc_save.get("topicTitle") or prop_obj.get("topic") or "Практика"),
+                        content_md=str(dc_save.get("contentMd") or out.get("summary") or query),
+                        criteria=list(dc_save.get("rubric") or []) if isinstance(dc_save.get("rubric"), list) else [],
+                        sources=sources,
+                        request_id=request_id,
+                        trace_id=trace_id,
+                    )
+                    if saved_dr.get("ok") and isinstance(saved_dr.get("draft"), dict):
+                        out_res["draft"] = saved_dr["draft"]
+                        refs.append(f"draft:{saved_dr['draft']['id']}")
             return (
-                {
-                    "ok": True,
-                    "summary": out.get("summary") or "",
-                    "requirements": reqs,
-                    "searchScopeLabel": out.get("searchScopeLabel") or "Свои курсы и кафедра",
-                    "courseProposal": prop_obj,
-                    "planSummary": plan_summary,
-                    "sources": sources,
-                    "triggeredCommand": "@задание",
-                },
+                out_res,
                 "ok",
                 refs,
             )
@@ -957,6 +1168,111 @@ class TeacherAgentTools:
             fn=_run,
         )
 
+    def prepare_publish(
+        self,
+        *,
+        owner_id: str,
+        query: str = "",
+        draft_id: str | None = None,
+        group_name: str | None = None,
+        course_id: str | None = None,
+        module_id: str | None = None,
+        topic_id: str | None = None,
+        deadline: str | None = None,
+        content_md: str | None = None,
+        title: str | None = None,
+        session_memory: dict[str, Any] | None = None,
+        request_id: str = "req-local",
+        trace_id: str = "trace-local",
+    ) -> dict[str, Any]:
+        """Единый инструмент публикации: предпросмотр существующего черновика (`draft_id`) или подбор из памяти/скрытых тем."""
+        clean_did = str(draft_id or "").strip()
+        if clean_did:
+            def _run_preview() -> tuple[dict[str, Any], str, list[str]]:
+                existing_draft = self.store.get_draft(clean_did)
+                updated_draft = None
+                if existing_draft is not None and deadline:
+                    upd = self.store.update_draft(
+                        clean_did,
+                        owner_id=owner_id,
+                        title=title or existing_draft["title"],
+                        content_md=content_md or existing_draft["contentMd"],
+                        group_name=group_name or existing_draft["groupName"],
+                        deadline=deadline,
+                    )
+                    updated_draft = upd
+                elif existing_draft is not None and (content_md or title):
+                    upd = self.store.update_draft(
+                        clean_did,
+                        owner_id=owner_id,
+                        title=title or existing_draft["title"],
+                        content_md=content_md or existing_draft["contentMd"],
+                        group_name=group_name or existing_draft["groupName"],
+                    )
+                    updated_draft = upd
+                try:
+                    preview = self.store.prepare_preview(clean_did, owner_id)
+                except ValueError as exc:
+                    msg = str(exc)
+                    if "дедлайн" in msg.lower():
+                        err_out: dict[str, Any] = {"ok": False, "needsDeadline": True, "error": msg}
+                        if updated_draft is not None:
+                            err_out["draft"] = updated_draft
+                        return (err_out, "needs_deadline", [f"draft:{clean_did}"])
+                    raise
+                ok_out: dict[str, Any] = {
+                    "ok": True,
+                    "mode": "draft_preview",
+                    "preview": preview,
+                    "uiBlock": {"type": "preview", "data": preview},
+                    "requiresTeacherConfirmation": True,
+                }
+                if updated_draft is not None:
+                    ok_out["draft"] = updated_draft
+                return (ok_out, "ok", [f"draft:{clean_did}@v{preview['version']}"])
+
+            return self._traced(
+                owner_id=owner_id,
+                tool_name="prepare_publish",
+                request_id=request_id,
+                trace_id=trace_id,
+                fn=_run_preview,
+            )
+
+        def _run_assign() -> tuple[dict[str, Any], str, list[str]]:
+            out = build_publish_assignment_proposal(
+                self.store,
+                owner_id,
+                query=query,
+                group_name=group_name,
+                course_id=course_id,
+                module_id=module_id,
+                topic_id=topic_id,
+                deadline=deadline,
+                content_md=content_md,
+                title=title,
+                session_memory=session_memory,
+            )
+            pp = out.get("publishProposal") or {}
+            out.setdefault("mode", "assignment_publish_proposal")
+            if pp:
+                out["uiBlock"] = {"type": "publish_proposal", "data": pp}
+            refs: list[str] = []
+            mt = pp.get("memoryTarget")
+            if isinstance(mt, dict) and mt.get("courseId"):
+                refs.append(f"course:{mt['courseId']}#{mt.get('topicTitle') or mt.get('moduleTitle') or ''}")
+            elif pp.get("recommendedCourseId"):
+                refs.append(f"course:{pp['recommendedCourseId']}#hidden")
+            return (out, "ok", refs)
+
+        return self._traced(
+            owner_id=owner_id,
+            tool_name="prepare_publish",
+            request_id=request_id,
+            trace_id=trace_id,
+            fn=_run_assign,
+        )
+
     def prepare_publish_assignment(
         self,
         *,
@@ -966,6 +1282,9 @@ class TeacherAgentTools:
         course_id: str | None = None,
         module_id: str | None = None,
         topic_id: str | None = None,
+        deadline: str | None = None,
+        content_md: str | None = None,
+        title: str | None = None,
         session_memory: dict[str, Any] | None = None,
         request_id: str = "req-local",
         trace_id: str = "trace-local",
@@ -980,6 +1299,9 @@ class TeacherAgentTools:
                 course_id=course_id,
                 module_id=module_id,
                 topic_id=topic_id,
+                deadline=deadline,
+                content_md=content_md,
+                title=title,
                 session_memory=session_memory,
             )
             pp = out.get("publishProposal") or {}
@@ -1145,10 +1467,13 @@ class TeacherAgentTools:
         group_name: str = "",
         topic: str,
         topic_id: str | None = None,
+        topic_ids: list[str] | None = None,
         module_id: str | None = None,
         scope_type: str | None = None,
         draft_id: str | None = None,
         slides_spec: list[dict[str, Any]] | None = None,
+        topics_plan: list[dict[str, Any]] | None = None,
+        extra_requirements: list[dict[str, Any]] | None = None,
         request_id: str = "req-local",
         trace_id: str = "trace-local",
     ) -> dict[str, Any]:
@@ -1157,6 +1482,7 @@ class TeacherAgentTools:
             cid = course["id"]
             eff_group = str(group_name or "").strip() or ((course.get("groups") or [""])[0] or "Общий поток")
             clean_tid = str(topic_id or "").strip()
+            clean_tids = [str(x).strip() for x in (topic_ids or []) if str(x).strip()]
             clean_mid = str(module_id or "").strip()
             eff_scope = str(scope_type or "").strip().lower()
             if eff_scope not in {"topic", "module"}:
@@ -1166,6 +1492,77 @@ class TeacherAgentTools:
                     eff_scope = "topic"
                 else:
                     eff_scope = ""
+
+            mat_list = self.store.search_materials(topic, course_id=cid, allowed_course_ids={cid})
+            if not mat_list:
+                mat_list = self.store.list_materials(course_id=cid)
+            if not mat_list and extra_requirements:
+                mat_list = [dict(r) for r in extra_requirements if isinstance(r, dict) and not r.get("isInjectionDoc")]
+
+            if not draft_id and not slides_spec and len(clean_tids) >= 2 and course.get("templateSteps"):
+                mods = extract_course_hierarchy(course.get("templateSteps") or [])
+                tid_set = set(clean_tids)
+                matched_topics: list[dict[str, Any]] = []
+                first_mod: dict[str, Any] | None = None
+                for m in mods:
+                    for t in m.get("topics") or []:
+                        if str(t.get("id") or "") in tid_set:
+                            matched_topics.append(t)
+                            if first_mod is None:
+                                first_mod = m
+                if len(matched_topics) >= 2 and first_mod is not None:
+                    deck_title_topic = str(topic or "").strip() or str(matched_topics[0].get("title") or "Практическое занятие")
+                    pres = build_course_pptx(
+                        store=self.store,
+                        presentations_dir=self.config.presentations_dir,
+                        course=course,
+                        scope_type="module",
+                        module_number=int(first_mod.get("number") or 1),
+                        module_title=deck_title_topic,
+                        module_subtitle=f"Практическое занятие · {eff_group}",
+                        topics=matched_topics,
+                        materials=mat_list,
+                        persist=True,
+                    )
+                    pres["courseId"] = cid
+                    pres["courseTitle"] = course["title"]
+                    pres["groupName"] = eff_group
+                    pres["topic"] = pres.get("title") or deck_title_topic
+                    refs = [f"{s['docId']}#{s['section']}" for s in (pres.get("sources") or []) if isinstance(s, dict)]
+                    refs.append(f"presentation:{pres['presentationId']}")
+                    return ({"ok": True, "presentation": pres}, "ok", refs)
+
+            if not draft_id and not slides_spec and isinstance(topics_plan, list) and topics_plan:
+                plan_topics: list[dict[str, Any]] = []
+                for ti, tp in enumerate(topics_plan):
+                    if not isinstance(tp, dict):
+                        continue
+                    tp_steps = [dict(s) for s in (tp.get("steps") or []) if isinstance(s, dict)]
+                    if not tp_steps:
+                        tp_md = str(tp.get("contentMd") or tp.get("summary") or tp.get("title") or f"Этап {ti + 1}").strip()
+                        tp_steps = [{"kind": "homework" if tp.get("isHomeworkDraft") else "theory", "title": str(tp.get("title") or f"Этап {ti + 1}"), "contentMd": tp_md}]
+                    plan_topics.append({"id": f"plan-{ti + 1}", "number": ti + 1, "title": str(tp.get("title") or f"Этап {ti + 1}"), "steps": tp_steps})
+                if plan_topics:
+                    deck_title_topic = str(topic or "").strip() or "Практическое занятие"
+                    pres = build_course_pptx(
+                        store=self.store,
+                        presentations_dir=self.config.presentations_dir,
+                        course=course,
+                        scope_type="module",
+                        module_number=1,
+                        module_title=deck_title_topic,
+                        module_subtitle=f"Практическое занятие · {eff_group}",
+                        topics=plan_topics,
+                        materials=mat_list,
+                        persist=True,
+                    )
+                    pres["courseId"] = cid
+                    pres["courseTitle"] = course["title"]
+                    pres["groupName"] = eff_group
+                    pres["topic"] = pres.get("title") or deck_title_topic
+                    refs = [f"{s['docId']}#{s['section']}" for s in (pres.get("sources") or []) if isinstance(s, dict)]
+                    refs.append(f"presentation:{pres['presentationId']}")
+                    return ({"ok": True, "presentation": pres}, "ok", refs)
 
             if not draft_id and not slides_spec and eff_scope in {"topic", "module"} and course.get("templateSteps"):
                 mods = extract_course_hierarchy(course.get("templateSteps") or [])
@@ -1185,6 +1582,7 @@ class TeacherAgentTools:
                         module_title=str(target_mod.get("title") or ""),
                         module_subtitle=str(target_mod.get("subtitle") or ""),
                         topics=list(target_mod.get("topics") or []),
+                        materials=mat_list,
                         persist=True,
                     )
                     section_lbl = f"Модуль {target_mod.get('number') or 1} · {target_mod.get('title') or ''}".strip()
@@ -1192,18 +1590,21 @@ class TeacherAgentTools:
                     pres["courseTitle"] = course["title"]
                     pres["groupName"] = eff_group
                     pres["topic"] = pres.get("title") or topic
-                    pres["sources"] = [
-                        {
-                            "docId": f"course:{cid}",
-                            "docTitle": course["title"],
-                            "section": section_lbl,
-                            "title": pres.get("title") or section_lbl,
-                        }
-                    ]
+                    if not pres.get("sources"):
+                        pres["sources"] = [
+                            {
+                                "docId": f"course:{cid}",
+                                "docTitle": course["title"],
+                                "section": section_lbl,
+                                "title": pres.get("title") or section_lbl,
+                            }
+                        ]
+                    refs = [f"{s['docId']}#{s['section']}" for s in (pres.get("sources") or []) if isinstance(s, dict)]
+                    refs.append(f"presentation:{pres['presentationId']}")
                     return (
                         {"ok": True, "presentation": pres},
                         "ok",
-                        [f"course:{cid}#{section_lbl}", f"presentation:{pres['presentationId']}"],
+                        refs,
                     )
 
                 if eff_scope == "topic" and mods:
@@ -1245,6 +1646,7 @@ class TeacherAgentTools:
                             module_title=str(found_mod.get("title") or ""),
                             module_subtitle=str(found_mod.get("subtitle") or ""),
                             topics=[found_topic],
+                            materials=mat_list,
                             persist=True,
                         )
                         section_lbl = str(found_topic.get("title") or topic or "Тема курса")
@@ -1252,23 +1654,23 @@ class TeacherAgentTools:
                         pres["courseTitle"] = course["title"]
                         pres["groupName"] = eff_group
                         pres["topic"] = pres.get("title") or section_lbl
-                        pres["sources"] = [
-                            {
-                                "docId": f"course:{cid}",
-                                "docTitle": course["title"],
-                                "section": section_lbl,
-                                "title": pres.get("title") or section_lbl,
-                            }
-                        ]
+                        if not pres.get("sources"):
+                            pres["sources"] = [
+                                {
+                                    "docId": f"course:{cid}",
+                                    "docTitle": course["title"],
+                                    "section": section_lbl,
+                                    "title": pres.get("title") or section_lbl,
+                                }
+                            ]
+                        refs = [f"{s['docId']}#{s['section']}" for s in (pres.get("sources") or []) if isinstance(s, dict)]
+                        refs.append(f"presentation:{pres['presentationId']}")
                         return (
                             {"ok": True, "presentation": pres},
                             "ok",
-                            [f"course:{cid}#{section_lbl}", f"presentation:{pres['presentationId']}"],
+                            refs,
                         )
 
-            materials = self.store.search_materials(topic, course_id=cid, allowed_course_ids={cid})
-            if not materials:
-                materials = self.store.list_materials(course_id=cid)
             draft = self.store.get_draft(draft_id) if draft_id else None
             lessons = self.store.list_schedule(course_id=cid, group_name=eff_group)
             lesson = lessons[0] if lessons else None
@@ -1280,7 +1682,7 @@ class TeacherAgentTools:
                 group_name=eff_group,
                 topic=topic,
                 lesson=lesson,
-                materials=materials,
+                materials=mat_list,
                 draft=draft,
                 slides_spec=slides_spec,
             )
@@ -1291,6 +1693,201 @@ class TeacherAgentTools:
             return ({"ok": True, "presentation": pres}, "ok", refs)
 
         return self._traced(owner_id=owner_id, tool_name="export_presentation", request_id=request_id, trace_id=trace_id, fn=_run)
+
+    def export_pdf(
+        self,
+        *,
+        owner_id: str,
+        title: str,
+        content_md: str = "",
+        subtitle: str = "",
+        filename: str = "",
+        tone: str = "blue",
+        course_id: str = "",
+        topic: str = "",
+        topic_id: str | None = None,
+        module_id: str | None = None,
+        scope_type: str | None = None,
+        include_answers: bool = False,
+        request_id: str = "req-local",
+        trace_id: str = "trace-local",
+    ) -> dict[str, Any]:
+        """Собирает скачиваемый PDF-документ (произвольный Markdown или конспект темы/модуля курса)."""
+        def _run() -> tuple[dict[str, Any], str, list[str]]:
+            clean_title = str(title or topic or "Документ").strip() or "Документ"
+            clean_md = str(content_md or "").strip()
+            clean_sub = str(subtitle or "").strip()
+            clean_fname = str(filename or "").strip()
+            clean_tone = str(tone or "blue").strip().lower() or "blue"
+            pdfs_dir = self.config.presentations_dir / "pdfs"
+            pdfs_dir.mkdir(parents=True, exist_ok=True)
+            pdf_id = f"pdf-{uuid.uuid4().hex[:8]}"
+
+            resolved_course = self._resolve_course(owner_id, course_id) if str(course_id or "").strip() else None
+            course_title = str((resolved_course or {}).get("title") or "")
+            eff_course_id = str((resolved_course or {}).get("id") or "") or None
+            sources: list[dict[str, Any]] = []
+            refs: list[str] = []
+
+            pdf_res: dict[str, Any] | None = None
+            fpath: Path | None = None
+
+            if not clean_md and resolved_course is not None:
+                cid = resolved_course["id"]
+                clean_tid = str(topic_id or "").strip()
+                clean_mid = str(module_id or "").strip()
+                eff_scope = str(scope_type or "").strip().lower()
+                if eff_scope not in {"topic", "module"}:
+                    if clean_mid and not clean_tid:
+                        eff_scope = "module"
+                    elif clean_tid:
+                        eff_scope = "topic"
+                    else:
+                        eff_scope = "topic"
+
+                if resolved_course.get("templateSteps"):
+                    mods = extract_course_hierarchy(resolved_course.get("templateSteps") or [])
+                    topic_low = str(topic or clean_title or "").strip().lower()
+                    if eff_scope == "module" and mods:
+                        target_mod = (
+                            next((m for m in mods if clean_mid and m["id"] == clean_mid), None)
+                            or next((m for m in mods if topic_low and topic_low in str(m.get("title") or "").lower()), None)
+                            or mods[-1]
+                        )
+                        pdf_res = build_course_pdf(
+                            course=resolved_course,
+                            scope_type="module",
+                            module_number=int(target_mod.get("number") or 1),
+                            module_title=str(target_mod.get("title") or ""),
+                            module_subtitle=str(target_mod.get("subtitle") or ""),
+                            topics=list(target_mod.get("topics") or []),
+                            include_answers=bool(include_answers),
+                        )
+                        section_lbl = f"Модуль {target_mod.get('number') or 1} · {target_mod.get('title') or ''}".strip()
+                        sources.append({
+                            "docId": f"course:{cid}",
+                            "docTitle": resolved_course["title"],
+                            "section": section_lbl,
+                            "title": pdf_res.get("title") or section_lbl,
+                        })
+                        refs.append(f"course:{cid}#{section_lbl}")
+                    elif mods:
+                        found_mod: dict[str, Any] | None = None
+                        found_topic: dict[str, Any] | None = None
+                        for m in mods:
+                            for t in m.get("topics") or []:
+                                if clean_tid and t.get("id") == clean_tid:
+                                    found_mod = m
+                                    found_topic = t
+                                    break
+                            if found_topic is not None:
+                                break
+                        if found_topic is None and topic_low:
+                            for m in mods:
+                                for t in m.get("topics") or []:
+                                    t_hay = " ".join(
+                                        [str(t.get("title") or "")]
+                                        + [str(st.get("title") or "") for st in (t.get("steps") or []) if isinstance(st, dict)]
+                                    ).lower()
+                                    if topic_low in t_hay:
+                                        found_mod = m
+                                        found_topic = t
+                                        break
+                                if found_topic is not None:
+                                    break
+                        if found_topic is None:
+                            found_mod = (
+                                next((m for m in mods if clean_mid and m["id"] == clean_mid), None)
+                                or mods[-1]
+                            )
+                            if found_mod.get("topics"):
+                                found_topic = found_mod["topics"][-1]
+                        if found_topic is not None and found_mod is not None:
+                            pdf_res = build_course_pdf(
+                                course=resolved_course,
+                                scope_type="topic",
+                                module_number=int(found_mod.get("number") or 1),
+                                module_title=str(found_mod.get("title") or ""),
+                                module_subtitle=str(found_mod.get("subtitle") or ""),
+                                topics=[found_topic],
+                                include_answers=bool(include_answers),
+                            )
+                            section_lbl = str(found_topic.get("title") or topic or clean_title or "Тема курса")
+                            sources.append({
+                                "docId": f"course:{cid}",
+                                "docTitle": resolved_course["title"],
+                                "section": section_lbl,
+                                "title": pdf_res.get("title") or section_lbl,
+                            })
+                            refs.append(f"course:{cid}#{section_lbl}")
+
+                if pdf_res is None:
+                    mats = self.store.search_materials(topic or clean_title, course_id=cid, allowed_course_ids={cid})
+                    if not mats:
+                        mats = self.store.list_materials(course_id=cid)
+                    md_blocks: list[str] = []
+                    for mat in mats[:8]:
+                        sec = str(mat.get("section") or mat.get("docTitle") or "").strip()
+                        mtitle = str(mat.get("title") or "").strip()
+                        body = str(mat.get("contentMd") or "").strip()
+                        if sec or mtitle:
+                            md_blocks.append(f"## {mtitle or sec}")
+                        if body:
+                            md_blocks.append(body)
+                        sources.append({
+                            "docId": str(mat.get("docId") or f"course:{cid}"),
+                            "docTitle": str(mat.get("docTitle") or resolved_course["title"]),
+                            "section": sec or mtitle or "Материалы",
+                        })
+                    clean_md = "\n\n".join(md_blocks).strip() or f"# {clean_title}\n\nМатериалы курса «{resolved_course['title']}»."
+                    if not clean_sub:
+                        clean_sub = f"Курс: {resolved_course['title']}"
+
+            if pdf_res is not None and pdf_res.get("dataBase64"):
+                pdf_bytes = base64.b64decode(pdf_res["dataBase64"])
+                out_fname = str(pdf_res.get("filename") or "course.pdf")
+                fpath = pdfs_dir / f"{pdf_id}-{out_fname}"
+                fpath.write_bytes(pdf_bytes)
+                doc_title = str(pdf_res.get("title") or clean_title)
+                doc_sub = clean_sub or (f"Курс: {course_title}" if course_title else "")
+            else:
+                doc_md = clean_md or f"## {clean_title}\n\nДокумент подготовлен ассистентом «Вектор»."
+                pdf_res = build_document_pdf(
+                    title=clean_title,
+                    content_md=doc_md,
+                    subtitle=clean_sub,
+                    filename=clean_fname,
+                    tone=clean_tone,
+                    header_left=course_title or clean_title,
+                    save_dir=pdfs_dir,
+                    doc_id=pdf_id,
+                    include_base64=False,
+                )
+                fpath = Path(str(pdf_res["filePath"]))
+                out_fname = str(pdf_res.get("filename") or "document.pdf")
+                doc_title = str(pdf_res.get("title") or clean_title)
+                doc_sub = str(pdf_res.get("subtitle") or clean_sub)
+
+            saved = self.store.save_pdf_document(
+                pdf_id=pdf_id,
+                owner_id=owner_id,
+                course_id=eff_course_id,
+                title=doc_title,
+                subtitle=doc_sub,
+                filename=out_fname,
+                file_path=fpath,
+                page_count=int(pdf_res.get("pageCount") or 1),
+                size_bytes=int(pdf_res.get("sizeBytes") or 0),
+                sources=sources,
+            )
+            public_doc = {k: v for k, v in saved.items() if k != "filePath"}
+            public_doc["engine"] = str(pdf_res.get("engine") or "typst-rust")
+            if course_title:
+                public_doc["courseTitle"] = course_title
+            refs.append(f"pdf:{saved['id']}")
+            return ({"ok": True, "pdfDocument": public_doc}, "ok", refs)
+
+        return self._traced(owner_id=owner_id, tool_name="export_pdf", request_id=request_id, trace_id=trace_id, fn=_run)
 
     def review_submission(
         self,
@@ -1476,7 +2073,14 @@ class TeacherAgentTools:
         else:
             args = dict(arguments or {})
 
-        if name == "get_schedule":
+        if name == "get_current_time":
+            return self.get_current_time(
+                owner_id=owner_id,
+                request_id=request_id,
+                trace_id=trace_id,
+            )
+
+        if name in {"get_schedule", "show_schedule_card"}:
             raw_date = str(args.get("date") or "").strip()
             period_val = str(
                 args.get("period")
@@ -1486,7 +2090,8 @@ class TeacherAgentTools:
             date_iso_val = args.get("date_iso") or (
                 raw_date if len(raw_date) == 10 and raw_date[4] == "-" else None
             )
-            return self.get_schedule(
+            fn = self.show_schedule_card if name == "show_schedule_card" else self.get_schedule
+            return fn(
                 owner_id=owner_id,
                 period=period_val,
                 date_iso=date_iso_val,
@@ -1504,13 +2109,23 @@ class TeacherAgentTools:
                 request_id=request_id,
                 trace_id=trace_id,
             )
-        if name == "search_course":
+        if name in {"search_course", "show_course_requirements"}:
+            if name == "show_course_requirements":
+                return self.show_course_requirements(
+                    owner_id=owner_id,
+                    query=str(args.get("query") or ""),
+                    course=args.get("course"),
+                    scope=args.get("scope") or "department",
+                    include_proposal=bool(args["include_proposal"]) if args.get("include_proposal") is not None else True,
+                    request_id=request_id,
+                    trace_id=trace_id,
+                )
             return self.search_course(
                 owner_id=owner_id,
                 query=str(args.get("query") or ""),
                 course=args.get("course"),
                 scope=args.get("scope") or "department",
-                include_proposal=bool(args["include_proposal"]) if args.get("include_proposal") is not None else True,
+                include_proposal=False,
                 request_id=request_id,
                 trace_id=trace_id,
             )
@@ -1521,6 +2136,26 @@ class TeacherAgentTools:
                 topic=args.get("topic"),
                 group_name=args.get("group_name"),
                 course_query=str(args.get("course_query") or ""),
+                duration_min=args.get("duration_min"),
+                topics=args.get("topics") if isinstance(args.get("topics"), list) else None,
+                homework=args.get("homework") if "homework" in args else None,
+                save_as_draft=bool(args.get("save_as_draft", False)),
+                request_id=request_id,
+                trace_id=trace_id,
+            )
+        if name == "prepare_publish":
+            return self.prepare_publish(
+                owner_id=owner_id,
+                query=str(args.get("query") or ""),
+                draft_id=args.get("draft_id"),
+                group_name=args.get("group_name"),
+                course_id=args.get("course_id"),
+                module_id=args.get("module_id"),
+                topic_id=args.get("topic_id"),
+                deadline=args.get("deadline"),
+                content_md=args.get("content_md"),
+                title=args.get("title"),
+                session_memory=args.get("session_memory") if isinstance(args.get("session_memory"), dict) else None,
                 request_id=request_id,
                 trace_id=trace_id,
             )
@@ -1532,6 +2167,9 @@ class TeacherAgentTools:
                 course_id=args.get("course_id"),
                 module_id=args.get("module_id"),
                 topic_id=args.get("topic_id"),
+                deadline=args.get("deadline"),
+                content_md=args.get("content_md"),
+                title=args.get("title"),
                 session_memory=args.get("session_memory") if isinstance(args.get("session_memory"), dict) else None,
                 request_id=request_id,
                 trace_id=trace_id,
@@ -1576,9 +2214,29 @@ class TeacherAgentTools:
                 group_name=str(args.get("group_name") or ""),
                 topic=str(args.get("topic") or ""),
                 topic_id=args.get("topic_id"),
+                topic_ids=args.get("topic_ids") if isinstance(args.get("topic_ids"), list) else None,
                 module_id=args.get("module_id"),
                 scope_type=args.get("scope_type"),
                 draft_id=args.get("draft_id"),
+                topics_plan=args.get("topics_plan") if isinstance(args.get("topics_plan"), list) else None,
+                extra_requirements=args.get("extra_requirements") if isinstance(args.get("extra_requirements"), list) else None,
+                request_id=request_id,
+                trace_id=trace_id,
+            )
+        if name == "export_pdf":
+            return self.export_pdf(
+                owner_id=owner_id,
+                title=str(args.get("title") or args.get("topic") or "Документ"),
+                content_md=str(args.get("content_md") or ""),
+                subtitle=str(args.get("subtitle") or ""),
+                filename=str(args.get("filename") or ""),
+                tone=str(args.get("tone") or "blue"),
+                course_id=str(args.get("course_id") or ""),
+                topic=str(args.get("topic") or ""),
+                topic_id=args.get("topic_id"),
+                module_id=args.get("module_id"),
+                scope_type=args.get("scope_type"),
+                include_answers=bool(args.get("include_answers")),
                 request_id=request_id,
                 trace_id=trace_id,
             )
@@ -1617,6 +2275,70 @@ class TeacherAgentTools:
                 path=str(args.get("path") or ""),
                 branch=str(args.get("branch") or ""),
                 project_context=args.get("_project_context") if isinstance(args.get("_project_context"), dict) else None,
+                request_id=request_id,
+                trace_id=trace_id,
+            )
+        if name == "create_scheduled_task":
+            return self.create_scheduled_task(
+                owner_id=owner_id,
+                title=str(args.get("title") or ""),
+                prompt=str(args.get("prompt") or ""),
+                cron_expr=args.get("cron_expr"),
+                delay_minutes=args.get("delay_minutes"),
+                run_at_iso=args.get("run_at_iso"),
+                tz_name=args.get("tz_name"),
+                project_id=args.get("project_id"),
+                request_id=request_id,
+                trace_id=trace_id,
+            )
+        if name == "list_scheduled_tasks":
+            return self.list_scheduled_tasks(
+                owner_id=owner_id,
+                active_only=bool(args.get("active_only", False)),
+                request_id=request_id,
+                trace_id=trace_id,
+            )
+        if name == "update_scheduled_task":
+            return self.update_scheduled_task(
+                owner_id=owner_id,
+                task_id=str(args.get("task_id") or ""),
+                action=str(args.get("action") or "update"),
+                title=args.get("title"),
+                prompt=args.get("prompt"),
+                cron_expr=args.get("cron_expr"),
+                tz_name=args.get("tz_name"),
+                request_id=request_id,
+                trace_id=trace_id,
+            )
+        if name == "start_background_job":
+            return self.start_background_job(
+                owner_id=owner_id,
+                title=str(args.get("title") or ""),
+                prompt=str(args.get("prompt") or ""),
+                project_id=args.get("project_id"),
+                model_id=args.get("model_id"),
+                request_id=request_id,
+                trace_id=trace_id,
+            )
+        if name == "list_background_jobs":
+            return self.list_background_jobs(
+                owner_id=owner_id,
+                status=args.get("status"),
+                limit=int(args.get("limit") or 20),
+                request_id=request_id,
+                trace_id=trace_id,
+            )
+        if name == "get_background_job":
+            return self.get_background_job(
+                owner_id=owner_id,
+                job_id=str(args.get("job_id") or ""),
+                request_id=request_id,
+                trace_id=trace_id,
+            )
+        if name == "cancel_background_job":
+            return self.cancel_background_job(
+                owner_id=owner_id,
+                job_id=str(args.get("job_id") or ""),
                 request_id=request_id,
                 trace_id=trace_id,
             )
@@ -1842,3 +2564,264 @@ class TeacherAgentTools:
                 duration_ms=max(1, int((time.monotonic() - t0) * 1000)),
             )
             return {"ok": False, "error": str(exc)}
+
+    # ── Серверные расписания и фоновые задачи (MCP Vektor) ─────────────────────
+
+    def _require_automation_runner(self) -> Any:
+        runner = self.automation_runner
+        if runner is None:
+            raise RuntimeError("Менеджер фоновых задач и расписаний ещё не инициализирован на сервере.")
+        return runner
+
+    def create_scheduled_task(
+        self,
+        *,
+        owner_id: str,
+        title: str,
+        prompt: str,
+        cron_expr: str | None = None,
+        delay_minutes: int | None = None,
+        run_at_iso: str | None = None,
+        tz_name: str | None = None,
+        project_id: str | None = None,
+        request_id: str = "req-local",
+        trace_id: str = "tr-local",
+    ) -> dict[str, Any]:
+        def _run() -> tuple[dict[str, Any], str, list[str]]:
+            runner = self._require_automation_runner()
+            eff_delay = int(delay_minutes) if delay_minutes is not None else None
+            sched = runner.create_schedule(
+                owner_id,
+                title=title,
+                prompt=prompt,
+                cron_expr=cron_expr,
+                delay_minutes=eff_delay,
+                run_at_iso=run_at_iso,
+                tz_name=tz_name,
+                project_id=project_id,
+            )
+            return (
+                {
+                    "ok": True,
+                    "automationsChanged": True,
+                    "schedule": sched,
+                    "summary": self.store.summarize_automations(owner_id),
+                },
+                "ok",
+                [f"schedule:{sched['id']}"],
+            )
+
+        return self._traced(
+            owner_id=owner_id,
+            tool_name="create_scheduled_task",
+            request_id=request_id,
+            trace_id=trace_id,
+            fn=_run,
+        )
+
+    def list_scheduled_tasks(
+        self,
+        *,
+        owner_id: str,
+        active_only: bool = False,
+        request_id: str = "req-local",
+        trace_id: str = "tr-local",
+    ) -> dict[str, Any]:
+        def _run() -> tuple[dict[str, Any], str, list[str]]:
+            items = self.store.list_scheduled_tasks(owner_id, active_only=active_only)
+            return (
+                {
+                    "ok": True,
+                    "schedules": items,
+                    "summary": self.store.summarize_automations(owner_id),
+                },
+                "ok",
+                [],
+            )
+
+        return self._traced(
+            owner_id=owner_id,
+            tool_name="list_scheduled_tasks",
+            request_id=request_id,
+            trace_id=trace_id,
+            fn=_run,
+        )
+
+    def update_scheduled_task(
+        self,
+        *,
+        owner_id: str,
+        task_id: str,
+        action: str,
+        title: str | None = None,
+        prompt: str | None = None,
+        cron_expr: str | None = None,
+        tz_name: str | None = None,
+        request_id: str = "req-local",
+        trace_id: str = "tr-local",
+    ) -> dict[str, Any]:
+        def _run() -> tuple[dict[str, Any], str, list[str]]:
+            runner = self._require_automation_runner()
+            eff_action = str(action or "update").strip().lower()
+            if eff_action == "run_now":
+                job, sched = runner.trigger_schedule_now_threadsafe(owner_id, task_id)
+                return (
+                    {
+                        "ok": True,
+                        "automationsChanged": True,
+                        "schedule": sched,
+                        "backgroundJob": job,
+                        "summary": self.store.summarize_automations(owner_id),
+                    },
+                    "ok",
+                    [f"schedule:{task_id}", f"job:{job['id']}"],
+                )
+            res = runner.update_schedule(
+                owner_id,
+                task_id,
+                action=eff_action,
+                title=title,
+                prompt=prompt,
+                cron_expr=cron_expr,
+                tz_name=tz_name,
+            )
+            return (
+                {
+                    "ok": True,
+                    "automationsChanged": True,
+                    "schedule": None if res.get("deleted") else res,
+                    "deleted": bool(res.get("deleted")),
+                    "summary": self.store.summarize_automations(owner_id),
+                },
+                "ok",
+                [f"schedule:{task_id}"],
+            )
+
+        return self._traced(
+            owner_id=owner_id,
+            tool_name="update_scheduled_task",
+            request_id=request_id,
+            trace_id=trace_id,
+            fn=_run,
+        )
+
+    def start_background_job(
+        self,
+        *,
+        owner_id: str,
+        title: str,
+        prompt: str,
+        project_id: str | None = None,
+        model_id: str | None = None,
+        request_id: str = "req-local",
+        trace_id: str = "tr-local",
+    ) -> dict[str, Any]:
+        def _run() -> tuple[dict[str, Any], str, list[str]]:
+            runner = self._require_automation_runner()
+            job = runner.launch_job_threadsafe(
+                owner_id,
+                title=title,
+                prompt=prompt,
+                kind="agent",
+                project_id=project_id,
+                model_id=model_id,
+            )
+            return (
+                {
+                    "ok": True,
+                    "automationsChanged": True,
+                    "backgroundJob": job,
+                    "summary": self.store.summarize_automations(owner_id),
+                },
+                "ok",
+                [f"job:{job['id']}"],
+            )
+
+        return self._traced(
+            owner_id=owner_id,
+            tool_name="start_background_job",
+            request_id=request_id,
+            trace_id=trace_id,
+            fn=_run,
+        )
+
+    def list_background_jobs(
+        self,
+        *,
+        owner_id: str,
+        status: str | None = None,
+        limit: int = 20,
+        request_id: str = "req-local",
+        trace_id: str = "tr-local",
+    ) -> dict[str, Any]:
+        def _run() -> tuple[dict[str, Any], str, list[str]]:
+            jobs = self.store.list_background_jobs(owner_id, status=status, limit=limit)
+            return (
+                {
+                    "ok": True,
+                    "jobs": jobs,
+                    "summary": self.store.summarize_automations(owner_id),
+                },
+                "ok",
+                [],
+            )
+
+        return self._traced(
+            owner_id=owner_id,
+            tool_name="list_background_jobs",
+            request_id=request_id,
+            trace_id=trace_id,
+            fn=_run,
+        )
+
+    def get_background_job(
+        self,
+        *,
+        owner_id: str,
+        job_id: str,
+        request_id: str = "req-local",
+        trace_id: str = "tr-local",
+    ) -> dict[str, Any]:
+        def _run() -> tuple[dict[str, Any], str, list[str]]:
+            job = self.store.get_background_job(owner_id, job_id)
+            if job is None:
+                raise LookupError(f"Фоновая задача «{job_id}» не найдена.")
+            return ({"ok": True, "backgroundJob": job}, "ok", [f"job:{job_id}"])
+
+        return self._traced(
+            owner_id=owner_id,
+            tool_name="get_background_job",
+            request_id=request_id,
+            trace_id=trace_id,
+            fn=_run,
+        )
+
+    def cancel_background_job(
+        self,
+        *,
+        owner_id: str,
+        job_id: str,
+        request_id: str = "req-local",
+        trace_id: str = "tr-local",
+    ) -> dict[str, Any]:
+        def _run() -> tuple[dict[str, Any], str, list[str]]:
+            runner = self._require_automation_runner()
+            job = runner.cancel_job(owner_id, job_id)
+            return (
+                {
+                    "ok": True,
+                    "automationsChanged": True,
+                    "backgroundJob": job,
+                    "summary": self.store.summarize_automations(owner_id),
+                },
+                "ok",
+                [f"job:{job_id}"],
+            )
+
+        return self._traced(
+            owner_id=owner_id,
+            tool_name="cancel_background_job",
+            request_id=request_id,
+            trace_id=trace_id,
+            fn=_run,
+        )

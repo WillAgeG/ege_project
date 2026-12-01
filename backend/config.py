@@ -4,10 +4,14 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
+import sys
+
+from .llm_gateway import normalize_new_api_v1_base
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 
 DEFAULT_MODELS = {
+    "newapi": ("gpt-6.1-sol", "claude-sonnet-5-5"),
     "gemini": ("gemini-3.8-flash", "gemini-3.1-pro-preview"),
     "openai": ("gpt-6.1-terra", "gpt-6.1-sol"),
     "anthropic": ("claude-sonnet-5-5", "claude-opus-5-5"),
@@ -60,14 +64,85 @@ def _csv_env(name: str) -> tuple[str, ...]:
     return tuple(item.strip().rstrip("/") for item in raw.split(",") if item.strip())
 
 
-def resolve_db_path() -> Path:
-    explicit = os.environ.get("DB_PATH", "").strip()
+def _phone_csv_env(name: str, dotenv: dict[str, str] | None = None) -> tuple[str, ...]:
+    raw = (os.environ.get(name, "") or (dotenv or {}).get(name, "")).strip()
+    if not raw:
+        return ()
+    out: list[str] = []
+    seen: set[str] = set()
+    for part in re.split(r"[,;\s]+", raw):
+        digits = re.sub(r"\D+", "", part)
+        if len(digits) == 11 and digits.startswith("8"):
+            digits = "7" + digits[1:]
+        if 7 <= len(digits) <= 15 and digits not in seen:
+            seen.add(digits)
+            out.append(digits)
+    return tuple(out)
+
+
+def _read_local_dotenv() -> dict[str, str]:
+    """Читает локальный .env в корне проекта (отключено внутри pytest и при VEKTOR_IGNORE_DOTENV=1)."""
+    if (
+        "pytest" in sys.modules
+        or os.environ.get("PYTEST_CURRENT_TEST")
+        or os.environ.get("VEKTOR_IGNORE_DOTENV") == "1"
+    ):
+        return {}
+    env_path = ROOT_DIR / ".env"
+    if not env_path.is_file():
+        return {}
+    out: dict[str, str] = {}
+    try:
+        raw_text = env_path.read_text(encoding="utf-8")
+    except OSError:
+        return {}
+    for line in raw_text.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#") or "=" not in s:
+            continue
+        k, v = s.split("=", 1)
+        key = k.strip()
+        val = v.strip()
+        if len(val) >= 2 and ((val[0] == val[-1] == '"') or (val[0] == val[-1] == "'")):
+            val = val[1:-1]
+        if key:
+            out[key] = val
+    return out
+
+
+def _otp_env(name: str, dotenv: dict[str, str], default: str = "") -> str:
+    return os.environ.get(name, "").strip() or dotenv.get(name, "").strip() or default
+
+
+def _otp_bool_env(name: str, dotenv: dict[str, str], default: bool) -> bool:
+    raw = _otp_env(name, dotenv).lower()
+    if not raw:
+        return default
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
+def _otp_int_env(name: str, dotenv: dict[str, str], default: int) -> int:
+    raw = _otp_env(name, dotenv)
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+def resolve_data_dir() -> Path:
+    explicit = os.environ.get("DATA_DIR", "").strip()
     if explicit:
         return Path(explicit)
     vol = os.environ.get("RAILWAY_VOLUME_MOUNT_PATH", "").strip()
     if vol:
-        return Path(vol) / "app.db"
-    return ROOT_DIR / ".local_data" / "app.db"
+        return Path(vol)
+    return ROOT_DIR / ".local_data"
 
 
 @dataclass(frozen=True)
@@ -86,15 +161,23 @@ class AIConfig:
 def load_ai_config() -> AIConfig:
     wanted = os.environ.get("AI_PROVIDER", "auto").strip().lower()
     explicit_key = os.environ.get("AI_API_KEY", "").strip()
+    new_api_base = normalize_new_api_v1_base(os.environ.get("NEW_API_BASE_URL", ""))
+    new_api_key = (os.environ.get("NEW_API_API_KEY", "").strip() or os.environ.get("NEW_API_KEY", "").strip())
     provider: str | None = None
     api_key: str | None = None
 
     if wanted in ("", "auto"):
-        for p, env_name in PROVIDER_ENV_KEYS:
-            val = os.environ.get(env_name, "").strip()
-            if val:
-                provider, api_key = p, val
-                break
+        if new_api_base and new_api_key:
+            provider, api_key = "newapi", new_api_key
+        else:
+            for p, env_name in PROVIDER_ENV_KEYS:
+                val = os.environ.get(env_name, "").strip()
+                if val:
+                    provider, api_key = p, val
+                    break
+    elif wanted == "newapi":
+        provider = "newapi"
+        api_key = explicit_key or new_api_key or None
     elif wanted in DEFAULT_MODELS:
         provider = wanted
         env_name = dict(PROVIDER_ENV_KEYS)[wanted]
@@ -107,6 +190,10 @@ def load_ai_config() -> AIConfig:
     model = os.environ.get("AI_MODEL", "").strip() or def_fast
     model_complex = os.environ.get("AI_MODEL_COMPLEX", "").strip() or def_complex
     base_url = os.environ.get("AI_BASE_URL", "").strip().rstrip("/") or None
+    if provider == "newapi" and not base_url:
+        base_url = new_api_base
+    elif provider == "newapi" and base_url:
+        base_url = normalize_new_api_v1_base(base_url)
     return AIConfig(provider=provider, api_key=api_key, model=model, model_complex=model_complex, base_url=base_url)
 
 
@@ -148,6 +235,7 @@ class TelegramAuthConfig:
     bot_token: str | None = None
     webhook_secret: str | None = None
     admin_chat_id: str | None = None
+    polling_mode: str = "auto"
 
     @property
     def enabled(self) -> bool:
@@ -159,15 +247,23 @@ class TelegramAuthConfig:
 
 
 def load_telegram_auth_config() -> TelegramAuthConfig:
-    bot_user = os.environ.get("TELEGRAM_BOT_USERNAME", "").strip().lstrip("@") or None
-    bot_tok = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip() or None
-    wh_sec = os.environ.get("TELEGRAM_WEBHOOK_SECRET", "").strip() or None
-    adm_chat = os.environ.get("TELEGRAM_ADMIN_CHAT_ID", "").strip() or None
+    dotenv = _read_local_dotenv()
+    bot_user = _otp_env("TELEGRAM_BOT_USERNAME", dotenv).lstrip("@") or None
+    bot_tok = _otp_env("TELEGRAM_BOT_TOKEN", dotenv) or None
+    wh_sec = _otp_env("TELEGRAM_WEBHOOK_SECRET", dotenv) or None
+    adm_chat = _otp_env("TELEGRAM_ADMIN_CHAT_ID", dotenv) or None
+    raw_poll = _otp_env("TELEGRAM_BOT_POLLING", dotenv, "auto").lower()
+    poll_mode = raw_poll if raw_poll in ("auto", "1", "0", "true", "false") else "auto"
+    if poll_mode == "true":
+        poll_mode = "1"
+    elif poll_mode == "false":
+        poll_mode = "0"
     return TelegramAuthConfig(
         bot_username=bot_user,
         bot_token=bot_tok,
         webhook_secret=wh_sec,
         admin_chat_id=adm_chat,
+        polling_mode=poll_mode,
     )
 
 
@@ -399,7 +495,21 @@ def load_media_config() -> MediaConfig:
 
 @dataclass(frozen=True)
 class PaymentsConfig:
-    provider: str = "auto"  # auto | demo | pally | yookassa
+    provider: str = "auto"  # auto | none | tbank | pally | yookassa
+    tbank_terminal_key: str | None = None
+    tbank_password: str | None = None
+    tbank_api_url: str = "https://securepay.tinkoff.ru/v2"
+    tbank_sandbox: bool = False
+    tbank_local_mock: bool = False
+    tbank_sbp_qr_enabled: bool = True
+    tbank_receipt_enabled: bool = False
+    tbank_taxation: str = "usn_income"
+    tbank_tax: str = "none"
+    tbank_ffd_version: str = "1.05"
+    tbank_payment_method: str = "advance"
+    tbank_payment_object: str = "payment"
+    tbank_check_webhook_ip: bool = False
+    tbank_fallback_receipt_email: str | None = None
     pally_shop_id: str | None = None
     pally_api_token: str | None = None
     pally_api_url: str = "https://pal24.pro/api/v1"
@@ -416,6 +526,23 @@ class PaymentsConfig:
     yookassa_fallback_receipt_email: str | None = None
 
     @property
+    def tbank_is_sandbox(self) -> bool:
+        term = str(self.tbank_terminal_key or "").strip()
+        url = str(self.tbank_api_url or "").strip().lower()
+        return bool(
+            self.tbank_sandbox
+            or term.upper().endswith("DEMO")
+            or term == "TBankTest"
+            or "rest-api-test" in url
+        )
+
+    @property
+    def tbank_configured(self) -> bool:
+        return bool(self.tbank_terminal_key and self.tbank_password) or bool(
+            self.tbank_sandbox and self.tbank_local_mock
+        )
+
+    @property
     def pally_configured(self) -> bool:
         return bool(self.pally_shop_id and self.pally_api_token)
 
@@ -425,19 +552,55 @@ class PaymentsConfig:
 
     @property
     def active_provider(self) -> str:
-        if self.provider in ("pally", "yookassa", "demo"):
+        if self.provider in ("tbank", "pally", "yookassa", "none"):
             return self.provider
         if self.provider == "auto":
+            if self.tbank_configured:
+                return "tbank"
             if self.pally_configured:
                 return "pally"
             if self.yookassa_configured:
                 return "yookassa"
-        return "demo"
+        return "none"
 
 
 def load_payments_config() -> PaymentsConfig:
     raw_provider = os.environ.get("PAYMENTS_PROVIDER", "auto").strip().lower()
-    provider = raw_provider if raw_provider in ("auto", "demo", "pally", "yookassa") else "auto"
+    provider = raw_provider if raw_provider in ("auto", "none", "tbank", "pally", "yookassa") else "auto"
+    is_prod_env = os.environ.get("VEKTOR_ENV", "").strip().lower() == "production"
+    tbank_term = os.environ.get("TBANK_TERMINAL_KEY", "").strip() or None
+    tbank_pass = os.environ.get("TBANK_PASSWORD", "").strip() or None
+    tbank_sandbox = _bool_env("TBANK_SANDBOX", False)
+    tbank_local_mock = False if is_prod_env else _bool_env("TBANK_LOCAL_MOCK", False)
+    raw_tb_url = os.environ.get("TBANK_API_URL", "").strip().rstrip("/")
+    if raw_tb_url:
+        tbank_api_url = raw_tb_url
+    elif (
+        tbank_sandbox
+        and tbank_term
+        and not tbank_term.upper().endswith("DEMO")
+        and tbank_term != "TBankTest"
+    ):
+        tbank_api_url = "https://rest-api-test.tinkoff.ru/v2"
+    else:
+        tbank_api_url = "https://securepay.tinkoff.ru/v2"
+    raw_taxation = os.environ.get("TBANK_TAXATION", "usn_income").strip().lower()
+    tbank_taxation = (
+        raw_taxation
+        if raw_taxation in ("osn", "usn_income", "usn_income_outcome", "patent", "envd", "esn")
+        else "usn_income"
+    )
+    raw_tb_tax = os.environ.get("TBANK_TAX", "none").strip().lower()
+    tbank_tax = (
+        raw_tb_tax
+        if raw_tb_tax in ("none", "vat0", "vat5", "vat7", "vat10", "vat20", "vat22", "vat110", "vat120")
+        else "none"
+    )
+    raw_ffd = os.environ.get("TBANK_FFD_VERSION", "1.05").strip()
+    tbank_ffd = raw_ffd if raw_ffd in ("1.05", "1.2") else "1.05"
+    tb_pay_method = os.environ.get("TBANK_PAYMENT_METHOD", "advance").strip() or "advance"
+    tb_pay_object = os.environ.get("TBANK_PAYMENT_OBJECT", "payment").strip() or "payment"
+
     raw_vat = _int_env("YOOKASSA_VAT_CODE", 1)
     vat_code = raw_vat if 1 <= raw_vat <= 6 else 1
     raw_tax_str = os.environ.get("YOOKASSA_TAX_SYSTEM_CODE", "").strip()
@@ -450,6 +613,20 @@ def load_payments_config() -> PaymentsConfig:
     pay_subj = os.environ.get("YOOKASSA_PAYMENT_SUBJECT", "payment").strip() or "payment"
     return PaymentsConfig(
         provider=provider,
+        tbank_terminal_key=tbank_term,
+        tbank_password=tbank_pass,
+        tbank_api_url=tbank_api_url,
+        tbank_sandbox=tbank_sandbox,
+        tbank_local_mock=tbank_local_mock,
+        tbank_sbp_qr_enabled=_bool_env("TBANK_SBP_QR_ENABLED", True),
+        tbank_receipt_enabled=_bool_env("TBANK_RECEIPT_ENABLED", False),
+        tbank_taxation=tbank_taxation,
+        tbank_tax=tbank_tax,
+        tbank_ffd_version=tbank_ffd,
+        tbank_payment_method=tb_pay_method,
+        tbank_payment_object=tb_pay_object,
+        tbank_check_webhook_ip=_bool_env("TBANK_CHECK_WEBHOOK_IP", False),
+        tbank_fallback_receipt_email=os.environ.get("TBANK_FALLBACK_RECEIPT_EMAIL", "").strip() or None,
         pally_shop_id=os.environ.get("PALLY_SHOP_ID", "").strip() or None,
         pally_api_token=os.environ.get("PALLY_API_TOKEN", "").strip() or None,
         pally_api_url=(
@@ -485,7 +662,7 @@ class PayoutsConfig:
     auto_max_rub: int = 15_000
     antifraud_min_lessons: int = 1
     check_webhook_ip: bool = True
-    npd_provider: str = "auto"  # auto | demo | partner | lknpd
+    npd_provider: str = "auto"  # auto | none | partner | lknpd
     npd_status_api_url: str = "https://statusnpd.nalog.ru/api/v1/tracker/taxpayer_status"
     npd_check_status_online: bool = False
     npd_partner_api_url: str | None = None
@@ -524,20 +701,20 @@ class PayoutsConfig:
 
     @property
     def active_npd_provider(self) -> str:
-        if self.npd_provider in ("partner", "lknpd", "demo"):
+        if self.npd_provider in ("partner", "lknpd", "none"):
             return self.npd_provider
         if self.npd_partner_configured:
             return "partner"
         if self.npd_lknpd_configured:
             return "lknpd"
-        return "demo"
+        return "none"
 
 
 def load_payouts_config() -> PayoutsConfig:
     raw_provider = os.environ.get("PAYOUTS_PROVIDER", "auto").strip().lower()
     provider = raw_provider if raw_provider in ("auto", "manual", "pally", "yookassa") else "auto"
     raw_npd = os.environ.get("NPD_PROVIDER", "auto").strip().lower()
-    npd_provider = raw_npd if raw_npd in ("auto", "demo", "partner", "lknpd") else "auto"
+    npd_provider = raw_npd if raw_npd in ("auto", "none", "partner", "lknpd") else "auto"
     explicit_pally_tok = os.environ.get("PALLY_PAYOUT_API_TOKEN", "").strip() or None
     if explicit_pally_tok is None and provider == "pally":
         explicit_pally_tok = os.environ.get("PALLY_API_TOKEN", "").strip() or None
@@ -605,7 +782,7 @@ class OtpDeliveryConfig:
     sms_webhook_url: str | None = None
     sms_webhook_token: str | None = None
     sms_fallback_enabled: bool = True
-    require_delivery: bool = False
+    require_delivery: bool = True
 
     @property
     def telegram_gateway_configured(self) -> bool:
@@ -673,54 +850,55 @@ class OtpDeliveryConfig:
 
 
 def load_otp_delivery_config() -> OtpDeliveryConfig:
-    raw_wa = os.environ.get("WHATSAPP_PROVIDER", "auto").strip().lower()
+    dotenv = _read_local_dotenv()
+    raw_wa = _otp_env("WHATSAPP_PROVIDER", dotenv, "auto").lower()
     wa_prov = raw_wa if raw_wa in ("auto", "cloud", "webhook", "off") else "auto"
-    raw_sms = os.environ.get("SMS_PROVIDER", "auto").strip().lower()
+    raw_sms = _otp_env("SMS_PROVIDER", dotenv, "auto").lower()
     sms_prov = raw_sms if raw_sms in ("auto", "sms_ru", "smsc", "webhook", "off") else "auto"
-    raw_sender = os.environ.get("TELEGRAM_GATEWAY_SENDER_USERNAME", "").strip().lstrip("@")
+    raw_sender = _otp_env("TELEGRAM_GATEWAY_SENDER_USERNAME", dotenv).lstrip("@")
     return OtpDeliveryConfig(
-        telegram_gateway_token=os.environ.get("TELEGRAM_GATEWAY_TOKEN", "").strip() or None,
+        telegram_gateway_token=_otp_env("TELEGRAM_GATEWAY_TOKEN", dotenv) or None,
         telegram_gateway_api_url=(
-            os.environ.get("TELEGRAM_GATEWAY_API_URL", "https://gatewayapi.telegram.org").strip().rstrip("/")
+            _otp_env("TELEGRAM_GATEWAY_API_URL", dotenv, "https://gatewayapi.telegram.org").rstrip("/")
             or "https://gatewayapi.telegram.org"
         ),
         telegram_gateway_sender_username=raw_sender or None,
-        telegram_gateway_ttl_sec=max(60, min(3600, _int_env("TELEGRAM_GATEWAY_TTL_SEC", 300))),
+        telegram_gateway_ttl_sec=max(60, min(3600, _otp_int_env("TELEGRAM_GATEWAY_TTL_SEC", dotenv, 300))),
         whatsapp_provider=wa_prov,
         whatsapp_api_url=(
-            os.environ.get("WHATSAPP_API_URL", "https://graph.facebook.com/v21.0").strip().rstrip("/")
+            _otp_env("WHATSAPP_API_URL", dotenv, "https://graph.facebook.com/v21.0").rstrip("/")
             or "https://graph.facebook.com/v21.0"
         ),
-        whatsapp_phone_number_id=os.environ.get("WHATSAPP_PHONE_NUMBER_ID", "").strip() or None,
-        whatsapp_access_token=os.environ.get("WHATSAPP_ACCESS_TOKEN", "").strip() or None,
-        whatsapp_template_name=os.environ.get("WHATSAPP_TEMPLATE_NAME", "vektor_otp_code").strip() or "vektor_otp_code",
-        whatsapp_template_lang=os.environ.get("WHATSAPP_TEMPLATE_LANG", "ru").strip() or "ru",
-        whatsapp_use_template=_bool_env("WHATSAPP_USE_TEMPLATE", True),
-        whatsapp_webhook_url=os.environ.get("WHATSAPP_WEBHOOK_URL", "").strip().rstrip("/") or None,
-        whatsapp_webhook_token=os.environ.get("WHATSAPP_WEBHOOK_TOKEN", "").strip() or None,
+        whatsapp_phone_number_id=_otp_env("WHATSAPP_PHONE_NUMBER_ID", dotenv) or None,
+        whatsapp_access_token=_otp_env("WHATSAPP_ACCESS_TOKEN", dotenv) or None,
+        whatsapp_template_name=_otp_env("WHATSAPP_TEMPLATE_NAME", dotenv, "vektor_otp_code") or "vektor_otp_code",
+        whatsapp_template_lang=_otp_env("WHATSAPP_TEMPLATE_LANG", dotenv, "ru") or "ru",
+        whatsapp_use_template=_otp_bool_env("WHATSAPP_USE_TEMPLATE", dotenv, True),
+        whatsapp_webhook_url=_otp_env("WHATSAPP_WEBHOOK_URL", dotenv).rstrip("/") or None,
+        whatsapp_webhook_token=_otp_env("WHATSAPP_WEBHOOK_TOKEN", dotenv) or None,
         sms_provider=sms_prov,
-        sms_sender=os.environ.get("SMS_SENDER", "VektorEGE").strip() or "VektorEGE",
-        sms_ru_api_id=os.environ.get("SMS_RU_API_ID", "").strip() or None,
-        sms_ru_api_url=os.environ.get("SMS_RU_API_URL", "https://sms.ru/sms/send").strip() or "https://sms.ru/sms/send",
-        smsc_login=os.environ.get("SMSC_LOGIN", "").strip() or None,
-        smsc_password=os.environ.get("SMSC_PASSWORD", "").strip() or None,
-        smsc_api_url=os.environ.get("SMSC_API_URL", "https://smsc.ru/sys/send.php").strip() or "https://smsc.ru/sys/send.php",
-        sms_webhook_url=os.environ.get("SMS_WEBHOOK_URL", "").strip().rstrip("/") or None,
-        sms_webhook_token=os.environ.get("SMS_WEBHOOK_TOKEN", "").strip() or None,
-        sms_fallback_enabled=_bool_env("OTP_SMS_FALLBACK", True),
-        require_delivery=_bool_env("OTP_REQUIRE_DELIVERY", False),
+        sms_sender=_otp_env("SMS_SENDER", dotenv, "VektorEGE") or "VektorEGE",
+        sms_ru_api_id=_otp_env("SMS_RU_API_ID", dotenv) or None,
+        sms_ru_api_url=_otp_env("SMS_RU_API_URL", dotenv, "https://sms.ru/sms/send") or "https://sms.ru/sms/send",
+        smsc_login=_otp_env("SMSC_LOGIN", dotenv) or None,
+        smsc_password=_otp_env("SMSC_PASSWORD", dotenv) or None,
+        smsc_api_url=_otp_env("SMSC_API_URL", dotenv, "https://smsc.ru/sys/send.php") or "https://smsc.ru/sys/send.php",
+        sms_webhook_url=_otp_env("SMS_WEBHOOK_URL", dotenv).rstrip("/") or None,
+        sms_webhook_token=_otp_env("SMS_WEBHOOK_TOKEN", dotenv) or None,
+        sms_fallback_enabled=_otp_bool_env("OTP_SMS_FALLBACK", dotenv, True),
+        require_delivery=True,
     )
 
 
 @dataclass(frozen=True)
 class Settings:
-    db_path: Path
     database_url: str | None = None
-    db_mode: str = "auto"
+    data_dir: Path = ROOT_DIR / ".local_data"
     db_run_constraint_ddl: bool | None = None
     db_skip_schema_init: bool = False
     env: str = "development"
-    dev_demo_mode: bool = True
+    dev_demo_mode: bool = False
+    allow_demo_payments: bool = False
     cors_origins: tuple[str, ...] = ()
     security_headers: bool = True
     session_cookie: str = "pvm_session"
@@ -732,8 +910,12 @@ class Settings:
     auth_rate_window_sec: int = 900
     ai_rate_limit: int = 50
     ai_rate_window_sec: int = 3600
-    admin_require_auth: bool = False
+    admin_require_auth: bool = True
     admin_api_token: str = ""
+    admin_session_cookie: str = "pvm_admin_session"
+    admin_session_ttl_sec: int = 7 * 86400
+    admin_allowed_phones: tuple[str, ...] = ()
+    require_phone_verification: bool | None = None
     trusted_proxy_ips: tuple[str, ...] = (
         "127.0.0.1/32",
         "::1/128",
@@ -757,10 +939,33 @@ class Settings:
     payouts: PayoutsConfig = PayoutsConfig()
     otp: OtpDeliveryConfig = OtpDeliveryConfig()
 
+    @property
+    def demo_payments_allowed(self) -> bool:
+        return False
+
+    @property
+    def phone_verification_required(self) -> bool:
+        if self.require_phone_verification is not None:
+            return bool(self.require_phone_verification)
+        if "pytest" in sys.modules or os.environ.get("PYTEST_CURRENT_TEST"):
+            return False
+        return True
+
+
+def _resolve_public_base_url() -> str | None:
+    """Возвращает публичный HTTPS-адрес сайта (PUBLIC_BASE_URL либо авто-домен Railway)."""
+    explicit = os.environ.get("PUBLIC_BASE_URL", "").strip().rstrip("/")
+    if explicit:
+        return explicit
+    rw_domain = os.environ.get("RAILWAY_PUBLIC_DOMAIN", "").strip()
+    if rw_domain:
+        clean = rw_domain.removeprefix("https://").removeprefix("http://").strip("/")
+        if clean:
+            return f"https://{clean}"
+    return None
+
 
 def load_settings() -> Settings:
-    raw_mode = os.environ.get("DB_MODE", "auto").strip().lower()
-    db_mode = raw_mode if raw_mode in ("sqlite", "dual", "postgres", "auto") else "auto"
     raw_env = (
         os.environ.get("VEKTOR_ENV")
         or os.environ.get("APP_ENV")
@@ -769,31 +974,45 @@ def load_settings() -> Settings:
     ).strip().lower()
     env = "production" if raw_env in ("prod", "production") else (raw_env or "development")
     is_prod = env == "production"
-    dev_demo_mode = _bool_env("DEV_DEMO_MODE", not is_prod)
+    dev_demo_mode = False
+    dotenv = _read_local_dotenv()
+    allow_demo_payments = False
     raw_constraint_ddl = os.environ.get("DB_RUN_CONSTRAINT_DDL", "").strip()
     db_run_constraint_ddl = _bool_env("DB_RUN_CONSTRAINT_DDL", not is_prod) if raw_constraint_ddl else None
+    database_url = (
+        os.environ.get("DATABASE_URL", "").strip()
+        or dotenv.get("DATABASE_URL", "").strip()
+        or None
+    )
     return Settings(
-        db_path=resolve_db_path(),
-        database_url=os.environ.get("DATABASE_URL", "").strip() or None,
-        db_mode=db_mode,
+        database_url=database_url,
+        data_dir=resolve_data_dir(),
         db_run_constraint_ddl=db_run_constraint_ddl,
         db_skip_schema_init=_bool_env("DB_SKIP_SCHEMA_INIT", False),
         env=env,
         dev_demo_mode=dev_demo_mode,
+        allow_demo_payments=allow_demo_payments,
         cors_origins=_csv_env("CORS_ORIGINS"),
         security_headers=_bool_env("SECURITY_HEADERS", True),
         session_ttl_sec=max(1, _int_env("SESSION_DAYS", 30)) * 86400,
         invite_code=os.environ.get("INVITE_CODE", "").strip(),
         max_users=max(0, _int_env("MAX_USERS", 0)),
         max_doc_bytes=max(1024, _int_env("MAX_DOC_BYTES", 2 * 1024 * 1024)),
-        admin_require_auth=_bool_env("ADMIN_REQUIRE_AUTH", is_prod),
+        admin_require_auth=True,
         admin_api_token=(os.environ.get("ADMIN_API_TOKEN") or os.environ.get("VEKTOR_ADMIN_TOKEN") or "").strip(),
+        admin_session_ttl_sec=max(1, _int_env("ADMIN_SESSION_DAYS", 7)) * 86400,
+        admin_allowed_phones=_phone_csv_env("ADMIN_ALLOWED_PHONES", dotenv),
+        require_phone_verification=(
+            _otp_bool_env("AUTH_REQUIRE_PHONE", dotenv, True)
+            if (os.environ.get("AUTH_REQUIRE_PHONE", "").strip() or dotenv.get("AUTH_REQUIRE_PHONE", "").strip())
+            else (True if is_prod else None)
+        ),
         trusted_proxy_ips=(
             _csv_env("TRUSTED_PROXY_IPS")
             or _csv_env("FORWARDED_ALLOW_IPS")
             or ("127.0.0.1/32", "::1/128", "10.0.0.0/8", "100.64.0.0/10", "172.16.0.0/12", "192.168.0.0/16")
         ),
-        public_base_url=os.environ.get("PUBLIC_BASE_URL", "").strip().rstrip("/") or None,
+        public_base_url=_resolve_public_base_url(),
         realtime_pg_notify_enabled=_bool_env("REALTIME_PG_NOTIFY_ENABLED", True),
         ai=load_ai_config(),
         google=load_google_oauth_config(),

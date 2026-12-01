@@ -10,7 +10,6 @@ import os
 from pathlib import Path
 import re
 import shutil
-import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -20,7 +19,6 @@ from typing import Any, Iterator
 from . import fast_json as json
 from .config import BackupConfig, Settings
 from .media_storage import STORAGE_ENGINE_NAME, create_opendal_s3_operator
-from .teacher_agent.config import resolve_teacher_agent_db_path
 
 RUSTIC_ENGINE_NAME = "rustic-rust"
 LEGACY_ENGINE_NAME = "legacy-gzip"
@@ -165,7 +163,7 @@ class BackupManager:
     def backup_dir(self) -> Path:
         if self.config.backup_dir is not None:
             return Path(self.config.backup_dir)
-        return Path(self.settings.db_path).resolve().parent / "backups"
+        return Path(self.settings.data_dir).resolve() / "backups"
 
     def _rustic_binary(self) -> str | None:
         return resolve_rustic_binary(getattr(self.config, "rustic_bin", None))
@@ -190,30 +188,8 @@ class BackupManager:
             return f"opendal:s3://{self.config.s3_bucket}/{prefix}"
         return str((self.backup_dir / "rustic-repo").resolve())
 
-    def _sqlite_active(self) -> bool:
-        mode = (self.settings.db_mode or "auto").strip().lower()
-        return mode in ("sqlite", "dual", "auto") and Path(self.settings.db_path).is_file()
-
-    def _teacher_agent_db_path(self) -> Path | None:
-        ta_path = resolve_teacher_agent_db_path(self.settings)
-        return Path(ta_path) if ta_path else None
-
-    def _teacher_agent_sqlite_active(self) -> bool:
-        mode = (self.settings.db_mode or "auto").strip().lower()
-        if mode not in ("sqlite", "dual", "auto"):
-            return False
-        ta_path = self._teacher_agent_db_path()
-        if ta_path is None or not ta_path.is_file():
-            return False
-        return ta_path.resolve() != Path(self.settings.db_path).resolve()
-
     def _pg_active(self) -> bool:
-        mode = (self.settings.db_mode or "auto").strip().lower()
-        return bool(
-            self.settings.database_url
-            and mode in ("postgres", "dual", "auto")
-            and shutil.which("pg_dump")
-        )
+        return bool(self.settings.database_url and shutil.which("pg_dump"))
 
     def _list_archives(self) -> list[Path]:
         bdir = self.backup_dir
@@ -224,7 +200,7 @@ class BackupManager:
             for p in bdir.iterdir()
             if p.is_file()
             and p.name.startswith("vektor_")
-            and p.name.endswith((".db.gz", ".db.gz.enc", ".dump", ".dump.enc"))
+            and p.name.endswith((".dump", ".dump.enc"))
         ]
         files.sort(key=lambda p: (p.stat().st_mtime, p.name), reverse=True)
         return files
@@ -331,36 +307,6 @@ class BackupManager:
             shutil.rmtree(staging_dir, ignore_errors=True)
         staging_dir.mkdir(parents=True, exist_ok=True)
         staged: list[dict[str, Any]] = []
-
-        if self._sqlite_active():
-            dst = staging_dir / "app.db"
-            src_conn = sqlite3.connect(str(Path(self.settings.db_path).resolve()), timeout=10.0)
-            dst_conn = sqlite3.connect(str(dst))
-            try:
-                src_conn.backup(dst_conn)
-            finally:
-                dst_conn.close()
-                src_conn.close()
-            staged.append({"engine": "sqlite", "file": "app.db", "sizeBytes": int(dst.stat().st_size)})
-
-        if self._teacher_agent_sqlite_active():
-            ta_path = self._teacher_agent_db_path()
-            if ta_path is not None:
-                dst_ta = staging_dir / "teacher_agent.db"
-                src_conn = sqlite3.connect(str(ta_path.resolve()), timeout=10.0)
-                dst_conn = sqlite3.connect(str(dst_ta))
-                try:
-                    src_conn.backup(dst_conn)
-                finally:
-                    dst_conn.close()
-                    src_conn.close()
-                staged.append(
-                    {
-                        "engine": "teacher_agent_sqlite",
-                        "file": "teacher_agent.db",
-                        "sizeBytes": int(dst_ta.stat().st_size),
-                    }
-                )
 
         if self._pg_active():
             pg_dump = shutil.which("pg_dump")
@@ -479,7 +425,7 @@ class BackupManager:
     def should_run_scheduled(self, now_utc: datetime | None = None) -> bool:
         if not self.config.enabled:
             return False
-        if not (self._sqlite_active() or self._teacher_agent_sqlite_active() or self._pg_active()):
+        if not self._pg_active():
             return False
         now_ts = (now_utc or datetime.now(timezone.utc)).timestamp()
         last_ts = self._last_backup_epoch
@@ -593,57 +539,6 @@ class BackupManager:
             "s3Key": obj_key,
             "s3ShaKey": sha_key,
         }
-
-    def _backup_sqlite_file(
-        self,
-        *,
-        src_path: Path,
-        ts_label: str,
-        filename_prefix: str,
-        engine: str,
-    ) -> dict[str, Any]:
-        resolved_src = Path(src_path).resolve()
-        bdir = self.backup_dir
-        bdir.mkdir(parents=True, exist_ok=True)
-        tmp_raw = bdir / f".tmp_{filename_prefix}_{ts_label}_{os.getpid()}.db"
-        tmp_gz = bdir / f".tmp_{filename_prefix}_{ts_label}_{os.getpid()}.db.gz"
-        final_gz = bdir / f"{filename_prefix}_{ts_label}.db.gz"
-
-        try:
-            src_conn = sqlite3.connect(str(resolved_src), timeout=10.0)
-            dst_conn = sqlite3.connect(str(tmp_raw))
-            try:
-                src_conn.backup(dst_conn)
-            finally:
-                dst_conn.close()
-                src_conn.close()
-
-            with tmp_raw.open("rb") as f_in, gzip.open(tmp_gz, "wb", compresslevel=6) as f_out:
-                shutil.copyfileobj(f_in, f_out, length=65536)
-
-            return self._finalize_artifact(tmp_plain=tmp_gz, final_plain=final_gz, engine=engine)
-        finally:
-            tmp_raw.unlink(missing_ok=True)
-            tmp_gz.unlink(missing_ok=True)
-
-    def _backup_sqlite(self, ts_label: str) -> dict[str, Any]:
-        return self._backup_sqlite_file(
-            src_path=Path(self.settings.db_path),
-            ts_label=ts_label,
-            filename_prefix="vektor_sqlite",
-            engine="sqlite",
-        )
-
-    def _backup_teacher_agent_sqlite(self, ts_label: str) -> dict[str, Any]:
-        ta_path = self._teacher_agent_db_path()
-        if ta_path is None:
-            raise RuntimeError("teacher_agent.db path unavailable")
-        return self._backup_sqlite_file(
-            src_path=ta_path,
-            ts_label=ts_label,
-            filename_prefix="vektor_teacher_agent",
-            engine="teacher_agent_sqlite",
-        )
 
     def _backup_postgres(self, ts_label: str) -> dict[str, Any]:
         pg_dump = shutil.which("pg_dump")
@@ -823,18 +718,6 @@ class BackupManager:
             created: list[dict[str, Any]] = []
             errors: list[str] = []
 
-            if self._sqlite_active():
-                try:
-                    created.append(self._backup_sqlite(ts_label))
-                except Exception as exc:
-                    errors.append(f"sqlite: {exc}")
-
-            if self._teacher_agent_sqlite_active():
-                try:
-                    created.append(self._backup_teacher_agent_sqlite(ts_label))
-                except Exception as exc:
-                    errors.append(f"teacher_agent_sqlite: {exc}")
-
             if self._pg_active():
                 try:
                     created.append(self._backup_postgres(ts_label))
@@ -933,8 +816,6 @@ class BackupManager:
             "s3UploadsTotal": int(self._s3_uploads_total),
             "lastS3UploadAt": self._last_s3_upload_at,
             "lastS3Key": self._last_s3_key,
-            "sqliteActive": self._sqlite_active(),
-            "teacherAgentSqliteActive": self._teacher_agent_sqlite_active(),
             "pgDumpActive": self._pg_active(),
             "filesCount": self._snapshots_count if (use_rustic and self._snapshots_count is not None) else len(archives),
             "totalBytes": total_bytes,

@@ -2,13 +2,32 @@
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
+import os
+import re
 from typing import Any, Iterator
 import uuid
 
 import psycopg
 from psycopg.types.json import Jsonb
 
-from databases.sqlite.store import User
+from databases.common import User, calc_fee_split, normalize_user_roles
+
+
+def _parse_env_admin_phones() -> list[str]:
+    """Разбирает ADMIN_ALLOWED_PHONES из env в нормализованные цифры телефонов без хардкода."""
+    raw = os.environ.get("ADMIN_ALLOWED_PHONES", "")
+    out: list[str] = []
+    seen: set[str] = set()
+    for part in re.split(r"[,;\r\n]+", raw):
+        digits = re.sub(r"\D+", "", part)
+        if len(digits) == 11 and digits.startswith("8"):
+            digits = "7" + digits[1:]
+        elif len(digits) == 10:
+            digits = "7" + digits
+        if 7 <= len(digits) <= 15 and digits not in seen:
+            seen.add(digits)
+            out.append(digits)
+    return out
 
 
 def _utc_now() -> datetime:
@@ -80,6 +99,10 @@ def _build_envelope(
 
 
 def _row_to_user(row: dict[str, Any]) -> User:
+    primary_role, ordered_roles = normalize_user_roles(
+        row.get("roles"),
+        fallback_role=str(row.get("role") or "student"),
+    )
     return User(
         id=int(row["id"]),
         username=str(row["username"]),
@@ -87,7 +110,10 @@ def _row_to_user(row: dict[str, Any]) -> User:
         email=row.get("email"),
         avatar_url=row.get("avatar_url"),
         auth_provider=str(row.get("auth_provider") or "local"),
-        role=str(row.get("role") or "student"),
+        role=primary_role,
+        roles=tuple(ordered_roles),
+        phone=str(row.get("phone") or "").strip(),
+        contact_verified=bool(row.get("contact_verified") or False),
     )
 
 
@@ -110,11 +136,19 @@ class PgSchemaMixin:
                         email_lower TEXT,
                         avatar_url TEXT,
                         auth_provider TEXT NOT NULL DEFAULT 'local',
-                        role TEXT NOT NULL DEFAULT 'student' CHECK (role IN ('student', 'tutor', 'admin')),
+                        role TEXT NOT NULL DEFAULT 'student' CHECK (role IN ('student', 'tutor', 'ai-user', 'admin')),
+                        roles TEXT[] NOT NULL DEFAULT ARRAY['student']::text[],
                         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                     )
                     """
                 )
+                if run_constraint_migrations:
+                    conn.execute(
+                        "ALTER TABLE oltp.users DROP CONSTRAINT IF EXISTS users_role_check"
+                    )
+                    conn.execute(
+                        "ALTER TABLE oltp.users ADD CONSTRAINT users_role_check CHECK (role IN ('student', 'tutor', 'ai-user', 'admin'))"
+                    )
                 conn.execute(
                     """
                     CREATE UNIQUE INDEX IF NOT EXISTS idx_oltp_users_email_lower
@@ -122,6 +156,11 @@ class PgSchemaMixin:
                     WHERE email_lower IS NOT NULL AND email_lower <> ''
                     """
                 )
+                for sql in (
+                    "ALTER TABLE IF EXISTS oltp.users ADD COLUMN IF NOT EXISTS verified BOOLEAN NOT NULL DEFAULT FALSE",
+                    "ALTER TABLE IF EXISTS oltp.users ADD COLUMN IF NOT EXISTS bumped_until TIMESTAMPTZ",
+                ):
+                    conn.execute(sql)
                 conn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS oltp.user_identities (
@@ -260,7 +299,8 @@ class PgSchemaMixin:
                             'vektor.market.bids.v1',
                             'vektor.payments.ledger.v1',
                             'vektor.study.attempts.v1',
-                            'vektor.tutors.raw.v1'
+                            'vektor.tutors.raw.v1',
+                            'vektor.support.raw.v1'
                         )),
                         partition_key TEXT NOT NULL,
                         payload JSONB NOT NULL,
@@ -269,6 +309,22 @@ class PgSchemaMixin:
                     )
                     """
                 )
+                if run_constraint_migrations:
+                    conn.execute(
+                        "ALTER TABLE outbox.kafka_outbox DROP CONSTRAINT IF EXISTS kafka_outbox_topic_check"
+                    )
+                    conn.execute(
+                        """
+                        ALTER TABLE outbox.kafka_outbox ADD CONSTRAINT kafka_outbox_topic_check CHECK (topic IN (
+                            'vektor.user.clickstream.v1',
+                            'vektor.market.bids.v1',
+                            'vektor.payments.ledger.v1',
+                            'vektor.study.attempts.v1',
+                            'vektor.tutors.raw.v1',
+                            'vektor.support.raw.v1'
+                        ))
+                        """
+                    )
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_kafka_outbox_topic_created ON outbox.kafka_outbox(topic, created_at)"
                 )
@@ -279,6 +335,16 @@ class PgSchemaMixin:
                 conn.execute("DELETE FROM oltp.oauth_states WHERE expires_at <= NOW()")
                 conn.execute(
                     "ALTER TABLE IF EXISTS oltp.users ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'student'"
+                )
+                conn.execute(
+                    "ALTER TABLE IF EXISTS oltp.users ADD COLUMN IF NOT EXISTS roles TEXT[] NOT NULL DEFAULT ARRAY['student']::text[]"
+                )
+                conn.execute(
+                    """
+                    UPDATE oltp.users
+                    SET roles = ARRAY[role]::text[]
+                    WHERE roles IS NULL OR cardinality(roles) = 0 OR NOT (role = ANY(roles))
+                    """
                 )
                 for sql in (
                     "ALTER TABLE IF EXISTS oltp.users ADD COLUMN IF NOT EXISTS phone TEXT NOT NULL DEFAULT ''",
@@ -342,8 +408,20 @@ class PgSchemaMixin:
                     "ALTER TABLE IF EXISTS oltp.tutors ADD COLUMN IF NOT EXISTS is_published BOOLEAN NOT NULL DEFAULT TRUE",
                     "ALTER TABLE IF EXISTS oltp.tutors ADD COLUMN IF NOT EXISTS custom_badges_json JSONB NOT NULL DEFAULT '[]'::jsonb",
                     "ALTER TABLE IF EXISTS oltp.tutors ADD COLUMN IF NOT EXISTS min_fair_rub INTEGER NOT NULL DEFAULT 0",
+                    "ALTER TABLE IF EXISTS oltp.tutors ADD COLUMN IF NOT EXISTS bumped_until TIMESTAMPTZ",
                 ):
                     conn.execute(sql)
+                conn.execute(
+                    """
+                    UPDATE oltp.users u
+                    SET verified = TRUE
+                    WHERE u.verified = FALSE
+                      AND EXISTS (
+                          SELECT 1 FROM oltp.tutors t
+                          WHERE t.user_id = u.id AND t.verified = TRUE
+                      )
+                    """
+                )
 
                 conn.execute(
                     """
@@ -984,6 +1062,255 @@ class PgSchemaMixin:
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_oltp_chat_unanswered_notif_sent ON oltp.chat_unanswered_notifications(sent_at DESC)"
                 )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS oltp.admin_phone_whitelist (
+                        phone_digits TEXT PRIMARY KEY,
+                        label TEXT NOT NULL DEFAULT '',
+                        added_by TEXT NOT NULL DEFAULT 'system',
+                        active BOOLEAN NOT NULL DEFAULT TRUE,
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    )
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS oltp.support_threads (
+                        thread_id TEXT PRIMARY KEY,
+                        code TEXT NOT NULL UNIQUE,
+                        user_id BIGINT REFERENCES oltp.users(id) ON DELETE SET NULL,
+                        user_name TEXT NOT NULL DEFAULT '',
+                        user_role TEXT NOT NULL DEFAULT 'student',
+                        contact TEXT NOT NULL DEFAULT '',
+                        status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'in_progress', 'resolved', 'closed')),
+                        unread_for_admin INTEGER NOT NULL DEFAULT 0,
+                        unread_for_user INTEGER NOT NULL DEFAULT 0,
+                        last_message TEXT NOT NULL DEFAULT '',
+                        last_sender_role TEXT NOT NULL DEFAULT 'user',
+                        last_message_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    )
+                    """
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_oltp_support_threads_last_msg ON oltp.support_threads(last_message_at DESC, thread_id DESC)"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_oltp_support_threads_user ON oltp.support_threads(user_id)"
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS oltp.support_messages (
+                        id TEXT PRIMARY KEY,
+                        thread_id TEXT NOT NULL REFERENCES oltp.support_threads(thread_id) ON DELETE CASCADE,
+                        sender_user_id BIGINT REFERENCES oltp.users(id) ON DELETE SET NULL,
+                        sender_role TEXT NOT NULL CHECK (sender_role IN ('user', 'admin', 'system')),
+                        sender_name TEXT NOT NULL DEFAULT '',
+                        body TEXT NOT NULL DEFAULT '',
+                        feedback_ticket_id TEXT,
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    )
+                    """
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_oltp_support_messages_thread_created ON oltp.support_messages(thread_id, created_at ASC, id ASC)"
+                )
+                conn.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_oltp_support_messages_feedback_ticket ON oltp.support_messages(feedback_ticket_id) WHERE feedback_ticket_id IS NOT NULL"
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS oltp.support_message_attachments (
+                        id TEXT PRIMARY KEY,
+                        message_id TEXT NOT NULL REFERENCES oltp.support_messages(id) ON DELETE CASCADE,
+                        asset_id TEXT NOT NULL REFERENCES oltp.media_assets(id) ON DELETE CASCADE,
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    )
+                    """
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_oltp_support_msg_attachments_message ON oltp.support_message_attachments(message_id)"
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS oltp.user_blacklist (
+                        id TEXT PRIMARY KEY,
+                        user_id BIGINT REFERENCES oltp.users(id) ON DELETE SET NULL,
+                        phone_digits TEXT NOT NULL DEFAULT '',
+                        display_name TEXT NOT NULL DEFAULT '',
+                        reason TEXT NOT NULL DEFAULT '',
+                        added_by TEXT NOT NULL DEFAULT 'admin',
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    )
+                    """
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_oltp_user_blacklist_created ON oltp.user_blacklist(created_at DESC, id DESC)"
+                )
+                conn.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_oltp_user_blacklist_phone ON oltp.user_blacklist(phone_digits) WHERE phone_digits <> ''"
+                )
+                conn.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_oltp_user_blacklist_user ON oltp.user_blacklist(user_id) WHERE user_id IS NOT NULL"
+                )
+                wl_row = conn.execute("SELECT COUNT(*) AS cnt FROM oltp.admin_phone_whitelist").fetchone()
+                if int(wl_row["cnt"] if wl_row else 0) == 0:
+                    env_phones = _parse_env_admin_phones()
+                    if env_phones:
+                        with conn.cursor() as cur:
+                            cur.executemany(
+                                """
+                                INSERT INTO oltp.admin_phone_whitelist (phone_digits, label, added_by, active)
+                                VALUES (%s, %s, %s, TRUE)
+                                ON CONFLICT (phone_digits) DO NOTHING
+                                """,
+                                [(digits, "Администратор (env)", "env_seed") for digits in env_phones],
+                            )
+                if getattr(self, "_seed_demo", True):
+                    self._seed_admin_tables(conn)
+
+    def _seed_admin_tables(self, conn: psycopg.Connection[Any]) -> None:
+        row = conn.execute("SELECT COUNT(*) AS cnt FROM oltp.tutors").fetchone()
+        tutors_cnt = int(row["cnt"]) if row else 0
+        if tutors_cnt == 0:
+            seed_tutors = (
+                ("tut-ykt-bio-1", None, "Саргылана Петрова", "Биология", "Якутск", "UTC+9", 1100, 1400, "doska_ykt", "trial5k", "+79142701122", "@sargylana_bio", "+79142701122", True, True, True, 4.95, 42),
+                ("tut-ykt-bio-2", None, "Ньургун Иванов", "Биология", "Якутск", "UTC+9", 1000, 1400, "whatsapp", "free", "+79241653344", "@nyurgun_ege", "+79241653344", False, False, False, 4.88, 19),
+                ("tut-msk-chem-1", None, "Дмитрий Волков", "Химия", "Москва", "UTC+3", 1300, 1600, "telegram", "month10k", "+79165558899", "@dmitry_chem34", "@dmitry_chem34", True, True, True, 4.97, 56),
+                ("tut-ykt-chem-2", None, "Алина Соколова", "Химия", "Якутск", "UTC+9", 1100, 1450, "max", "trial5k", "+79148881234", "@alina_chem_ykt", "+79148881234", True, True, False, 4.91, 28),
+                ("tut-msk-rus-1", None, "Елена Морозова", "Русский язык", "Москва", "UTC+3", 1200, 1500, "platform", "month10k", "+79037774567", "@elena_rus_k1", "@elena_rus_k1", True, True, True, 4.98, 63),
+                ("tut-ykt-rus-2", None, "Артём Васильев", "Русский язык", "Якутск", "UTC+9", 900, 1250, "doska_ykt", "free", "+79142229090", "@artem_rus_ykt", "+79142229090", False, False, False, 4.84, 15),
+            )
+            with conn.cursor() as cur:
+                cur.executemany(
+                    """
+                    INSERT INTO oltp.tutors (
+                        id, user_id, full_name, subject, city, timezone, base_rate_rub, market_rate_rub,
+                        source_channel, tariff_id, whatsapp_phone, telegram_handle, max_handle,
+                        has_photo, verified, bumped_today, rating, reviews_count
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (id) DO NOTHING
+                    """,
+                    seed_tutors,
+                )
+
+        req_cnt = int(conn.execute("SELECT COUNT(*) AS cnt FROM oltp.lesson_requests").fetchone()["cnt"])
+        if req_cnt == 0:
+            seed_reqs = (
+                ("req-1001", "tut-ykt-bio-1", None, "Айана Николаева", "Биология", "Якутск", "UTC+9", "2026-11-12", "16:00", "trial5k", 1000, 1100, 1100, "completed", "whatsapp"),
+                ("req-1002", "tut-ykt-bio-1", None, "Айана Николаева", "Биология", "Якутск", "UTC+9", "2026-11-16", "18:00", "trial5k", 1100, None, 1100, "accepted", "whatsapp"),
+                ("req-1003", "tut-msk-chem-1", None, "Тимур Громов", "Химия", "Москва", "UTC+3", "2026-11-13", "14:00", "month10k", 1200, 1300, 1300, "completed", "telegram"),
+                ("req-1006", "tut-ykt-rus-2", None, "Айана Николаева", "Русский язык", "Якутск", "UTC+9", "2026-11-17", "10:00", "free", 900, 1000, None, "offered", "whatsapp"),
+                ("req-1007", "tut-ykt-bio-2", None, "Тимур Громов", "Биология", "Якутск", "UTC+9", "2026-11-11", "16:00", "free", 1000, None, 1000, "cancelled", "whatsapp"),
+                ("req-1010", "tut-ykt-chem-2", None, "Тимур Громов", "Химия", "Якутск", "UTC+9", "2026-11-16", "14:00", "month10k", 1100, None, None, "offered", "max"),
+            )
+            with conn.cursor() as cur:
+                cur.executemany(
+                    """
+                    INSERT INTO oltp.lesson_requests (
+                        id, tutor_id, student_user_id, student_name, subject, city, timezone,
+                        slot_date, hour_slot, tariff_id, offer_price_rub, counter_price_rub, final_price_rub,
+                        status, messenger_channel
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (id) DO NOTHING
+                    """,
+                    seed_reqs,
+                )
+
+        esc_cnt = int(conn.execute("SELECT COUNT(*) AS cnt FROM oltp.escrow_holds").fetchone()["cnt"])
+        if esc_cnt == 0:
+            esc_seed_specs = (
+                ("esc-seed-1", "req-1001", "tut-ykt-bio-1", 1100, "captured"),
+                ("esc-seed-2", "req-1002", "tut-ykt-bio-1", 1100, "frozen"),
+                ("esc-seed-3", "req-1003", "tut-msk-chem-1", 1300, "captured"),
+                ("esc-seed-4", "req-1007", "tut-ykt-bio-2", 1000, "refunded"),
+            )
+            esc_rows = []
+            for esc_id, req_id, tut_id, gross, esc_status in esc_seed_specs:
+                req_exists = conn.execute(
+                    "SELECT student_user_id FROM oltp.lesson_requests WHERE id = %s",
+                    (req_id,),
+                ).fetchone()
+                if not req_exists:
+                    continue
+                fee, payout = calc_fee_split(gross)
+                esc_rows.append(
+                    (
+                        esc_id,
+                        req_id,
+                        tut_id,
+                        req_exists["student_user_id"],
+                        gross,
+                        fee,
+                        payout,
+                        esc_status,
+                        _utc_now() if esc_status in ("captured", "refunded") else None,
+                    )
+                )
+            if esc_rows:
+                with conn.cursor() as cur:
+                    cur.executemany(
+                        """
+                        INSERT INTO oltp.escrow_holds (
+                            id, request_id, tutor_id, student_user_id, gross_rub,
+                            platform_fee_rub, tutor_payout_rub, status, settled_at
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        ON CONFLICT (id) DO NOTHING
+                        """,
+                        esc_rows,
+                    )
+
+        payout_cnt = int(conn.execute("SELECT COUNT(*) AS cnt FROM oltp.payout_requests").fetchone()["cnt"])
+        if payout_cnt == 0:
+            now_dt = _utc_now()
+            seed_payouts = (
+                ("pay-3001", "tut-ykt-bio-1", "sbp", 4200, "NPD-2026-YKT-88412", "АЭБ (Якутия)", "+7 (914) ***-11-22", "paid", now_dt),
+                ("pay-3002", "tut-msk-chem-1", "card", 6500, "NPD-2026-MSK-55109", "Т-Банк (Мир)", "2200 70** **** 8899", "paid", now_dt),
+                ("pay-3003", "tut-ykt-chem-2", "sbp", 1900, "NPD-2026-YKT-91003", "Сбербанк", "+7 (914) ***-12-34", "processing", None),
+                ("pay-3004", "tut-msk-rus-1", "card", 3800, None, "Альфа-Банк (Мир)", "2200 15** **** 4567", "processing", None),
+            )
+            with conn.cursor() as cur:
+                cur.executemany(
+                    """
+                    INSERT INTO oltp.payout_requests (
+                        id, tutor_id, method, amount_rub, npd_receipt,
+                        bank, destination_masked, status, paid_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (id) DO NOTHING
+                    """,
+                    seed_payouts,
+                )
+
+        outbox_cnt = int(conn.execute("SELECT COUNT(*) AS cnt FROM outbox.kafka_outbox").fetchone()["cnt"])
+        if outbox_cnt == 0:
+            now_dt = _utc_now()
+            env1 = _build_envelope(
+                event_type="market.bid.accepted",
+                role="tutor",
+                view="cabinet",
+                payload={"requestId": "req-1001", "finalPriceRub": 1100},
+                occurred_at=now_dt,
+            )
+            env2 = _build_envelope(
+                event_type="payments.payout.succeeded",
+                role="tutor",
+                view="fees",
+                payload={"payoutId": "pay-3001", "amountRub": 4200, "npd": "NPD-2026-YKT-88412"},
+                occurred_at=now_dt,
+            )
+            with conn.cursor() as cur:
+                cur.executemany(
+                    """
+                    INSERT INTO outbox.kafka_outbox (topic, partition_key, payload, created_at, published_at)
+                    VALUES (%s, %s, %s, %s, %s)
+                    """,
+                    (
+                        ("vektor.market.bids.v1", "req-1001", Jsonb(env1), now_dt, now_dt),
+                        ("vektor.payments.ledger.v1", "pay-3001", Jsonb(env2), now_dt, now_dt),
+                    ),
+                )
 
     def close(self) -> None:
         self._pool.close()
@@ -1056,7 +1383,6 @@ class PgSchemaMixin:
         return {
             "ok": True,
             "mode": "postgres",
-            "sqlite": "disabled",
             "postgres": "ok",
             "outboxPending": pending,
         }

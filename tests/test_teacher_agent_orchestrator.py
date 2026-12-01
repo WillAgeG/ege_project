@@ -24,6 +24,7 @@ from backend.teacher_agent import (
     set_schedule_outage,
 )
 from backend.teacher_agent.seed import DEMO_OWNER_ID
+from tests.pg_test_utils import get_test_pg_url, track_closeable
 
 
 def _make_orchestrator(
@@ -32,7 +33,7 @@ def _make_orchestrator(
     api_key: str | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> tuple[TeacherAgentStore, TeacherAgentTools, TeacherAgentOrchestrator]:
-    db_path = tmp_path / "ta_orch.db"
+    dsn = get_test_pg_url(tmp_path / "ta_orch")
     base_cfg = load_teacher_agent_config()
     cfg = base_cfg.__class__(
         api_key=api_key,
@@ -41,10 +42,12 @@ def _make_orchestrator(
         timeout_sec=15.0,
         stand_now_iso="2026-12-02T08:00:00+09:00",
         tz_name="Asia/Yakutsk",
-        db_path=db_path,
+        database_url=dsn,
+        data_dir=tmp_path,
         presentations_dir=tmp_path / "presentations",
     )
-    store = TeacherAgentStore(db_path)
+    store = TeacherAgentStore(dsn, data_dir=tmp_path)
+    track_closeable(store)
     seed_demo_stand(store, reset=True, presentations_dir=cfg.presentations_dir)
     tools = TeacherAgentTools(store, cfg)
     orch = TeacherAgentOrchestrator(tools, cfg, http_transport=transport)
@@ -197,7 +200,7 @@ def test_gigachat_auto_grounds_when_model_skips_tool_call(tmp_path: Path) -> Non
     try:
         res = asyncio.run(orch.handle_message(message="Что у меня сегодня?", owner_id=DEMO_OWNER_ID))
         assert res["ok"] is True and res["mode"] == "gigachat"
-        assert "get_schedule" in res["toolsCalled"]
+        assert "show_schedule_card" in res["toolsCalled"]
         assert "09:00" in res["reply"] and "11:00" in res["reply"]
         assert turn["n"] == 2
     finally:
@@ -270,7 +273,7 @@ def test_orchestrator_covers_all_10_tz_scenarios_and_extra_checks(tmp_path: Path
     try:
         # 1. «Что у меня сегодня?» -> 09:00 ИС-21 (А-305) и 11:00 ПИ-22 (Б-204)
         s1 = asyncio.run(orch.handle_message(message="Что у меня сегодня?", owner_id=DEMO_OWNER_ID))
-        assert s1["ok"] is True and s1["toolsCalled"] == ["get_schedule"]
+        assert s1["ok"] is True and s1["toolsCalled"] == ["show_schedule_card"]
         assert "09:00" in s1["reply"] and "11:00" in s1["reply"]
         assert s1["reply"].index("09:00") < s1["reply"].index("11:00")
 
@@ -425,8 +428,16 @@ def test_mcp_tool_registry_jsonrpc_and_llm_tool_selection(tmp_path: Path) -> Non
         rpc_list = handle_mcp_jsonrpc({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, tools=tools, owner_id=DEMO_OWNER_ID)
         assert len(rpc_list["result"]["tools"]) == len(mcp_tools)
 
-        rpc_sched = handle_mcp_jsonrpc(
+        rpc_sched_data = handle_mcp_jsonrpc(
             {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "get_schedule", "arguments": {"period": "today"}}},
+            tools=tools,
+            owner_id=DEMO_OWNER_ID,
+        )
+        assert rpc_sched_data["result"]["structuredContent"]["lessons"]
+        assert "scheduleCard" not in rpc_sched_data["result"]["structuredContent"]
+
+        rpc_sched = handle_mcp_jsonrpc(
+            {"jsonrpc": "2.0", "id": 21, "method": "tools/call", "params": {"name": "show_schedule_card", "arguments": {"period": "today"}}},
             tools=tools,
             owner_id=DEMO_OWNER_ID,
         )
@@ -474,7 +485,7 @@ def test_mcp_tool_registry_jsonrpc_and_llm_tool_selection(tmp_path: Path) -> Non
                                                 {
                                                     "id": "call_sched",
                                                     "type": "function",
-                                                    "function": {"name": "get_schedule", "arguments": json.dumps({"period": "today"})},
+                                                    "function": {"name": "show_schedule_card", "arguments": json.dumps({"period": "today"})},
                                                 }
                                             ],
                                         }
@@ -496,7 +507,7 @@ def test_mcp_tool_registry_jsonrpc_and_llm_tool_selection(tmp_path: Path) -> Non
                                                     "id": "call_srch",
                                                     "type": "function",
                                                     "function": {
-                                                        "name": "search_course",
+                                                        "name": "show_course_requirements",
                                                         "arguments": json.dumps(
                                                             {"query": last["content"], "scope": "department", "include_proposal": True},
                                                             ensure_ascii=False,
@@ -538,14 +549,14 @@ def test_mcp_tool_registry_jsonrpc_and_llm_tool_selection(tmp_path: Path) -> Non
 
         _, _, orch_llm = _make_orchestrator(tmp_path, api_key="secret", transport=httpx.MockTransport(llm_mcp_handler))
         r1 = asyncio.run(orch_llm.handle_message(message="какие пары сегодня?", agent_mode="chat", owner_id=DEMO_OWNER_ID))
-        assert "get_schedule" in r1["toolsCalled"]
+        assert "show_schedule_card" in r1["toolsCalled"]
         assert r1["scheduleCard"] is not None
         assert r1["triggeredCommand"] == "@расписание"
-        assert "get_schedule" in captured_tool_names
+        assert "show_schedule_card" in captured_tool_names
         assert "save_draft" not in captured_tool_names
 
         r2 = asyncio.run(orch_llm.handle_message(message="что нужно для практики по JOIN группе ИС-21?", agent_mode="chat", owner_id=DEMO_OWNER_ID))
-        assert "search_course" in r2["toolsCalled"]
+        assert "show_course_requirements" in r2["toolsCalled"]
         assert r2["searchCard"] is not None and len(r2["requirementsCard"]) >= 1
         assert r2["triggeredCommand"] == "@поиск"
 
@@ -559,8 +570,8 @@ def test_mcp_tool_registry_jsonrpc_and_llm_tool_selection(tmp_path: Path) -> Non
         assert r4["readOnlyBlocked"] is True
 
         # Локальный MCP-роутер понимает перефразированные запросы даже без прямого ответа GigaChat
-        assert select_mcp_tool_for_query("какая у меня нагрузка сегодня?")["tool"] == "get_schedule"
-        assert select_mcp_tool_for_query("что нужно сдать по JOIN у ИС-21?")["tool"] == "search_course"
+        assert select_mcp_tool_for_query("какая у меня нагрузка сегодня?")["tool"] == "show_schedule_card"
+        assert select_mcp_tool_for_query("что нужно сдать по JOIN у ИС-21?")["tool"] == "show_course_requirements"
         assert select_mcp_tool_for_query("собери практику по JOIN для ИС-21")["tool"] == "prepare_assignment_proposal"
 
         r_local = asyncio.run(
@@ -594,7 +605,7 @@ def test_orchestrator_preserves_user_group_when_llm_shortens_search_query(tmp_pa
                                             {
                                                 "id": "call_sc",
                                                 "type": "function",
-                                                "function": {"name": "search_course", "arguments": json.dumps(args, ensure_ascii=False)},
+                                                "function": {"name": "show_course_requirements", "arguments": json.dumps(args, ensure_ascii=False)},
                                             }
                                         ],
                                     }
@@ -621,7 +632,7 @@ def test_orchestrator_preserves_user_group_when_llm_shortens_search_query(tmp_pa
                 )
             )
             assert res["ok"] is True
-            assert "search_course" in res["toolsCalled"]
+            assert "show_course_requirements" in res["toolsCalled"]
             assert res["needsClarification"] is False
             assert res["searchCard"] is not None
             assert len(res["requirementsCard"]) >= 1
@@ -633,11 +644,11 @@ def test_orchestrator_preserves_user_group_when_llm_shortens_search_query(tmp_pa
 def test_colloquial_agenda_routing_and_workspace_summary(tmp_path: Path) -> None:
     assert detect_command_intent("покажи мой расписание")["command"] == "@расписание"
     r_colloq = select_mcp_tool_for_query("Чооо как мой там мои дела покаж")
-    assert r_colloq["tool"] == "get_schedule" and r_colloq["args"]["period"] == "two_weeks"
+    assert r_colloq["tool"] == "show_schedule_card" and r_colloq["args"]["period"] == "two_weeks"
     r_gen = select_mcp_tool_for_query("покажи мой расписание")
-    assert r_gen["tool"] == "get_schedule" and r_gen["args"]["period"] == "two_weeks"
+    assert r_gen["tool"] == "show_schedule_card" and r_gen["args"]["period"] == "two_weeks"
     r_today = select_mcp_tool_for_query("что у меня сегодня")
-    assert r_today["tool"] == "get_schedule" and r_today["args"]["period"] == "today"
+    assert r_today["tool"] == "show_schedule_card" and r_today["args"]["period"] == "today"
     assert select_mcp_tool_for_query("Привет, как у тебя дела?")["tool"] is None
 
     store, tools, orch = _make_orchestrator(tmp_path)
@@ -648,7 +659,7 @@ def test_colloquial_agenda_routing_and_workspace_summary(tmp_path: Path) -> None
         assert summary["coursesCount"] >= 2
         assert "draftsCount" in summary and "pendingReviewsCount" in summary
 
-        two_w = tools.get_schedule(owner_id=DEMO_OWNER_ID, period="two_weeks")
+        two_w = tools.show_schedule_card(owner_id=DEMO_OWNER_ID, period="two_weeks")
         assert two_w["ok"] is True and two_w["period"] == "two_weeks"
         assert len(two_w["thisWeekLessons"]) == 3
         assert len(two_w["nextWeekLessons"]) == 3
@@ -658,7 +669,7 @@ def test_colloquial_agenda_routing_and_workspace_summary(tmp_path: Path) -> None
         assert [w["label"] for w in wks] == ["Эта неделя", "Следующая неделя"]
 
         res = asyncio.run(orch.handle_message(message="Чооо как мой там мои дела покаж", agent_mode="chat", force_local=True, owner_id=DEMO_OWNER_ID))
-        assert "get_schedule" in res["toolsCalled"]
+        assert "show_schedule_card" in res["toolsCalled"]
         assert res["triggeredCommand"] == "@расписание"
         assert len((res["scheduleCard"] or {}).get("weeks") or []) == 2
 
@@ -681,7 +692,7 @@ def test_colloquial_agenda_routing_and_workspace_summary(tmp_path: Path) -> None
                                             {
                                                 "id": "call_s",
                                                 "type": "function",
-                                                "function": {"name": "get_schedule", "arguments": json.dumps({"period": "today"})},
+                                                "function": {"name": "show_schedule_card", "arguments": json.dumps({"period": "today"})},
                                             }
                                         ],
                                     }
@@ -695,14 +706,14 @@ def test_colloquial_agenda_routing_and_workspace_summary(tmp_path: Path) -> None
         (tmp_path / "mock2w").mkdir(parents=True, exist_ok=True)
         _, _, orch_mock = _make_orchestrator(tmp_path / "mock2w", api_key="secret", transport=httpx.MockTransport(_two_week_handler))
         r_mock = asyncio.run(orch_mock.handle_message(message="покажи мой расписание", agent_mode="chat", owner_id=DEMO_OWNER_ID))
-        assert "get_schedule" in r_mock["toolsCalled"]
+        assert "show_schedule_card" in r_mock["toolsCalled"]
         assert r_mock["triggeredCommand"] == "@расписание"
         assert len((r_mock["scheduleCard"] or {}).get("weeks") or []) == 2
 
         r_month = select_mcp_tool_for_query("«Что у меня на месяце?»")
-        assert r_month["tool"] == "get_schedule" and r_month["args"]["period"] == "month"
+        assert r_month["tool"] == "show_schedule_card" and r_month["args"]["period"] == "month"
         r_typo_wk = select_mcp_tool_for_query("«Что у меня на недле?»")
-        assert r_typo_wk["tool"] == "get_schedule"
+        assert r_typo_wk["tool"] == "show_schedule_card"
 
         # LLM mock: модель отвечает прозой без вызова инструментов на «Что у меня на месяце?» -> авто-граундинг вызывает get_schedule(period="month")
         def _hallucinated_month_handler(req: httpx.Request) -> httpx.Response:
@@ -722,10 +733,208 @@ def test_colloquial_agenda_routing_and_workspace_summary(tmp_path: Path) -> None
         (tmp_path / "mockmonth").mkdir(parents=True, exist_ok=True)
         _, _, orch_month = _make_orchestrator(tmp_path / "mockmonth", api_key="secret", transport=httpx.MockTransport(_hallucinated_month_handler))
         r_month_auto = asyncio.run(orch_month.handle_message(message="«Что у меня на месяце?»", agent_mode="chat", owner_id=DEMO_OWNER_ID))
-        assert "get_schedule" in r_month_auto["toolsCalled"]
+        assert "show_schedule_card" in r_month_auto["toolsCalled"]
         assert r_month_auto["scheduleCard"] is not None
         assert r_month_auto["scheduleCard"]["periodLabel"] == "Декабрь 2026"
         assert len(r_month_auto["scheduleCard"]["weeks"]) == 5
         assert r_month_auto["scheduleCard"]["uniCount"] == 14
+
+        # PDF-сборка в режиме «Чат»: детектор различает создание PDF и чтение PDF, а локальный фоллбэк собирает настоящий PDF
+        from backend.teacher_agent.orchestrator import _is_pdf_export_query
+
+        assert _is_pdf_export_query("Собери PDF конспект по SQL JOIN") is True
+        assert _is_pdf_export_query("Что в этом PDF файле?") is False
+        r_pdf = asyncio.run(orch_month.handle_message(message="Собери PDF конспект по SQL JOIN", agent_mode="chat", owner_id=DEMO_OWNER_ID))
+        assert r_pdf["ok"] is True
+        assert r_pdf["readOnlyBlocked"] is False
+        assert r_pdf["pdfDocument"] is not None
+        assert "export_pdf" in r_pdf["toolsCalled"]
+        assert r_pdf["pdfDocument"]["downloadUrl"].startswith("/api/teacher-agent/pdfs/")
     finally:
         store.close()
+
+
+def test_workspace_file_request_skips_course_auto_grounding():
+    from backend.teacher_agent.orchestrator import _is_workspace_file_request, _needs_auto_grounding
+
+    sql_docx_xlsx = (
+        "Сделай два файла: Word документ (.docx) с кратким планом урока по SQL JOIN "
+        "и Excel таблицу (.xlsx) с 3 студентами и формулой среднего балла"
+    )
+    assert _is_workspace_file_request(sql_docx_xlsx) is True
+    assert _is_workspace_file_request("Сделай видео mp4 с заставкой") is True
+    assert _is_workspace_file_request("Прочитай прикреплённый docx и скажи оценки") is False
+    assert _is_workspace_file_request("Что сдавать по JOIN?") is False
+    assert _is_workspace_file_request("Сделай таблицу в ответе") is False
+
+    base_artifacts = {
+        "toolsCalled": [],
+        "draft": None,
+        "preview": None,
+        "presentation": None,
+        "pdfDocument": None,
+        "generatedFiles": [],
+        "scheduleCard": None,
+        "searchCard": None,
+        "courseProposal": None,
+        "publishProposal": None,
+        "announcementProposal": None,
+        "hasConflict": False,
+        "readOnlyBlocked": False,
+    }
+    for mode in ("chat", "work"):
+        assert _needs_auto_grounding(
+            sql_docx_xlsx,
+            None,
+            dict(base_artifacts),
+            agent_mode=mode,
+        ) is False
+        with_files = dict(base_artifacts, generatedFiles=[{"id": "file-1", "ext": "docx"}])
+        assert _needs_auto_grounding(
+            sql_docx_xlsx,
+            None,
+            with_files,
+            agent_mode=mode,
+        ) is False
+
+    pptx_artifacts = dict(base_artifacts, generatedFiles=[{"id": "file-2", "ext": "pptx"}])
+    assert _needs_auto_grounding(
+        "Сделай слайды .pptx про SQL JOIN",
+        None,
+        pptx_artifacts,
+        agent_mode="chat",
+    ) is False
+
+
+def test_non_demo_teacher_join_requirements_does_not_fail_with_missing_db_course(tmp_path: Path):
+    store, _tools, orch = _make_orchestrator(tmp_path)
+    try:
+        res = asyncio.run(
+            orch.handle_message(
+                message="«Что требуется для практики по JOIN у ИС-21?»",
+                owner_id="real-teacher-42",
+                agent_mode="work",
+            )
+        )
+        assert res["ok"] is True
+        assert "не найден или недоступен" not in res["reply"]
+        assert "show_course_requirements" in res["toolsCalled"]
+        assert "Базы данных" in res["reply"] or "Практика 4" in res["reply"] or ".sql" in res["reply"]
+    finally:
+        store.close()
+
+
+def test_prepare_assignment_proposal_adaptive_plan_via_llm_with_and_without_hw(tmp_path: Path):
+    from backend.teacher_agent.mcp_registry import list_mcp_tools
+
+    mcp_prop_def = next(t for t in list_mcp_tools(agent_mode="work") if t["name"] == "prepare_assignment_proposal")
+    req_fields = set(mcp_prop_def["inputSchema"].get("required") or [])
+    assert {"query", "duration_min", "topics"} <= req_fields
+    assert "homework" not in req_fields
+
+    captured_tool_msgs: list[dict[str, Any]] = []
+    mode_flag = {"with_hw": True}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path.endswith("/usage"):
+            return httpx.Response(200, json={"remaining": 5000})
+        if req.url.path.endswith("/chat/completions"):
+            payload = json.loads(req.content.decode("utf-8"))
+            assert payload["max_tokens"] == 4096
+            msgs = payload.get("messages", [])
+            if msgs and msgs[-1].get("role") == "tool":
+                captured_tool_msgs.append(json.loads(msgs[-1]["content"]))
+                return httpx.Response(
+                    200,
+                    json={"choices": [{"message": {"role": "assistant", "content": "Адаптивный план на 120 минут готов."}}]},
+                )
+            args: dict[str, Any] = {
+                "query": "Подготовь большую практику по JOIN на 120 минут для ИС-21",
+                "group_name": "ИС-21",
+                "duration_min": 120,
+                "topics": [
+                    {
+                        "title": f"Тема {i}",
+                        "minutes": 30,
+                        "content_md": f"```sql\nSELECT * FROM t{i};\n```",
+                        "quiz": [
+                            {
+                                "prompt": f"Вопрос {i}",
+                                "options": ["Да", "Нет"],
+                                "answer": 0,
+                            }
+                        ],
+                    }
+                    for i in range(1, 5)
+                ],
+            }
+            if mode_flag["with_hw"]:
+                args["homework"] = {
+                    "title": "ДЗ по SQL JOIN",
+                    "content_md": "Выполнить запросы в `.sql`.",
+                    "deliverable_format": "Файл .sql",
+                    "rubric": [{"name": "Запросы", "maxPoints": 10}],
+                }
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "call_adapt",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "prepare_assignment_proposal",
+                                            "arguments": json.dumps(args, ensure_ascii=False),
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
+    store, _tools, orch = _make_orchestrator(tmp_path, api_key="secret", transport=httpx.MockTransport(handler))
+    try:
+        r_with = asyncio.run(
+            orch.handle_message(
+                message="Подготовь практику по SQL JOIN на 120 минут для ИС-21",
+                owner_id=DEMO_OWNER_ID,
+                agent_mode="work",
+            )
+        )
+        assert r_with["ok"] is True
+        dc = r_with["courseProposal"]["draftContent"]
+        assert dc["totalPlanMinutes"] == 120
+        assert dc["planTopicsCount"] == 4
+        assert dc["hasHomeworkDraftTopic"] is True
+        assert len(dc["topicsPlan"]) == 5
+        assert "SELECT * FROM t1" in dc["topicsPlan"][0]["steps"][0]["contentMd"]
+        assert dc["topicsPlan"][0]["steps"][1]["kind"] == "test"
+        # Проверяем, что назад в LLM ушло сжатое представление без дублирования steps/blocks
+        assert captured_tool_msgs and "planSummary" in captured_tool_msgs[-1]
+        assert "steps" not in captured_tool_msgs[-1]["courseProposal"]["draftContent"]["topicsPlan"][0]
+
+        mode_flag["with_hw"] = False
+        r_no = asyncio.run(
+            orch.handle_message(
+                message="Подготовь практику по SQL JOIN на 120 минут без ДЗ для ИС-21",
+                owner_id=DEMO_OWNER_ID,
+                agent_mode="work",
+            )
+        )
+        assert r_no["ok"] is True
+        dc_no = r_no["courseProposal"]["draftContent"]
+        assert dc_no["totalPlanMinutes"] == 120
+        assert dc_no["planTopicsCount"] == 4
+        assert dc_no["hasHomeworkDraftTopic"] is False
+        assert len(dc_no["topicsPlan"]) == 4
+    finally:
+        store.close()
+

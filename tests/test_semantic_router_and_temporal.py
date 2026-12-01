@@ -23,10 +23,11 @@ from backend.teacher_agent import (
 from backend.teacher_agent.seed import DEMO_OWNER_ID
 from backend.teacher_agent.orchestrator import _clean_assistant_reply, _sanitize_llm_history
 from backend.teacher_agent.semantic_router import INTENT_ANCHORS, compute_softmax_routing
+from tests.pg_test_utils import get_test_pg_url, track_closeable
 
 
 def _make_tools(tmp_path: Path) -> tuple[TeacherAgentStore, TeacherAgentTools]:
-    db_path = tmp_path / "ta_sem.db"
+    dsn = get_test_pg_url(tmp_path / "ta_sem")
     cfg = load_teacher_agent_config()
     cfg = cfg.__class__(
         api_key=None,
@@ -35,10 +36,12 @@ def _make_tools(tmp_path: Path) -> tuple[TeacherAgentStore, TeacherAgentTools]:
         timeout_sec=15.0,
         stand_now_iso="2026-12-02T08:00:00+09:00",
         tz_name="Asia/Yakutsk",
-        db_path=db_path,
+        database_url=dsn,
+        data_dir=tmp_path,
         presentations_dir=tmp_path / "presentations",
     )
-    store = TeacherAgentStore(db_path)
+    store = TeacherAgentStore(dsn, data_dir=tmp_path)
+    track_closeable(store)
     seed_demo_stand(store, reset=True, presentations_dir=cfg.presentations_dir)
     return store, TeacherAgentTools(store, cfg)
 
@@ -62,7 +65,7 @@ def test_softmax_routing_math_and_zones() -> None:
     high = compute_softmax_routing(np.array([1.0, 0.05, 0.0]), mat, labels, classes, temperature=0.05)
     assert abs(sum(high.scores.values()) - 1.0) < 1e-6
     assert high.intent == "schedule"
-    assert high.tool == "get_schedule"
+    assert high.tool == "show_schedule_card"
     assert high.zone == "high"
     assert high.probability >= 0.9
     assert high.margin >= 0.8
@@ -122,7 +125,7 @@ def test_vector_semantic_router_caches_and_fallback(tmp_path: Path) -> None:
     router2 = VectorSemanticRouter(cache_path=tmp_path / "broken_cache.json", embeddings_model="broken-model")
     d_fb = asyncio.run(router2.classify("Какие дела у меня через 38 лет?", embed_fn=broken_embed))
     assert d_fb.engine == "lexical_fallback"
-    assert d_fb.intent == "schedule" and d_fb.tool == "get_schedule"
+    assert d_fb.intent == "schedule" and d_fb.tool == "show_schedule_card"
 
 
 def test_resolve_temporal_expressions_and_honest_schedule_horizons(tmp_path: Path) -> None:
@@ -178,10 +181,16 @@ def test_resolve_temporal_expressions_and_honest_schedule_horizons(tmp_path: Pat
     s_multi = resolve_temporal_expressions("Какие дела у меня сегодня, завтра, через год, через 38 лет?", now_d)
     assert [sp.label for sp in s_multi] == ["Сегодня", "Завтра", "Через 1 год", "Через 38 лет"]
 
-    # Проверяем реальный get_schedule по этим горизонтам
+    # Проверяем show_schedule_card (UI) и data-only get_schedule по этим горизонтам
     store, tools = _make_tools(tmp_path)
     try:
-        yest_res = tools.get_schedule(
+        data_only = tools.get_schedule(
+            owner_id=DEMO_OWNER_ID,
+            **s_yest[0].to_tool_dict(),
+        )
+        assert "scheduleCard" not in data_only and "uiBlock" not in data_only
+
+        yest_res = tools.show_schedule_card(
             owner_id=DEMO_OWNER_ID,
             **s_yest[0].to_tool_dict(),
         )
@@ -191,7 +200,7 @@ def test_resolve_temporal_expressions_and_honest_schedule_horizons(tmp_path: Pat
         assert "1 дек." in yest_res["scheduleCard"]["weeks"][0]["rangeLabel"]
         assert "2 дек." not in yest_res["scheduleCard"]["weeks"][0]["rangeLabel"]
 
-        fut38_res = tools.get_schedule(
+        fut38_res = tools.show_schedule_card(
             owner_id=DEMO_OWNER_ID,
             **s_38[0].to_tool_dict(),
         )
@@ -199,13 +208,13 @@ def test_resolve_temporal_expressions_and_honest_schedule_horizons(tmp_path: Pat
         assert fut38_res["horizon"] == "far_future"
         assert "2064" in fut38_res["message"]
 
-        huge_res = tools.get_schedule(
+        huge_res = tools.show_schedule_card(
             owner_id=DEMO_OWNER_ID,
             **s_huge[0].to_tool_dict(),
         )
         assert huge_res["empty"] is True and huge_res["horizon"] == "far_future"
 
-        multi_res = tools.get_schedule(
+        multi_res = tools.show_schedule_card(
             owner_id=DEMO_OWNER_ID,
             period="custom",
             ranges=[sp.to_tool_dict() for sp in s_multi],
@@ -293,7 +302,7 @@ def test_orchestrator_semantic_router_forced_tool_choice_and_fallback(tmp_path: 
                                             {
                                                 "id": "call-yest",
                                                 "type": "function",
-                                                "function": {"name": "get_schedule", "arguments": json.dumps({"period": "today"})},
+                                                "function": {"name": "show_schedule_card", "arguments": json.dumps({"period": "today"})},
                                             }
                                         ],
                                     }
@@ -302,7 +311,7 @@ def test_orchestrator_semantic_router_forced_tool_choice_and_fallback(tmp_path: 
                         },
                     )
                 if "38 лет" in u_low:
-                    assert tc == {"type": "function", "function": {"name": "get_schedule"}}
+                    assert tc == {"type": "function", "function": {"name": "show_schedule_card"}}
                     return httpx.Response(
                         200,
                         json={
@@ -315,7 +324,7 @@ def test_orchestrator_semantic_router_forced_tool_choice_and_fallback(tmp_path: 
                                             {
                                                 "id": "call-38",
                                                 "type": "function",
-                                                "function": {"name": "get_schedule", "arguments": json.dumps({"period": "today"})},
+                                                "function": {"name": "show_schedule_card", "arguments": json.dumps({"period": "today"})},
                                             }
                                         ],
                                     }
@@ -326,7 +335,7 @@ def test_orchestrator_semantic_router_forced_tool_choice_and_fallback(tmp_path: 
             return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": "Готово, проверил расписание."}}]})
         return httpx.Response(404)
 
-    db_path = tmp_path / "ta_sem_orch.db"
+    dsn = get_test_pg_url(tmp_path / "ta_sem_orch")
     cfg = load_teacher_agent_config().__class__(
         api_key="rk_test",
         base_url="https://contest.ctai.dev/v1",
@@ -334,11 +343,13 @@ def test_orchestrator_semantic_router_forced_tool_choice_and_fallback(tmp_path: 
         timeout_sec=15.0,
         stand_now_iso="2026-12-02T08:00:00+09:00",
         tz_name="Asia/Yakutsk",
-        db_path=db_path,
+        database_url=dsn,
+        data_dir=tmp_path,
         presentations_dir=tmp_path / "pres",
         embeddings_model="test-orch-emb-v2",
     )
-    store = TeacherAgentStore(db_path)
+    store = TeacherAgentStore(dsn, data_dir=tmp_path)
+    track_closeable(store)
     seed_demo_stand(store, reset=True, presentations_dir=cfg.presentations_dir)
     tools = TeacherAgentTools(store, cfg)
     orch = TeacherAgentOrchestrator(tools, cfg, http_transport=httpx.MockTransport(handler), enable_semantic_router=True)
@@ -349,12 +360,12 @@ def test_orchestrator_semantic_router_forced_tool_choice_and_fallback(tmp_path: 
         assert r_38["routerDecision"]["intent"] == "schedule"
         assert r_38["routerDecision"]["zone"] == "high"
         assert r_38["routerDecision"]["probability"] >= 0.72
-        assert "get_schedule" in r_38["toolsCalled"]
+        assert "show_schedule_card" in r_38["toolsCalled"]
         assert r_38["scheduleCard"]["weeks"][0]["uniCount"] == 0
         assert "2064" in r_38["scheduleCard"]["weeks"][0]["emptyMessage"]
 
         r_yest = asyncio.run(orch.handle_message(message="Что у меня вчера?", agent_mode="chat", owner_id=DEMO_OWNER_ID))
-        assert r_yest["ok"] is True and "get_schedule" in r_yest["toolsCalled"]
+        assert r_yest["ok"] is True and "show_schedule_card" in r_yest["toolsCalled"]
         assert "занятий в расписании не было" in r_yest["scheduleCard"]["weeks"][0]["emptyMessage"].lower()
 
         r_hi = asyncio.run(orch.handle_message(message="Привет, как у тебя дела?", agent_mode="chat", owner_id=DEMO_OWNER_ID))

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 from pathlib import Path
@@ -32,6 +33,7 @@ SITE_TITLES = {
     "student": "Вектор — Ученик",
     "tutor": "Вектор — Преподаватель",
     "brandbook": "Вектор — Брендбук",
+    "admin": "Вектор — Админ-панель",
 }
 
 BB_SUBSITE_TITLES = {
@@ -60,6 +62,64 @@ BB_SUBSITE_TITLES = {
 }
 
 
+_ASSET_HASH_CACHE: dict[str, tuple[int, int, str]] = {}
+_LOCAL_ASSET_ATTR_RE = re.compile(
+    r'(<(?:script|link)\b[^>]*(?:\bsrc|\bhref)=")([^"?#]+\.(?:js|css))(")',
+    re.IGNORECASE,
+)
+
+
+def _file_version_hash(file_path: Path) -> str | None:
+    try:
+        st = file_path.stat()
+    except OSError:
+        return None
+    if not file_path.is_file():
+        return None
+    cache_key = str(file_path)
+    cached = _ASSET_HASH_CACHE.get(cache_key)
+    if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return cached[2]
+    try:
+        digest = hashlib.sha256(file_path.read_bytes()).hexdigest()[:10]
+    except OSError:
+        return None
+    _ASSET_HASH_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, digest)
+    return digest
+
+
+def _resolve_local_asset_path(root_dir: Path, raw_ref: str) -> Path | None:
+    raw = str(raw_ref or "").strip()
+    if not raw or raw.startswith(("http://", "https://", "//", "data:", "#", "mailto:", "tel:")):
+        return None
+    clean = raw.lstrip("/")
+    if not clean or ".." in Path(clean).parts:
+        return None
+    if clean.startswith("ux-ui/"):
+        base_dir = (root_dir / "ux-ui").resolve()
+        candidate = (base_dir / clean[len("ux-ui/"):]).resolve()
+    else:
+        base_dir = (root_dir / "frontend").resolve()
+        candidate = (base_dir / clean).resolve()
+    if not candidate.is_relative_to(base_dir) or not candidate.is_file():
+        return None
+    return candidate
+
+
+def _apply_asset_cache_busting(html: str, root_dir: Path) -> str:
+    def _repl(match: re.Match[str]) -> str:
+        prefix, url_path, suffix = match.group(1), match.group(2), match.group(3)
+        asset_file = _resolve_local_asset_path(root_dir, url_path)
+        if asset_file is None:
+            return match.group(0)
+        digest = _file_version_hash(asset_file)
+        if not digest:
+            return match.group(0)
+        return f"{prefix}{url_path}?v={digest}{suffix}"
+
+    return _LOCAL_ASSET_ATTR_RE.sub(_repl, html)
+
+
 def render_index_html(
     root_dir: Path = ROOT_DIR,
     *,
@@ -67,10 +127,11 @@ def render_index_html(
     site: str | None = None,
     view: str | None = None,
     bb_site: str | None = None,
-    dev_demo_mode: bool = True,
+    dev_demo_mode: bool = False,
     yandex_metrika_id: str | None = None,
     yandex_metrika_webvisor: bool = False,
 ) -> str:
+    del dev_demo_mode
     frontend_dir = root_dir / "frontend"
     raw = (frontend_dir / "index.html").read_text(encoding="utf-8")
 
@@ -87,9 +148,7 @@ def render_index_html(
     if page_title:
         raw = raw.replace("<title>Вектор</title>", f"<title>{page_title}</title>", 1)
 
-    host_cfg: dict[str, Any] = {"backend": True}
-    if not dev_demo_mode:
-        host_cfg["demoMode"] = False
+    host_cfg: dict[str, Any] = {"backend": True, "demoMode": False}
     if landing:
         host_cfg["landing"] = True
     if site:
@@ -123,6 +182,24 @@ def render_index_html(
             raw,
         )
 
+    if site == "admin":
+        admin_css = '<link rel="stylesheet" href="/styles/admin.css">'
+        if '<link rel="stylesheet" href="styles/homework-review.css">' in raw:
+            raw = raw.replace(
+                '<link rel="stylesheet" href="styles/homework-review.css">',
+                '<link rel="stylesheet" href="styles/homework-review.css">\n' + admin_css,
+                1,
+            )
+        else:
+            raw = admin_css + "\n" + raw
+        admin_js = '<script src="/views/admin-ai.js"></script>\n<script src="/views/admin.js"></script>'
+        if '<script src="app.js"></script>' in raw:
+            raw = raw.replace('<script src="app.js"></script>', admin_js + '\n<script src="app.js"></script>', 1)
+        else:
+            raw = raw + "\n" + admin_js
+
+    raw = _apply_asset_cache_busting(raw, root_dir)
+
     for body_marker in ('<svg aria-hidden="true"', '<div class="site-boot-loader"'):
         if body_marker in raw:
             head_part, body_part = raw.split(body_marker, 1)
@@ -142,7 +219,7 @@ def register_shell_routes(
         return settings or getattr(app.state, "settings", None) or load_settings()
 
     def _demo_flag() -> bool:
-        return bool(getattr(_eff_settings(), "dev_demo_mode", True))
+        return False
 
     def _analytics_kwargs() -> dict[str, Any]:
         acfg = getattr(_eff_settings(), "analytics", None)
@@ -166,6 +243,8 @@ def register_shell_routes(
                 "Disallow: /openapi.json",
                 "Disallow: /design",
                 "Disallow: /studio",
+                "Disallow: /admin",
+                "Disallow: /brandbook",
                 f"Sitemap: {base}/sitemap.xml",
                 "",
             ]
@@ -203,7 +282,6 @@ def register_shell_routes(
             ("/student", "weekly", "0.8"),
             ("/tutor", "weekly", "0.8"),
             ("/fees", "monthly", "0.6"),
-            ("/brandbook", "weekly", "0.7"),
             ("/terms", "monthly", "0.4"),
             ("/refunds", "monthly", "0.4"),
             ("/privacy", "monthly", "0.4"),
@@ -268,6 +346,13 @@ def register_shell_routes(
             headers={"Cache-Control": "no-store"},
         )
 
+    @app.get("/admin", response_class=HTMLResponse)
+    async def admin_page() -> HTMLResponse:
+        return HTMLResponse(
+            content=render_index_html(root_dir, site="admin", dev_demo_mode=_demo_flag(), **_analytics_kwargs()),
+            headers={"Cache-Control": "no-store"},
+        )
+
     @app.get("/teacher-agent", response_class=HTMLResponse)
     async def teacher_agent_page() -> HTMLResponse:
         return HTMLResponse(
@@ -325,17 +410,6 @@ def register_shell_routes(
             headers={"Cache-Control": "no-store"},
         )
 
-    @app.get("/design", response_class=HTMLResponse)
-    @app.get("/studio", response_class=HTMLResponse)
-    async def design_studio_page() -> HTMLResponse:
-        studio_file = frontend_dir / "design-studio.html"
-        if not studio_file.is_file():
-            raise HTTPException(status_code=404, detail="Not found")
-        return HTMLResponse(
-            content=studio_file.read_text(encoding="utf-8"),
-            headers={"Cache-Control": "no-store"},
-        )
-
     @app.get("/privacy", response_class=HTMLResponse)
     async def privacy_page() -> HTMLResponse:
         return HTMLResponse(content=render_privacy_html(), headers={"Cache-Control": "no-cache"})
@@ -373,7 +447,7 @@ def register_shell_routes(
         )
 
     @app.get("/{asset_path:path}")
-    async def static_assets(asset_path: str) -> FileResponse:
+    async def static_assets(asset_path: str, request: Request) -> FileResponse:
         clean = asset_path.strip("/")
         media_type = "application/javascript; charset=utf-8"
 
@@ -423,8 +497,15 @@ def register_shell_routes(
 
         if not target.is_relative_to(allowed_dir) or not target.is_file():
             raise HTTPException(status_code=404, detail="Not found")
+        req_v = (request.query_params.get("v") or "").strip()
+        cur_v = _file_version_hash(target) if req_v else None
+        cache_hdr = (
+            "public, max-age=31536000, immutable"
+            if (req_v and cur_v and req_v == cur_v)
+            else "no-cache"
+        )
         return FileResponse(
             target,
             media_type=media_type,
-            headers={"Cache-Control": "no-cache"},
+            headers={"Cache-Control": cache_hdr},
         )

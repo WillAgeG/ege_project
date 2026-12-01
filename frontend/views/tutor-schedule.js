@@ -62,6 +62,15 @@
 
   let _savedGcalScrollTop = null;
   let _gcalScrollTimer = null;
+  let _savedPopPos = null;
+
+  function getSavedGcalPopPos() {
+    return _savedPopPos ? Object.assign({}, _savedPopPos) : null;
+  }
+
+  function resetGcalPopPos() {
+    _savedPopPos = null;
+  }
 
   function positionGcalPopover() {
     if (typeof document === "undefined" || typeof window === "undefined") return;
@@ -74,31 +83,42 @@
       pop.style.position = "";
       return;
     }
-    if (pop.dataset && pop.dataset.dragged === "1") return;
-    const draftEl = document.getElementById("tc-gcal-draft-ev");
+    if (pop.dataset && pop.dataset.dragged === "1") {
+      if (_savedPopPos && _savedPopPos.dragged) {
+        pop.style.position = "fixed";
+        pop.style.left = `${_savedPopPos.left}px`;
+        pop.style.top = `${_savedPopPos.top}px`;
+        pop.style.right = "auto";
+      }
+      return;
+    }
+    const anchorEl = document.getElementById("tc-gcal-draft-ev")
+      || (typeof document.querySelector === "function" ? document.querySelector(".tc-gcal-ev.is-selected") : null);
     const vw = window.innerWidth || 1280;
     const vh = window.innerHeight || 800;
     const popW = Math.min(404, Math.max(280, pop.offsetWidth || 400));
     const popH = Math.min(vh - 24, pop.offsetHeight || 420);
     let left = Math.round((vw - popW) / 2);
     let top = Math.max(12, Math.round((vh - popH) / 2));
-    if (draftEl && typeof draftEl.getBoundingClientRect === "function") {
-      const dr = draftEl.getBoundingClientRect();
+    if (anchorEl && typeof anchorEl.getBoundingClientRect === "function") {
+      const dr = anchorEl.getBoundingClientRect();
       if (dr.width > 0 && dr.height > 0) {
         const placeRight = dr.left + dr.width / 2 < vw * 0.56;
         left = placeRight ? (dr.right + 12) : (dr.left - popW - 12);
         top = dr.top - 24;
       }
     }
-    left = Math.max(12, Math.min(vw - popW - 12, left));
-    top = Math.max(12, Math.min(vh - popH - 12, top));
+    left = Math.round(Math.max(12, Math.min(vw - popW - 12, left)));
+    top = Math.round(Math.max(12, Math.min(vh - popH - 12, top)));
     pop.style.position = "fixed";
-    pop.style.left = `${Math.round(left)}px`;
-    pop.style.top = `${Math.round(top)}px`;
+    pop.style.left = `${left}px`;
+    pop.style.top = `${top}px`;
     pop.style.right = "auto";
+    _savedPopPos = { left, top, dragged: false };
   }
 
   function scheduleRestoreGcalScroll(hasAddOpen) {
+    if (!hasAddOpen) _savedPopPos = null;
     if (typeof setTimeout !== "function" || typeof document === "undefined") return;
     if (_gcalScrollTimer) clearTimeout(_gcalScrollTimer);
     _gcalScrollTimer = setTimeout(() => {
@@ -996,6 +1016,8 @@
             timeLabel,
             title: u.courseTitle || u.topic || "Занятие",
             meta: [displayUniGroup(u.groupName), venueLabel].filter(Boolean).join(" · "),
+            venueLabel,
+            uniNote: String(u.statusNote || u.topic || "").trim(),
             isPast: dIsPast,
             isCancelled,
             hasConflict: false
@@ -1112,7 +1134,6 @@
     const monthHeading = formatWeekMonthHeading(weekDays);
     const miniAnchorIso = String((weekDays[3] && weekDays[3].iso) || (weekDays[0] && weekDays[0].iso) || todayIso);
     const miniModel = buildMiniMonthModel(miniAnchorIso, weekDays, todayIso, String(activeDay.iso || ""), busyIsoSet);
-    const gcalTotalVisible = gcalCols.reduce((sum, col) => sum + col.events.length, 0);
 
     const gcalTopbarHTML = `<div class="tc-gcal-topbar" role="toolbar" aria-label="Управление календарём недели">
       <div class="tc-gcal-tb-left">
@@ -1164,14 +1185,56 @@
     </div>`;
 
     const calAddPopoverHTML = st.calAddOpen ? (() => {
+      const editKey = String(draftState.editKey || "").trim();
+      const isEditReq = editKey.startsWith("req:");
+      const isEditEv = editKey.startsWith("ev:");
+      const isEditUni = editKey.startsWith("uni:");
       const popSide = activeColIdx >= 3 ? "left" : "right";
       const calOwnerName = String((st.account && st.account.name) || (st.profile && st.profile.name) || "Мой календарь").trim() || "Мой календарь";
-      const quickStudents = allStudents.filter((s) => !s.isPast).slice(0, 5);
-      const baseRate = Number((st.profile && st.profile.price) || 1200) || 1200;
+      const activeStudents = allStudents.filter((s) => !s.isPast);
+      const pickerPool = activeStudents.length ? activeStudents : allStudents;
+      const quickLimit = pickerPool.length > 3 ? 3 : 2;
+      let quickStudents = pickerPool.slice(0, quickLimit);
+      const curTitleTrim = String(draftState.title || "").trim();
+      const matchedInPool = curTitleTrim ? pickerPool.find((s) => s.name === curTitleTrim) : null;
+      if (matchedInPool && !quickStudents.some((s) => s.name === matchedInPool.name)) {
+        quickStudents = quickStudents.slice(0, Math.max(0, quickLimit - 1)).concat([matchedInPool]);
+      }
+      const hasMoreStudents = pickerPool.length > quickStudents.length;
+      const pickerOpen = Boolean(draftState.studentPickerOpen && hasMoreStudents);
+      const pickerQ = String(draftState.studentPickerQ || "").trim().toLowerCase();
+      const baseRate = draftState.offerPrice != null && Number.isFinite(Number(draftState.offerPrice))
+        ? Math.max(0, Math.round(Number(draftState.offerPrice)))
+        : (Number((st.profile && st.profile.price) || 1200) || 1200);
       const feeOne = Math.round(baseRate * 0.01);
       const net98 = Math.max(0, baseRate - feeOne * 2);
+      const shouldAnimatePop = Boolean(draftState._entering);
+      if (draftState._entering) draftState._entering = false;
+      const isDesktopPop = typeof window === "undefined" || !window.innerWidth || window.innerWidth > 899;
+      const savedPos = isDesktopPop ? _savedPopPos : null;
+      const popStyle = savedPos ? `position:fixed;left:${savedPos.left}px;top:${savedPos.top}px;right:auto` : "";
+      const popTabs = [
+        { id: "lesson", label: "Занятие", action: "tc-cal-add-type" },
+        { id: "event", label: "Событие", action: "tc-cal-add-type" },
+        { id: "task", label: "Задача", action: "tc-cal-add-type" }
+      ];
+      const footerLeftHTML = isEditReq
+        ? `<button type="button" class="btn ghost sm tc-gcal-pop-del" data-a="tc-cal-req-del" data-id="${esc(editKey.slice(4))}">${icon("trash")}<span>Удалить</span></button>`
+        : (isEditEv
+          ? `<button type="button" class="btn ghost sm tc-gcal-pop-del" data-a="tc-cal-ev-del" data-id="${esc(editKey.slice(3))}">${icon("trash")}<span>Удалить</span></button>`
+          : (isEditUni
+            ? (draftState.uniCancelled
+              ? `<button type="button" class="btn ghost sm" data-a="tc-uni-lesson-restore" data-key="${esc(draftState.uniCancelKey || "")}">Восстановить</button>`
+              : `<button type="button" class="btn ghost sm tc-gcal-pop-del" data-a="tc-uni-lesson-cancel" data-key="${esc(draftState.uniCancelKey || "")}">${icon("trash")}<span>Отменить пару</span></button>`)
+            : ""));
       return renderGcalAddPopoverHTML({
+        editKey,
+        footerLeftHTML,
         popSide,
+        animateOpen: shouldAnimatePop,
+        popStyle,
+        popDragged: Boolean(savedPos && savedPos.dragged),
+        savedTelemostUrl: String(st.savedTelemostUrl || "").trim(),
         closeAction: "tc-cal-close-add",
         formAction: "tc-cal-add",
         inputDataAttr: "data-tc",
@@ -1181,29 +1244,45 @@
         titleMaxLen: draftType === "lesson" ? 60 : 80,
         titlePlaceholder: draftType === "lesson" ? "Добавьте имя ученика" : (draftType === "task" ? "Добавьте задачу" : "Добавьте название"),
         activeTab: draftType,
-        tabs: [
-          { id: "lesson", label: "Занятие", action: "tc-cal-add-type" },
-          { id: "event", label: "Событие", action: "tc-cal-add-type" },
-          { id: "task", label: "Задача", action: "tc-cal-add-type" }
-        ],
+        tabs: popTabs,
         dateHTML: `${esc(capFirstStr(activeDay.fullLabel || activeDay.shortLabel))} <span class="sr">(${esc(activeDay.shortLabel)})</span>`,
         startStr: draftStartStr,
         endStr: draftEndStr,
         tzLabel: tutorTz,
         weekly: Boolean(draftState.weekly),
         repeatAction: "tc-cal-add-repeat",
-        extraRowsAfterTimeHTML: draftType === "lesson" && quickStudents.length ? `<div class="tc-gcal-pop-row">
+        extraRowsAfterTimeHTML: draftType === "lesson" && pickerPool.length ? `<div class="tc-gcal-pop-row">
               <span class="tc-gcal-pop-ico" aria-hidden="true">${icon("users")}</span>
               <div class="tc-gcal-pop-cell">
                 <div class="tc-gcal-pop-chips" aria-label="Быстрый выбор ученика">
                   ${quickStudents.map((qs) => `<button type="button" class="chip-btn${draftState.title === qs.name ? " on" : ""}" data-a="tc-cal-add-student-pick" data-name="${esc(qs.name)}">${esc(qs.name)}</button>`).join("")}
+                  ${hasMoreStudents ? `<button type="button" class="chip-btn tc-gcal-student-pick-btn${pickerOpen ? " is-open" : ""}" data-a="tc-cal-add-student-more" aria-expanded="${pickerOpen ? "true" : "false"}">${pickerOpen ? "Скрыть" : "Выбрать"}</button>` : ""}
                 </div>
+                ${pickerOpen ? `<div class="tc-gcal-student-picker" id="tc-gcal-student-picker" role="listbox" aria-label="Выбор ученика">
+                  ${pickerPool.length > 4 ? `<input type="search" class="tc-gcal-student-q" data-tc="calAddStudentQ" value="${esc(draftState.studentPickerQ || "")}" placeholder="Поиск ученика..." autocomplete="off">` : ""}
+                  <div class="tc-gcal-student-list">
+                    ${pickerPool.map((s) => {
+                      const hay = `${s.name} ${s.exam || ""}`.toLowerCase();
+                      const isSel = draftState.title === s.name;
+                      const isHidden = Boolean(pickerQ && !hay.includes(pickerQ));
+                      const metaTxt = [s.exam, s.rate > 0 ? `${Number(s.rate).toLocaleString("ru-RU")} ₽/ч` : ""].filter(Boolean).join(" · ");
+                      return `<button type="button" class="tc-gcal-student-opt${isSel ? " is-active" : ""}" data-a="tc-cal-add-student-pick" data-name="${esc(s.name)}" data-q="${esc(hay)}" role="option" aria-selected="${isSel ? "true" : "false"}"${isHidden ? " hidden" : ""}>
+                        <span class="tc-gcal-student-av" aria-hidden="true">${esc(initials(s.name))}</span>
+                        <span class="tc-gcal-student-copy">
+                          <span class="tc-gcal-student-name">${esc(s.name)}</span>
+                          ${metaTxt ? `<span class="tc-gcal-student-meta">${esc(metaTxt)}</span>` : ""}
+                        </span>
+                        ${isSel ? `<span class="tc-gcal-student-chk" aria-hidden="true">✓</span>` : ""}
+                      </button>`;
+                    }).join("")}
+                  </div>
+                </div>` : ""}
               </div>
             </div>` : "",
         videoValue: draftState.videoUrl || "",
         telemostAction: "tc-cal-add-telemost",
         locationValue: draftState.location || "",
-        locationPlaceholder: "Добавить место или аудиторию",
+        locationPlaceholder: "Место или аудитория",
         locationChoices: ["Онлайн", "КФЕН", "ГУК"],
         locationPickAction: "tc-cal-add-loc-pick",
         noteValue: draftState.note || "",
@@ -1213,7 +1292,13 @@
         colorAction: "tc-cal-add-color",
         ownerFooterHTML: draftType === "lesson" ? `<div class="tc-gcal-price-line">
                   <label class="tc-gcal-pop-sub" for="tc-add-price">Ставка ₽/ч:</label>
-                  <input class="input num tc-gcal-price-inp" id="tc-add-price" name="offerPrice" data-a="tc-add-price" type="number" min="500" max="15000" step="50" value="${baseRate}">
+                  <span class="tc-gcal-price-wrap">
+                    <input class="num tc-gcal-price-inp" id="tc-add-price" name="offerPrice" data-a="tc-add-price" type="number" min="500" max="15000" step="50" value="${baseRate}">
+                    <span class="tc-gcal-price-spin">
+                      <button type="button" class="tc-gcal-spin-btn" data-a="tc-add-price-step" data-delta="50" aria-label="Увеличить ставку на 50 ₽" title="+50 ₽"><svg viewBox="0 0 12 8" width="9" height="6" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 5.8 6 2.2l3.5 3.6"/></svg></button>
+                      <button type="button" class="tc-gcal-spin-btn" data-a="tc-add-price-step" data-delta="-50" aria-label="Уменьшить ставку на 50 ₽" title="−50 ₽"><svg viewBox="0 0 12 8" width="9" height="6" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 2.2 6 5.8l3.5-3.6"/></svg></button>
+                    </span>
+                  </span>
                   <span class="tc-gcal-pop-sub" id="tc-add-fee-note">На руки 98%: <b class="num" style="color:var(--confirm)">${net98.toLocaleString("ru-RU")} ₽</b> · сбор 1% + 1% СБП (${(feeOne * 2).toLocaleString("ru-RU")} ₽)</span>
                 </div>` : `<div class="tc-gcal-pop-sub">Занят · Напоминание за 30 минут</div>`
       });
@@ -1236,7 +1321,7 @@
       cellAction: "tc-cal-open-add",
       showNowLine,
       nowTopPx,
-      draft: st.calAddOpen ? {
+      draft: (st.calAddOpen && !String((draftState && draftState.editKey) || "")) ? {
         title: String(draftState.title || "").trim(),
         startStr: draftStartStr,
         endStr: draftEndStr,
@@ -1252,12 +1337,8 @@
       isDraftNextColFn: (col) => Boolean(draftOverflowMin > 0 && draftNextDay && ((draftNextIso && col.day.iso && String(draftNextIso) === String(col.day.iso)) || (!draftNextIso && col.dowStr === draftNextDowStr))),
       selectedEvKey,
       eventAction: "tc-gcal-select",
-      eventAttrsFn: (col, ev) => `data-dow="${esc(ev.origDow || col.dowStr)}" data-ev-key="${esc(ev.key)}" data-ev-kind="${esc(ev.kind)}" data-start-min="${ev.fullStartMin != null ? ev.fullStartMin : ev.startMin}" data-end-min="${ev.fullEndMin != null ? ev.fullEndMin : ev.endMin}" data-ev-part="${ev.fromPrev ? "cont" : (ev.spansNext ? "start" : "single")}" data-ev-iso="${esc(ev.origIso || (col.day && col.day.iso) || "")}"${ev.slotKey ? ` data-slot-key="${esc(ev.slotKey)}"` : ""}`,
-      canResizeFn: (ev) => ev.kind !== "gcal",
-      emptyHTML: gcalTotalVisible === 0 && !st.calAddOpen ? `<div class="tc-gcal-empty-float">
-            <span>На этой неделе событий нет</span>
-            <button type="button" class="btn soft sm" data-a="tc-cal-open-add" data-hour="${hours[0]}">+ Записать ученика</button>
-          </div>` : ""
+      eventAttrsFn: (col, ev) => `data-dow="${esc(ev.origDow || col.dowStr)}" data-ev-key="${esc(ev.key)}" data-ev-kind="${esc(ev.kind)}" data-start-min="${ev.fullStartMin != null ? ev.fullStartMin : ev.startMin}" data-end-min="${ev.fullEndMin != null ? ev.fullEndMin : ev.endMin}" data-ev-part="${ev.fromPrev ? "cont" : (ev.spansNext ? "start" : "single")}" data-ev-iso="${esc(ev.origIso || (col.day && col.day.iso) || "")}"${ev.slotKey ? ` data-slot-key="${esc(ev.slotKey)}"` : ""}${ev.kind === "uni" ? ` data-ev-title="${esc(ev.title || "")}" data-ev-loc="${esc(ev.venueLabel || "")}" data-ev-note="${esc(ev.uniNote || "")}"` : ""}`,
+      canResizeFn: (ev) => ev.kind !== "gcal"
     });
 
     if (desktopMode === "week") {
@@ -1784,15 +1865,22 @@
     st.waPanelOpen = false;
     st.calImportOpen = false;
     const prev = (opts.keepDraft && st.calAddDraft && typeof st.calAddDraft === "object") ? st.calAddDraft : null;
+    if (!opts.keepDraft) _savedPopPos = null;
     st.calAddDraft = Object.assign({
+      editKey: String(opts.editKey || ""),
       type: (opts.type && ["lesson", "event", "task"].includes(opts.type)) ? opts.type : "lesson",
-      title: "",
-      videoUrl: "",
-      location: "",
-      note: "",
-      weekly: false,
-      color: "blue",
-      colIdx: Number.isInteger(Number(opts.colIdx)) ? Number(opts.colIdx) : -1
+      title: opts.title != null ? String(opts.title) : "",
+      videoUrl: opts.videoUrl != null ? String(opts.videoUrl) : "",
+      location: opts.location != null ? String(opts.location) : "",
+      note: opts.note != null ? String(opts.note) : "",
+      weekly: Boolean(opts.weekly),
+      color: (opts.color && ["blue", "amber", "green", "purple", "rose"].includes(opts.color)) ? opts.color : "blue",
+      offerPrice: opts.offerPrice != null && Number.isFinite(Number(opts.offerPrice)) ? Number(opts.offerPrice) : null,
+      uniSlotKey: String(opts.uniSlotKey || ""),
+      uniCancelKey: String(opts.uniCancelKey || ""),
+      uniCancelled: Boolean(opts.uniCancelled),
+      colIdx: Number.isInteger(Number(opts.colIdx)) ? Number(opts.colIdx) : -1,
+      _entering: !opts.keepDraft
     }, prev || {});
     if (opts.type && ["lesson", "event", "task"].includes(opts.type)) st.calAddDraft.type = opts.type;
     if (typeof document !== "undefined") {
@@ -1812,8 +1900,13 @@
     if (typeof setTimeout === "function" && typeof document !== "undefined" && typeof document.getElementById === "function") {
       setTimeout(() => {
         positionGcalPopover();
-        const inp = document.getElementById("tc-add-name");
-        if (inp && typeof inp.focus === "function") inp.focus();
+        if (typeof EGE !== "undefined" && EGE.gcal && typeof EGE.gcal.autoResizeGcalNote === "function") {
+          EGE.gcal.autoResizeGcalNote(document.getElementById("tc-add-note"));
+        }
+        if (!opts.editKey) {
+          const inp = document.getElementById("tc-add-name");
+          if (inp && typeof inp.focus === "function") inp.focus();
+        }
       }, 20);
     }
   }
@@ -2253,13 +2346,14 @@
         const dy = e.clientY - popDrag.startY;
         const maxLeft = Math.max(12, (typeof window !== "undefined" ? window.innerWidth : 1200) - popDrag.width - 12);
         const maxTop = Math.max(12, (typeof window !== "undefined" ? window.innerHeight : 800) - popDrag.height - 12);
-        const left = Math.max(12, Math.min(maxLeft, popDrag.origLeft + dx));
-        const top = Math.max(12, Math.min(maxTop, popDrag.origTop + dy));
+        const left = Math.round(Math.max(12, Math.min(maxLeft, popDrag.origLeft + dx)));
+        const top = Math.round(Math.max(12, Math.min(maxTop, popDrag.origTop + dy)));
         popDrag.pop.style.position = "fixed";
-        popDrag.pop.style.left = `${Math.round(left)}px`;
-        popDrag.pop.style.top = `${Math.round(top)}px`;
+        popDrag.pop.style.left = `${left}px`;
+        popDrag.pop.style.top = `${top}px`;
         popDrag.pop.style.right = "auto";
         popDrag.pop.dataset.dragged = "1";
+        _savedPopPos = { left, top, dragged: true };
         return;
       }
       if (gridDrag) {
@@ -2698,6 +2792,8 @@
     formatWeekMonthHeading,
     buildMiniMonthModel,
     positionGcalPopover,
+    getSavedGcalPopPos,
+    resetGcalPopPos,
     scheduleRestoreGcalScroll,
     setSavedGcalScrollTop: (v) => { _savedGcalScrollTop = v; },
     QUARTER_TIMES_START,

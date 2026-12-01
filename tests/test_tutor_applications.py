@@ -10,6 +10,7 @@ import httpx
 from admin_streamlit.api_client import AdminApiClient
 from backend.config import Settings
 from backend.main import create_app
+from tests.pg_test_utils import get_test_pg_url
 
 
 class _TestClientTransport(httpx.BaseTransport):
@@ -46,7 +47,8 @@ def test_public_tutor_application_validation_and_admin_review(tmp_path: Path) ->
     admin_secret = "adm-tapp-secret"
     app = create_app(
         Settings(
-            db_path=tmp_path / "tapp.db",
+            data_dir=tmp_path,
+            database_url=get_test_pg_url(tmp_path / "tapp"),
             admin_api_token=admin_secret,
             admin_require_auth=True,
         )

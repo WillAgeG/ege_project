@@ -68,14 +68,14 @@
   const store = {
     mode: "loading", // loading | cloud | local
     backend: !!(window.EGE_HOST && window.EGE_HOST.backend),
-    demoMode: !(typeof window !== "undefined" && window.EGE_HOST && window.EGE_HOST.demoMode === false),
+    demoMode: false,
     tutorsLoaded: false,
     user: null,
     authProviders: { local: true, phone: true, google: false, github: false, telegram: false },
     telegramBotUsername: null,
     telegramBotId: null,
     telegramBinding: null,
-    payments: { provider: "demo", enabled: false, pallyEnabled: false, yookassaEnabled: false, receiptEnabled: true },
+    payments: { provider: "none", enabled: false, demoPaymentsAllowed: false, pallyEnabled: false, yookassaEnabled: false, receiptEnabled: true },
     backendAi: { enabled: false, provider: null },
     inviteRequired: false,
     ready: false,
@@ -89,9 +89,7 @@
     isOwner: false
   };
   function isDevDemoMode() {
-    if (store && store.demoMode === false) return false;
-    if (typeof window !== "undefined" && window.EGE_HOST && window.EGE_HOST.demoMode === false) return false;
-    return true;
+    return false;
   }
   const cloud = { db: null, user: null };
   const caps = { downloads: null };
@@ -298,7 +296,7 @@
     if (!pendingAutoAuth) return;
     const req = pendingAutoAuth;
     pendingAutoAuth = null;
-    if (store.user || ui.demoAuthed || ui.guest) return;
+    if (store.user) return;
     if (req.role && HOST_SITE !== "student" && HOST_SITE !== "tutor") setRolePref(req.role);
     ui.auth.tab = req.tab === "register" ? "register" : "login";
     if (!req.keepError) ui.auth.error = "";
@@ -528,9 +526,11 @@
       const st = mkt();
       if (data.wallet && typeof data.wallet === "object") {
         if (Number.isFinite(Number(data.wallet.balanceRub))) st.balance = Number(data.wallet.balanceRub);
+        if (Number.isFinite(Number(data.wallet.frozenRub))) st.frozenRub = Number(data.wallet.frozenRub);
         if (data.wallet.initialPaid != null) st.initialPaid = !!data.wallet.initialPaid;
         if (data.wallet.planId) st.planId = String(data.wallet.planId);
         if (Array.isArray(data.wallet.savedCards) && data.wallet.savedCards.length) st.savedCards = data.wallet.savedCards;
+        if (Array.isArray(data.wallet.ledger)) st.ledger = data.wallet.ledger;
       }
       if (Array.isArray(data.bookings) && data.bookings.length) {
         const merged = new Map();
@@ -574,10 +574,17 @@
     } catch (e) { /* офлайн или мок-окружение */ }
   }
   async function loadBackendSession(user) {
-    if (!HOST_SITE && user && (user.role === "tutor" || user.role === "student")) {
-      setRolePref(user.role);
-      if (user.role === "tutor" && (ui.view === "home" || ui.view === "landing")) {
-        ui.view = "cabinet";
+    const uRoles = (user && Array.isArray(user.roles) && user.roles.length)
+      ? user.roles.map((r) => String(r || "").toLowerCase())
+      : [String((user && user.role) || "student").toLowerCase()];
+    if (!HOST_SITE && user) {
+      if (uRoles.includes("tutor") && !uRoles.includes("ai-user")) {
+        setRolePref("tutor");
+        if (ui.view === "home" || ui.view === "landing") {
+          ui.view = "cabinet";
+        }
+      } else if (uRoles.includes("student") && !uRoles.includes("tutor") && !uRoles.includes("ai-user")) {
+        setRolePref("student");
       }
     }
     const res = await backendReq("/api/docs");
@@ -592,6 +599,37 @@
     store.docs = overlayQueues((res && res.docs) || {});
     store.ready = true;
     lastRefresh = Date.now();
+    const docMode = normalizeWorkspaceMode(store.docs && store.docs.profile && store.docs.profile.workspaceMode);
+    if (docMode && !HOST_SITE) {
+      ui.workspaceMode = docMode;
+      ui.role = docMode === "tutor" ? "tutor" : "student";
+      try {
+        localStorage.setItem(WORKSPACE_MODE_LS, docMode);
+        localStorage.setItem(ROLE_LS, ui.role);
+      } catch (e) { /* недоступно */ }
+      if (docMode === "tutor" && (ui.view === "home" || ui.view === "landing")) {
+        ui.view = "cabinet";
+      } else if (docMode === "ai" && (ui.view === "home" || ui.view === "landing" || ui.view === "cabinet")) {
+        ui.view = "teacher-agent";
+      } else if (docMode === "student" && (ui.view === "cabinet" || ui.view === "landing")) {
+        ui.view = "home";
+      }
+    } else if (!HOST_SITE && user && uRoles.includes("ai-user")) {
+      ui.workspaceMode = "ai";
+      ui.role = "student";
+      try {
+        localStorage.setItem(WORKSPACE_MODE_LS, "ai");
+        localStorage.setItem(ROLE_LS, "student");
+      } catch (e) { /* недоступно */ }
+      if (ui.view === "home" || ui.view === "landing" || ui.view === "cabinet") {
+        ui.view = "teacher-agent";
+      }
+    } else if (!HOST_SITE && user && uRoles.includes("tutor")) {
+      setRolePref("tutor");
+      if (ui.view === "home" || ui.view === "landing") ui.view = "cabinet";
+    } else if (!docMode && !HOST_SITE && !IS_TEACHER_AGENT_ENTRY && !ui.workspaceOnboardingDismissed && !ui.pendingBookingAfterAuth && !ui.pendingViewAfterAuth) {
+      ui.workspaceOnboardingModal = true;
+    }
     if (store.backendAi && store.backendAi.enabled) { ai.fn = backendSample; ai.state = "ready"; }
     else { ai.fn = null; ai.state = "off"; }
     restoreActiveQuiz();
@@ -602,10 +640,12 @@
     if (EGE.views.messenger && typeof EGE.views.messenger.hydrateFromBackend === "function") {
       EGE.views.messenger.hydrateFromBackend(true);
     }
-    if (user.role !== "tutor" && ui.role !== "tutor" && HOST_SITE !== "tutor" && EGE.realtime && typeof EGE.realtime.connect === "function") {
+    if (IS_ADMIN_SITE && EGE.realtime && typeof EGE.realtime.connect === "function") {
+      EGE.realtime.connect({ channel: "all" });
+    } else if (ui.role !== "tutor" && HOST_SITE !== "tutor" && EGE.realtime && typeof EGE.realtime.connect === "function") {
       EGE.realtime.connect({ channel: "student" });
     }
-    if ((user.role === "tutor" || ui.role === "tutor" || HOST_SITE === "tutor") && EGE.views.tutorCabinet && typeof EGE.views.tutorCabinet.hydrateFromBackend === "function") {
+    if ((ui.role === "tutor" || HOST_SITE === "tutor") && EGE.views.tutorCabinet && typeof EGE.views.tutorCabinet.hydrateFromBackend === "function") {
       EGE.views.tutorCabinet.hydrateFromBackend({ force: true });
     }
     scheduleRender();
@@ -676,11 +716,14 @@
   }
   function isYookassaActive() {
     const p = store && store.payments;
-    return Boolean(store.backend && store.user && p && (p.enabled || p.pallyEnabled || p.yookassaEnabled) && EGE.api && EGE.api.payments);
+    return Boolean(store.backend && store.user && p && (p.enabled || p.tbankEnabled || p.pallyEnabled || p.yookassaEnabled) && EGE.api && EGE.api.payments);
+  }
+  function isDemoPaymentsAllowed() {
+    return false;
   }
   function paymentProviderLabel() {
     const prov = String((store && store.payments && store.payments.provider) || "").toLowerCase();
-    return prov === "pally" ? "Pally" : "ЮKassa";
+    return prov === "tbank" ? "Т-Касса" : (prov === "pally" ? "Pally" : "ЮKassa");
   }
   function readSavedPaymentIntent() {
     try {
@@ -693,6 +736,138 @@
       if (id) sessionStorage.setItem("vektor:last_payment_intent", String(id));
       else sessionStorage.removeItem("vektor:last_payment_intent");
     } catch (e) { /* игнор */ }
+  }
+  let _sbpQrPollTimer = null;
+  let _sbpQrPollTicks = 0;
+  function stopSbpQrPoll() {
+    if (_sbpQrPollTimer && typeof clearInterval === "function") {
+      clearInterval(_sbpQrPollTimer);
+    }
+    _sbpQrPollTimer = null;
+    _sbpQrPollTicks = 0;
+  }
+  function applyPaidIntentResult(res, intent) {
+    const payLbl = paymentProviderLabel();
+    writeSavedPaymentIntent("");
+    if (intent && intent.planId === "tutor_deposit") {
+      const tcMod = EGE.views && EGE.views.tutorCabinet;
+      let tutorAvail = 0;
+      if (res && res.tutorSummary && tcMod && typeof tcMod.applyServerSummary === "function") {
+        const w = tcMod.applyServerSummary(res.tutorSummary);
+        tutorAvail = Number(w && w.availableRub) || 0;
+      } else if (tcMod && typeof tcMod.hydrateFromBackend === "function") {
+        tcMod.hydrateFromBackend({ force: true });
+      }
+      notifySide(
+        `Счёт пополнен через ${payLbl}`,
+        `+${Number((intent && intent.amountRub) || 0).toLocaleString("ru-RU")} ₽ зачислено · на счёте ${tutorAvail.toLocaleString("ru-RU")} ₽`,
+        { inbox: true }
+      );
+      scheduleRender();
+      return;
+    }
+    const st = mkt();
+    if (res && res.wallet && Number.isFinite(Number(res.wallet.balanceRub))) {
+      st.balance = Number(res.wallet.balanceRub);
+      st.initialPaid = !!res.wallet.initialPaid;
+      if (res.wallet.planId) st.planId = String(res.wallet.planId);
+      saveMkt();
+    }
+    const pending = popPendingBookingReturn();
+    if (pending && st.balance >= (Number(pending.offerPrice) || 490)) {
+      ui.booking = Object.assign({}, pending);
+      if (ui.role !== "tutor") { ui.view = "market"; writeHash(); }
+      renderModal();
+    }
+    notifySide(
+      `Оплата через ${payLbl} прошла`,
+      `+${Number((intent && intent.amountRub) || 0).toLocaleString("ru-RU")} ₽ зачислено · баланс ${Number(st.balance || 0).toLocaleString("ru-RU")} ₽`,
+      { inbox: true }
+    );
+    scheduleRender();
+  }
+  async function checkSbpQrIntent(intentId) {
+    if (!intentId || !store.backend || !store.user || !EGE.api || !EGE.api.payments) return;
+    if (ui.balanceModal && ui.balanceModal.sbpQr) {
+      ui.balanceModal.sbpQr.checking = true;
+      ui.balanceModal.sbpQr.error = "";
+      renderModal();
+    }
+    try {
+      const res = await EGE.api.payments.getIntent(intentId);
+      const intent = res && res.intent;
+      if (intent && intent.status === "succeeded") {
+        stopSbpQrPoll();
+        ui.balanceModal = null;
+        renderModal();
+        applyPaidIntentResult(res, intent);
+        return;
+      }
+      if (intent && intent.status === "canceled") {
+        stopSbpQrPoll();
+        writeSavedPaymentIntent("");
+        popPendingBookingReturn();
+        if (ui.balanceModal && ui.balanceModal.sbpQr) {
+          ui.balanceModal.sbpQr.checking = false;
+          ui.balanceModal.sbpQr.status = "canceled";
+          ui.balanceModal.sbpQr.error = "Платёж отменён или истёк срок действия QR-кода.";
+          renderModal();
+        }
+        return;
+      }
+      if (ui.balanceModal && ui.balanceModal.sbpQr) {
+        ui.balanceModal.sbpQr.checking = false;
+        renderModal();
+      }
+    } catch (err) {
+      if (ui.balanceModal && ui.balanceModal.sbpQr) {
+        ui.balanceModal.sbpQr.checking = false;
+        ui.balanceModal.sbpQr.error = (err && err.message) || "Не удалось проверить статус платежа.";
+        renderModal();
+      }
+    }
+  }
+  function startSbpQrPoll(intentId) {
+    stopSbpQrPoll();
+    if (!intentId || typeof setInterval !== "function") return;
+    _sbpQrPollTimer = setInterval(() => {
+      if (!ui.balanceModal || !ui.balanceModal.sbpQr || ui.balanceModal.sbpQr.intentId !== intentId) {
+        stopSbpQrPoll();
+        return;
+      }
+      _sbpQrPollTicks += 1;
+      if (_sbpQrPollTicks > 240) {
+        stopSbpQrPoll();
+        return;
+      }
+      if (!ui.balanceModal.sbpQr.checking) {
+        checkSbpQrIntent(intentId);
+      }
+    }, 2500);
+  }
+  async function simulateSbpQrSandbox() {
+    const qr = ui.balanceModal && ui.balanceModal.sbpQr;
+    if (!qr || !qr.intentId || !EGE.api || !EGE.api.payments || typeof EGE.api.payments.simulateTbankSandbox !== "function") return;
+    qr.checking = true;
+    qr.error = "";
+    renderModal();
+    try {
+      const res = await EGE.api.payments.simulateTbankSandbox({ orderId: qr.intentId, status: "CONFIRMED" });
+      if (res && res.intent && res.intent.status === "succeeded") {
+        stopSbpQrPoll();
+        ui.balanceModal = null;
+        renderModal();
+        applyPaidIntentResult(res, res.intent);
+        return;
+      }
+      await checkSbpQrIntent(qr.intentId);
+    } catch (err) {
+      if (ui.balanceModal && ui.balanceModal.sbpQr) {
+        ui.balanceModal.sbpQr.checking = false;
+        ui.balanceModal.sbpQr.error = (err && err.message) || "Не удалось симулировать оплату.";
+        renderModal();
+      }
+    }
   }
   function startServerTopup(opts) {
     opts = opts || {};
@@ -713,6 +888,36 @@
       receiptEmail: opts.receiptEmail || "",
       returnPath: retPath
     }).then((res) => {
+      if (res && res.mode === "qr" && res.intent && res.intent.id) {
+        savePendingBookingReturn(opts.pendingBooking || null);
+        writeSavedPaymentIntent(res.intent.id);
+        if (!ui.balanceModal) {
+          ui.balanceModal = {
+            mode: opts.mode === "tutor" ? "tutor" : "student",
+            method: "sbp",
+            customAmount: String(res.intent.amountRub || Number(opts.amount) || 490),
+            pendingBooking: opts.pendingBooking || null
+          };
+        }
+        ui.balanceModal.busy = false;
+        ui.balanceModal.error = "";
+        ui.balanceModal.sbpQr = {
+          intentId: res.intent.id,
+          amountRub: res.intent.amountRub,
+          sbpPayload: res.sbpPayload || "",
+          sbpQrDataUri: res.sbpQrDataUri || "",
+          paymentUrl: res.paymentUrl || "",
+          confirmationUrl: res.confirmationUrl || "",
+          sandbox: Boolean(res.sandbox),
+          localMock: Boolean(res.localMock),
+          status: "pending",
+          checking: false,
+          error: ""
+        };
+        renderModal();
+        startSbpQrPoll(res.intent.id);
+        return;
+      }
       if (res && res.mode === "redirect" && res.confirmationUrl) {
         savePendingBookingReturn(opts.pendingBooking || null);
         if (res.intent && res.intent.id) writeSavedPaymentIntent(res.intent.id);
@@ -879,31 +1084,47 @@
   }
   async function initBackend() {
     try {
+      if (IS_ADMIN_SITE && EGE.views.admin && typeof EGE.views.admin.init === "function") {
+        await EGE.views.admin.init();
+        if (!EGE.views.admin.isAuthenticated()) {
+          try {
+            const meGuest = await backendReq("/api/me");
+            store.backendAi = (meGuest && meGuest.ai) || { enabled: false, provider: null };
+            store.telegramBotUsername = (meGuest && meGuest.telegramBotUsername) || null;
+          } catch (e) { /* игнор */ }
+          store.demoMode = false;
+          store.user = null;
+          store.uid = null;
+          store.me = null;
+          store.ready = true;
+          scheduleRender();
+          return;
+        }
+      }
       const me = await backendReq("/api/me");
       store.backendAi = (me && me.ai) || { enabled: false, provider: null };
       store.authProviders = (me && me.providers) || { local: true, phone: true, google: false, github: false, telegram: false };
+      store.otpChannels = (me && me.otpChannels && typeof me.otpChannels === "object") ? me.otpChannels : null;
+      if (!ui.auth.channelTouched) ui.auth.channel = preferredOtpChannel();
       store.telegramBotUsername = (me && me.telegramBotUsername) || null;
+      store.phoneRequired = (me && typeof me.phoneRequired === "boolean") ? me.phoneRequired : true;
       store.telegramBotId = (me && me.telegramBotId) ? String(me.telegramBotId) : null;
       store.payments = (me && me.payments && typeof me.payments === "object")
-        ? Object.assign({ provider: "demo", enabled: false, pallyEnabled: false, yookassaEnabled: false, receiptEnabled: true }, me.payments)
-        : { provider: "demo", enabled: false, pallyEnabled: false, yookassaEnabled: false, receiptEnabled: true };
+        ? Object.assign({ provider: "none", enabled: false, demoPaymentsAllowed: false, pallyEnabled: false, yookassaEnabled: false, receiptEnabled: true }, me.payments, { demoPaymentsAllowed: false })
+        : { provider: "none", enabled: false, demoPaymentsAllowed: false, pallyEnabled: false, yookassaEnabled: false, receiptEnabled: true };
       store.inviteRequired = !!(me && me.inviteRequired);
-      if (me && typeof me.demoMode === "boolean") store.demoMode = me.demoMode;
-      if (TDATA && typeof TDATA.setDemoMode === "function") TDATA.setDemoMode(isDevDemoMode());
+      store.demoMode = false;
+      if (TDATA && typeof TDATA.setDemoMode === "function") TDATA.setDemoMode(false);
       if (EGE.views.tutorCabinet && typeof EGE.views.tutorCabinet.setDemoMode === "function") {
-        EGE.views.tutorCabinet.setDemoMode(isDevDemoMode());
+        EGE.views.tutorCabinet.setDemoMode(false);
       }
       if (me && me.user) {
         pendingAutoAuth = null;
         try {
           await loadBackendSession(me.user);
           await checkPaymentReturn(0);
-          const hasVerifiedContact = Boolean(
-            (store.docs && store.docs.profile && store.docs.profile.contactVerified) ||
-            (mkt() && mkt().verifiedContact && mkt().verifiedContact.value)
-          );
-          if ((me.user.authProvider === "google" || me.user.authProvider === "github") && !hasVerifiedContact) {
-            openContactVerifyModal({ required: true });
+          if (EGE.phonePay && EGE.phonePay.needsMandatoryPhoneVerification(me.user)) {
+            openContactVerifyModal({ required: true, authProvider: me.user.authProvider || "phone" });
           }
           if (pendingLinkSuccess) {
             const linkedLabel = pendingLinkSuccess === "google" ? "Google" : (pendingLinkSuccess === "github" ? "GitHub" : (pendingLinkSuccess === "telegram" ? "Telegram" : (pendingLinkSuccess === "gdrive" ? "Google Drive" : pendingLinkSuccess)));
@@ -1268,54 +1489,139 @@
   // ---------- роль на платформе (по умолчанию ученик) ----------
   function resolveHostSite() {
     const hostSite = typeof window !== "undefined" && window.EGE_HOST && window.EGE_HOST.site;
-    if (hostSite === "student" || hostSite === "tutor" || hostSite === "brandbook") return hostSite;
+    if (hostSite === "student" || hostSite === "tutor" || hostSite === "brandbook" || hostSite === "admin") return hostSite;
     try {
       const p = typeof location !== "undefined" && location.pathname ? location.pathname : "/";
       if (p === "/student") return "student";
       if (p === "/tutor" || p === "/teacher" || p === "/cabinet") return "tutor";
       if (p === "/brandbook" || p.indexOf("/brandbook/") === 0) return "brandbook";
+      if (p === "/admin" || p.indexOf("/admin/") === 0) return "admin";
     } catch (e) { /* игнор */ }
     return "";
   }
   const HOST_SITE = resolveHostSite();
+  const IS_ADMIN_SITE = HOST_SITE === "admin";
+  const ADMIN_VIEWS = ["admin-overview", "admin-ai", "admin-disputes", "admin-finance", "admin-users", "admin-system"];
   const ROLE_LS = "vektor-ege:role";
+  const WORKSPACE_MODE_LS = "vektor-ege:workspace-mode";
+  function normalizeWorkspaceMode(raw) {
+    const m = String(raw || "").trim().toLowerCase();
+    if (m === "tutor" || m === "student" || m === "ai") return m;
+    return "";
+  }
   function readRolePref() {
     try { const v = localStorage.getItem(ROLE_LS); if (v === "tutor" || v === "student") return v; } catch (e) { /* недоступно */ }
     return "student";
   }
+  function readWorkspaceModePref() {
+    try {
+      const m = normalizeWorkspaceMode(localStorage.getItem(WORKSPACE_MODE_LS));
+      if (m) return m;
+    } catch (e) { /* недоступно */ }
+    return readRolePref();
+  }
   function setRolePref(role) {
     const next = role === "tutor" ? "tutor" : "student";
     ui.role = next;
-    try { localStorage.setItem(ROLE_LS, next); } catch (e) { /* недоступно */ }
+    if (next === "tutor") {
+      ui.workspaceMode = "tutor";
+    } else if (ui.workspaceMode === "tutor") {
+      ui.workspaceMode = "student";
+    }
+    try {
+      localStorage.setItem(ROLE_LS, next);
+      localStorage.setItem(WORKSPACE_MODE_LS, ui.workspaceMode);
+    } catch (e) { /* недоступно */ }
+  }
+  function activeWorkspaceMode() {
+    return normalizeWorkspaceMode(ui.workspaceMode) || (ui.role === "tutor" ? "tutor" : "student");
+  }
+  function applyWorkspaceMode(mode, opts) {
+    opts = opts || {};
+    const m = normalizeWorkspaceMode(mode) || "student";
+    ui.workspaceMode = m;
+    ui.role = m === "tutor" ? "tutor" : "student";
+    try {
+      localStorage.setItem(WORKSPACE_MODE_LS, m);
+      localStorage.setItem(ROLE_LS, ui.role);
+    } catch (e) { /* недоступно */ }
+    if (opts.persist !== false && (store.user || !store.backend)) {
+      patchDoc("profile", { workspaceMode: m });
+    }
+    if (m === "tutor" && store.user && EGE.views.tutorCabinet && typeof EGE.views.tutorCabinet.hydrateFromBackend === "function") {
+      EGE.views.tutorCabinet.hydrateFromBackend({ force: true });
+    }
+    if (m !== "tutor" && store.user && EGE.realtime && typeof EGE.realtime.connect === "function") {
+      EGE.realtime.connect({ channel: "student" });
+    }
+    if (opts.closeOnboarding !== false) {
+      ui.workspaceOnboardingModal = false;
+      ui.workspaceOnboardingDismissed = true;
+    }
+    if (opts.stayInProfile) {
+      if (m === "tutor") {
+        if (EGE.views.tutorCabinet && typeof EGE.views.tutorCabinet.setTab === "function") {
+          EGE.views.tutorCabinet.setTab("profile");
+        }
+        ui.view = "cabinet";
+      } else {
+        ui.view = "profile";
+      }
+      writeHash();
+    } else if (opts.navigate !== false) {
+      if (m === "tutor") {
+        if (EGE.views.tutorCabinet && typeof EGE.views.tutorCabinet.setTab === "function") {
+          EGE.views.tutorCabinet.setTab("requests");
+        }
+        ui.view = "cabinet";
+      } else if (m === "ai") {
+        ui.view = "teacher-agent";
+      } else {
+        ui.view = "home";
+      }
+      writeHash();
+    }
+    if (!opts.silent) {
+      const label = m === "tutor" ? "Преподаватель" : (m === "ai" ? "ИИ-пользователь" : "Ученик");
+      toast(`Режим: ${label}`);
+    }
+    renderModal();
+    scheduleRender(true);
   }
 
   // ---------- состояние интерфейса ----------
-  const INITIAL_ROLE = (HOST_SITE === "student" || HOST_SITE === "tutor")
-    ? HOST_SITE
-    : readRolePref();
+  const INITIAL_ROLE = IS_ADMIN_SITE
+    ? "tutor"
+    : ((HOST_SITE === "student" || HOST_SITE === "tutor")
+      ? HOST_SITE
+      : readRolePref());
   const IS_FEES_ENTRY = (typeof window !== "undefined" && window.EGE_HOST && window.EGE_HOST.view === "fees")
     || (typeof location !== "undefined" && location.pathname === "/fees");
   const IS_MARKET_ENTRY = (typeof window !== "undefined" && window.EGE_HOST && window.EGE_HOST.view === "market")
     || (typeof location !== "undefined" && location.pathname === "/market");
   const IS_TEACHER_AGENT_ENTRY = (typeof window !== "undefined" && window.EGE_HOST && window.EGE_HOST.view === "teacher-agent")
     || (typeof location !== "undefined" && location.pathname === "/teacher-agent");
-  const INITIAL_VIEW = IS_FEES_ENTRY
-    ? "fees"
-    : (IS_TEACHER_AGENT_ENTRY
-      ? "teacher-agent"
-      : (IS_MARKET_ENTRY
-        ? "market"
-        : (HOST_SITE === "tutor" ? "cabinet" : (HOST_SITE === "brandbook" ? "brandbook" : "home"))));
+  const INITIAL_WORKSPACE_MODE = IS_ADMIN_SITE
+    ? "tutor"
+    : ((HOST_SITE === "tutor" || HOST_SITE === "student")
+      ? HOST_SITE
+      : (IS_TEACHER_AGENT_ENTRY ? "ai" : readWorkspaceModePref()));
+  const INITIAL_VIEW = IS_ADMIN_SITE
+    ? "admin-overview"
+    : (IS_FEES_ENTRY
+      ? "fees"
+      : (IS_TEACHER_AGENT_ENTRY
+        ? "teacher-agent"
+        : (IS_MARKET_ENTRY
+          ? "market"
+          : (HOST_SITE === "tutor" ? "cabinet" : (HOST_SITE === "brandbook" ? "brandbook" : "home")))));
   const DEMO_GUEST_SS = "vektor_demo_guest_v1";
   function readDemoGuest() {
-    try { return typeof sessionStorage !== "undefined" && sessionStorage.getItem(DEMO_GUEST_SS) === "1"; }
-    catch (e) { return false; }
+    return false;
   }
-  function writeDemoGuest(on) {
+  function writeDemoGuest() {
     try {
-      if (typeof sessionStorage === "undefined") return;
-      if (on) sessionStorage.setItem(DEMO_GUEST_SS, "1");
-      else sessionStorage.removeItem(DEMO_GUEST_SS);
+      if (typeof sessionStorage !== "undefined") sessionStorage.removeItem(DEMO_GUEST_SS);
     } catch (e) { /* игнор */ }
   }
   const SIDE_COLLAPSED_LS = "vektor-ege:side-collapsed";
@@ -1466,6 +1772,9 @@
   const ui = {
     view: INITIAL_VIEW,
     role: INITIAL_ROLE,
+    workspaceMode: INITIAL_WORKSPACE_MODE,
+    workspaceOnboardingModal: false,
+    workspaceOnboardingDismissed: false,
     sideCollapsed: readSideCollapsed(),
     sideWidth: readSideWidth(),
     sid: firstSubject.id,
@@ -1488,14 +1797,12 @@
     disputeModal: null,
     cookieModal: null,
     cookieConsent: null,
-    guest: !!(typeof window !== "undefined" && ((window.EGE_HOST && window.EGE_HOST.guest) || (typeof location !== "undefined" && /(?:^\?|&)guest=1(?:&|$)/.test(location.search || "")) || (isDevDemoMode() && readDemoGuest()))),
+    guest: false,
     essay: null,
     subjQ: "",
     subjFilter: "all",
     topicFilter: "all",
     planFilter: "all",
-    guideSid: "all",
-    guideQ: "",
     statsSubj: "all",
     statsRepBucket: 1,
     statsRepAll: false,
@@ -1509,6 +1816,7 @@
     messenger: { open: false, activeThreadId: "", query: "", draft: "", busy: false, loading: false, error: "", serverThreads: [], messagesByThread: {}, loadedOnce: false },
     bug: null,
     notifModal: false,
+    mobileTabPage: 0,
     notifications: [],
     booking: null,
     balanceModal: null,
@@ -1523,6 +1831,7 @@
     demoAuthed: false,
     authPrompt: "",
     pendingBookingAfterAuth: null,
+    pendingViewAfterAuth: null,
     prepSetupOpen: false,
     homeBidFilter: "all",
     highlightBidId: "",
@@ -1602,6 +1911,35 @@
 
   function go(v, opts) {
     opts = opts || {};
+    if (v === "admin-comm") v = "tutor-comm";
+    if (v === "admin-support" || v === "admin-feedback") {
+      v = "tutor-comm";
+      if (EGE.views.tutorCabinet && typeof EGE.views.tutorCabinet.setCommMode === "function") {
+        EGE.views.tutorCabinet.setCommMode("support");
+      }
+    }
+    if (v === "admin-calendar") v = "tutor-calendar";
+    if (v === "tests" || v === "learn" || v === "tutor" || v === "guide") v = "tutor-courses";
+    if (IS_ADMIN_SITE && (v === "profile" || v === "tutor-profile")) return;
+    if (!IS_ADMIN_SITE && store.backend && !store.user && (v === "teacher-agent" || v === "tutor-courses" || v === "tutor-homework")) {
+      ui.pendingViewAfterAuth = v;
+      ui.auth.error = "";
+      ui.authPrompt = "Войдите в аккаунт, чтобы открыть ИИ-модели.";
+      ui.authModal = true;
+      renderModal();
+      return;
+    }
+    if (IS_ADMIN_SITE) {
+      if (["admin-overview", "admin-disputes", "admin-users", "teacher-agent"].includes(v)) {
+        ui.mobileTabPage = 0;
+      } else if (opts.fromNav && ["admin-ai", "admin-finance", "tutor-comm", "tutor-calendar", "admin-system"].includes(v)) {
+        ui.mobileTabPage = 1;
+      }
+    } else if (["tutor-requests", "tutor-calendar", "tutor-students", "tutor-comm", "tutor-chat", "teacher-agent"].includes(v) || (v === "cabinet" && opts.fromNav)) {
+      ui.mobileTabPage = 0;
+    } else if (opts.fromNav && ["tutor-homework", "tutor-courses", "market", "tutor-students-list"].includes(v)) {
+      ui.mobileTabPage = 1;
+    }
     if (TUTOR_TAB_VIEWS[v]) {
       if (EGE.views.tutorCabinet) {
         if (typeof EGE.views.tutorCabinet.setTab === "function") EGE.views.tutorCabinet.setTab(TUTOR_TAB_VIEWS[v]);
@@ -1639,11 +1977,14 @@
     if (v !== "profile") ui.pfAccountEditOpen = false;
     if (v === "tests" && !opts.keepLearnTab) ui.learnTab = "subjects";
     if (v === "essay") ui.sid = "rus";
-    if (["home", "market", "study", "profile"].includes(ui.view) && ["tests", "tutor", "subject", "topic", "quiz", "essay", "plan", "stats"].includes(v)) {
+    if (["home", "market", "study", "profile"].includes(ui.view) && ["tests", "subject", "topic", "quiz", "essay", "plan", "stats"].includes(v)) {
       ui.lastMainView = ui.view;
     }
     ui.view = v;
     ui.confirm = null; ui.confirmDel = null; ui.exportText = ""; ui.auth.error = "";
+    if (IS_ADMIN_SITE && ADMIN_VIEWS.includes(v) && EGE.views.admin && typeof EGE.views.admin.loadActiveTab === "function") {
+      EGE.views.admin.loadActiveTab(v, false);
+    }
     writeHash();
     if (EGE.analytics && typeof EGE.analytics.trackPageView === "function") EGE.analytics.trackPageView("/#" + v);
     scheduleRender(true);
@@ -1657,6 +1998,11 @@
       if (TOPICS[h]) { ui.view = "topic"; ui.topicId = h; ui.sid = TOPICS[h].sid; return; }
       if (SUBJ[h]) { ui.view = "subject"; ui.sid = h; return; }
       if (h === "essay" && EGE.essay && SUBJ.rus) { ui.view = "essay"; ui.sid = "rus"; return; }
+      if (IS_ADMIN_SITE && (h === "profile" || h === "tutor-profile")) {
+        ui.role = "tutor";
+        ui.view = "admin-overview";
+        return;
+      }
       if (TUTOR_TAB_VIEWS[h]) {
         if (HOST_SITE !== "student") ui.role = "tutor";
         if (EGE.views.tutorCabinet) {
@@ -1669,12 +2015,14 @@
       }
       if (h === "chats" || h === "comm") { ui.view = "home"; ui.commTab = "chats"; return; }
       if (h === "bids" || h === "responses") { ui.view = "home"; ui.commTab = "bids"; return; }
-      if (h === "learn") { ui.view = "tests"; return; }
+      if (h === "tests" || h === "learn" || h === "tutor" || h === "guide") { ui.view = "tutor-courses"; return; }
       if (h === "calendar") { ui.view = "study"; return; }
-      if (["home", "tests", "study", "plan", "stats", "tutor", "cabinet", "teacher-agent", "tutor-courses", "tutor-homework", "market", "landing", "brandbook", "fees", "profile"].includes(h)) { ui.view = h; return; }
+      if (IS_ADMIN_SITE && ADMIN_VIEWS.includes(h)) { ui.role = "tutor"; ui.view = h; return; }
+      if (["home", "study", "plan", "stats", "cabinet", "teacher-agent", "tutor-courses", "tutor-homework", "market", "landing", "brandbook", "fees", "profile"].includes(h)) { ui.view = h; return; }
     }
     try {
       if (!h && typeof location !== "undefined") {
+        if (IS_ADMIN_SITE) { ui.role = "tutor"; ui.view = "admin-overview"; return; }
         if (location.pathname === "/brandbook" || (location.pathname && location.pathname.indexOf("/brandbook/") === 0) || HOST_SITE === "brandbook") { ui.view = "brandbook"; return; }
         if (location.pathname === "/teacher-agent" || (typeof window !== "undefined" && window.EGE_HOST && window.EGE_HOST.view === "teacher-agent")) {
           ui.role = "tutor";
@@ -1698,11 +2046,28 @@
     if (!h && typeof window !== "undefined" && window.EGE_HOST && window.EGE_HOST.landing) ui.view = "landing";
   }
   function applyPostAuthView(forceDefault) {
+    if (IS_ADMIN_SITE) {
+      ui.role = "tutor";
+      ui.workspaceMode = "tutor";
+      if (forceDefault || (!ADMIN_VIEWS.includes(ui.view) && !["teacher-agent", "cabinet"].includes(ui.view))) {
+        ui.view = "admin-overview";
+      }
+      writeHash();
+      return;
+    }
     if (HOST_SITE === "student" || HOST_SITE === "tutor") {
       ui.role = HOST_SITE;
+      ui.workspaceMode = HOST_SITE;
     }
     if (ui.role === "tutor") {
-      if (forceDefault || !["cabinet", "fees", "tutor", "teacher-agent", "tutor-courses", "tutor-homework"].includes(ui.view)) ui.view = "cabinet";
+      if (forceDefault || !["cabinet", "fees", "teacher-agent", "market", "tutor-courses", "tutor-homework"].includes(ui.view)) ui.view = "cabinet";
+      writeHash();
+      return;
+    }
+    if (activeWorkspaceMode() === "ai") {
+      if (forceDefault || !["teacher-agent", "home", "market", "tutor-courses", "study", "profile"].includes(ui.view)) {
+        ui.view = "teacher-agent";
+      }
       writeHash();
       return;
     }
@@ -1816,7 +2181,7 @@
     renderQueued = true;
     Promise.resolve().then(() => { renderQueued = false; render(); });
   }
-  const VIEWS = { home: viewHome, tests: viewTests, study: viewStudy, subject: viewSubject, topic: viewTopic, quiz: viewQuiz, essay: viewEssay, plan: viewPlan, stats: viewStats, tutor: viewTutor, cabinet: viewCabinet, "teacher-agent": () => viewTeacherAgent({ inside: true }), "tutor-courses": () => (EGE.views.teacherAgent && typeof EGE.views.teacherAgent.viewCourseBuilder === "function" ? EGE.views.teacherAgent.viewCourseBuilder() : viewCabinet()), "tutor-homework": () => (EGE.views.homeworkReview && typeof EGE.views.homeworkReview.viewHomeworkReview === "function" ? EGE.views.homeworkReview.viewHomeworkReview() : viewCabinet()), market: () => viewMarket({ inside: true }), landing: viewLanding, brandbook: () => viewBrandbook({ inside: true }), fees: () => viewFees({ inside: true }), profile: viewProfile };
+  const VIEWS = { home: viewHome, tests: viewTests, study: viewStudy, subject: viewSubject, topic: viewTopic, quiz: viewQuiz, essay: viewEssay, plan: viewPlan, stats: viewStats, cabinet: viewCabinet, "teacher-agent": () => viewTeacherAgent({ inside: true }), "tutor-courses": () => (EGE.views.teacherAgent && typeof EGE.views.teacherAgent.viewCourseBuilder === "function" ? EGE.views.teacherAgent.viewCourseBuilder() : viewCabinet()), "tutor-homework": () => (EGE.views.homeworkReview && typeof EGE.views.homeworkReview.viewHomeworkReview === "function" ? EGE.views.homeworkReview.viewHomeworkReview() : viewCabinet()), market: () => viewMarket({ inside: true }), landing: viewLanding, brandbook: () => viewBrandbook({ inside: true }), fees: () => viewFees({ inside: true }), profile: viewProfile, "admin-overview": () => (EGE.views.admin ? EGE.views.admin.view("admin-overview") : ""), "admin-ai": () => (EGE.views.admin ? EGE.views.admin.view("admin-ai") : ""), "admin-disputes": () => (EGE.views.admin ? EGE.views.admin.view("admin-disputes") : ""), "admin-tutors": () => (EGE.views.admin ? EGE.views.admin.view("admin-users") : ""), "admin-finance": () => (EGE.views.admin ? EGE.views.admin.view("admin-finance") : ""), "admin-users": () => (EGE.views.admin ? EGE.views.admin.view("admin-users") : ""), "admin-system": () => (EGE.views.admin ? EGE.views.admin.view("admin-system") : "") };
   function setAuthLayout(on) {
     try {
       if (document.body && document.body.dataset) {
@@ -1852,12 +2217,21 @@
     } catch (e) { /* игнор */ }
     const sameView = lastRenderedView === ui.view;
     const savedScrollY = (!scrollTopPending && sameView && typeof window !== "undefined" && typeof window.scrollY === "number") ? window.scrollY : null;
-    const authGate = store.backend && !store.user && !ui.guest;
+    const adminAuthed = IS_ADMIN_SITE ? Boolean(EGE.views.admin && typeof EGE.views.admin.isAuthenticated === "function" && EGE.views.admin.isAuthenticated()) : true;
+    const adminReady = IS_ADMIN_SITE ? Boolean(EGE.views.admin && typeof EGE.views.admin.isReady === "function" && EGE.views.admin.isReady()) : true;
+    const authGate = IS_ADMIN_SITE ? !adminAuthed : (store.backend && !store.user);
+    if (!IS_ADMIN_SITE && authGate && store.ready && ui.view === "teacher-agent") {
+      ui.pendingViewAfterAuth = "teacher-agent";
+      ui.view = "landing";
+      ui.authPrompt = "Войдите в аккаунт, чтобы открыть ИИ-модели.";
+      ui.authModal = true;
+      writeHash();
+    }
     try {
       if (document.body && document.body.dataset) {
         if (ui.view === "brandbook" && HOST_SITE === "brandbook") document.body.dataset.brandbook = "1";
         else delete document.body.dataset.brandbook;
-        if (ui.view === "landing" || (ui.view === "fees" && !(HOST_SITE === "tutor" || ui.role === "tutor")) || (ui.view === "teacher-agent" && authGate)) {
+        if (ui.view === "landing" || (ui.view === "fees" && !(HOST_SITE === "tutor" || ui.role === "tutor"))) {
           document.body.dataset.fullbleed = "1";
         } else {
           delete document.body.dataset.fullbleed;
@@ -1908,22 +2282,24 @@
       if (topBalSlot) { topBalSlot.hidden = true; topBalSlot.innerHTML = ""; }
       const tutorDock = $("#tutor-balance-dock");
       if (tutorDock) { tutorDock.hidden = true; tutorDock.innerHTML = ""; }
-      html = store.ready
-        ? (ui.view === "brandbook"
-          ? viewBrandbook({ inside: false })
-          : ui.view === "fees"
-            ? viewFees({ inside: false })
-            : ui.view === "market"
-              ? viewMarket({ inside: false, dark: effectiveDark() })
-              : ui.view === "teacher-agent"
-                ? viewTeacherAgent({ inside: false })
+      html = IS_ADMIN_SITE
+        ? (adminReady && EGE.views.admin && typeof EGE.views.admin.renderAuthScreen === "function"
+          ? EGE.views.admin.renderAuthScreen()
+          : siteLoaderHTML())
+        : (store.ready
+          ? (ui.view === "brandbook"
+            ? viewBrandbook({ inside: false })
+            : ui.view === "fees"
+              ? viewFees({ inside: false })
+              : ui.view === "market"
+                ? viewMarket({ inside: false, dark: effectiveDark() })
                 : authScreen())
-        : siteLoaderHTML();
+          : siteLoaderHTML());
       main.innerHTML = html;
     } else {
-      try { html = (VIEWS[ui.view] || viewTests)(); }
+      try { html = (VIEWS[ui.view] || (IS_ADMIN_SITE ? VIEWS["admin-overview"] : null) || VIEWS["tutor-courses"] || viewHome)(); }
       catch (e) { console.error(e); html = `<div class="notice"><b>Что-то пошло не так при показе раздела.</b><span>Открой тесты и попробуй снова.</span></div>`; }
-      const hideQuizResume = HOST_SITE === "tutor" || ui.role === "tutor" ||
+      const hideQuizResume = IS_ADMIN_SITE || HOST_SITE === "tutor" || ui.role === "tutor" ||
         ["quiz", "cabinet", "teacher-agent", "tutor-courses", "tutor-homework", "landing", "brandbook"].includes(ui.view);
       const resumeBar = (ui.quiz && !ui.quiz.done && !hideQuizResume)
         ? `<div class="quiz-resume" role="region" aria-label="Активный тест">
@@ -2013,13 +2389,13 @@
     }
     lastRenderedView = ui.view;
     syncHeroMotion();
-    if (store.ready || !store.backend) dismissSiteBootLoader();
+    if (store.ready || !store.backend || (IS_ADMIN_SITE && adminReady)) dismissSiteBootLoader();
   }
   const BUG_EMAIL = "willagegg@gmail.com";
   const FEEDBACK_MAX_BYTES = 20 * 1024 * 1024;
   const FEEDBACK_MAX_FILES = 5;
   const FEEDBACK_ALLOWED_MIME = new Set(["image/jpeg", "image/png", "image/webp", "image/gif", "application/pdf"]);
-  const VIEW_LABELS = { home: "Общение", tests: "Учёба", study: "Календарь", subject: "Предмет", topic: "Тема", quiz: "Тест", plan: "План поступления", stats: "Показатели", tutor: "Справочник", cabinet: "Кабинет преподавателя", "tutor-courses": "Курсы", "tutor-homework": "Проверка", essay: "Сочинение", market: "Поиск", landing: "О сервисе и тарифы", brandbook: "Брендбук и UI Kit", fees: "Оплата и сервисный сбор", profile: "Профиль" };
+  const VIEW_LABELS = { home: "Общение", tests: "Курсы", study: "Календарь", subject: "Предмет", topic: "Тема", quiz: "Тест", plan: "План поступления", stats: "Показатели", cabinet: "Кабинет преподавателя", "teacher-agent": "ИИ", "tutor-courses": "Курсы", "tutor-homework": "Проверка", essay: "Сочинение", market: "Поиск", landing: "О сервисе и тарифы", brandbook: "Брендбук и UI Kit", fees: "Оплата и сервисный сбор", profile: "Профиль", "admin-overview": "Админ · Обзор", "admin-ai": "Админ · ИИ-аналитика", "admin-disputes": "Админ · Споры", "admin-tutors": "Админ · Пользователи", "admin-finance": "Админ · Выплаты", "admin-users": "Админ · Пользователи", "admin-system": "Админ · Система" };
   function bugMailtoHref(bug) {
     return `mailto:${BUG_EMAIL}?subject=${encodeURIComponent(bug.subject)}&body=${encodeURIComponent(bug.body)}`;
   }
@@ -2193,13 +2569,88 @@
   function contactVerifyModalHTML() { return _pp().contactVerifyModalHTML(); }
   function openTutorContactModal(tutorId, tutorName, ch) { return _pp().openTutorContactModal(tutorId, tutorName, ch); }
   function tutorContactModalHTML() { return _pp().tutorContactModalHTML(); }
+  const WORKSPACE_MODE_OPTIONS = [
+    {
+      id: "tutor",
+      title: "Преподаватель",
+      iconName: "users",
+      tone: "gold",
+      desc: "Заявки, календарь, ученики, общение, ИИ, поиск, курсы и проверка ДЗ."
+    },
+    {
+      id: "student",
+      title: "Ученик",
+      iconName: "book",
+      tone: "accent",
+      desc: "Общение, ИИ, поиск репетиторов, курсы и календарь."
+    },
+    {
+      id: "ai",
+      title: "ИИ-пользователь",
+      iconName: "spark",
+      tone: "pro",
+      desc: "Старт сразу в ИИ-ассистенте и те же разделы: общение, поиск, курсы и календарь."
+    }
+  ];
+  function workspaceOnboardingModalHTML() {
+    if (!ui.workspaceOnboardingModal) return "";
+    return `<div class="modal-back is-sheet-back" role="dialog" aria-modal="true" aria-labelledby="ws-onb-title">
+      <div class="modal-card sheet-modal is-auth-sheet ws-onb-sheet" data-sheet-kind="workspace-onboarding">
+        <div class="sheet-grabber-zone" data-sheet-drag="1" role="button" tabindex="0" data-a="ws-onboarding-close" aria-label="Закрыть выбор режима">
+          <span class="sheet-grabber"></span>
+        </div>
+        <div class="sheet-body auth-modal-shell">
+          <div class="stack" style="gap:14px">
+            <div class="row between auth-modal-head" style="flex-wrap:nowrap;align-items:flex-start;gap:12px">
+              <div style="min-width:0">
+                <div class="eyebrow">Добро пожаловать · Вектор</div>
+                <h2 class="h2" id="ws-onb-title">Выберите рабочий режим</h2>
+              </div>
+              <button type="button" class="icon-btn sm auth-close-btn" data-a="ws-onboarding-close" aria-label="Закрыть выбор режима">${icon("x")}</button>
+            </div>
+            <p class="ink2 small" style="margin:0">Один аккаунт — переключить режим можно в любой момент в Настройках.</p>
+            <div class="ws-pick-list" role="group" aria-label="Режимы работы">
+              ${WORKSPACE_MODE_OPTIONS.map((opt) => `<button type="button" class="ws-pick-card" data-a="ws-mode-pick" data-mode="${opt.id}">
+                <span class="ws-pick-ico is-${opt.tone}" aria-hidden="true">${icon(opt.iconName)}</span>
+                <span class="ws-pick-copy">
+                  <b>${esc(opt.title)}</b>
+                  <span class="small muted">${esc(opt.desc)}</span>
+                </span>
+                <span class="ws-pick-arrow" aria-hidden="true">${icon("chev")}</span>
+              </button>`).join("")}
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>`;
+  }
+  function workspaceModeCardHTML() {
+    const cur = activeWorkspaceMode();
+    return `<section class="card pad ws-mode-card" id="ws-mode-settings-card" aria-label="Рабочий режим">
+      <div class="stack" style="gap:4px">
+        <div class="eyebrow">Настройки интерфейса</div>
+        <h2 class="h2" style="margin:0">Рабочий режим</h2>
+        <p class="small muted" style="margin:0">Переключайте панель в 1 клик — данные аккаунта сохраняются.</p>
+      </div>
+      <div class="ws-mode-grid" role="group" aria-label="Выбор рабочего режима">
+        ${WORKSPACE_MODE_OPTIONS.map((opt) => {
+          const on = cur === opt.id;
+          return `<button type="button" class="ws-mode-opt${on ? " is-active" : ""}" data-a="ws-mode-set" data-mode="${opt.id}" aria-pressed="${on}">
+            <div class="ws-mode-opt-top">
+              <span class="ws-pick-ico is-${opt.tone}" aria-hidden="true">${icon(opt.iconName)}</span>
+              ${on ? `<span class="chip accent ws-mode-badge">Активен</span>` : ""}
+            </div>
+            <b>${esc(opt.title)}</b>
+            <span class="small muted">${esc(opt.desc)}</span>
+          </button>`;
+        }).join("")}
+      </div>
+    </section>`;
+  }
+  EGE.ui = Object.assign(EGE.ui || {}, { workspaceModeCardHTML });
   function authModalHTML() {
     if (!ui.authModal) return "";
-    const reg = ui.auth && ui.auth.tab === "register";
-    const modalLabel = reg
-      ? (ui.role === "tutor" ? "Регистрация преподавателя" : "Регистрация ученика")
-      : "Вход в аккаунт";
-    return `<div class="modal-back is-sheet-back" role="dialog" aria-modal="true" aria-label="${modalLabel}">
+    return `<div class="modal-back is-sheet-back" role="dialog" aria-modal="true" aria-label="Вход в аккаунт">
       <div class="modal-card sheet-modal is-auth-sheet" data-sheet-kind="auth">
         <div class="sheet-grabber-zone" data-sheet-drag="1" role="button" tabindex="0" data-a="auth-modal-close" aria-label="Свернуть окно входа">
           <span class="sheet-grabber"></span>
@@ -2445,7 +2896,7 @@
   function renderMiniChatDock() {
     const dock = $("#mini-chat-dock");
     if (!dock) return;
-    const authGate = store.backend && !store.user && !ui.guest;
+    const authGate = store.backend && !store.user;
     const allowedGuestView = authGate && store.ready && ui.view === "market";
     const showDock = Boolean(
       EGE.views.messenger &&
@@ -2608,6 +3059,10 @@
     };
     if (ui.notifModal) { root.innerHTML = notifModalHTML(); restoreModalScroll(); return; }
     if (ui.cookieModal) { root.innerHTML = cookieModalHTML(); restoreModalScroll(); return; }
+    if (EGE.views.admin && typeof EGE.views.admin.modalHTML === "function") {
+      const admModal = EGE.views.admin.modalHTML();
+      if (admModal) { root.innerHTML = admModal; restoreModalScroll(); return; }
+    }
     if (ui.tutorContactModal) { root.innerHTML = tutorContactModalHTML(); restoreModalScroll(); return; }
     if (ui.contactVerifyModal) { root.innerHTML = contactVerifyModalHTML(); restoreModalScroll(); return; }
     if (ui.cardBindModal) { root.innerHTML = cardBindModalHTML(); restoreModalScroll(); return; }
@@ -2661,7 +3116,11 @@
       </div>`;
       return;
     }
-    if (!ui.bug) { root.innerHTML = ""; return; }
+    if (!ui.bug) {
+      if (ui.workspaceOnboardingModal) { root.innerHTML = workspaceOnboardingModalHTML(); restoreModalScroll(); return; }
+      root.innerHTML = "";
+      return;
+    }
     root.innerHTML = `<div class="modal-back is-sheet-back" role="dialog" aria-modal="true" aria-labelledby="bug-modal-title">
       <div class="modal-card sheet-modal" data-sheet-kind="bug">
         <div class="sheet-grabber-zone" data-sheet-drag="1" role="button" tabindex="0" data-a="bug-close" aria-label="Свернуть сообщение о баге">
@@ -2718,11 +3177,11 @@
   function needsPrepSetup() {
     if (ui.role === "tutor") return false;
     const prof = profile();
-    return Boolean(store.ready && (!prof.exists || prof.prepSetupPending) && store.error !== "readonly" && (!store.backend || store.user || ui.guest));
+    return Boolean(store.ready && (!prof.exists || prof.prepSetupPending) && store.error !== "readonly" && (!store.backend || store.user));
   }
   function renderChrome() {
     const isTutor = ui.role === "tutor";
-    const inLearn = ["tests", "tutor", "subject", "topic", "quiz", "essay", "plan", "stats"].includes(ui.view);
+    const inLearn = ["tests", "subject", "topic", "quiz", "essay", "plan", "stats"].includes(ui.view);
     const inComm = ui.view === "home";
     const inMarket = ui.view === "market" || ui.view === "landing";
     const inCalendar = ui.view === "study";
@@ -2760,60 +3219,65 @@
       ? Math.max(0, Number(EGE.views.homeworkReview.pendingCount()) || 0)
       : 0;
     const hwBadge = hwPending > 0 ? (hwPending > 99 ? "99+" : hwPending) : 0;
-    const sideNav = isTutor
+    const admBadges = IS_ADMIN_SITE && EGE.views.admin && typeof EGE.views.admin.badgeCounts === "function"
+      ? EGE.views.admin.badgeCounts()
+      : {};
+    const adminSupportCount = IS_ADMIN_SITE ? Math.max(0, Number(admBadges.support) || 0) : 0;
+    const adminTotalChatNum = adminSupportCount + (IS_ADMIN_SITE ? tutorUnreadChats : 0);
+    const adminCommBadge = adminTotalChatNum > 0 ? (adminTotalChatNum > 99 ? "99+" : adminTotalChatNum) : 0;
+    const sideNav = IS_ADMIN_SITE
+      ? [
+          ["admin-overview", "Обзор", "chart", ui.view === "admin-overview", 0, ""],
+          ["admin-ai", "ИИ-аналитика", "spark", ui.view === "admin-ai", 0, ""],
+          ["admin-disputes", "Споры и уроки", "alert", ui.view === "admin-disputes", admBadges.disputes || 0, ""],
+          ["admin-finance", "Выплаты и платежи", "wallet", ui.view === "admin-finance", admBadges.finance || 0, ""],
+          ["admin-users", "Пользователи", "users", ui.view === "admin-users", admBadges.users || 0, ""],
+          ["admin-system", "Система", "sliders", ui.view === "admin-system", 0, ""],
+          [null, "Рабочее пространство"],
+          ["teacher-agent", "ИИ", "spark", ui.view === "teacher-agent", 0, ""],
+          ["tutor-comm", "Общение", "chat", ui.view === "cabinet" && tcTab === "comm", adminCommBadge, ""],
+          ["tutor-calendar", "Календарь", "cal", inTutorCalTab && tcSubView !== "list", 0, ""]
+        ]
+      : isTutor
       ? [
           ["tutor-requests", "Заявки", "list", ui.view === "cabinet" && tcTab === "requests", tcPending, "tc-jump-pending"],
           ["tutor-calendar", "Календарь", "cal", inTutorCalTab && tcSubView !== "list", 0, ""],
           ["tutor-students-list", "Ученики", "users", inTutorCalTab && tcSubView === "list", 0, ""],
           ["tutor-comm", "Общение", "chat", ui.view === "cabinet" && tcTab === "comm", tutorChatBadge, ""],
           ["teacher-agent", "ИИ", "spark", ui.view === "teacher-agent", 0, ""],
+          ["market", "Поиск", "search", ui.view === "market", 0, ""],
           ["tutor-courses", "Курсы", "book", ui.view === "tutor-courses", 0, ""],
           ["tutor-homework", "Проверка", "shield", ui.view === "tutor-homework", hwBadge, ""]
         ]
       : [
-          ["tests", "Учёба", "book", inLearn, 0, ""],
           ["home", "Общение", "chat", inComm, commBadge, ""],
+          ["teacher-agent", "ИИ", "spark", ui.view === "teacher-agent", 0, ""],
           ["market", "Поиск", "search", inMarket, 0, ""],
+          ["tutor-courses", "Курсы", "video", ui.view === "tutor-courses" || inLearn, 0, ""],
           ["study", "Календарь", "cal", inCalendar, acceptedBadge, ""]
         ];
-    const learnInGuide = ui.view === "tutor" || (ui.view === "tests" && ui.learnTab === "guide");
-    const learnInCourses = ui.view === "tests" && ui.learnTab === "courses";
-    const learnInSubjects = inLearn && !learnInGuide && !learnInCourses;
     $("#side-nav").innerHTML = sideNav.map(([v, l, ic, cur, badge, badgeAct]) => {
+      if (v === null) return `<div class="adm-nav-sep">${esc(l)}</div>`;
       const chipTone = (isTutor || v === "profile" || v === "home") ? "notif" : "accent";
       const btn = `<button type="button" class="nav-btn" data-a="go" data-v="${v}"${cur ? ' aria-current="page"' : ""}>${icon(ic)}<span style="flex:1">${l}</span>${badge && !badgeAct ? `<span class="chip ${chipTone} num">${badge}</span>` : ""}</button>`;
       if (badge && badgeAct) {
         return `<div class="nav-row${cur ? " is-cur" : ""}">${btn}<button type="button" class="chip ${isTutor ? "notif" : "accent"} num side-badge-jump" data-a="${badgeAct}" title="Перейти к ожидающим заявкам (${badge})" aria-label="Открыть ожидающие заявки (${badge})">${badge}</button></div>`;
       }
-      if (!isTutor && inLearn && v === "tests") {
-        return btn + `<div class="side-learn-sub" role="group" aria-label="Подразделы учёбы">
-          <button type="button" class="side-learn-sub-btn" data-a="learn-tab" data-tab="subjects"${learnInSubjects ? ' aria-current="page"' : ""}>${icon("book")}<span>Учёба</span></button>
-          <button type="button" class="side-learn-sub-btn" data-a="learn-tab" data-tab="courses"${learnInCourses ? ' aria-current="page"' : ""}>${icon("video")}<span>Курсы</span></button>
-          <button type="button" class="side-learn-sub-btn" data-a="learn-tab" data-tab="guide"${learnInGuide ? ' aria-current="page"' : ""}>${icon("search")}<span>Справочник</span></button>
-        </div>`;
-      }
       return btn;
     }).join("");
     const me = store.me, prof = profile();
-    const pickedSide = selectedStudySubjects(prof);
     const subjWrap = $("#side-subjects-wrap");
-    if (subjWrap) subjWrap.hidden = isTutor;
-    $("#side-subjects").innerHTML = isTutor ? "" : pickedSide.map((s) => {
-      const cur = ["subject", "topic", "quiz", "essay"].includes(ui.view) && ui.sid === s.id && s.content;
-      const right = s.content ? (store.ready ? subjectStats(s.id).pct + "%" : "") : "скоро";
-      const dotColor = s.color || `var(--c-${s.id})`;
-      return s.content
-        ? `<button type="button" class="subj-btn" data-a="go" data-v="subject" data-sid="${s.id}"${cur ? ' aria-current="page"' : ""}><i class="dot" style="background:${dotColor}"></i><span>${esc(s.name)}</span><span class="small muted num">${right}</span></button>`
-        : `<button type="button" class="subj-btn" data-a="learn-find-tutor" data-sid="${s.id}"><i class="dot" style="background:${dotColor}"></i><span>${esc(s.name)}</span><span class="small muted num">${right}</span></button>`;
-    }).join("");
+    if (subjWrap) subjWrap.hidden = true;
+    const subjList = $("#side-subjects");
+    if (subjList) subjList.innerHTML = "";
     const tcMod = EGE.views.tutorCabinet;
     const tcProf = (isTutor && tcMod && typeof tcMod.tState === "function") ? tcMod.tState().profile : null;
     const nm = (store.user ? (prof.name || store.user.displayName || store.user.username) : "")
-      || (isTutor ? ((tcProf && tcProf.name) || prof.name || (me && me.name) || "Преподаватель") : (prof.name || (me && me.name) || (store.mode === "local" ? (store.backend ? "Гость" : "Этот браузер") : "")));
+      || (IS_ADMIN_SITE ? "Администратор" : (isTutor ? ((tcProf && tcProf.name) || prof.name || (me && me.name) || "Преподаватель") : (prof.name || (me && me.name) || (store.mode === "local" ? (store.backend ? "Гость" : "Этот браузер") : ""))));
     const avUrl = prof.photo || (isTutor && tcProf && tcProf.photo) || (store.user && store.user.avatarUrl) || (me && me.avatarUrl) || "";
     const dark = effectiveDark();
     const themeLabel = dark ? "Светлая тема" : "Тёмная тема";
-    const hasHostSite = !!(HOST_SITE && ["student", "tutor", "brandbook"].includes(HOST_SITE));
+    const hasHostSite = !!(HOST_SITE && ["student", "tutor", "brandbook", "admin"].includes(HOST_SITE));
     const sideBalHTML = isTutor
       ? ((tcMod && typeof tcMod.sideBalanceWidgetHTML === "function")
           ? tcMod.sideBalanceWidgetHTML()
@@ -2824,23 +3288,29 @@
     const notifCnt = Array.isArray(ui.notifications) ? ui.notifications.length : 0;
     const profileTarget = isTutor ? "tutor-profile" : "profile";
     const inUserProfile = isTutor ? (ui.view === "cabinet" && tcTab === "profile") : inProfile;
+    const sideProfileHTML = IS_ADMIN_SITE
+      ? `<div class="me side-profile-btn is-static" id="side-profile-btn" aria-label="${esc(nm)}">
+          ${avatarHTML(avUrl, nm, false)}
+          <span class="me-info"><span class="me-name">${esc(nm)}</span><span class="sync" hidden><i></i><span></span></span></span>
+        </div>`
+      : `<button type="button" class="me side-profile-btn" id="side-profile-btn" data-a="go" data-v="${profileTarget}"${inUserProfile ? ' aria-current="page"' : ""} title="Профиль — ${esc(nm)}" aria-label="Профиль — ${esc(nm)}">
+          ${avatarHTML(avUrl, nm, false)}
+          <span class="me-info"><span class="me-name">${esc(nm)}</span><span class="sync" hidden><i></i><span></span></span></span>
+          ${!isTutor && prepBadge ? `<span class="chip notif num side-profile-badge">${prepBadge}</span>` : ""}
+        </button>`;
     $("#side-foot").innerHTML = `<div id="side-balance-slot" class="side-bal-slot">${sideBalHTML}</div>
-      <div class="side-user">
-        <button type="button" class="me side-profile-btn" id="side-profile-btn" data-a="go" data-v="${profileTarget}"${inUserProfile ? ' aria-current="page"' : ""} title="Профиль — ${esc(nm)}" aria-label="Профиль — ${esc(nm)}">${avatarHTML(avUrl, nm, false)}<span class="me-info"><span class="me-name">${esc(nm)}</span><span class="sync" hidden><i></i><span></span></span></span>${!isTutor && prepBadge ? `<span class="chip notif num side-profile-badge">${prepBadge}</span>` : ""}</button>
-        <div class="row" style="gap:6px">
-          <button type="button" class="icon-btn sm top-notif-btn${notifCnt > 0 ? " has-unread" : ""}" data-a="notif-open" id="side-notifs" aria-label="Уведомления" title="Уведомления">${icon("bell")}<span class="top-notif-badge num" id="side-notifs-cnt"${notifCnt > 0 ? "" : " hidden"}>${notifCnt > 99 ? "99+" : notifCnt}</span></button>
-          <button type="button" class="icon-btn sm" data-a="bug-site" aria-label="Сообщить о баге" title="Сообщить о баге на willagegg@gmail.com">${icon("bug")}</button>
-          <button type="button" class="icon-btn sm" data-a="go" data-v="${profileTarget}"${inUserProfile ? ' aria-current="page"' : ""} aria-label="Настройки" title="Настройки">${icon("gear")}</button>
+      <div class="side-user side-user-dock">
+        ${sideProfileHTML}
+        <div class="side-dock-acts">
+          <button type="button" class="side-dock-btn top-notif-btn${notifCnt > 0 ? " has-unread" : ""}" data-a="notif-open" id="side-notifs" aria-label="Уведомления" title="Уведомления">${icon("bell")}<span class="top-notif-badge num" id="side-notifs-cnt"${notifCnt > 0 ? "" : " hidden"}>${notifCnt > 99 ? "99+" : notifCnt}</span></button>
+          <button type="button" class="side-dock-btn" data-a="theme-toggle" aria-label="${esc(themeLabel)}" title="${esc(themeLabel)}">${icon(dark ? "sun" : "moon")}</button>
+          <button type="button" class="side-dock-btn" data-a="bug-site" aria-label="Сообщить о баге" title="Сообщить о баге на willagegg@gmail.com">${icon("bug")}</button>
+          ${IS_ADMIN_SITE
+            ? `<button type="button" class="side-dock-btn" data-a="admin-auth-logout" aria-label="Выйти из админки" title="Выйти из админки">${icon("logout")}</button>`
+            : `<button type="button" class="side-dock-btn" data-a="go" data-v="${profileTarget}"${inUserProfile ? ' aria-current="page"' : ""} aria-label="Настройки" title="Настройки">${icon("gear")}</button>`}
         </div>
       </div>
-      <div class="side-tools">
-        <button type="button" class="theme-pill" data-a="theme-toggle" aria-label="${esc(themeLabel)}" title="${esc(themeLabel)}">${icon(dark ? "sun" : "moon")}<span>${dark ? "Светлая" : "Тёмная"}</span></button>
-        ${store.backend && isUserAuthenticated()
-          ? `<button type="button" class="side-logout danger" data-a="auth-logout">${icon("logout")}<span>Выйти</span></button>`
-          : store.backend && !isUserAuthenticated()
-            ? `<button type="button" class="side-logout" data-a="auth-modal-open"><span>Войти</span></button>`
-            : ""}
-      </div>`;
+      ${!IS_ADMIN_SITE && store.backend && !isUserAuthenticated() ? `<button type="button" class="side-login-btn" data-a="auth-modal-open"><span>Войти</span></button>` : ""}`;
     const topTheme = $("#top-theme");
     if (topTheme) {
       topTheme.innerHTML = icon(dark ? "sun" : "moon");
@@ -2848,9 +3318,9 @@
       if (typeof topTheme.removeAttribute === "function") topTheme.removeAttribute("title");
     }
     const sideBrand = $("#side-brand");
-    const roleLogoTag = isTutor ? "tutor" : ("student:" + pickedSide.length);
+    const roleLogoTag = IS_ADMIN_SITE ? "admin" : (isTutor ? "tutor" : "student");
     if (sideBrand && sideBrand.dataset && sideBrand.dataset.logoReady !== roleLogoTag) {
-      sideBrand.innerHTML = brandLockupHTML({ sub: isTutor ? "" : ("ЕГЭ 2027 · " + pickedSide.length + " " + plural(pickedSide.length, "предмет", "предмета", "предметов")) });
+      sideBrand.innerHTML = brandLockupHTML({ sub: IS_ADMIN_SITE ? "Админ" : "" });
       sideBrand.dataset.logoReady = roleLogoTag;
     }
     const topLockup = $("#top-brand-lockup");
@@ -2862,18 +3332,33 @@
       topLockup.dataset.logoReady = "1";
     }
     const topLogout = $("#top-logout");
-    if (topLogout) topLogout.hidden = !(store.backend && store.user);
+    if (topLogout) {
+      topLogout.hidden = IS_ADMIN_SITE
+        ? !(EGE.views.admin && typeof EGE.views.admin.isAuthenticated === "function" && EGE.views.admin.isAuthenticated())
+        : !(store.backend && store.user);
+    }
     const topProfile = $("#top-profile");
     if (topProfile) {
-      if (topProfile.dataset) topProfile.dataset.v = profileTarget;
-      if (typeof topProfile.setAttribute === "function") {
-        topProfile.setAttribute("data-v", profileTarget);
-        topProfile.setAttribute("aria-label", `Профиль — ${nm}`);
-        topProfile.setAttribute("title", `Профиль — ${nm}`);
-        if (inUserProfile) topProfile.setAttribute("aria-current", "page");
-        else if (typeof topProfile.removeAttribute === "function") topProfile.removeAttribute("aria-current");
+      if (IS_ADMIN_SITE) {
+        topProfile.hidden = true;
+        if (topProfile.dataset) { delete topProfile.dataset.a; delete topProfile.dataset.v; }
+        if (typeof topProfile.removeAttribute === "function") {
+          topProfile.removeAttribute("data-a");
+          topProfile.removeAttribute("data-v");
+          topProfile.removeAttribute("aria-current");
+        }
+      } else {
+        topProfile.hidden = false;
+        if (topProfile.dataset) topProfile.dataset.v = profileTarget;
+        if (typeof topProfile.setAttribute === "function") {
+          topProfile.setAttribute("data-v", profileTarget);
+          topProfile.setAttribute("aria-label", `Профиль — ${nm}`);
+          topProfile.setAttribute("title", `Профиль — ${nm}`);
+          if (inUserProfile) topProfile.setAttribute("aria-current", "page");
+          else if (typeof topProfile.removeAttribute === "function") topProfile.removeAttribute("aria-current");
+        }
+        topProfile.innerHTML = `${avatarHTML(avUrl, nm, false)}${!isTutor && prepBadge ? `<span class="top-notif-badge num">${prepBadge}</span>` : ""}`;
       }
-      topProfile.innerHTML = `${avatarHTML(avUrl, nm, false)}${!isTutor && prepBadge ? `<span class="top-notif-badge num">${prepBadge}</span>` : ""}`;
     }
     syncNotifBell(false);
     const topBalSlot = $("#top-balance-slot");
@@ -2894,28 +3379,54 @@
       tutorDock.hidden = true;
       tutorDock.innerHTML = "";
     }
-    const mobileNav = isTutor
+    const inAdminMore = ["admin-ai", "admin-finance", "admin-users", "admin-system"].includes(ui.view) || (ui.view === "cabinet" && (tcTab === "comm" || inTutorCalTab));
+    const inTutorMore = ui.view === "tutor-homework" || ui.view === "tutor-courses" || ui.view === "market" || (inTutorCalTab && tcSubView === "list");
+    const showTutorMorePage = (isTutor || IS_ADMIN_SITE) && ui.mobileTabPage === 1;
+    const mobileNav = IS_ADMIN_SITE
+      ? (showTutorMorePage
+        ? [
+            ["mobile-more-back", "Назад", "back", false, 0],
+            ["admin-ai", "ИИ-аналит.", "spark", ui.view === "admin-ai", 0],
+            ["admin-finance", "Выплаты", "wallet", ui.view === "admin-finance", admBadges.finance || 0],
+            ["tutor-comm", "Общение", "chat", ui.view === "cabinet" && tcTab === "comm", adminCommBadge],
+            ["tutor-calendar", "Календарь", "cal", inTutorCalTab && tcSubView !== "list", 0],
+            ["admin-system", "Система", "sliders", ui.view === "admin-system", 0]
+          ]
+        : [
+            ["admin-overview", "Обзор", "chart", ui.view === "admin-overview", 0],
+            ["admin-disputes", "Споры", "alert", ui.view === "admin-disputes", admBadges.disputes || 0],
+            ["admin-users", "Люди", "users", ui.view === "admin-users", admBadges.users || 0],
+            ["teacher-agent", "ИИ", "spark", ui.view === "teacher-agent", 0],
+            ["mobile-more", "Ещё", "moreGrid", inAdminMore, (admBadges.finance || 0) + adminTotalChatNum]
+          ])
+      : showTutorMorePage
       ? [
-          ["tutor-requests", "Заявки", "list", ui.view === "cabinet" && tcTab === "requests", tcPending],
-          ["tutor-students", "Календарь", "cal", ui.view === "cabinet" && (tcTab === "students" || tcTab === "calendar"), 0],
-          ["tutor-comm", "Общение", "chat", ui.view === "cabinet" && tcTab === "comm", tutorChatBadge],
-          ["teacher-agent", "ИИ", "spark", ui.view === "teacher-agent", 0],
+          ["mobile-more-back", "Назад", "back", false, 0],
+          ["tutor-homework", "Проверка", "shield", ui.view === "tutor-homework", hwBadge],
           ["tutor-courses", "Курсы", "book", ui.view === "tutor-courses", 0],
-          ["tutor-homework", "Проверка", "shield", ui.view === "tutor-homework", hwBadge]
+          ["market", "Поиск", "search", ui.view === "market", 0],
+          ["tutor-students-list", "Ученики", "users", inTutorCalTab && tcSubView === "list", 0]
         ]
-      : sideNav;
-    if (!isTutor && inLearn) {
-      $("#tabbar").innerHTML = [
-        `<button type="button" class="tab-btn" data-a="learn-tab" data-tab="subjects"${learnInSubjects ? ' aria-current="page"' : ""}>${icon("book")}<span>Учёба</span></button>`,
-        `<button type="button" class="tab-btn" data-a="learn-tab" data-tab="courses"${learnInCourses ? ' aria-current="page"' : ""}>${icon("video")}<span>Курсы</span></button>`,
-        `<button type="button" class="tab-btn" data-a="learn-tab" data-tab="guide"${learnInGuide ? ' aria-current="page"' : ""}>${icon("search")}<span>Справочник</span></button>`,
-        `<button type="button" class="tab-btn" data-a="learn-back">${icon("back")}<span>Вернуться</span></button>`
-      ].join("");
-    } else {
-      $("#tabbar").innerHTML = mobileNav.map(([v, l, ic, cur, badge]) =>
-        `<button type="button" class="tab-btn" data-a="go" data-v="${v}"${cur ? ' aria-current="page"' : ""}>${icon(ic)}<span>${esc(l)}</span>${badge ? `<i class="tab-badge">${badge}</i>` : ""}</button>`
-      ).join("");
-    }
+      : isTutor
+        ? [
+            ["tutor-requests", "Заявки", "list", ui.view === "cabinet" && tcTab === "requests", tcPending],
+            ["tutor-students", "Календарь", "cal", inTutorCalTab && tcSubView !== "list", 0],
+            ["tutor-comm", "Общение", "chat", ui.view === "cabinet" && tcTab === "comm", tutorChatBadge],
+            ["teacher-agent", "ИИ", "spark", ui.view === "teacher-agent", 0],
+            ["mobile-more", "Ещё", "moreGrid", inTutorMore, hwBadge]
+          ]
+        : sideNav;
+    const tabbarEl = $("#tabbar");
+    if (tabbarEl && tabbarEl.dataset) tabbarEl.dataset.tabPage = showTutorMorePage ? "1" : "0";
+    tabbarEl.innerHTML = mobileNav.map(([v, l, ic, cur, badge]) => {
+      if (v === "mobile-more") {
+        return `<button type="button" class="tab-btn" data-a="mobile-more-toggle"${cur ? ' aria-current="page"' : ""} aria-label="Ещё разделы">${icon(ic)}<span>${esc(l)}</span>${badge ? `<i class="tab-badge">${badge}</i>` : ""}</button>`;
+      }
+      if (v === "mobile-more-back") {
+        return `<button type="button" class="tab-btn is-tab-back" data-a="mobile-more-back" aria-label="Вернуться к основным разделам">${icon(ic)}<span>${esc(l)}</span></button>`;
+      }
+      return `<button type="button" class="tab-btn" data-a="go" data-v="${v}"${cur ? ' aria-current="page"' : ""}>${icon(ic)}<span>${esc(l)}</span>${badge ? `<i class="tab-badge">${badge}</i>` : ""}</button>`;
+    }).join("");
     renderSync();
   }
 
@@ -3030,9 +3541,8 @@
   async function handleTelegramWidgetAuth(tgUser) {
     if (!tgUser || !tgUser.id || !tgUser.hash || !tgUser.auth_date) return;
     const role = ui.role === "tutor" ? "tutor" : "student";
-    const reg = ui.auth && ui.auth.tab === "register";
-    const migEl = reg ? $("#auth-migrate") : null;
-    const doMigrate = Boolean(reg && hasLocalProgress() && (!migEl || migEl.checked));
+    const migEl = $("#auth-migrate");
+    const doMigrate = Boolean(hasLocalProgress() && (!migEl || migEl.checked));
     ui.auth.busy = true;
     ui.auth.error = "";
     if (ui.authModal) renderModal();
@@ -3054,11 +3564,19 @@
       ui.auth.busy = false;
       ui.auth.error = "";
       ui.authModal = false;
-      toast("Вход через Telegram выполнен ✓");
-      if (!resumePendingAfterAuth()) {
+      if (EGE.phonePay && EGE.phonePay.needsMandatoryPhoneVerification(res.user)) {
         applyPostAuthView(true);
+        openContactVerifyModal({ required: true, authProvider: (res.user && res.user.authProvider) || "telegram" });
+        toast("Укажите номер телефона, чтобы завершить вход ✓");
         renderModal();
         scheduleRender(true);
+      } else {
+        toast("Вход через Telegram выполнен ✓");
+        if (!resumePendingAfterAuth()) {
+          applyPostAuthView(true);
+          renderModal();
+          scheduleRender(true);
+        }
       }
     } catch (e) {
       ui.auth.busy = false;
@@ -3069,6 +3587,7 @@
   }
   function mountTelegramLoginWidget() {
     if (!hasTelegramLoginWidget() || typeof document === "undefined") return;
+    if (typeof location !== "undefined" && /^(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])$/i.test(String(location.hostname || ""))) return;
     const slot = typeof document.getElementById === "function"
       ? document.getElementById("auth-tg-widget-slot")
       : (typeof document.querySelector === "function" ? document.querySelector("#auth-tg-widget-slot") : null);
@@ -3132,11 +3651,215 @@
     if (ch === "sms") return "SMS";
     return "WhatsApp";
   }
+  function availableOtpChannels() {
+    const oc = store && store.otpChannels;
+    if (oc && (oc.telegramGatewayLive || oc.telegramBotLive || oc.whatsappLive || oc.smsLive)) {
+      const list = [];
+      if (oc.telegramGatewayLive || oc.telegramBotLive) list.push("tg");
+      if (oc.smsLive) list.push("sms");
+      if (oc.whatsappLive) list.push("wa");
+      if (list.length) return list;
+    }
+    return ["wa", "tg", "sms"];
+  }
+  function preferredOtpChannel() {
+    return availableOtpChannels()[0] || "wa";
+  }
+  async function applyTgBotAuthSessionUser(userObj, verifiedPhone, opts) {
+    opts = opts || {};
+    const cv = ui.contactVerifyModal;
+    const hadPending = Boolean(opts.hadPending);
+    const wasAnon = Boolean(opts.wasAnon);
+    const doMigrate = Boolean(opts.doMigrate);
+    let migrated = 0;
+    if (wasAnon && doMigrate) {
+      try { migrated = await migrateLocalDocsToServer(); } catch (e) { /* загрузим аккаунт */ }
+    }
+    if (wasAnon) {
+      clearQueues();
+      ui.guest = false;
+      writeDemoGuest(false);
+      if (!hadPending && ui.view !== "market") applyPostAuthView();
+    }
+    if (userObj) {
+      await loadBackendSession(userObj);
+    }
+    const phoneCountry = (cv && cv.country) || "RU";
+    clearDrafts("auth."); clearDrafts("pf."); clearDrafts("ob.");
+    if (verifiedPhone) {
+      mkt().verifiedContact = {
+        channel: "tg",
+        app: "Telegram",
+        country: phoneCountry,
+        value: verifiedPhone,
+        verifiedAt: Date.now()
+      };
+      saveMkt();
+    }
+    const hadDoc = Boolean(store.docs && store.docs.profile);
+    const pendingFlag = hadDoc ? Boolean(store.docs.profile.prepSetupPending) : true;
+    patchDoc("profile", Object.assign({
+      contactVerified: true,
+      phoneCountry,
+      messengerApp: "Telegram",
+      prepSetupPending: pendingFlag
+    }, verifiedPhone ? { phone: verifiedPhone, messengerContact: verifiedPhone } : {}));
+    if (_pp().stopCvResendTimer) _pp().stopCvResendTimer();
+    ui.contactVerifyModal = null;
+    ui.authModal = false;
+    ui.auth.error = "";
+    notifySide(migrated ? "Вход выполнен, прогресс перенесён" : "Telegram подтверждён ✓", verifiedPhone ? `Номер ${verifiedPhone} привязан через Telegram` : "Вход выполнен через Telegram");
+    if (!resumePendingAfterAuth()) {
+      if (wasAnon && ui.view !== "market") applyPostAuthView();
+      renderModal();
+      scheduleRender(true);
+    }
+  }
+  async function completeTgBotAuthSession(token) {
+    const cv = ui.contactVerifyModal;
+    const hadPending = Boolean(ui.pendingBookingAfterAuth || ui.pendingViewAfterAuth);
+    const doMigrate = !!(cv && cv.doMigrate);
+    const wasAnon = !store.user;
+    if (cv) {
+      cv.busy = true;
+      cv.error = "";
+      renderModal();
+    }
+    try {
+      const res = await backendReq(`/api/auth/telegram/bot-session/${encodeURIComponent(token)}/complete`, {
+        method: "POST",
+        body: JSON.stringify({})
+      });
+      const verifiedPhone = (res && res.phone) || (cv && cv.contact) || "";
+      await applyTgBotAuthSessionUser(res && res.user, verifiedPhone, { hadPending, wasAnon, doMigrate });
+    } catch (e) {
+      if (cv) {
+        cv.busy = false;
+        cv.error = authErrorText(e);
+        renderModal();
+      } else {
+        toast(authErrorText(e));
+      }
+    }
+  }
+  let _tgBotCheckInFlight = false;
+  async function checkTgBotAuthStatus(token) {
+    if (!token || _tgBotCheckInFlight) return;
+    const cv = ui.contactVerifyModal;
+    if (!cv || cv.step !== "tg-bot" || cv.botAuthToken !== token) return;
+    _tgBotCheckInFlight = true;
+    try {
+      const st = await backendReq(`/api/auth/telegram/bot-session/${encodeURIComponent(token)}`);
+      if (!st || !st.ok) return;
+      if (st.status === "expired") {
+        cv.botAuthStatus = "expired";
+        if (_pp().stopTgBotAuthPoll) _pp().stopTgBotAuthPoll();
+        renderModal();
+        return;
+      }
+      if (st.status === "completed") {
+        if (_pp().stopTgBotAuthPoll) _pp().stopTgBotAuthPoll();
+        if (st.phone) cv.contact = st.phone;
+        const hadPending = Boolean(ui.pendingBookingAfterAuth || ui.pendingViewAfterAuth);
+        const doMigrate = !!(cv && cv.doMigrate);
+        const wasAnon = !store.user;
+        try {
+          const meRes = await backendReq("/api/me");
+          if (meRes && meRes.user) {
+            await applyTgBotAuthSessionUser(meRes.user, st.phone || cv.contact || "", { hadPending, wasAnon, doMigrate });
+            return;
+          }
+        } catch (e) { /* fallback below */ }
+        await completeTgBotAuthSession(token);
+        return;
+      }
+      if (st.status === "verified") {
+        if (_pp().stopTgBotAuthPoll) _pp().stopTgBotAuthPoll();
+        if (st.phone) cv.contact = st.phone;
+        await completeTgBotAuthSession(token);
+      }
+    } finally {
+      _tgBotCheckInFlight = false;
+    }
+  }
+  function launchTgBotAuthPolling(token) {
+    if (!token || typeof _pp().startTgBotAuthPoll !== "function") return;
+    _pp().startTgBotAuthPoll(async () => {
+      const cv = ui.contactVerifyModal;
+      if (!cv || cv.step !== "tg-bot" || cv.botAuthToken !== token) {
+        if (_pp().stopTgBotAuthPoll) _pp().stopTgBotAuthPoll();
+        return;
+      }
+      await checkTgBotAuthStatus(token);
+    });
+  }
+  async function startTelegramBotAuthFlow(opts) {
+    opts = opts || {};
+    const role = opts.role || (ui.role === "tutor" ? "tutor" : "student");
+    const mode = opts.mode || (ui.auth && ui.auth.tab === "register" ? "register" : "login");
+    const cv = ui.contactVerifyModal;
+    if (cv) {
+      cv.busy = true;
+      cv.error = "";
+      renderModal();
+    } else {
+      ui.auth.busy = true;
+      ui.auth.error = "";
+      if (ui.authModal) renderModal();
+    }
+    try {
+      const res = await backendReq("/api/auth/telegram/bot-session", {
+        method: "POST",
+        body: JSON.stringify({
+          role,
+          mode,
+          phone: opts.phone || (cv && cv.contact) || "",
+          country: opts.country || (cv && cv.country) || "RU",
+          inviteCode: opts.inviteCode || (cv && cv.inviteCode) || ""
+        })
+      });
+      ui.auth.busy = false;
+      ui.authModal = false;
+      openContactVerifyModal({
+        step: "tg-bot",
+        channel: "tg",
+        deliveredChannel: "tg",
+        contact: opts.phone || (cv && cv.contact) || "",
+        country: opts.country || (cv && cv.country) || "RU",
+        botAuthToken: (res && res.token) || "",
+        botAuthDeepLink: (res && res.deepLink) || "",
+        botUsername: (res && res.botUsername) || store.telegramBotUsername || "",
+        botAuthStatus: "pending",
+        authMode: mode,
+        authProvider: "telegram",
+        inviteCode: opts.inviteCode || (cv && cv.inviteCode) || "",
+        doMigrate: !!(opts.doMigrate || (cv && cv.doMigrate)),
+        fromPhoneAuth: !!(opts.fromPhoneAuth || (cv && cv.fromPhoneAuth)),
+        fromSocialDemo: !!(opts.fromSocialDemo || (cv && cv.fromSocialDemo)),
+        required: cv ? !!cv.required : true
+      });
+      if (res && res.token) launchTgBotAuthPolling(res.token);
+    } catch (e) {
+      ui.auth.busy = false;
+      if (cv) {
+        cv.busy = false;
+        cv.error = authErrorText(e);
+        renderModal();
+      } else {
+        ui.auth.error = authErrorText(e);
+        if (ui.authModal) renderModal();
+        else scheduleRender();
+      }
+    }
+  }
   function authCard(opts) {
     opts = opts || {};
     const a = ui.auth, reg = a.tab === "register";
-    const ch = normalizeOtpCh(a.channel);
+    const availCh = availableOtpChannels();
+    const rawCh = normalizeOtpCh(a.channel);
+    const ch = availCh.includes(rawCh) ? rawCh : (availCh[0] || "wa");
     const chName = otpChName(ch);
+    const hasSmsFallback = !!(store.otpChannels && store.otpChannels.smsFallback);
     const isTutor = ui.role === "tutor";
     const hasGoogle = !!(store.authProviders && store.authProviders.google);
     const hasGithub = !!(store.authProviders && store.authProviders.github);
@@ -3144,32 +3867,20 @@
     const tgWidgetRole = isTutor ? "tutor" : "student";
     const tgSvg = TELEGRAM_SVG || "";
     const waSvg = WHATSAPP_SVG || "";
-    const roleLabel = reg
-      ? "Роль на платформе"
-      : 'Кем войти <span class="muted">(по умолчанию — ученик)</span>';
-    const leadCopy = reg
-      ? (isTutor
-        ? "Создайте аккаунт преподавателя: разместите анкету бесплатно и получайте 94% на руки с площадки (98% со своих учеников). Подтверждение по телефону (WhatsApp / Telegram / SMS), Google, GitHub или Telegram."
-        : "Создайте аккаунт ученика: предлагайте свою ставку преподавателям, бронируйте слоты с защитой эскроу и занимайтесь на тренажёре ЕГЭ. Подтверждение по телефону (WhatsApp / Telegram / SMS), Google, GitHub или Telegram.")
-      : "Войди через Google, GitHub, Telegram или по номеру телефона — код подтверждения придёт в WhatsApp, Telegram или по SMS.";
+    const isTgBotOnly = Boolean(
+      ch === "tg"
+      && store.otpChannels
+      && store.otpChannels.telegramBotLive
+      && !store.otpChannels.telegramGatewayLive
+    );
+    const leadCopy = "Войдите через Google, GitHub, Telegram или по номеру телефона.";
     return `<form class="card pad-lg form${opts.standalone ? " auth-card" : ""}${opts.modal ? " is-modal" : ""}" data-f="auth">
       <div class="row between auth-modal-head" style="flex-wrap:nowrap;align-items:flex-start;gap:12px">
         <div style="min-width:0">
-          <div class="eyebrow">${reg ? (isTutor ? "Регистрация · Преподаватель" : "Регистрация · Ученик") : "Аккаунт · Вектор"}</div>
-          <h2 class="h2">${reg ? (isTutor ? "Регистрация преподавателя" : "Регистрация ученика") : "Вход в аккаунт"}</h2>
+          <div class="eyebrow">Аккаунт · Вектор</div>
+          <h2 class="h2">Вход в аккаунт</h2>
         </div>
         ${opts.modal ? `<button type="button" class="icon-btn sm auth-close-btn" data-a="auth-modal-close" aria-label="Закрыть окно">${icon("x")}</button>` : ""}
-      </div>
-      <div class="hh-seg equal" role="group" aria-label="Режим входа">
-        <button type="button" data-a="auth-tab" data-tab="login" aria-pressed="${!reg}"><span>Вход</span></button>
-        <button type="button" data-a="auth-tab" data-tab="register" aria-pressed="${reg}"><span>Регистрация</span></button>
-      </div>
-      <div class="field">
-        <span class="label">${roleLabel}</span>
-        <div class="hh-seg equal" role="group" aria-label="Роль входа">
-          <button type="button" data-a="auth-role" data-role="student" aria-pressed="${!isTutor}">${icon("book")}<span>Как ученик</span></button>
-          <button type="button" data-a="auth-role" data-role="tutor" aria-pressed="${isTutor}">${icon("users")}<span>Как преподаватель</span></button>
-        </div>
       </div>
       ${opts.modal && ui.authPrompt ? `<div class="notice" style="margin:0">${esc(ui.authPrompt)}</div>` : ""}
       <p class="ink2 small">${leadCopy}</p>
@@ -3189,31 +3900,32 @@
       </div>
       <div class="auth-sep"><span>или по номеру телефона</span></div>
       ${phoneFieldHTML({ scope: "auth-phone", id: "auth-phone", name: "phone", label: "Номер телефона", value: draft("auth.phone", ""), country: draft("auth.phoneCountry", "RU"), compact: false, dataD: "auth.phone" })}
-      <div class="field">
+      ${availCh.length > 1 ? `<div class="field">
         <span class="label">Куда отправить код</span>
         <div class="hh-seg equal auth-channel-seg" role="group" aria-label="Куда отправить код">
-          <button type="button" data-a="auth-channel" data-v="wa" aria-pressed="${ch === "wa"}">${waSvg}<span>WhatsApp</span></button>
-          <button type="button" data-a="auth-channel" data-v="tg" aria-pressed="${ch === "tg"}">${tgSvg}<span>Telegram</span></button>
-          <button type="button" data-a="auth-channel" data-v="sms" aria-pressed="${ch === "sms"}">${icon("msg")}<span>SMS</span></button>
+          ${availCh.map((c) => {
+            if (c === "tg") return `<button type="button" data-a="auth-channel" data-v="tg" aria-pressed="${ch === "tg"}">${tgSvg}<span>Telegram</span></button>`;
+            if (c === "sms") return `<button type="button" data-a="auth-channel" data-v="sms" aria-pressed="${ch === "sms"}">${icon("msg")}<span>SMS</span></button>`;
+            return `<button type="button" data-a="auth-channel" data-v="wa" aria-pressed="${ch === "wa"}">${waSvg}<span>WhatsApp</span></button>`;
+          }).join("")}
         </div>
-      </div>
+      </div>` : ""}
       <p class="hint" style="text-align:center">${ch === "tg"
-        ? "Код (4 цифры) придёт в официальный чат Telegram «Verification Codes» или в бота. Если Telegram не привязан, включится резервное SMS."
+        ? (isTgBotOnly
+          ? `Откроется бот @${esc(store.telegramBotUsername || "Telegram")} для подтверждения номера в 1 клик (если бот уже привязан — код придёт сразу туда).`
+          : (hasSmsFallback
+            ? "Код (4 цифры) придёт в официальный чат Telegram «Verification Codes» или в бота. Если Telegram не привязан, включится резервное SMS."
+            : "Код (4 цифры) придёт в официальный чат Telegram «Verification Codes» на указанный номер."))
         : (ch === "sms"
           ? "Код подтверждения (4 цифры) придёт в обычном SMS на этот номер — работает без мессенджеров."
           : "Код подтверждения (4 цифры) придёт в ваш WhatsApp (или по SMS, если WhatsApp недоступен) — без логина и пароля.")}</p>
-      ${reg && store.inviteRequired ? `<fieldset class="stu-notch-field"><legend><label for="auth-invite">Код приглашения</label></legend><input class="stu-notch-input" id="auth-invite" name="invite" type="text" autocomplete="off" maxlength="64" required data-d="auth.invite" value="${esc(draft("auth.invite", ""))}"></fieldset>` : ""}
-      ${reg && hasLocalProgress() ? `<label class="auth-migrate-row"><input type="checkbox" class="check" id="auth-migrate" name="migrate" checked><span class="small">Перенести текущий прогресс из этого браузера в новый аккаунт</span></label>` : ""}
+      ${store.inviteRequired ? `<fieldset class="stu-notch-field"><legend><label for="auth-invite">Код приглашения</label></legend><input class="stu-notch-input" id="auth-invite" name="invite" type="text" autocomplete="off" maxlength="64" required data-d="auth.invite" value="${esc(draft("auth.invite", ""))}"></fieldset>` : ""}
+      ${hasLocalProgress() ? `<label class="auth-migrate-row"><input type="checkbox" class="check" id="auth-migrate" name="migrate" checked><span class="small">Перенести текущий прогресс из этого браузера в аккаунт</span></label>` : ""}
       ${a.error ? `<div class="notice">${esc(a.error)}</div>` : ""}
       <div class="auth-actions-row">
-        <button class="btn" type="submit"${a.busy ? " disabled" : ""}>${a.busy ? "Отправляем…" : (ch === "sms" ? "Получить код по SMS" : `Получить код в ${chName}`)}</button>
-        ${!reg ? `<button type="button" class="btn soft" data-a="auth-guest">${isTutor ? "Кабинет преподавателя (демо)" : "Демо-вход ученика"}</button>` : ""}
+        <button class="btn" type="submit"${a.busy ? " disabled" : ""}>${a.busy ? "Отправляем…" : (ch === "sms" ? "Получить код по SMS" : (isTgBotOnly ? "Подтвердить номер в Telegram" : `Получить код в ${chName}`))}</button>
       </div>
       <p class="auth-legal-note small muted">Продолжая, вы принимаете <a href="/terms" target="_blank" rel="noopener">Оферту</a>, <a href="/refunds" target="_blank" rel="noopener">Правила возврата</a> и <a href="/privacy" target="_blank" rel="noopener">Политику конфиденциальности (152-ФЗ)</a>.</p>
-      <div class="auth-foot-row">
-        <span class="small muted">${reg ? "Уже есть аккаунт?" : "Впервые на платформе?"}</span>
-        <button type="button" class="link-btn" data-a="auth-tab" data-tab="${reg ? "login" : "register"}">${reg ? "Войти по телефону" : "Зарегистрироваться"}</button>
-      </div>
     </form>`;
   }
   // ---------- модульные экраны (src/views/*) ----------
@@ -3224,7 +3936,7 @@
   });
   if (EGE.views.tutorCabinet && typeof EGE.views.tutorCabinet.configure === "function") {
     EGE.views.tutorCabinet.configure({
-      ui, mkt, saveMkt, TDATA, store, profile, patchDoc, toast, notifySide, scheduleRender, go, copyText: copyTextSafe, isDevDemoMode
+      ui, mkt, saveMkt, TDATA, store, profile, patchDoc, toast, notifySide, scheduleRender, go, copyText: copyTextSafe, isDevDemoMode, isDemoPaymentsAllowed
     });
   }
 
@@ -3236,7 +3948,7 @@
   function landingPageHTML(opts) { return EGE.views.landing.landingPageHTML(opts); }
   const MOTION_PRESETS = EGE.views.landing.MOTION_PRESETS;
   function viewMarket(opts) { return EGE.views.marketplace.viewMarket(opts); }
-  function viewCabinet() { return EGE.views.tutorCabinet ? EGE.views.tutorCabinet.viewCabinet() : viewTests(); }
+  function viewCabinet() { return EGE.views.tutorCabinet ? EGE.views.tutorCabinet.viewCabinet() : viewHome(); }
   function viewStudy() { return EGE.views.marketplace.viewStudy(); }
   function viewBrandbook(opts) { return EGE.views.brandbook.viewBrandbook(opts, { ui, dark: effectiveDark(), TDATA }); }
   function viewFees(opts) {
@@ -3248,10 +3960,10 @@
   function viewTeacherAgent(opts) {
     return EGE.views.teacherAgent ? EGE.views.teacherAgent.viewTeacherAgent(opts) : viewCabinet();
   }
-  /** Вкладка «Тесты»: 3 предмета ЕГЭ, тренажёр, варианты КИМ и встроенный Справочник. */
+  /** Вкладка «Учёба»: предметы ЕГЭ, тренажёр и варианты КИМ. */
 
   function isUserAuthenticated() {
-    return Boolean(store.user || ui.demoAuthed);
+    return Boolean(store.user);
   }
   function requireAuthForBid(draftBooking) {
     if (isUserAuthenticated()) return false;
@@ -3265,6 +3977,14 @@
   }
   function resumePendingAfterAuth() {
     ui.authPrompt = "";
+    if (ui.pendingViewAfterAuth) {
+      const nextView = ui.pendingViewAfterAuth;
+      ui.pendingViewAfterAuth = null;
+      ui.pendingBookingAfterAuth = null;
+      go(nextView);
+      renderModal();
+      return true;
+    }
     if (!ui.pendingBookingAfterAuth) return false;
     if (ui.role !== "tutor") {
       ui.view = "market";
@@ -3284,7 +4004,7 @@
     return landingPageHTML({ inside: false });
   }
   function accountCard() {
-    if (!store.user) return (ui.demoAuthed || ui.guest) ? "" : authCard();
+    if (!store.user) return authCard();
     const cf = ui.confirm, u = store.user, prof = profile(), title = u.displayName || u.username;
     const lp = u.linkedProviders || {};
     const provParts = [];
@@ -3335,8 +4055,6 @@
   function readImport(file) { return EGE.views.progress.readImport(file); }
   function copyText(text, sel) { return EGE.views.progress.copyText(text, sel); }
 
-  function viewGuide() { return EGE.views.essayGuide.viewGuide(); }
-  function viewTutor() { return EGE.views.essayGuide.viewTutor(); }
   function viewEssay() { return EGE.views.essayGuide.viewEssay(); }
   function essayState() { return EGE.views.essayGuide.essayState(); }
   function essayDraftLater() { return EGE.views.essayGuide.essayDraftLater(); }
@@ -3735,7 +4453,7 @@
   window.addEventListener("scroll", () => { tipEl.hidden = true; }, { passive: true });
 
   const EGEPayments = (EGE.payments = EGE.payments || {
-    provider: "demo",
+    provider: "none",
     gatewayHandler: null,
     setGatewayHandler(fn) { this.gatewayHandler = typeof fn === "function" ? fn : null; },
     createTopupIntent(params) {
@@ -3862,6 +4580,10 @@
       go("market");
     },
     "brand-go-tutors": () => {
+      if (IS_ADMIN_SITE) {
+        go("admin-overview");
+        return;
+      }
       if (HOST_SITE === "tutor" || ui.role === "tutor") {
         go("cabinet");
         return;
@@ -3871,6 +4593,9 @@
     "toast-close": () => { dismissSideToast(); },
     "notif-open": () => { ui.notifModal = true; renderModal(); },
     "notif-close": () => { ui.notifModal = false; renderModal(); },
+    "mobile-more-toggle": () => { ui.mobileTabPage = 1; renderChrome(); },
+    "mobile-more-back": () => { ui.mobileTabPage = 0; renderChrome(); },
+    "mobile-more-close": () => { ui.mobileTabPage = 0; renderChrome(); },
     "notif-remove": (el) => {
       const nid = String((el && el.dataset && el.dataset.id) || "");
       const itemEl = el && typeof el.closest === "function" ? el.closest(".notif-inbox-item") : null;
@@ -4037,35 +4762,32 @@
     },
     "auth-channel": (el) => {
       ui.auth.channel = normalizeOtpCh(el && el.dataset && el.dataset.v);
+      ui.auth.channelTouched = true;
       ui.auth.error = "";
       if (ui.authModal) renderModal();
       else scheduleRender();
     },
     "auth-google-start": () => {
-      ui.authModal = false;
-      ui.auth.error = "";
-      openContactVerifyModal({
-        fromGoogleDemo: true,
-        fromSocialDemo: true,
-        authProvider: "google",
-        channel: normalizeOtpCh(ui.auth.channel),
-        required: true
-      });
+      ui.auth.error = "Вход через Google пока не настроен на сервере. Войдите через Telegram или по номеру телефона.";
+      if (ui.authModal) renderModal();
+      else scheduleRender();
     },
     "auth-github-start": () => {
-      ui.authModal = false;
-      ui.auth.error = "";
-      openContactVerifyModal({
-        fromGithubDemo: true,
-        fromSocialDemo: true,
-        authProvider: "github",
-        channel: normalizeOtpCh(ui.auth.channel),
-        required: true
-      });
+      ui.auth.error = "Вход через GitHub пока не настроен на сервере. Войдите через Telegram или по номеру телефона.";
+      if (ui.authModal) renderModal();
+      else scheduleRender();
     },
     "auth-telegram-start": () => {
       const role = ui.role === "tutor" ? "tutor" : "student";
+      const regMode = ui.auth && ui.auth.tab === "register" ? "register" : "login";
       if (hasTelegramLoginWidget()) {
+        const isHttpsOrigin = typeof location !== "undefined"
+          && /^https:/i.test(String(location.protocol || ""))
+          && !/^(localhost|127\.0\.0\.1)$/i.test(String(location.hostname || ""));
+        if (!isHttpsOrigin && store.backend) {
+          startTelegramBotAuthFlow({ role, mode: regMode, fromPhoneAuth: true });
+          return;
+        }
         const tgLoginApi = typeof window !== "undefined" && window.Telegram && window.Telegram.Login;
         if (tgLoginApi && typeof tgLoginApi.auth === "function" && store.telegramBotId) {
           tgLoginApi.auth({ bot_id: store.telegramBotId, request_access: "write" }, (u) => {
@@ -4086,31 +4808,46 @@
         else scheduleRender();
         return;
       }
-      if (store.backend) {
-        ui.auth.error = "Вход через Telegram Login Widget не настроен на сервере (нужны TELEGRAM_BOT_USERNAME и TELEGRAM_BOT_TOKEN). Вы можете войти по номеру телефона ниже.";
-        if (ui.authModal) renderModal();
-        else scheduleRender();
-        return;
-      }
-      ui.authModal = false;
-      ui.auth.error = "";
-      openContactVerifyModal({
-        fromTelegramDemo: true,
-        fromSocialDemo: true,
-        authProvider: "telegram",
-        channel: "tg",
-        required: true
+      ui.auth.error = "Вход через Telegram не настроен на сервере (нужны TELEGRAM_BOT_USERNAME и TELEGRAM_BOT_TOKEN). Вы можете войти по номеру телефона ниже.";
+      if (ui.authModal) renderModal();
+      else scheduleRender();
+    },
+    "cv-tg-bot-start": () => {
+      const cv = ui.contactVerifyModal;
+      startTelegramBotAuthFlow({
+        role: ui.role === "tutor" ? "tutor" : "student",
+        mode: (cv && cv.authMode) || (ui.auth && ui.auth.tab === "register" ? "register" : "login"),
+        phone: (cv && cv.contact) || "",
+        country: (cv && cv.country) || "RU",
+        inviteCode: (cv && cv.inviteCode) || "",
+        doMigrate: !!(cv && cv.doMigrate),
+        fromPhoneAuth: !!(cv && cv.fromPhoneAuth),
+        fromSocialDemo: false
       });
     },
+    "cv-tg-bot-check": () => {
+      const cv = ui.contactVerifyModal;
+      if (cv && cv.botAuthToken) checkTgBotAuthStatus(cv.botAuthToken);
+    },
+    "ws-mode-pick": (el) => {
+      const m = el && el.dataset && el.dataset.mode;
+      if (m) applyWorkspaceMode(m, { persist: true, navigate: true, closeOnboarding: true });
+    },
+    "ws-mode-set": (el) => {
+      const m = el && el.dataset && el.dataset.mode;
+      if (m) applyWorkspaceMode(m, { persist: true, stayInProfile: true, closeOnboarding: true });
+    },
+    "ws-onboarding-close": () => {
+      ui.workspaceOnboardingModal = false;
+      ui.workspaceOnboardingDismissed = true;
+      renderModal();
+    },
     "auth-guest": () => {
-      ui.demoAuthed = true;
-      ui.guest = true;
-      writeDemoGuest(true);
-      ui.authModal = false;
-      ui.auth.error = "";
-      if (resumePendingAfterAuth()) return;
-      applyPostAuthView(true);
-      scheduleRender(true);
+      ui.demoAuthed = false;
+      ui.guest = false;
+      writeDemoGuest(false);
+      ui.authModal = true;
+      renderModal();
     },
     "auth-screen": () => {
       ui.guest = false;
@@ -4119,13 +4856,17 @@
       scheduleRender(true);
     },
     "auth-logout": async () => {
+      if (IS_ADMIN_SITE && EGE.views.admin && typeof EGE.views.admin.logout === "function") {
+        await EGE.views.admin.logout();
+        return;
+      }
       try { await backendReq("/api/auth/logout", { method: "POST" }); } catch (e) { /* выходим локально в любом случае */ }
       store.user = null; store.uid = null; store.me = null; store.telegramBinding = null;
       store.error = null; store.confirmed = false; store.stale = false;
-      ui.demoAuthed = false; ui.pendingBookingAfterAuth = null; ui.authPrompt = ""; ui.tgLinkDeepUrl = "";
+      ui.demoAuthed = false; ui.pendingBookingAfterAuth = null; ui.pendingViewAfterAuth = null; ui.authPrompt = ""; ui.tgLinkDeepUrl = "";
       cloud.db = null; ai.fn = null; ai.state = "off";
       if (_pp().stopCvResendTimer) _pp().stopCvResendTimer();
-      ui.guest = false; writeDemoGuest(false); ui.authModal = false; ui.contactVerifyModal = null; ui.cardBindModal = null; ui.filterModal = false; ui.quiz = null;
+      ui.guest = false; writeDemoGuest(false); ui.authModal = false; ui.workspaceOnboardingModal = false; ui.workspaceOnboardingDismissed = false; ui.contactVerifyModal = null; ui.cardBindModal = null; ui.filterModal = false; ui.quiz = null;
       clearActiveQuiz();
       clearQueues();
       if (EGE.views.tutorCabinet && typeof EGE.views.tutorCabinet.resetSession === "function") {
@@ -4210,11 +4951,11 @@
       } catch (e) { /* игнор */ }
       store.user = null; store.uid = null; store.me = null; store.docs = {}; store.telegramBinding = null;
       store.error = null; store.confirmed = false; store.stale = false;
-      ui.demoAuthed = false; ui.pendingBookingAfterAuth = null; ui.authPrompt = ""; ui.tgLinkDeepUrl = "";
+      ui.demoAuthed = false; ui.pendingBookingAfterAuth = null; ui.pendingViewAfterAuth = null; ui.authPrompt = ""; ui.tgLinkDeepUrl = "";
       ui.market = null; ui.notifications = [];
       cloud.db = null; ai.fn = null; ai.state = "off";
       if (_pp().stopCvResendTimer) _pp().stopCvResendTimer();
-      ui.guest = false; writeDemoGuest(false); ui.authModal = false; ui.contactVerifyModal = null; ui.cardBindModal = null; ui.filterModal = false; ui.quiz = null;
+      ui.guest = false; writeDemoGuest(false); ui.authModal = false; ui.workspaceOnboardingModal = false; ui.workspaceOnboardingDismissed = false; ui.contactVerifyModal = null; ui.cardBindModal = null; ui.filterModal = false; ui.quiz = null;
       clearActiveQuiz();
       clearQueues();
       if (EGE.views.tutorCabinet && typeof EGE.views.tutorCabinet.resetSession === "function") {
@@ -4257,7 +4998,31 @@
     if (code === "invalid_code") return "Неверный код подтверждения. Проверьте сообщение в WhatsApp или Telegram.";
     if (code === "otp_expired") return "Срок действия кода истёк. Запроси код повторно.";
     if (code === "otp_attempts") return "Слишком много неверных попыток. Запроси новый код.";
+    if (code === "phone_already_linked") return "Этот номер телефона уже привязан к другому аккаунту. Войди по этому номеру или укажи другой.";
+    if (code === "phone_verification_required") return "Для завершения регистрации нужно указать номер телефона.";
     return (e && e.message) || "Не получилось войти. Попробуй ещё раз.";
+  }
+  function syncAccountPhoneWithServer(rawPhone, country) {
+    if (!store.backend || !store.user || !rawPhone) return;
+    const parsed = formatPhoneForCountry(rawPhone, country || "RU");
+    if (!parsed || !parsed.valid) return;
+    const nextDigits = String(parsed.formatted || "").replace(/\D+/g, "");
+    const curDigits = String((store.user && store.user.phone) || "").replace(/\D+/g, "");
+    const nextRu = (parsed.country && parsed.country.code === "RU" && nextDigits.length === 11 && nextDigits.startsWith("8")) ? ("7" + nextDigits.slice(1)) : nextDigits;
+    const curRu = (curDigits.length === 11 && curDigits.startsWith("8")) ? ("7" + curDigits.slice(1)) : curDigits;
+    if (store.user.phoneVerified && nextRu && nextRu === curRu) return;
+    backendReq("/api/auth/phone/save", {
+      method: "POST",
+      body: JSON.stringify({
+        phone: parsed.formatted || rawPhone,
+        country: (parsed.country && parsed.country.code) || country || "RU"
+      })
+    }).then((res) => {
+      if (res && res.user && store.user) Object.assign(store.user, res.user);
+      scheduleRender(false);
+    }).catch((e) => {
+      toast(authErrorText(e));
+    });
   }
   async function submitFeedbackForm(kind) {
     const isCoop = kind === "cooperation";
@@ -4429,6 +5194,7 @@
         targets,
         exams
       });
+      if (cleanPhone) syncAccountPhoneWithServer(cleanPhone, phoneCountry);
       ui.prepSetupOpen = false;
       clearDrafts("pf.");
       const saveBtn = form && typeof form.querySelector === "function" ? form.querySelector('button[type="submit"]') : null;
@@ -4480,9 +5246,27 @@
         pfPatch.grade = String(pickAccVal("pf.grade", "grade", curProf.grade || "")).trim().slice(0, 48);
         pfPatch.goal = String(pickAccVal("pf.goal", "goal", curProf.goal || "")).trim().slice(0, 200);
         if (fe.telegram) pfPatch.telegram = cleanTg;
+        const rawSel = Array.isArray(ui.drafts["pf.subjects"]) && ui.drafts["pf.subjects"].length ? ui.drafts["pf.subjects"] : curProf.subjects;
+        const cleanSel = rawSel.map((id) => String(id || "").trim()).filter((id, i, a) => id && STUDY_SUBJ_MAP[id] && a.indexOf(id) === i);
+        const subjects = cleanSel.length ? cleanSel : SUBJECT_META.map((s) => s.id);
+        const targets = {}, exams = {};
+        ALL_STUDY_SUBJECTS.forEach((s) => {
+          const fbT = curProf.targets[s.id] != null ? curProf.targets[s.id] : (s.target || 80);
+          targets[s.id] = clampInt(draft("pf.t." + s.id, fbT), 0, 100, fbT);
+          const fbE = curProf.exams[s.id] || s.examDate || "";
+          const d = draft("pf.e." + s.id, fbE);
+          exams[s.id] = validISO(d) ? d : fbE;
+        });
+        pfPatch.subjects = subjects;
+        pfPatch.targets = targets;
+        pfPatch.exams = exams;
+        pfPatch.prepSetupPending = false;
+        ui.prepSetupOpen = false;
       }
       patchDoc("profile", pfPatch);
       if (store.user) store.user.displayName = name;
+      if (ui.role !== "tutor" && cleanStudentPhone) syncAccountPhoneWithServer(cleanStudentPhone, phoneCountry);
+      else if (ui.role === "tutor" && cleanPhone) syncAccountPhoneWithServer(cleanPhone, phoneCountry);
 
       if (ui.role === "tutor" && tcMod && typeof tcMod.tState === "function") {
         const st = tcMod.tState();
@@ -4556,7 +5340,9 @@
       if (a.busy) return;
       const reg = a.tab === "register";
       const val = (name, key) => String(form && form.elements && form.elements[name] ? form.elements[name].value : draft(key, ""));
-      const ch = normalizeOtpCh(a.channel);
+      const availCh = availableOtpChannels();
+      const rawCh = normalizeOtpCh(a.channel);
+      const ch = availCh.includes(rawCh) ? rawCh : (availCh[0] || "wa");
       const chName = otpChName(ch);
       const pfSt = ui.phoneFields && ui.phoneFields["auth-phone"];
       const curCountry = (pfSt && pfSt.country) || draft("auth.phoneCountry", "RU") || "RU";
@@ -4566,8 +5352,8 @@
       if (!ui.drafts) ui.drafts = {};
       ui.drafts["auth.phone"] = parsed.formatted || rawPhone;
       ui.drafts["auth.phoneCountry"] = parsed.country.code;
-      const inviteCode = reg ? val("invite", "auth.invite").trim() : "";
-      const migEl = reg && form && form.elements ? form.elements.migrate : null;
+      const inviteCode = val("invite", "auth.invite").trim();
+      const migEl = form && form.elements ? form.elements.migrate : null;
       const doMigrate = !!(migEl && migEl.checked);
       if (!parsed.valid) {
         a.error = `Введи корректный номер телефона (${parsed.country.name}) для получения кода в ${chName}.`;
@@ -4576,31 +5362,9 @@
         return;
       }
       if (!store.backend) {
-        const localCode = isDevDemoMode() ? "4829" : "";
-        ui.authModal = false;
-        a.error = "";
-        openContactVerifyModal({
-          step: "otp",
-          contact: parsed.formatted,
-          country: parsed.country.code,
-          channel: ch,
-          expectedCode: localCode,
-          authMode: reg ? "register" : "login",
-          authProvider: "phone",
-          inviteCode,
-          doMigrate,
-          required: true,
-          fromPhoneAuth: true
-        });
-        notifySide(
-          `Код в ${chName} · Вектор`,
-          localCode ? `Отправили код ${localCode} в ваш ${chName} на ${parsed.formatted}` : `Отправили 4-значный код в ваш ${chName} на ${parsed.formatted}`,
-          { inbox: true }
-        );
-        if (typeof document !== "undefined" && typeof document.getElementById === "function") {
-          const d0 = document.getElementById("cv-d0");
-          if (d0 && typeof d0.focus === "function") d0.focus();
-        }
+        a.error = "Сервер авторизации недоступен. Обновите страницу и попробуйте снова.";
+        if (ui.authModal) renderModal();
+        else scheduleRender();
         return;
       }
       a.busy = true; a.error = "";
@@ -4613,11 +5377,11 @@
             country: parsed.country.code,
             channel: ch,
             mode: reg ? "register" : "login",
+            role: ui.role === "tutor" ? "tutor" : "student",
             inviteCode
           })
         });
-        if (res && typeof res.demoMode === "boolean") store.demoMode = res.demoMode;
-        const code = (res && typeof res.demoCode === "string" && res.demoCode) ? res.demoCode : "";
+        const code = "";
         const phoneOut = (res && res.phone) || parsed.formatted;
         const deliveredCh = (res && res.deliveredChannel) ? normalizeOtpCh(res.deliveredChannel) : ch;
         const deliveredName = otpChName(deliveredCh);
@@ -4625,12 +5389,34 @@
         a.busy = false;
         a.error = "";
         ui.authModal = false;
+        if (res && res.botAuthRequired && res.botAuthToken && res.botAuthDeepLink) {
+          openContactVerifyModal({
+            step: "tg-bot",
+            contact: phoneOut,
+            country: parsed.country.code,
+            channel: "tg",
+            deliveredChannel: "tg",
+            botAuthToken: res.botAuthToken,
+            botAuthDeepLink: res.botAuthDeepLink,
+            botUsername: res.botUsername || store.telegramBotUsername || "",
+            botAuthStatus: "pending",
+            authMode: reg ? "register" : "login",
+            authProvider: "telegram",
+            inviteCode,
+            doMigrate,
+            required: true,
+            fromPhoneAuth: true
+          });
+          launchTgBotAuthPolling(res.botAuthToken);
+          return;
+        }
         openContactVerifyModal({
           step: "otp",
           contact: phoneOut,
           country: parsed.country.code,
           channel: deliveredCh,
           deliveredChannel: deliveredCh,
+          deliveredViaBot: !!(res && res.deliveredViaBot),
           fallbackUsed,
           deliveryProvider: (res && res.deliveryProvider) || null,
           expectedCode: code,
@@ -4841,14 +5627,73 @@
       cv.country = parsed.country.code;
       cv.contact = parsed.formatted || raw;
       cv.countryMenuOpen = false;
+      const isDirectSave = Boolean(store.backend && store.user && !cv.fromPhoneAuth && !cv.fromSocialDemo);
       let ch = normalizeOtpCh(cv.channel);
       let chName = otpChName(ch);
       if (!parsed.valid) {
-        cv.error = `Введите корректный номер телефона (${parsed.country.name}) для получения кода (${chName}).`;
+        cv.error = isDirectSave
+          ? `Введите корректный номер телефона (${parsed.country.name}).`
+          : `Введите корректный номер телефона (${parsed.country.name}) для получения кода (${chName}).`;
         renderModal();
         return;
       }
-      if (store.backend && !store.user) {
+      if (isDirectSave) {
+        cv.busy = true;
+        cv.error = "";
+        renderModal();
+        try {
+          const saveRes = await backendReq("/api/auth/phone/save", {
+            method: "POST",
+            body: JSON.stringify({
+              phone: cv.contact,
+              country: cv.country || "RU"
+            })
+          });
+          ui.guest = false;
+          writeDemoGuest(false);
+          await loadBackendSession(saveRes.user);
+          clearDrafts("auth."); clearDrafts("pf."); clearDrafts("ob.");
+          mkt().verifiedContact = {
+            channel: "direct",
+            app: "Телефон",
+            country: cv.country || "RU",
+            value: (saveRes && saveRes.phone) || cv.contact,
+            verifiedAt: Date.now()
+          };
+          saveMkt();
+          const hadDoc = Boolean(store.docs && store.docs.profile);
+          const pendingFlag = hadDoc ? Boolean(store.docs.profile.prepSetupPending) : true;
+          patchDoc("profile", {
+            contactVerified: true,
+            phone: (saveRes && saveRes.phone) || cv.contact,
+            phoneCountry: cv.country || "RU",
+            messengerContact: (saveRes && saveRes.phone) || cv.contact,
+            messengerApp: "Телефон",
+            prepSetupPending: pendingFlag
+          });
+          cv.busy = false;
+          if (_pp().stopCvResendTimer) _pp().stopCvResendTimer();
+          ui.contactVerifyModal = null;
+          ui.authModal = false;
+          ui.auth.error = "";
+          const subName = saveRes && saveRes.subscription && saveRes.subscription.planName;
+          notifySide(
+            subName ? `Номер сохранён · Тариф «${subName}» активен` : "Номер телефона сохранён",
+            `Телефон ${(saveRes && saveRes.phone) || cv.contact} привязан к аккаунту`
+          );
+          if (!resumePendingAfterAuth()) {
+            if (ui.view !== "market") applyPostAuthView();
+            renderModal();
+            scheduleRender(true);
+          }
+        } catch (e) {
+          cv.busy = false;
+          cv.error = authErrorText(e);
+          renderModal();
+        }
+        return;
+      }
+      if (store.backend) {
         cv.busy = true;
         cv.error = "";
         renderModal();
@@ -4863,11 +5708,25 @@
               inviteCode: cv.inviteCode || ""
             })
           });
-          if (res && typeof res.demoMode === "boolean") store.demoMode = res.demoMode;
-          cv.expectedCode = (res && typeof res.demoCode === "string" && res.demoCode) ? res.demoCode : "";
+          if (res && res.botAuthRequired && res.botAuthToken && res.botAuthDeepLink) {
+            cv.busy = false;
+            cv.step = "tg-bot";
+            cv.channel = "tg";
+            cv.deliveredChannel = "tg";
+            cv.botAuthToken = res.botAuthToken;
+            cv.botAuthDeepLink = res.botAuthDeepLink;
+            cv.botUsername = res.botUsername || store.telegramBotUsername || "";
+            cv.botAuthStatus = "pending";
+            cv.error = "";
+            renderModal();
+            launchTgBotAuthPolling(res.botAuthToken);
+            return;
+          }
+          cv.expectedCode = "";
           if (res && res.deliveredChannel) ch = normalizeOtpCh(res.deliveredChannel);
           cv.channel = ch;
           cv.deliveredChannel = ch;
+          cv.deliveredViaBot = !!(res && res.deliveredViaBot);
           cv.fallbackUsed = !!(res && res.fallbackUsed);
           cv.deliveryProvider = (res && res.deliveryProvider) || null;
           chName = otpChName(ch);
@@ -4878,8 +5737,10 @@
           renderModal();
           return;
         }
-      } else if (!cv.expectedCode) {
-        cv.expectedCode = isDevDemoMode() ? "4829" : "";
+      } else {
+        cv.error = "Не удалось отправить код без соединения с сервером.";
+        renderModal();
+        return;
       }
       cv.step = "otp";
       cv.digits = ["", "", "", ""];
@@ -4913,7 +5774,8 @@
         renderModal();
         return;
       }
-      if (store.backend && !store.user) {
+      const wasAnon = !store.user;
+      if (store.backend) {
         cv.busy = true;
         cv.error = "";
         renderModal();
@@ -4931,14 +5793,14 @@
             })
           });
           let migrated = 0;
-          if (cv.doMigrate) {
+          if (wasAnon && cv.doMigrate) {
             try { migrated = await migrateLocalDocsToServer(); } catch (e) { /* загрузим аккаунт в любом случае */ }
           }
-          clearQueues();
+          if (wasAnon) clearQueues();
           ui.guest = false;
           writeDemoGuest(false);
-          const hadPending = !!ui.pendingBookingAfterAuth;
-          if (!hadPending && ui.view !== "market") applyPostAuthView();
+          const hadPending = Boolean(ui.pendingBookingAfterAuth || ui.pendingViewAfterAuth);
+          if (wasAnon && !hadPending && ui.view !== "market") applyPostAuthView();
           await loadBackendSession(verifyRes.user);
           clearDrafts("auth."); clearDrafts("pf."); clearDrafts("ob.");
           mkt().verifiedContact = {
@@ -4978,59 +5840,9 @@
           return;
         }
       }
-      if (!cv.expectedCode && !isDevDemoMode()) {
-        cv.error = "Не удалось проверить код без соединения с сервером.";
-        renderModal();
-        return;
-      }
-      if (code !== String(cv.expectedCode || "4829")) {
-        cv.error = `Неверный код подтверждения. Проверьте сообщение в ${chName} и попробуйте снова.`;
-        renderModal();
-        return;
-      }
-      if ((cv.fromSocialDemo || cv.fromPhoneAuth || cv.fromGoogleDemo || cv.fromGithubDemo) && !store.user) {
-        const cleanDigits = String(cv.contact || "").replace(/\D+/g, "");
-        const suf = cleanDigits.slice(-4) || "user";
-        store.user = {
-          id: `${prov}-local-${cleanDigits || suf}`,
-          username: prov === "google" ? "google_user" : prov === "github" ? "github_user" : prov === "telegram" ? "tg_user" : ("u_" + suf),
-          displayName: prov === "google" ? "Аккаунт Google" : prov === "github" ? "Аккаунт GitHub" : prov === "telegram" ? "Аккаунт Telegram" : cv.contact,
-          authProvider: prov
-        };
-        ui.demoAuthed = true;
-        ui.guest = false;
-      }
-      mkt().verifiedContact = {
-        channel: ch,
-        app: chName,
-        country: cv.country || "RU",
-        value: cv.contact,
-        verifiedAt: Date.now()
-      };
-      saveMkt();
-      if (store.backend && store.user) {
-        const hadDoc = Boolean(store.docs && store.docs.profile);
-        const pendingFlag = hadDoc ? Boolean(store.docs.profile.prepSetupPending) : true;
-        patchDoc("profile", {
-          contactVerified: true,
-          phone: cv.contact,
-          phoneCountry: cv.country || "RU",
-          messengerContact: cv.contact,
-          messengerApp: chName,
-          prepSetupPending: pendingFlag
-        });
-      }
-      if (_pp().stopCvResendTimer) _pp().stopCvResendTimer();
-      ui.contactVerifyModal = null;
-      ui.authModal = false;
-      ui.auth.error = "";
-      clearDrafts("auth.");
-      notifySide("Номер подтверждён", `Телефон ${cv.contact} (${chName}) привязан к аккаунту`);
-      if (!resumePendingAfterAuth()) {
-        if (ui.view !== "market") applyPostAuthView();
-        renderModal();
-        scheduleRender(true);
-      }
+      cv.error = "Не удалось проверить код без соединения с сервером.";
+      renderModal();
+      return;
     },
     "bal-custom": (form) => {
       const st = mkt();
@@ -5073,6 +5885,11 @@
           pendingBooking: isTutorDep ? null : (bm.pendingBooking || null),
           mode: isTutorDep ? "tutor" : "student"
         });
+        return;
+      }
+      if (store.backend && !isDemoPaymentsAllowed()) {
+        bm.error = "Онлайн-оплата временно недоступна: платёжный шлюз (СБП / карта РФ) ещё не подключён. Пополнение возможно после подключения эквайринга или через администратора.";
+        renderModal();
         return;
       }
       if (method === "card" && !cards.length) {
@@ -5323,16 +6140,24 @@
   }
 
   function dismissActiveModal() {
+    if (EGE.views.admin && typeof EGE.views.admin.dismissModal === "function" && EGE.views.admin.dismissModal()) {
+      return true;
+    }
     if (ui.contactVerifyModal) {
-      if (ui.contactVerifyModal.fromSocialDemo || ui.contactVerifyModal.fromPhoneAuth || ui.contactVerifyModal.fromGoogleDemo || !ui.contactVerifyModal.required) {
+      const mustVerifyUser = Boolean(
+        store.user && _pp().needsMandatoryPhoneVerification && _pp().needsMandatoryPhoneVerification(store.user)
+      );
+      if (!mustVerifyUser && (ui.contactVerifyModal.fromSocialDemo || ui.contactVerifyModal.fromPhoneAuth || ui.contactVerifyModal.fromGoogleDemo || ui.contactVerifyModal.fromGithubDemo || !ui.contactVerifyModal.required)) {
         if (_pp().stopCvResendTimer) _pp().stopCvResendTimer();
-        const backToAuth = Boolean(ui.contactVerifyModal.fromSocialDemo || ui.contactVerifyModal.fromPhoneAuth || ui.contactVerifyModal.fromGoogleDemo);
+        const backToAuth = Boolean(ui.contactVerifyModal.fromSocialDemo || ui.contactVerifyModal.fromPhoneAuth || ui.contactVerifyModal.fromGoogleDemo || ui.contactVerifyModal.fromGithubDemo);
         ui.contactVerifyModal = null;
         if (backToAuth) ui.authModal = true;
         renderModal();
         return true;
       }
-      ui.contactVerifyModal.error = "Обязательный шаг: подтвердите номер телефона кодом из WhatsApp или Telegram.";
+      ui.contactVerifyModal.error = (store.backend && store.user && !ui.contactVerifyModal.fromPhoneAuth && !ui.contactVerifyModal.fromSocialDemo)
+        ? "Обязательный шаг: укажите и сохраните номер телефона."
+        : "Обязательный шаг: подтвердите номер телефона кодом из WhatsApp, SMS или Telegram.";
       renderModal();
       return false;
     }
@@ -5341,7 +6166,13 @@
       renderModal();
       return true;
     }
-    ui.bug = null; ui.notifModal = false; ui.cookieModal = null; ui.booking = null; ui.reviewsModal = null; ui.reviewModal = null; ui.disputeModal = null; ui.authModal = false; ui.authPrompt = ""; ui.pendingBookingAfterAuth = null; ui.filterModal = false; ui.filterSubjExpanded = false; ui.filterSubjQ = ""; ui.bbModal = false; ui.tutorApplyModal = false; ui.coopModal = false; ui.coop = null; ui.balanceModal = null; ui.payoutModal = null; ui.tutorContactModal = null;
+    if (ui.workspaceOnboardingModal) {
+      ui.workspaceOnboardingModal = false;
+      ui.workspaceOnboardingDismissed = true;
+      renderModal();
+      return true;
+    }
+    ui.bug = null; ui.notifModal = false; ui.cookieModal = null; ui.booking = null; ui.reviewsModal = null; ui.reviewModal = null; ui.disputeModal = null; ui.authModal = false; ui.authPrompt = ""; ui.pendingBookingAfterAuth = null; ui.pendingViewAfterAuth = null; ui.filterModal = false; ui.filterSubjExpanded = false; ui.filterSubjQ = ""; ui.bbModal = false; ui.tutorApplyModal = false; ui.coopModal = false; ui.coop = null; ui.balanceModal = null; ui.payoutModal = null; ui.tutorContactModal = null;
     renderModal();
     renderCookieBanner();
     return true;
@@ -5582,6 +6413,9 @@
     if (el && el.dataset && el.dataset.hwInput && EGE.views.homeworkReview && typeof EGE.views.homeworkReview.handleInput === "function") {
       if (EGE.views.homeworkReview.handleInput(el)) return;
     }
+    if (el && el.dataset && el.dataset.admInput && EGE.views.admin && typeof EGE.views.admin.handleInput === "function") {
+      if (EGE.views.admin.handleInput(el)) return;
+    }
     if (el && el.dataset && el.dataset.tcPayout && ui.payoutModal) {
       const k = el.dataset.tcPayout;
       if (k === "phone" || k === "card") {
@@ -5637,15 +6471,6 @@
       return;
     }
     if (el.id === "subj-q") { ui.subjQ = el.value; scheduleRender(); return; }
-    if (el.id === "guide-q") { ui.guideQ = el.value; scheduleRender(); return; }
-    if (el.id === "crs-input" || el.id === "crs-self-text" || el.id === "crs-code-editor" || (el.dataset && el.dataset.crsInput)) {
-      if (EGE.views.courses && typeof EGE.views.courses.onInput === "function") EGE.views.courses.onInput(el.value, el.id, el.dataset);
-      return;
-    }
-    if (el.id === "crs-topic-q") {
-      if (EGE.views.courses && typeof EGE.views.courses.onTopicSearch === "function") EGE.views.courses.onTopicSearch(el.value);
-      return;
-    }
     if (el.id === "mkt-q" || el.id === "mkt-q-modal") {
       if (typeof document !== "undefined" && document.body && document.body.classList && document.body.classList.contains("is-land-white")) {
         ui.landWhiteStage = true;
@@ -5871,9 +6696,6 @@
     if (el && el.dataset && (el.dataset.tcPhoto || el.dataset.tcIcsFile || el.dataset.tcDiplomaFile) && EGE.views.tutorCabinet && typeof EGE.views.tutorCabinet.handleFileInput === "function") {
       if (EGE.views.tutorCabinet.handleFileInput(el)) return;
     }
-    if (el && el.dataset && el.dataset.crsHwUpload === "1" && EGE.views.courses && typeof EGE.views.courses.handleFileInput === "function") {
-      if (EGE.views.courses.handleFileInput(el)) return;
-    }
     if (el && el.dataset && el.dataset.hwUpload === "1" && EGE.views.homeworkReview && typeof EGE.views.homeworkReview.handleFileInput === "function") {
       if (EGE.views.homeworkReview.handleFileInput(el)) return;
     }
@@ -5886,6 +6708,9 @@
     }
     if (el && el.dataset && el.dataset.hwInput && EGE.views.homeworkReview && typeof EGE.views.homeworkReview.handleInput === "function") {
       if (EGE.views.homeworkReview.handleInput(el)) return;
+    }
+    if (el && el.dataset && el.dataset.admChange && EGE.views.admin && typeof EGE.views.admin.handleChange === "function") {
+      if (EGE.views.admin.handleChange(el)) return;
     }
     if (el && el.dataset && el.dataset.tcPayout && ui.payoutModal) {
       const k = el.dataset.tcPayout;
@@ -6059,7 +6884,7 @@
       e.preventDefault();
       return;
     }
-    if (e.key === "Escape" && (ui.bug || ui.notifModal || ui.cookieModal || ui.booking || ui.reviewsModal || ui.reviewModal || ui.disputeModal || ui.authModal || ui.contactVerifyModal || ui.cardBindModal || ui.filterModal || ui.bbModal || ui.tutorApplyModal || ui.coopModal || ui.balanceModal || ui.payoutModal)) {
+    if (e.key === "Escape" && (ui.bug || ui.notifModal || ui.cookieModal || ui.booking || ui.reviewsModal || ui.reviewModal || ui.disputeModal || ui.authModal || ui.workspaceOnboardingModal || ui.contactVerifyModal || ui.cardBindModal || ui.filterModal || ui.bbModal || ui.tutorApplyModal || ui.coopModal || ui.balanceModal || ui.payoutModal)) {
       e.preventDefault();
       dismissActiveModal();
       return;
@@ -6085,7 +6910,7 @@
       return;
     }
     if (ui.bug || ui.notifModal || ui.booking || ui.authModal || ui.contactVerifyModal || ui.cardBindModal || ui.filterModal || ui.bbModal || ui.tutorApplyModal || ui.coopModal || ui.balanceModal || ui.payoutModal || ui.tutorContactModal) return;
-    if (e.target && e.target.id === "ta-chat-input" && EGE.views.teacherAgent && typeof EGE.views.teacherAgent.onKeyDown === "function" && EGE.views.teacherAgent.onKeyDown(e)) return;
+    if (((e.target && e.target.id === "ta-chat-input") || (ui.view === "teacher-agent" && e.key === "Escape")) && EGE.views.teacherAgent && typeof EGE.views.teacherAgent.onKeyDown === "function" && EGE.views.teacherAgent.onKeyDown(e)) return;
     if (e.target && e.target.id === "chat-input" && e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendChat(ui.chat.draft); return; }
     if (ui.view !== "quiz" || !ui.quiz || ui.quiz.done || e.ctrlKey || e.metaKey || e.altKey) return;
     if (e.target && e.target.id === "self-text") return; // в поле развёрнутого ответа Enter — перенос строки
@@ -6201,8 +7026,8 @@
     getThemeMode: () => themeMode, go, hash, heroMotionMeta, localNotice, markPlanPrep,
     minutesByDay, mistakeQs, mkt, mocks, needsPrepSetup, nextExam, notifySide, patchDoc, patchHeroMotionDOM,
     patchSavingsDOM, phoneFieldHTML, planDoc, planItems, profile, prog, pushNotification, clearNotificationsForThread, questionAttemptBreakdown, renderModal,
-    isUserAuthenticated, requireAuthForBid, isDevDemoMode, selectedStudySubjects, selectedContentSubjects,
-    replaceDoc, saveActiveQuiz, saveMkt, scheduleRender, sessions, staleNotice, startServerTopup, stepBtn,
+    isUserAuthenticated, requireAuthForBid, isDevDemoMode, isDemoPaymentsAllowed, selectedStudySubjects, selectedContentSubjects,
+    replaceDoc, saveActiveQuiz, saveMkt, scheduleRender, sessions, staleNotice, startServerTopup, stopSbpQrPoll, checkSbpQrIntent, simulateSbpQrSandbox, stepBtn,
     stopMotionTimers, store, subjSelect, subjectAccuracy, subjectReadCount, subjectStats,
     tile, toast, todoItem, topicRef, topicStats, totals, ui, updateBookingModalLive, writeHash, renderMiniChatDock
   };
@@ -6211,6 +7036,7 @@
       TDATA,
       store,
       isDevDemoMode,
+      isDemoPaymentsAllowed,
       backendReq,
       ui,
       mkt,
@@ -6239,10 +7065,6 @@
   }
   EGE.views.trainer.configure(appCtx);
   EGE.views.trainer.registerActions(ACTIONS);
-  if (EGE.views.courses) {
-    EGE.views.courses.configure(appCtx);
-    EGE.views.courses.registerActions(ACTIONS);
-  }
   EGE.views.essayGuide.configure(appCtx);
   EGE.views.essayGuide.registerActions(ACTIONS);
   EGE.views.progress.configure(appCtx);
@@ -6261,9 +7083,51 @@
     EGE.views.homeworkReview.configure(appCtx);
     EGE.views.homeworkReview.registerActions(ACTIONS);
   }
+  if (EGE.views.admin) {
+    EGE.views.admin.configure({
+      ui,
+      store,
+      toast,
+      scheduleRender,
+      renderModal,
+      effectiveDark,
+      onAdminAuthenticated: async (res) => {
+        try {
+          const me = (res && res.user) ? { user: res.user } : await backendReq("/api/me");
+          if (me && me.user) {
+            await loadBackendSession(me.user);
+            if (!ADMIN_VIEWS.includes(ui.view) && !["teacher-agent", "cabinet"].includes(ui.view)) {
+              ui.view = "admin-overview";
+              writeHash();
+            }
+          }
+        } catch (e) {
+          store.ready = true;
+          scheduleRender();
+        }
+      },
+      onAdminLoggedOut: async () => {
+        store.user = null;
+        store.uid = null;
+        store.me = null;
+        store.telegramBinding = null;
+        store.error = null;
+        store.confirmed = false;
+        store.stale = false;
+        cloud.db = null;
+        ai.fn = null;
+        ai.state = "off";
+        clearQueues();
+        ui.view = "admin-overview";
+        scheduleRender(true);
+      }
+    });
+    EGE.views.admin.registerActions(ACTIONS);
+    EGE.views.admin.registerForms(FORMS);
+  }
   if (EGE.realtime && typeof EGE.realtime.onEvent === "function") {
     EGE.realtime.onEvent((evt) => {
-      if (evt && (evt.eventType === "chat.message" || evt.eventType === "chat.read" || evt.eventType === "market.telemost.updated") && EGE.views.messenger && typeof EGE.views.messenger.onRealtimeEvent === "function") {
+      if (evt && (evt.eventType === "chat.message" || evt.eventType === "chat.read" || evt.eventType === "market.telemost.updated" || evt.eventType === "support.message") && EGE.views.messenger && typeof EGE.views.messenger.onRealtimeEvent === "function") {
         EGE.views.messenger.onRealtimeEvent(evt);
       }
     });

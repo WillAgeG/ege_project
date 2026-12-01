@@ -5,8 +5,7 @@ import re
 import secrets
 from typing import Any
 
-from databases.sqlite.common import StorageError, User, hash_token
-from databases.sqlite.telegram import _norm_tg_phone
+from databases.common import StorageError, User, _norm_tg_phone, hash_token
 from .schema import _iso_utc, _row_to_user, _utc_now
 
 
@@ -69,7 +68,7 @@ class PgTelegramMixin:
     def get_user_by_id(self, user_id: int) -> User | None:
         with self._pool.connection() as conn:
             row = conn.execute(
-                "SELECT id, username, display_name, email, avatar_url, auth_provider, role FROM oltp.users WHERE id = %s",
+                "SELECT id, username, display_name, email, avatar_url, auth_provider, role, roles, phone, contact_verified FROM oltp.users WHERE id = %s",
                 (int(user_id),),
             ).fetchone()
         return _row_to_user(row) if row else None
@@ -208,6 +207,36 @@ class PgTelegramMixin:
             if id_row:
                 return str(id_row["chat_id"])
         return None
+
+    def find_user_by_phone(self, phone_digits: str) -> User | None:
+        clean = _norm_tg_phone(phone_digits)
+        if not clean:
+            return None
+        with self._pool.connection() as conn:
+            row = conn.execute(
+                """
+                SELECT u.id, u.username, u.display_name, u.email, u.avatar_url, u.auth_provider, u.role, u.roles, u.phone, u.contact_verified
+                FROM oltp.user_identities ui
+                JOIN oltp.users u ON u.id = ui.user_id
+                WHERE ui.provider IN ('phone', 'telegram') AND ui.provider_subject = %s
+                ORDER BY CASE WHEN 'admin' = ANY(COALESCE(u.roles, ARRAY[]::text[])) OR LOWER(COALESCE(u.role, '')) = 'admin' THEN 0 ELSE 1 END, u.id ASC
+                LIMIT 1
+                """,
+                (f"phone:{clean}",),
+            ).fetchone()
+            if not row:
+                row = conn.execute(
+                    """
+                    SELECT u.id, u.username, u.display_name, u.email, u.avatar_url, u.auth_provider, u.role, u.roles, u.phone, u.contact_verified
+                    FROM oltp.telegram_bindings tb
+                    JOIN oltp.users u ON u.id = tb.user_id
+                    WHERE tb.phone_digits = %s AND tb.user_id IS NOT NULL
+                    ORDER BY CASE WHEN 'admin' = ANY(COALESCE(u.roles, ARRAY[]::text[])) OR LOWER(COALESCE(u.role, '')) = 'admin' THEN 0 ELSE 1 END, tb.updated_at DESC
+                    LIMIT 1
+                    """,
+                    (clean,),
+                ).fetchone()
+        return _row_to_user(row) if row else None
 
     def find_telegram_chat_for_tutor(self, tutor_id: str) -> str | None:
         tid = str(tutor_id or "").strip()

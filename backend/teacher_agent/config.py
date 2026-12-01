@@ -9,6 +9,7 @@ import sys
 from typing import Any
 
 from ..config import ROOT_DIR
+from ..llm_gateway import normalize_new_api_v1_base, parse_api_keys_csv
 
 
 @dataclass(frozen=True)
@@ -27,6 +28,7 @@ class ModelEndpointSpec:
     thinking_levels: tuple[str, ...] = ()
     default_effort: str = ""
     context_window: int = 128_000
+    via_gateway: bool = False
 
     def to_public_dict(self) -> dict[str, Any]:
         return {
@@ -45,7 +47,7 @@ class ModelEndpointSpec:
 
 @dataclass(frozen=True)
 class TeacherAgentConfig:
-    """Настройки подключения к шлюзам LLM и изолированного хранилища стенда."""
+    """Настройки подключения к шлюзам LLM и PostgreSQL-хранилищу стенда."""
 
     api_key: str | None
     base_url: str
@@ -53,7 +55,8 @@ class TeacherAgentConfig:
     timeout_sec: float
     stand_now_iso: str
     tz_name: str
-    db_path: Path
+    database_url: str
+    data_dir: Path
     presentations_dir: Path
     asr_model: str = "GigaChat/GigaASR"
     tts_model: str = "GigaChat/SaluteSpeech"
@@ -64,10 +67,28 @@ class TeacherAgentConfig:
     model_specs: tuple[ModelEndpointSpec, ...] = ()
     default_model_id: str = "gigachat3"
     enforce_subscriptions: bool = False
+    gemini_api_key: str | None = None
+    gemini_api_keys: tuple[str, ...] = ()
+    gemini_decision_model: str = "gemini-decision-1"
+    gemini_decision_enabled: bool = True
+    gemini_asr_model: str = "gemini-3.5-transcribe"
+    gemini_tts_model: str = "gemini-3.8-flash-tts"
+    gemini_tts_voice: str = "Kore"
+    new_api_base_url: str | None = None
+    new_api_api_key: str | None = None
+    new_api_admin_token: str | None = None
+    new_api_user_id: str = "1"
+    new_api_retry_attempts: int = 2
+    new_api_alert_min_healthy_ratio: float = 0.15
 
     @property
     def enabled(self) -> bool:
-        return bool(self.api_key or self.model_specs)
+        return bool(self.api_key or self.model_specs or self.new_api_api_key)
+
+    @property
+    def effective_gemini_keys(self) -> tuple[str, ...]:
+        """Возвращает объединённый список Gemini-ключей (без дублей) для Decision 1 и мультиключевого пула."""
+        return parse_api_keys_csv(*self.gemini_api_keys, self.gemini_api_key)
 
     def resolve_model_spec(self, model_id: str | None = None) -> ModelEndpointSpec | None:
         clean = str(model_id or "").strip()
@@ -155,16 +176,28 @@ def _env_or_dotenv(name: str, dotenv: dict[str, str] | None = None) -> str:
     return ""
 
 
-def resolve_teacher_agent_db_path(settings: Any = None, dotenv: dict[str, str] | None = None) -> Path:
-    explicit = _env_or_dotenv("TEACHER_AGENT_DB_PATH", dotenv)
+def resolve_teacher_agent_data_dir(settings: Any = None, dotenv: dict[str, str] | None = None) -> Path:
+    explicit = _env_or_dotenv("TEACHER_AGENT_DATA_DIR", dotenv)
     if explicit:
         return Path(explicit)
-    if settings is not None and getattr(settings, "db_path", None):
-        return Path(settings.db_path).parent / "teacher_agent.db"
+    if settings is not None and getattr(settings, "data_dir", None):
+        return Path(settings.data_dir)
     vol = _env_or_dotenv("RAILWAY_VOLUME_MOUNT_PATH", dotenv)
     if vol:
-        return Path(vol) / "teacher_agent.db"
-    return ROOT_DIR / ".local_data" / "teacher_agent.db"
+        return Path(vol)
+    return ROOT_DIR / ".local_data"
+
+
+def resolve_teacher_agent_database_url(settings: Any = None, dotenv: dict[str, str] | None = None) -> str:
+    explicit = _env_or_dotenv("TEACHER_AGENT_DATABASE_URL", dotenv)
+    if explicit:
+        return explicit
+    if settings is not None and getattr(settings, "database_url", None):
+        return str(settings.database_url).strip()
+    env_url = _env_or_dotenv("DATABASE_URL", dotenv)
+    if env_url:
+        return env_url
+    return ""
 
 
 def load_teacher_agent_config(settings: Any = None) -> TeacherAgentConfig:
@@ -188,19 +221,76 @@ def load_teacher_agent_config(settings: Any = None) -> TeacherAgentConfig:
     gigachat_enabled_raw = _env_or_dotenv("GIGACHAT_ENABLED", dotenv).strip().lower()
     gigachat_enabled = gigachat_enabled_raw not in {"0", "false", "no", "off"}
 
+    gigachat_via_new_api_raw = _env_or_dotenv("GIGACHAT_VIA_NEW_API", dotenv).strip().lower()
+    gigachat_via_new_api = gigachat_via_new_api_raw in {"1", "true", "yes", "on"}
+
+    new_api_base = normalize_new_api_v1_base(_env_or_dotenv("NEW_API_BASE_URL", dotenv))
+    new_api_key = (
+        _env_or_dotenv("NEW_API_API_KEY", dotenv)
+        or _env_or_dotenv("NEW_API_KEY", dotenv)
+        or None
+    )
+    new_api_admin_token = _env_or_dotenv("NEW_API_ADMIN_TOKEN", dotenv) or None
+    new_api_user_id = _env_or_dotenv("NEW_API_USER_ID", dotenv) or "1"
+    try:
+        new_api_retry_attempts = max(0, min(5, int(_env_or_dotenv("NEW_API_RETRY_ATTEMPTS", dotenv) or "2")))
+    except ValueError:
+        new_api_retry_attempts = 2
+    try:
+        new_api_alert_ratio = max(0.01, min(0.9, float(_env_or_dotenv("NEW_API_ALERT_MIN_HEALTHY_RATIO", dotenv) or "0.15")))
+    except ValueError:
+        new_api_alert_ratio = 0.15
+    new_api_extra_models = parse_api_keys_csv(_env_or_dotenv("NEW_API_MODELS", dotenv))
+    new_api_enabled = bool(new_api_base and new_api_key)
+
     onekey_key = _env_or_dotenv("ONEKEY_API_KEY", dotenv) or None
     onekey_base = (_env_or_dotenv("ONEKEY_BASE_URL", dotenv) or "https://api.onekey-ai.lol/v1").rstrip("/")
 
-    gemini_key = _env_or_dotenv("GEMINI_API_KEY", dotenv) or None
+    gemini_api_keys = parse_api_keys_csv(
+        _env_or_dotenv("GEMINI_DECISION_API_KEYS", dotenv),
+        _env_or_dotenv("GEMINI_API_KEYS", dotenv),
+        _env_or_dotenv("GEMINI_API_KEY", dotenv),
+    )
+    gemini_key = gemini_api_keys[0] if gemini_api_keys else None
     gemini_base = (
         _env_or_dotenv("GEMINI_OPENAI_BASE_URL", dotenv)
         or "https://generativelanguage.googleapis.com/v1beta/openai"
     ).rstrip("/")
     gemini_emb_explicit = _env_or_dotenv("GEMINI_EMBEDDINGS_MODEL", dotenv)
-    gemini_emb_model = gemini_emb_explicit or "gemini-embedding-001"
+    gemini_emb_model = gemini_emb_explicit or "gemini-embedding-2"
+    gemini_asr_model = _env_or_dotenv("GEMINI_ASR_MODEL", dotenv) or "gemini-3.5-transcribe"
+    gemini_tts_model = _env_or_dotenv("GEMINI_TTS_MODEL", dotenv) or "gemini-3.8-flash-tts"
+    gemini_tts_voice = _env_or_dotenv("GEMINI_TTS_VOICE", dotenv) or "Kore"
+    in_pytest = bool("pytest" in sys.modules or os.environ.get("PYTEST_CURRENT_TEST"))
+    gemini_decision_model = _env_or_dotenv("GEMINI_DECISION_MODEL", dotenv) or "gemini-decision-1"
+    gemini_dec_raw = _env_or_dotenv("GEMINI_DECISION_ENABLED", dotenv).strip().lower()
+    if gemini_dec_raw in {"1", "true", "yes", "on"}:
+        gemini_decision_enabled = True
+    elif gemini_dec_raw in {"0", "false", "no", "off"}:
+        gemini_decision_enabled = False
+    else:
+        gemini_decision_enabled = not in_pytest
 
     specs: list[ModelEndpointSpec] = []
-    if gigachat_key and gigachat_enabled:
+    if gigachat_enabled and (gigachat_via_new_api and new_api_enabled):
+        specs.append(
+            ModelEndpointSpec(
+                id="gigachat3",
+                name="GigaChat 3",
+                sub="10B-A1.8B",
+                badge="Бесплатно",
+                provider="gigachat",
+                api_model=gigachat_model,
+                base_url=new_api_base or gigachat_base,
+                api_key=new_api_key or "",
+                tone="emerald",
+                thinking_levels=(),
+                default_effort="",
+                context_window=128_000,
+                via_gateway=True,
+            )
+        )
+    elif gigachat_key and gigachat_enabled:
         specs.append(
             ModelEndpointSpec(
                 id="gigachat3",
@@ -215,25 +305,37 @@ def load_teacher_agent_config(settings: Any = None) -> TeacherAgentConfig:
                 thinking_levels=(),
                 default_effort="",
                 context_window=128_000,
+                via_gateway=False,
             )
         )
 
-    if onekey_key:
-        _std_levels = ("Low", "Medium", "High")
-        _mid_levels = ("Low", "Medium", "High", "XHigh")
-        _full_levels = ("Low", "Medium", "High", "XHigh", "Max")
-        onekey_catalog = (
-            ("deepseek-v4-pro", "DeepSeek V4 Pro", "Pro", "", "deepseek", "emerald", _std_levels, "Medium", 1_000_000),
-            ("deepseek-flash", "DeepSeek Flash", "Быстрая", "", "deepseek", "emerald", _std_levels, "Low", 128_000),
-            ("claude-fable-5-2", "Claude Fable 5.2", "Anthropic", "", "anthropic", "amber", _full_levels, "High", 1_000_000),
-            ("claude-sonnet-5-5", "Claude Sonnet 5.5", "Anthropic", "", "anthropic", "amber", _mid_levels, "Medium", 1_000_000),
-            ("claude-opus-5-5", "Claude Opus 5.5", "Anthropic", "", "anthropic", "amber", _full_levels, "High", 1_000_000),
-            ("claude-haiku-5-5", "Claude Haiku 5.5", "Быстрая", "", "anthropic", "amber", _std_levels, "Low", 200_000),
-            ("gpt-6-astra", "GPT-6 Astra", "OpenAI", "", "openai", "blue", _full_levels, "High", 1_000_000),
-            ("gpt-6.1-sol", "GPT-6.1 Sol", "OpenAI", "", "openai", "blue", _mid_levels, "Medium", 400_000),
-            ("gpt-6-luna", "GPT-6 Luna", "OpenAI", "", "openai", "blue", _std_levels, "Low", 272_000),
-        )
-        for mid, name, sub, badge, prov, tone, t_levels, def_eff, ctx_win in onekey_catalog:
+    _std_levels = ("Low", "Medium", "High")
+    _mid_levels = ("Low", "Medium", "High", "XHigh")
+    _full_levels = ("Low", "Medium", "High", "XHigh", "Max")
+    _gem_levels = ("Low", "Medium", "High")
+    onekey_catalog = (
+        ("deepseek-v4-pro", "DeepSeek V4 Pro", "Pro", "", "deepseek", "emerald", _std_levels, "Medium", 1_000_000),
+        ("deepseek-flash", "DeepSeek Flash", "Быстрая", "", "deepseek", "emerald", _std_levels, "Low", 128_000),
+        ("claude-fable-5-2", "Claude Fable 5.2", "Anthropic", "", "anthropic", "amber", _full_levels, "High", 1_000_000),
+        ("claude-sonnet-5-5", "Claude Sonnet 5.5", "Anthropic", "", "anthropic", "amber", _mid_levels, "Medium", 1_000_000),
+        ("claude-opus-5-5", "Claude Opus 5.5", "Anthropic", "", "anthropic", "amber", _full_levels, "High", 1_000_000),
+        ("claude-haiku-5-5", "Claude Haiku 5.5", "Быстрая", "", "anthropic", "amber", _std_levels, "Low", 200_000),
+        ("gpt-6-astra", "GPT-6 Astra", "OpenAI", "", "openai", "blue", _full_levels, "High", 1_000_000),
+        ("gpt-6.1-sol", "GPT-6.1 Sol", "OpenAI", "", "openai", "blue", _mid_levels, "Medium", 400_000),
+        ("gpt-6-luna", "GPT-6 Luna", "OpenAI", "", "openai", "blue", _std_levels, "Low", 272_000),
+    )
+    gemini_catalog = (
+        ("gemini-3.6-flash", "Gemini 3.6 Flash", "Google", "", "gemini", "violet", _gem_levels, "Medium", 1_000_000),
+        ("gemini-3.5-flash", "Gemini 3.5 Flash", "Google", "", "gemini", "violet", _gem_levels, "Low", 1_000_000),
+        ("gemini-3.5-flash-lite", "Gemini 3.5 Flash Lite", "Google", "", "gemini", "violet", _gem_levels, "Low", 1_000_000),
+        ("gemini-3.1-flash-lite", "Gemini 3.1 Flash Lite", "Google", "", "gemini", "violet", _gem_levels, "Low", 1_000_000),
+        ("gemini-3-flash-preview", "Gemini 3 Flash", "Google", "", "gemini", "violet", _gem_levels, "Medium", 1_000_000),
+        ("gemma-4-31b-it", "Gemma 4 31B", "Google Open", "", "gemini", "violet", (), "", 128_000),
+    )
+
+    if new_api_enabled:
+        assert new_api_base is not None and new_api_key is not None
+        for mid, name, sub, badge, prov, tone, t_levels, def_eff, ctx_win in onekey_catalog + gemini_catalog:
             specs.append(
                 ModelEndpointSpec(
                     id=mid,
@@ -242,44 +344,80 @@ def load_teacher_agent_config(settings: Any = None) -> TeacherAgentConfig:
                     badge=badge,
                     provider=prov,
                     api_model=mid,
-                    base_url=onekey_base,
-                    api_key=onekey_key,
+                    base_url=new_api_base,
+                    api_key=new_api_key,
                     tone=tone,
                     thinking_levels=t_levels,
                     default_effort=def_eff,
                     context_window=ctx_win,
+                    via_gateway=True,
                 )
             )
-
-    if gemini_key:
-        _gem_levels = ("Low", "Medium", "High")
-        gemini_catalog = (
-            ("gemini-3.5-flash-lite", "Gemini 3.5 Flash Lite", "Google", "", "gemini", "violet", _gem_levels, "Low", 1_000_000),
-            ("gemini-3.1-flash-lite", "Gemini 3.1 Flash Lite", "Google", "", "gemini", "violet", _gem_levels, "Low", 1_000_000),
-            ("gemini-3-flash-preview", "Gemini 3 Flash", "Google", "", "gemini", "violet", _gem_levels, "Medium", 1_000_000),
-        )
-        for mid, name, sub, badge, prov, tone, t_levels, def_eff, ctx_win in gemini_catalog:
+        known_ids = {s.id for s in specs}
+        for extra_mid in new_api_extra_models:
+            if extra_mid in known_ids:
+                continue
+            known_ids.add(extra_mid)
             specs.append(
                 ModelEndpointSpec(
-                    id=mid,
-                    name=name,
-                    sub=sub,
-                    badge=badge,
-                    provider=prov,
-                    api_model=mid,
-                    base_url=gemini_base,
-                    api_key=gemini_key,
-                    tone=tone,
-                    thinking_levels=t_levels,
-                    default_effort=def_eff,
-                    context_window=ctx_win,
+                    id=extra_mid,
+                    name=extra_mid,
+                    sub="New-API",
+                    badge="",
+                    provider="openai",
+                    api_model=extra_mid,
+                    base_url=new_api_base,
+                    api_key=new_api_key,
+                    tone="blue",
+                    thinking_levels=_std_levels,
+                    default_effort="Medium",
+                    context_window=128_000,
+                    via_gateway=True,
                 )
             )
+    else:
+        if onekey_key:
+            for mid, name, sub, badge, prov, tone, t_levels, def_eff, ctx_win in onekey_catalog:
+                specs.append(
+                    ModelEndpointSpec(
+                        id=mid,
+                        name=name,
+                        sub=sub,
+                        badge=badge,
+                        provider=prov,
+                        api_model=mid,
+                        base_url=onekey_base,
+                        api_key=onekey_key,
+                        tone=tone,
+                        thinking_levels=t_levels,
+                        default_effort=def_eff,
+                        context_window=ctx_win,
+                    )
+                )
+
+        if gemini_key:
+            for mid, name, sub, badge, prov, tone, t_levels, def_eff, ctx_win in gemini_catalog:
+                specs.append(
+                    ModelEndpointSpec(
+                        id=mid,
+                        name=name,
+                        sub=sub,
+                        badge=badge,
+                        provider=prov,
+                        api_model=mid,
+                        base_url=gemini_base,
+                        api_key=gemini_key,
+                        tone=tone,
+                        thinking_levels=t_levels,
+                        default_effort=def_eff,
+                        context_window=ctx_win,
+                    )
+                )
 
     default_model_id = specs[0].id if specs else "gigachat3"
-    use_external_primary = bool(specs and (not gigachat_enabled or not gigachat_key))
-    api_key = specs[0].api_key if use_external_primary else gigachat_key
-    base_url = specs[0].base_url if use_external_primary else gigachat_base
+    use_external_primary = bool(specs and (not gigachat_enabled or (not gigachat_key and not (gigachat_via_new_api and new_api_enabled))))
+    api_key = specs[0].api_key if use_external_primary else (new_api_key if (gigachat_via_new_api and new_api_enabled) else gigachat_key)
+    base_url = specs[0].base_url if use_external_primary else (new_api_base if (gigachat_via_new_api and new_api_enabled) else gigachat_base)
     model = specs[0].api_model if use_external_primary else gigachat_model
 
     stand_now_iso = _env_or_dotenv("TEACHER_AGENT_NOW", dotenv) or "2026-12-02T08:00:00+09:00"
@@ -311,7 +449,6 @@ def load_teacher_agent_config(settings: Any = None) -> TeacherAgentConfig:
         embeddings_model = gemini_emb_model
 
     enforce_raw = _env_or_dotenv("TA_ENFORCE_SUBSCRIPTION", dotenv).strip().lower()
-    in_pytest = bool("pytest" in sys.modules or os.environ.get("PYTEST_CURRENT_TEST"))
     if enforce_raw in {"1", "true", "yes", "on"}:
         enforce_subscriptions = True
     elif enforce_raw in {"0", "false", "no", "off"}:
@@ -319,7 +456,8 @@ def load_teacher_agent_config(settings: Any = None) -> TeacherAgentConfig:
     else:
         enforce_subscriptions = not in_pytest
 
-    db_path = resolve_teacher_agent_db_path(settings, dotenv)
+    data_dir = resolve_teacher_agent_data_dir(settings, dotenv)
+    database_url = resolve_teacher_agent_database_url(settings, dotenv)
     return TeacherAgentConfig(
         api_key=api_key,
         base_url=base_url,
@@ -327,8 +465,9 @@ def load_teacher_agent_config(settings: Any = None) -> TeacherAgentConfig:
         timeout_sec=_float_env("CONTEST_GIGACHAT_TIMEOUT_SEC", 45.0, dotenv),
         stand_now_iso=stand_now_iso,
         tz_name="Asia/Yakutsk",
-        db_path=db_path,
-        presentations_dir=db_path.parent / "teacher_presentations",
+        database_url=database_url,
+        data_dir=data_dir,
+        presentations_dir=data_dir / "teacher_presentations",
         asr_model=asr_model,
         tts_model=tts_model,
         tts_voice=tts_voice,
@@ -338,4 +477,17 @@ def load_teacher_agent_config(settings: Any = None) -> TeacherAgentConfig:
         model_specs=tuple(specs),
         default_model_id=default_model_id,
         enforce_subscriptions=enforce_subscriptions,
+        gemini_api_key=gemini_key,
+        gemini_api_keys=gemini_api_keys,
+        gemini_decision_model=gemini_decision_model,
+        gemini_decision_enabled=gemini_decision_enabled,
+        gemini_asr_model=gemini_asr_model,
+        gemini_tts_model=gemini_tts_model,
+        gemini_tts_voice=gemini_tts_voice,
+        new_api_base_url=new_api_base,
+        new_api_api_key=new_api_key,
+        new_api_admin_token=new_api_admin_token,
+        new_api_user_id=new_api_user_id,
+        new_api_retry_attempts=new_api_retry_attempts,
+        new_api_alert_min_healthy_ratio=new_api_alert_ratio,
     )

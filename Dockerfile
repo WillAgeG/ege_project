@@ -19,17 +19,21 @@ FROM python:3.13-slim
 WORKDIR /app
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends openssl postgresql-client \
+    && apt-get install -y --no-install-recommends openssl postgresql-client ffmpeg fonts-dejavu-core fonts-liberation \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 vektor \
     && useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin vektor \
-    && mkdir -p /data \
+    && mkdir -p /data /app/.dsh-cache \
     && chown -R vektor:vektor /app /data
+
+ENV DSH_RESOURCE_CACHE=/app/.dsh-cache
 
 COPY --from=rustic-fetcher /usr/local/bin/rustic /usr/local/bin/rustic
 
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt \
+    && python -c "from deepseek_harness_runtime import download_office; download_office()" \
+    && chown -R vektor:vektor /app/.dsh-cache
 
 COPY --chown=vektor:vektor ux-ui ./ux-ui
 COPY --chown=vektor:vektor frontend ./frontend

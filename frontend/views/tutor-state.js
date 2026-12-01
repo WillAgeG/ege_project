@@ -169,7 +169,7 @@
     bio: "Экспертная подготовка без шаблонов: разбираем задания ФИПИ, ловушки второй части и пишем пробники на 85+.",
     card: "2200 7004 8210 4419",
     bank: "АЭБ (Алмазэргиэнбанк)",
-    icsUrl: "/api/calendar/anna-sokolova.ics"
+    icsUrl: ""
   };
   const DEMO_SLOTS = {
     "1": ["14:00", "16:00", "19:00"],
@@ -184,7 +184,7 @@
 
   let _ctx = {};
   let _cache = null;
-  let _demoMode = !(root.EGE_HOST && root.EGE_HOST.demoMode === false);
+  let _demoMode = false;
   let _inFlightHydrate = null;
   let _countdownTimer = null;
   let _rtUnsub = null;
@@ -374,21 +374,17 @@
   }
 
   function isDevDemoMode() {
-    if (_demoMode === false) return false;
-    if (typeof _ctx.isDevDemoMode === "function" && !_ctx.isDevDemoMode()) return false;
-    const st = _ctx && _ctx.store;
-    if (st && st.demoMode === false) return false;
-    if (root.EGE_HOST && root.EGE_HOST.demoMode === false) return false;
-    return true;
+    return false;
   }
 
   function setDemoMode(enabled) {
-    _demoMode = !!enabled;
-    if (!_demoMode && _cache) {
+    void enabled;
+    _demoMode = false;
+    if (_cache) {
       sanitizeProdState(_cache);
       saveState();
     }
-    return _demoMode;
+    return false;
   }
 
   function formatPhone(raw) {

@@ -2,84 +2,161 @@
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
-MCP_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
-    {
-        "name": "get_schedule",
-        "title": "Расписание преподавателя",
-        "description": (
-            "Получить расписание занятий, рабочие дела и планы преподавателя на произвольный период: "
-            "сегодня, завтра, вчера, позавчера, послезавтра, любую дату (date_from/date_to), неделю, две недели, "
-            "месяц, следующий/прошлый месяц, через год, через много лет или сразу несколько дат (ranges). "
-            "Все фильтры опциональны: для конкретных дат и относительных сдвигов передавай date_from и date_to (YYYY-MM-DD) с period='custom', "
-            "про сегодня — period='today', про завтра — period='tomorrow', на месяц — period='month', на следующий месяц — period='next_month', "
-            "для общих запросов («покажи расписание», «мои дела покаж», «на эту и следующую неделю») — period='two_weeks'. "
-            "Никогда не отвечай «я не могу видеть ваши дела» без вызова этого инструмента."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "period": {
-                    "type": "string",
-                    "enum": ["two_weeks", "today", "tomorrow", "week", "month", "next_month", "next", "all", "custom"],
-                    "description": "Период: two_weeks (эта и следующая неделя), today, tomorrow, week, month, next_month, next, all или custom при указании date_from/date_to/ranges.",
-                },
-                "date_iso": {
-                    "type": "string",
-                    "description": "Опциональная точная дата YYYY-MM-DD.",
-                },
-                "date_from": {
-                    "type": "string",
-                    "description": "Опциональная начальная дата периода YYYY-MM-DD.",
-                },
-                "date_to": {
-                    "type": "string",
-                    "description": "Опциональная конечная дата периода YYYY-MM-DD.",
-                },
-                "range_label": {
-                    "type": "string",
-                    "description": "Человекочитаемый заголовок периода (например «Вчера», «Через 38 лет», «Ноябрь 2026»).",
-                },
-                "ranges": {
-                    "type": "array",
-                    "description": "Список нескольких временных интервалов для составных вопросов («сегодня, завтра, через год, через 38 лет»).",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "date_from": {"type": "string"},
-                            "date_to": {"type": "string"},
-                            "label": {"type": "string"},
-                            "range_label": {"type": "string"},
-                            "horizon": {"type": "string"},
-                            "empty_message": {"type": "string"},
-                            "allow_weekly_mirror": {"type": "boolean"},
-                            "out_of_range": {"type": "boolean"},
-                        },
-                    },
-                },
-                "course": {
-                    "type": "string",
-                    "description": "Фильтр по названию или ID курса.",
-                },
-                "group": {
-                    "type": "string",
-                    "description": "Фильтр по учебной группе (например ИС-21, ПИ-22).",
+from .mcp_resources import (
+    list_mcp_resource_templates,
+    list_mcp_resources,
+    read_mcp_resource,
+)
+
+_SCHEDULE_INPUT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "period": {
+            "type": "string",
+            "enum": ["two_weeks", "today", "tomorrow", "week", "month", "next_month", "next", "all", "custom"],
+            "description": "Период: two_weeks (эта и следующая неделя), today, tomorrow, week, month, next_month, next, all или custom при указании date_from/date_to/ranges.",
+        },
+        "date_iso": {
+            "type": "string",
+            "description": "Опциональная точная дата YYYY-MM-DD.",
+        },
+        "date_from": {
+            "type": "string",
+            "description": "Опциональная начальная дата периода YYYY-MM-DD.",
+        },
+        "date_to": {
+            "type": "string",
+            "description": "Опциональная конечная дата периода YYYY-MM-DD.",
+        },
+        "range_label": {
+            "type": "string",
+            "description": "Человекочитаемый заголовок периода (например «Вчера», «Через 38 лет», «Ноябрь 2026»).",
+        },
+        "ranges": {
+            "type": "array",
+            "description": "Список нескольких временных интервалов для составных вопросов («сегодня, завтра, через год, через 38 лет»).",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "date_from": {"type": "string"},
+                    "date_to": {"type": "string"},
+                    "label": {"type": "string"},
+                    "range_label": {"type": "string"},
+                    "horizon": {"type": "string"},
+                    "empty_message": {"type": "string"},
+                    "allow_weekly_mirror": {"type": "boolean"},
+                    "out_of_range": {"type": "boolean"},
                 },
             },
         },
+        "course": {
+            "type": "string",
+            "description": "Фильтр по названию или ID курса.",
+        },
+        "group": {
+            "type": "string",
+            "description": "Фильтр по учебной группе (например ИС-21, ПИ-22).",
+        },
+    },
+}
+
+MCP_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
+    {
+        "name": "get_current_time",
+        "title": "Текущее локальное время",
+        "description": (
+            "Возвращает точное текущее локальное время (HH:MM), часовой пояс, смещение UTC и текущую дату "
+            "(data-only: НЕ выводит карточку календаря). Используй на вопросы «сколько сейчас времени», "
+            "«который час», «какое время», «какая сегодня дата»."
+        ),
+        "inputSchema": {"type": "object", "properties": {}},
         "annotations": {
             "readOnlyHint": True,
             "destructiveHint": False,
+            "category": "time_data",
+            "uiSurface": None,
+            "commandAlias": None,
+        },
+    },
+    {
+        "name": "get_schedule",
+        "title": "Прочитать расписание (только данные)",
+        "description": (
+            "Читает данные расписания занятий в фоне (data-only: НЕ выводит виджет календаря в чат). "
+            "Используй, чтобы тихо узнать длительность пары, группу или аудиторию перед подготовкой плана, "
+            "объявления или презентации. Если преподаватель просит ПОКАЗАТЬ расписание/календарь — используй `show_schedule_card`."
+        ),
+        "inputSchema": _SCHEDULE_INPUT_SCHEMA,
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "category": "schedule_data",
+            "uiSurface": None,
+            "commandAlias": None,
+        },
+    },
+    {
+        "name": "show_schedule_card",
+        "title": "Показать карточку расписания",
+        "description": (
+            "Получить расписание занятий, рабочие дела и планы преподавателя и ПОКАЗАТЬ интерактивную карточку "
+            "календаря в чате: сегодня, завтра, вчера, позавчера, послезавтра, любую дату (date_from/date_to), неделю, "
+            "две недели, месяц, следующий/прошлый месяц, через год, через много лет или сразу несколько дат (ranges)."
+        ),
+        "inputSchema": _SCHEDULE_INPUT_SCHEMA,
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "category": "schedule_ui",
+            "uiSurface": "schedule",
             "commandAlias": "@расписание",
         },
     },
     {
         "name": "search_course",
-        "title": "Поиск требований и материалов по курсам и кафедре",
+        "title": "Поиск материалов курса (только данные)",
         "description": (
-            "Умный поиск по методическим материалам и требованиям своих курсов и опубликованных курсов кафедры "
-            "с точными ссылками на документ и раздел (и условным предложением дополнить курс при наличии пробела)."
+            "Ищет методические указания, форматы сдачи, шкалы и критерии в курсах и кафедре в фоне "
+            "(data-only: НЕ выводит поисковую карточку и не предлагает дополнять курс). "
+            "Используй как опору перед подготовкой плана, слайдов, PDF или проверкой ДЗ. "
+            "Если преподаватель просит ПОКАЗАТЬ требования или материалы — используй `show_course_requirements`."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Поисковый запрос (тема, JOIN, требования к практике, дедлайн и т.п.).",
+                },
+                "course": {
+                    "type": "string",
+                    "description": "ID или название курса (если уже уточнён).",
+                },
+                "scope": {
+                    "type": "string",
+                    "enum": ["department", "own", "all"],
+                    "description": "Область поиска: department (свои курсы и кафедра, по умолчанию), own (только свои), all.",
+                },
+            },
+            "required": ["query"],
+        },
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "category": "course_data",
+            "uiSurface": None,
+            "commandAlias": None,
+        },
+    },
+    {
+        "name": "show_course_requirements",
+        "title": "Показать требования и материалы курса",
+        "description": (
+            "Поиск по методическим материалам и требованиям своих курсов и кафедры с выводом карточки требований, "
+            "источников и (при необходимости) предложением дополнить курс."
         ),
         "inputSchema": {
             "type": "object",
@@ -99,7 +176,7 @@ MCP_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
                 },
                 "include_proposal": {
                     "type": "boolean",
-                    "description": "Включить умный расчёт предложения дополнить собственный курс.",
+                    "description": "Включить предложение дополнить собственный курс при пробеле в программе.",
                 },
             },
             "required": ["query"],
@@ -107,16 +184,19 @@ MCP_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
         "annotations": {
             "readOnlyHint": True,
             "destructiveHint": False,
+            "category": "course_ui",
+            "uiSurface": "search",
             "commandAlias": "@поиск",
         },
     },
     {
         "name": "prepare_assignment_proposal",
-        "title": "Подготовка практики / задания с выбором курса",
+        "title": "Подготовка адаптивного плана практики и ДЗ с выбором курса",
         "description": (
-            "Подготовить практику, лабораторную или задание по теме для группы и предложить варианты размещения: "
-            "создать новый курс или дополнить один из собственных курсов (выбор курса, модуля и новой/существующей темы). "
-            "Ничего не записывает в БД до явного подтверждения преподавателя."
+            "Подготовить адаптивный план практики/занятия или задание по теме для группы на основе твоего плана "
+            "(длительность duration_min, произвольный список тем topics[] с реальными задачами, примерами кода/SQL, "
+            "мини-тестами и таймингом, плюс опциональное домашнее задание homework) и предложить варианты размещения: "
+            "создать новый курс или дополнить один из собственных курсов. Ничего не записывает в БД до подтверждения преподавателя."
         ),
         "inputSchema": {
             "type": "object",
@@ -140,37 +220,127 @@ MCP_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
                         "конкретный курс; не передавай сюда тему занятия вроде JOIN."
                     ),
                 },
+                "duration_min": {
+                    "type": "integer",
+                    "description": (
+                        "Целевая длительность занятия в минутах (например 45, 90, 120, 180 — подбирай адаптивно под запрос "
+                        "и сложность темы, по умолчанию 90 мин для стандартной пары)."
+                    ),
+                },
+                "topics": {
+                    "type": "array",
+                    "description": (
+                        "Адаптивный список тем/этапов занятия (произвольное число тем под длительность и материал). "
+                        "Каждая тема содержит реальный разбор, задачи, примеры кода/SQL и при необходимости мини-тесты."
+                    ),
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "title": {"type": "string", "description": "Название темы/этапа."},
+                            "minutes": {"type": "integer", "description": "Длительность этапа в минутах."},
+                            "summary": {"type": "string", "description": "Краткая цель или описание этапа."},
+                            "content_md": {
+                                "type": "string",
+                                "description": (
+                                    "Подробный учебный материал и задания в Markdown: постановка задач, схемы, "
+                                    "реальные примеры кода/SQL в ``` блоках, разбор граничных случаев."
+                                ),
+                            },
+                            "quiz": {
+                                "type": "array",
+                                "description": "Опциональные мини-тесты или вопросы самопроверки по этой теме.",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "title": {"type": "string"},
+                                        "qtype": {"type": "string", "description": "single, multi, input или self"},
+                                        "prompt": {"type": "string", "description": "Текст вопроса или задания."},
+                                        "options": {
+                                            "type": "array",
+                                            "items": {"type": "string"},
+                                            "description": "Варианты ответа для single/multi.",
+                                        },
+                                        "answer": {"description": "Индекс (single), список индексов (multi) или эталонный ответ (input)."},
+                                        "explain": {"type": "string", "description": "Пояснение правильного ответа."},
+                                    },
+                                },
+                            },
+                            "steps": {
+                                "type": "array",
+                                "description": "Опциональный явный список шагов (theory, practice, test) внутри темы.",
+                                "items": {"type": "object"},
+                            },
+                        },
+                        "required": ["title"],
+                    },
+                },
+                "homework": {
+                    "type": "object",
+                    "description": (
+                        "Опциональный черновик домашнего задания (не передавай, если преподаватель не просил ДЗ или оно не требуется). "
+                        "При передаче добавляется отдельной темой с критериями."
+                    ),
+                    "properties": {
+                        "title": {"type": "string", "description": "Название ДЗ."},
+                        "content_md": {"type": "string", "description": "Подробная формулировка ДЗ и заданий в Markdown."},
+                        "deliverable_format": {"type": "string", "description": "Формат сдачи (например SQL-файл .sql и пояснение)."},
+                        "rubric": {
+                            "type": "array",
+                            "description": "Критерии оценивания ДЗ.",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "name": {"type": "string"},
+                                    "maxPoints": {"type": "integer"},
+                                },
+                            },
+                        },
+                        "rubric_text": {"type": "string", "description": "Текстовая сводка критериев (если не передан rubric[])."},
+                        "deadline": {"type": "string", "description": "Опциональный срок сдачи (YYYY-MM-DD или текст)."},
+                        "hidden": {"type": "boolean", "description": "Скрыть ли тему-черновик от студентов до публикации (по умолчанию true)."},
+                    },
+                },
+                "save_as_draft": {
+                    "type": "boolean",
+                    "description": "Также сохранить план как черновик в базе (только в режиме «Работа», опционально).",
+                },
             },
-            "required": ["query"],
+            "required": ["query", "duration_min", "topics"],
         },
         "annotations": {
             "readOnlyHint": True,
             "destructiveHint": False,
+            "category": "assignment",
+            "uiSurface": "course_proposal",
             "commandAlias": "@задание",
         },
     },
     {
-        "name": "prepare_publish_assignment",
-        "title": "Подготовка публикации задания из памяти или скрытых тем",
+        "name": "prepare_publish",
+        "title": "Подготовка публикации задания или предпросмотра",
         "description": (
-            "Ищет задание в памяти текущего чата для публикации группе; если в памяти не найдено — "
-            "предлагает выбрать собственный курс, модуль и скрытую тему/модуль, а при отсутствии скрытых "
-            "предлагает создать новое задание. Ничего не публикует без явного подтверждения преподавателя."
+            "Единый инструмент публикации: если передан `draft_id`, формирует предпросмотр публикации и токен подтверждения; "
+            "иначе ищет подготовленное задание в памяти чата или среди скрытых тем курса. Ничего не публикует без клика преподавателя."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "query": {"type": "string"},
+                "query": {"type": "string", "description": "Запрос на публикацию (если не передан draft_id)."},
+                "draft_id": {"type": "string", "description": "ID черновика для предпросмотра публикации (если есть активный черновик)."},
                 "group_name": {"type": "string"},
                 "course_id": {"type": "string"},
                 "module_id": {"type": "string"},
                 "topic_id": {"type": "string"},
+                "deadline": {"type": "string", "description": "Срок сдачи, например 06.12.2026 18:00."},
+                "content_md": {"type": "string", "description": "Обновлённый текст задания при правке перед публикацией."},
+                "title": {"type": "string", "description": "Заголовок задания."},
             },
-            "required": ["query"],
         },
         "annotations": {
             "readOnlyHint": True,
             "destructiveHint": False,
+            "category": "publish",
+            "uiSurface": "publish",
             "commandAlias": None,
         },
     },
@@ -196,6 +366,8 @@ MCP_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
         "annotations": {
             "readOnlyHint": True,
             "destructiveHint": False,
+            "category": "announcement",
+            "uiSurface": "announcement_proposal",
             "commandAlias": None,
         },
     },
@@ -219,23 +391,8 @@ MCP_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
         "annotations": {
             "readOnlyHint": False,
             "destructiveHint": False,
-            "commandAlias": None,
-        },
-    },
-    {
-        "name": "prepare_publish_preview",
-        "title": "Предпросмотр публикации",
-        "description": "Сформировать предпросмотр публикации (курс, группа, текст, срок) и токен подтверждения для преподавателя.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "draft_id": {"type": "string"},
-            },
-            "required": ["draft_id"],
-        },
-        "annotations": {
-            "readOnlyHint": False,
-            "destructiveHint": False,
+            "category": "draft",
+            "uiSurface": "draft",
             "commandAlias": None,
         },
     },
@@ -259,6 +416,51 @@ MCP_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
         "annotations": {
             "readOnlyHint": True,
             "destructiveHint": False,
+            "category": "export",
+            "uiSurface": "presentation",
+            "commandAlias": None,
+        },
+    },
+    {
+        "name": "export_pdf",
+        "title": "Сборка PDF-документа",
+        "description": (
+            "Собрать скачиваемый PDF-файл: произвольный документ, конспект, шпаргалку, резюме, контрольную работу, "
+            "отчёт или материалы темы/модуля курса с формулами LaTeX, таблицами и блоками кода. "
+            "Работает в режимах «Чат» и «Работа»."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "description": "Заголовок PDF-документа."},
+                "content_md": {
+                    "type": "string",
+                    "description": (
+                        "Полное структурированное содержимое в Markdown (заголовки, списки, таблицы, "
+                        "блоки кода ```lang, формулы $...$ и $$...$$). Необязательно только при экспорте темы/модуля курса по course_id."
+                    ),
+                },
+                "subtitle": {"type": "string", "description": "Подзаголовок или мета-описание под заголовком."},
+                "filename": {"type": "string", "description": "Имя выходного файла, например sql-join-cheatsheet.pdf."},
+                "tone": {
+                    "type": "string",
+                    "enum": ["blue", "emerald", "amber", "violet", "rose", "slate"],
+                    "description": "Цветовой акцент шапки документа.",
+                },
+                "course_id": {"type": "string", "description": "ID или название курса (при экспорте материалов курса в PDF)."},
+                "topic": {"type": "string", "description": "Название темы или модуля курса."},
+                "topic_id": {"type": "string"},
+                "module_id": {"type": "string"},
+                "scope_type": {"type": "string", "enum": ["topic", "module"]},
+                "include_answers": {"type": "boolean", "description": "Включить ключи ответов (для конспекта/теста курса)."},
+            },
+            "required": ["title"],
+        },
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "category": "export",
+            "uiSurface": "pdf",
             "commandAlias": None,
         },
     },
@@ -278,8 +480,10 @@ MCP_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
             "required": ["course_id", "assignment_query", "submission_text"],
         },
         "annotations": {
-            "readOnlyHint": False,
+            "readOnlyHint": True,
             "destructiveHint": False,
+            "category": "review",
+            "uiSurface": "review",
             "commandAlias": None,
         },
     },
@@ -301,6 +505,8 @@ MCP_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
         "annotations": {
             "readOnlyHint": True,
             "destructiveHint": False,
+            "category": "remote_gdrive",
+            "uiSurface": None,
             "commandAlias": "@gdrive",
         },
     },
@@ -321,6 +527,8 @@ MCP_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
         "annotations": {
             "readOnlyHint": True,
             "destructiveHint": False,
+            "category": "remote_gdrive",
+            "uiSurface": None,
             "commandAlias": "@gdrive",
         },
     },
@@ -341,6 +549,8 @@ MCP_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
         "annotations": {
             "readOnlyHint": True,
             "destructiveHint": False,
+            "category": "remote_github",
+            "uiSurface": None,
             "commandAlias": "@github",
         },
     },
@@ -362,7 +572,163 @@ MCP_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
         "annotations": {
             "readOnlyHint": True,
             "destructiveHint": False,
+            "category": "remote_github",
+            "uiSurface": None,
             "commandAlias": "@github",
+        },
+    },
+    {
+        "name": "create_scheduled_task",
+        "title": "Создать расписание (Cron / отложенный запуск)",
+        "description": (
+            "Создаёт постоянное серверное расписание или одноразовый отложенный запуск ИИ-агента "
+            "(переживает перезапуски сервера). Передай `cron_expr` из 5 полей (например `30 8 * * 1-5`) "
+            "для регулярного запуска или `delay_minutes` / `run_at_iso` для одноразового запуска."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "description": "Краткое понятное название расписания на русском."},
+                "prompt": {"type": "string", "description": "Подробная инструкция, которую агент выполнит в заданное время."},
+                "cron_expr": {"type": "string", "description": "5-полевое cron-выражение (`мин час день месяц дн_нед`), например `30 8 * * 1-5`."},
+                "delay_minutes": {"type": "integer", "description": "Задержка в минутах для одноразового отложенного запуска."},
+                "run_at_iso": {"type": "string", "description": "ISO дата/время одноразового запуска (если не заданы cron_expr и delay_minutes)."},
+                "tz_name": {"type": "string", "description": "Часовой пояс IANA (по умолчанию `Asia/Yakutsk`)."},
+                "project_id": {"type": "string", "description": "ID проекта «Работы» (опционально)."},
+            },
+            "required": ["title", "prompt"],
+        },
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "category": "automations",
+            "uiSurface": None,
+        },
+    },
+    {
+        "name": "list_scheduled_tasks",
+        "title": "Список расписаний (Cron)",
+        "description": "Возвращает настроенные серверные расписания и отложенные задачи преподавателя.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "active_only": {"type": "boolean", "description": "Показать только активные расписания."},
+            },
+        },
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "category": "automations",
+            "uiSurface": None,
+        },
+    },
+    {
+        "name": "update_scheduled_task",
+        "title": "Управление расписанием (Cron)",
+        "description": "Приостанавливает (`pause`), возобновляет (`resume`), обновляет (`update`), немедленно запускает (`run_now`) или удаляет (`delete`) расписание.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string", "description": "ID расписания (например `sched-...`)."},
+                "action": {
+                    "type": "string",
+                    "enum": ["pause", "resume", "update", "run_now", "delete"],
+                    "description": "Действие над расписанием.",
+                },
+                "title": {"type": "string"},
+                "prompt": {"type": "string"},
+                "cron_expr": {"type": "string"},
+                "tz_name": {"type": "string"},
+            },
+            "required": ["task_id", "action"],
+        },
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": True,
+            "category": "automations",
+            "uiSurface": None,
+        },
+    },
+    {
+        "name": "start_background_job",
+        "title": "Запустить фоновую задачу",
+        "description": (
+            "Ставит тяжёлую или длительную задачу в асинхронную фоновую очередь сервера Вектор "
+            "и сразу возвращает `jobId`. Результат сохраняется в БД и отдельной рабочей сессии."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "description": "Короткое название фоновой задачи."},
+                "prompt": {"type": "string", "description": "Полное задание для автономного выполнения в фоне."},
+                "project_id": {"type": "string", "description": "ID проекта «Работы» (опционально)."},
+                "model_id": {"type": "string", "description": "Модель (по умолчанию текущая/базовая)."},
+            },
+            "required": ["title", "prompt"],
+        },
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "category": "automations",
+            "uiSurface": None,
+        },
+    },
+    {
+        "name": "list_background_jobs",
+        "title": "Список фоновых задач",
+        "description": "Возвращает статус и сводку фоновых задач преподавателя.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "status": {
+                    "type": "string",
+                    "enum": ["queued", "running", "completed", "failed", "cancelled"],
+                    "description": "Фильтр по статусу (необязательно).",
+                },
+                "limit": {"type": "integer", "description": "Максимум записей (по умолчанию 20)."},
+            },
+        },
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "category": "automations",
+            "uiSurface": None,
+        },
+    },
+    {
+        "name": "get_background_job",
+        "title": "Статус и результат фоновой задачи",
+        "description": "Возвращает подробный статус, прогресс и итоговый текст/ошибку фоновой задачи по `job_id`.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_id": {"type": "string", "description": "ID фоновой задачи (`job-...`)."},
+            },
+            "required": ["job_id"],
+        },
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "category": "automations",
+            "uiSurface": None,
+        },
+    },
+    {
+        "name": "cancel_background_job",
+        "title": "Отменить фоновую задачу",
+        "description": "Останавливает выполняющуюся или стоящую в очереди фоновую задачу по `job_id`.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_id": {"type": "string", "description": "ID фоновой задачи (`job-...`)."},
+            },
+            "required": ["job_id"],
+        },
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": True,
+            "category": "automations",
+            "uiSurface": None,
         },
     },
 )
@@ -371,14 +737,23 @@ READ_ONLY_TOOL_NAMES: frozenset[str] = frozenset(
     t["name"] for t in MCP_TOOL_DEFINITIONS if bool((t.get("annotations") or {}).get("readOnlyHint"))
 )
 LLM_ALLOWED_TOOL_NAMES: frozenset[str] = frozenset(t["name"] for t in MCP_TOOL_DEFINITIONS)
+LEGACY_TOOL_ALIASES: frozenset[str] = frozenset({"prepare_publish_assignment", "prepare_publish_preview"})
+DISPATCH_ALLOWED_TOOL_NAMES: frozenset[str] = LLM_ALLOWED_TOOL_NAMES | LEGACY_TOOL_ALIASES
 
 
-def list_mcp_tools(agent_mode: str = "work") -> list[dict[str, Any]]:
-    """Возвращает каталог MCP-инструментов, разрешённых в текущем режиме ('chat' или 'work')."""
+def list_mcp_tools(
+    agent_mode: str = "work",
+    *,
+    allowed_names: set[str] | frozenset[str] | tuple[str, ...] | None = None,
+) -> list[dict[str, Any]]:
+    """Возвращает каталог MCP-инструментов с учётом режима ('chat'/'work') и динамического гейтинга."""
     eff_mode = "chat" if str(agent_mode or "").strip().lower() == "chat" else "work"
+    allow_set = set(allowed_names) if allowed_names is not None else None
     out: list[dict[str, Any]] = []
     for item in MCP_TOOL_DEFINITIONS:
         if eff_mode == "chat" and item["name"] not in READ_ONLY_TOOL_NAMES:
+            continue
+        if allow_set is not None and item["name"] not in allow_set:
             continue
         out.append({
             "name": item["name"],
@@ -390,7 +765,11 @@ def list_mcp_tools(agent_mode: str = "work") -> list[dict[str, Any]]:
     return out
 
 
-def build_openai_tool_schemas(agent_mode: str = "work") -> list[dict[str, Any]]:
+def build_openai_tool_schemas(
+    agent_mode: str = "work",
+    *,
+    allowed_names: set[str] | frozenset[str] | tuple[str, ...] | None = None,
+) -> list[dict[str, Any]]:
     """Преобразует MCP-реестр в OpenAI/GigaChat function-calling schemas."""
     return [
         {
@@ -401,7 +780,7 @@ def build_openai_tool_schemas(agent_mode: str = "work") -> list[dict[str, Any]]:
                 "parameters": tool["inputSchema"],
             },
         }
-        for tool in list_mcp_tools(agent_mode=agent_mode)
+        for tool in list_mcp_tools(agent_mode=agent_mode, allowed_names=allowed_names)
     ]
 
 
@@ -423,9 +802,12 @@ def handle_mcp_jsonrpc(
             "jsonrpc": "2.0",
             "id": rpc_id,
             "result": {
-                "protocolVersion": "2024-11-05",
+                "protocolVersion": "2025-03-26",
                 "serverInfo": {"name": "vektor-teacher-agent-mcp", "version": "1.0.0"},
-                "capabilities": {"tools": {"listChanged": False}},
+                "capabilities": {
+                    "tools": {"listChanged": False},
+                    "resources": {"subscribe": False, "listChanged": False},
+                },
             },
         }
 
@@ -437,10 +819,52 @@ def handle_mcp_jsonrpc(
             "result": {"tools": list_mcp_tools(agent_mode=mode)},
         }
 
+    if method == "resources/list":
+        try:
+            res = list_mcp_resources(tools.store, owner_id, include_ui_meta=False)
+            return {"jsonrpc": "2.0", "id": rpc_id, "result": res}
+        except (ValueError, LookupError, PermissionError) as exc:
+            return {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": -32602, "message": str(exc)}}
+
+    if method == "resources/templates/list":
+        res = list_mcp_resource_templates(include_ui_meta=False)
+        return {"jsonrpc": "2.0", "id": rpc_id, "result": res}
+
+    if method == "resources/read":
+        uri = str(params.get("uri") or "").strip()
+        t0 = time.monotonic()
+        try:
+            res = read_mcp_resource(tools.store, owner_id, uri)
+            tools.store.record_trace(
+                owner_id=owner_id,
+                request_id=request_id,
+                trace_id=trace_id,
+                tool_name="read_mcp_resource",
+                status="ok",
+                duration_ms=max(1, int(round((time.monotonic() - t0) * 1000))),
+                source_refs=[uri],
+            )
+            return {
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "result": {"contents": res["contents"]},
+            }
+        except (ValueError, LookupError, PermissionError) as exc:
+            tools.store.record_trace(
+                owner_id=owner_id,
+                request_id=request_id,
+                trace_id=trace_id,
+                tool_name="read_mcp_resource",
+                status="error",
+                duration_ms=max(1, int(round((time.monotonic() - t0) * 1000))),
+                source_refs=[uri] if uri else [],
+            )
+            return {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": -32602, "message": str(exc)}}
+
     if method == "tools/call":
         tname = str(params.get("name") or "").strip()
         targs = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
-        if not tname or tname not in LLM_ALLOWED_TOOL_NAMES:
+        if not tname or tname not in DISPATCH_ALLOWED_TOOL_NAMES:
             return {
                 "jsonrpc": "2.0",
                 "id": rpc_id,

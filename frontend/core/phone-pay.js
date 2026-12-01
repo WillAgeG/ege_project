@@ -16,11 +16,7 @@
   function getUi() { return _ctx.ui || _fallbackUi; }
   function getStore() { return _ctx.store || {}; }
   function isDevDemoMode() {
-    if (typeof _ctx.isDevDemoMode === "function") return !!_ctx.isDevDemoMode();
-    const st = getStore();
-    if (st && st.demoMode === false) return false;
-    if (root.EGE_HOST && root.EGE_HOST.demoMode === false) return false;
-    return true;
+    return false;
   }
   function getBackendReq() { return _ctx.backendReq || null; }
   function getTDATA() { return _ctx.TDATA || EGE.tutors || null; }
@@ -174,6 +170,17 @@
     } else if (s === "lead-wa" && ui.leadDraft) {
       ui.leadDraft.whatsapp = formatted;
       ui.leadDraft.whatsappCountry = countryCode;
+    } else if (s === "adm-phone") {
+      if (!ui.drafts) ui.drafts = {};
+      ui.drafts["adm.phone"] = formatted;
+      ui.drafts["adm.phoneCountry"] = countryCode;
+      if (EGE.views && EGE.views.admin && typeof EGE.views.admin.setPhoneDraft === "function") {
+        EGE.views.admin.setPhoneDraft(formatted, countryCode);
+      }
+    } else if (s === "adm-phone-sub" || s === "adm-wl-phone" || s === "adm-bl-phone") {
+      if (EGE.views && EGE.views.admin && typeof EGE.views.admin.setScopedPhoneDraft === "function") {
+        EGE.views.admin.setScopedPhoneDraft(s, formatted, countryCode);
+      }
     }
   }
 
@@ -305,7 +312,7 @@
       });
     }
     const funded = (Number(st.balance) || 0) >= 5000;
-    return `<div class="top-bal-wrap" aria-label="Баланс ученика">
+    return `<div class="top-bal-wrap" aria-label="Баланс">
       <button type="button" class="top-bal-pill${funded ? " is-funded" : ""}" data-a="bal-open" title="Баланс и пополнение">
         ${icon("wallet")}
         ${compact ? "" : `<span class="top-bal-lbl muted">Баланс:</span>`}
@@ -337,8 +344,54 @@
     const u = (stObj && stObj.user) || {};
     const prof = getProfile();
     const payObj = (stObj && stObj.payments) || {};
-    const ykActive = Boolean(payObj.enabled || payObj.pallyEnabled || payObj.yookassaEnabled);
-    const payLabel = String(payObj.provider || "").toLowerCase() === "pally" ? "Pally" : "ЮKassa";
+    const ykActive = Boolean(payObj.enabled || payObj.tbankEnabled || payObj.pallyEnabled || payObj.yookassaEnabled);
+    const demoPayAllowed = typeof _ctx.isDemoPaymentsAllowed === "function"
+      ? !!_ctx.isDemoPaymentsAllowed()
+      : Boolean(!stObj.backend || (typeof payObj.demoPaymentsAllowed === "boolean" ? payObj.demoPaymentsAllowed : (String(payObj.provider || "").toLowerCase() !== "none" && isDevDemoMode())));
+    const backendPayBlocked = Boolean(stObj && stObj.backend && !ykActive && !demoPayAllowed);
+    const displayAvail = isTutorDep
+      ? (tutorSummary && tutorSummary.fromServer ? (Number(tutorSummary.availableRub) || 0) : (Number(st.balance) || 0))
+      : (Number(st.balance) || 0);
+    const displayFrozen = isTutorDep
+      ? (Number(tutorSummary.escrowRub) || Number(st.frozenRub) || 0)
+      : (Number(st.frozenRub) || 0);
+    const ledgerList = (isTutorDep && Array.isArray(tutorSummary.ledger) && tutorSummary.ledger.length)
+      ? tutorSummary.ledger
+      : (Array.isArray(st.ledger) ? st.ledger : []);
+    const LEDGER_LABELS = {
+      topup: "Пополнение",
+      tutor_deposit: "Пополнение",
+      admin_credit: "Начисление адм.",
+      admin_debit: "Списание адм.",
+      escrow_hold: "Резерв урока",
+      escrow_refund: "Возврат эскроу",
+      escrow_capture: "Оплата урока",
+      lesson_earning: "Начисление за урок",
+      payout: "Вывод средств",
+      payout_revert: "Возврат вывода",
+      bank_refund: "Возврат на карту/СБП",
+      bank_refund_revert: "Отмена возврата"
+    };
+    const ledgerHTML = ledgerList.length
+      ? `<div class="bal-flat-sec" style="gap:6px">
+          <b class="small">История операций</b>
+          <div class="bal-refund-list">
+            ${ledgerList.slice(0, 8).map((item) => {
+              const k = String(item.kind || "");
+              const lbl = item.note || LEDGER_LABELS[k] || k || "Операция";
+              const amtVal = Number(item.amountRub || 0);
+              const amtStr = amtVal > 0 ? `+${amtVal.toLocaleString("ru-RU")} ₽` : (amtVal < 0 ? `−${Math.abs(amtVal).toLocaleString("ru-RU")} ₽` : "0 ₽");
+              const dtStr = item.createdAt ? String(item.createdAt).slice(0, 16).replace("T", " ") : "";
+              return `<div class="bal-refund-row">
+                <span class="small" style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(lbl)}">${esc(lbl)}${dtStr ? ` <span class="muted num">· ${esc(dtStr)}</span>` : ""}</span>
+                <b class="num" style="white-space:nowrap;color:${amtVal > 0 ? "var(--confirm)" : (amtVal < 0 ? "var(--bad)" : "var(--ink)")}">${amtStr}</b>
+              </div>`;
+            }).join("")}
+          </div>
+        </div>`
+      : "";
+    const provLow = String(payObj.provider || "").toLowerCase();
+    const payLabel = provLow === "tbank" ? "Т-Касса" : (provLow === "pally" ? "Pally" : "ЮKassa");
     const ykReceiptOn = !stObj.payments || stObj.payments.receiptEnabled !== false;
     const hasReceiptContact = Boolean(
       String(u.email || "").trim() ||
@@ -381,9 +434,9 @@
         </div>
         <div class="sheet-body">
           <div class="bal-flat-sec">
-            <span class="small muted">${isTutorDep ? "Доступный баланс" : "Баланс ученика"}</span>
-            <strong class="bal-flat-amount num">${(isTutorDep ? tutorSummary.availableRub : (Number(st.balance) || 0)).toLocaleString("ru-RU")} ₽</strong>
-            ${isTutorDep ? `<span class="bal-flat-copy num">В резерве: ${(Number(tutorSummary.escrowRub) || 0).toLocaleString("ru-RU")} ₽</span>` : ""}
+            <span class="small muted">Доступный баланс</span>
+            <strong class="bal-flat-amount num">${displayAvail.toLocaleString("ru-RU")} ₽</strong>
+            ${(isTutorDep || displayFrozen > 0) ? `<span class="bal-flat-copy num">В резерве: ${displayFrozen.toLocaleString("ru-RU")} ₽</span>` : ""}
             ${bm.reason ? `<span class="bal-flat-need">${esc(bm.reason)}</span>` : ""}
             ${(!isTutorDep && stObj && stObj.backend && stObj.user && ((Number(st.balance) || 0) > 0 || bm.refundOpen || (Array.isArray(bm.refunds) && bm.refunds.length)))
               ? `<div class="bal-refund-bar"><button type="button" class="btn ghost small bal-refund-toggle" data-a="bal-refund-toggle">${bm.refundOpen ? "Скрыть возврат на карту / СБП" : "↩️ Вернуть остаток на карту / СБП"}</button></div>`
@@ -413,7 +466,7 @@
               : "";
             return `<div class="bal-refund-box">
               <div class="row" style="justify-content:space-between;gap:8px;flex-wrap:wrap">
-                <b class="small">Возврат неиспользованного остатка через ЮKassa</b>
+                <b class="small">Возврат неиспользованного остатка через ${esc(payLabel)}</b>
                 ${bm.refundableRub != null ? `<span class="small muted num">К возврату по пополнениям: ${Number(bm.refundableRub).toLocaleString("ru-RU")} ₽</span>` : ""}
               </div>
               <form class="stack" style="gap:8px" data-f="bal-refund">
@@ -425,7 +478,7 @@
                   <label for="bal-refund-reason">Причина (необязательно)</label>
                   <input class="input" id="bal-refund-reason" name="refundReason" type="text" maxlength="250" value="${esc(bm.refundReason || "")}" placeholder="Например, завершил подготовку или поменялись планы">
                 </div>
-                <p class="small muted" style="margin:0;line-height:1.4">Средства списываются в резерв возврата и отправляются в ЮKassa на исходный счёт СБП (1–3 раб. дня) или карту РФ (3–10 дней).</p>
+                <p class="small muted" style="margin:0;line-height:1.4">Средства списываются в резерв возврата и отправляются в ${esc(payLabel)} на исходный счёт СБП (1–3 раб. дня) или карту РФ (3–10 дней).</p>
                 ${bm.refundError ? `<div class="small" style="color:var(--bad);font-weight:600">${esc(bm.refundError)}</div>` : ""}
                 ${bm.refundSuccess ? `<div class="small" style="color:var(--confirm);font-weight:600">${esc(bm.refundSuccess)}</div>` : ""}
                 <button type="submit" class="btn soft" id="bal-refund-submit"${bm.refundBusy || availBal <= 0 ? " disabled" : ""}>${bm.refundBusy ? "Отправляем заявку…" : "Запросить возврат на карту / СБП"}</button>
@@ -433,7 +486,28 @@
               ${listHtml}
             </div>`;
           })() : ""}
-          <div class="bal-flat-sec">
+          ${bm.sbpQr ? (() => {
+            const qr = bm.sbpQr;
+            const qrAmt = Number(qr.amountRub || 0).toLocaleString("ru-RU");
+            const bankHref = qr.sbpPayload || qr.confirmationUrl || "";
+            const showPayUrl = Boolean(qr.paymentUrl && qr.paymentUrl !== bankHref);
+            return `<div class="stack" style="gap:12px;align-items:center;text-align:center;padding:8px 0">
+              <div class="row" style="gap:8px;justify-content:center;flex-wrap:wrap">
+                <b class="num" style="font-size:17px">${qrAmt} ₽ · СБП 0%</b>
+                ${qr.sandbox ? '<span class="chip accent" style="font-size:11px;padding:2px 8px">Sandbox</span>' : ""}
+              </div>
+              <p class="small muted" style="margin:0;line-height:1.45">Отсканируйте QR-код камерой телефона или откройте приложение своего банка. Зачисление проверяется автоматически.</p>
+              ${qr.sbpQrDataUri ? `<img src="${esc(qr.sbpQrDataUri)}" alt="QR-код СБП" width="208" height="208" style="display:block;margin:0 auto;border-radius:12px;border:1px solid var(--line);background:#fff;padding:6px">` : ""}
+              ${bankHref ? `<a class="btn bal-submit-btn" href="${esc(bankHref)}" target="_blank" rel="noopener">Открыть в приложении банка (СБП)</a>` : ""}
+              ${showPayUrl ? `<a class="btn ghost small" href="${esc(qr.paymentUrl)}" target="_blank" rel="noopener">Открыть страницу Т-Кассы</a>` : ""}
+              <div class="row" style="gap:8px;justify-content:center;flex-wrap:wrap;width:100%">
+                <button type="button" class="btn soft small" data-a="bal-qr-check"${qr.checking ? " disabled" : ""}>${qr.checking ? "Проверяем…" : "Я оплатил — проверить"}</button>
+                <button type="button" class="btn ghost small" data-a="bal-qr-back">Назад к сумме</button>
+              </div>
+              ${(qr.sandbox && qr.localMock) ? `<button type="button" class="btn small" style="width:100%" data-a="bal-qr-sim"${qr.checking ? " disabled" : ""}>Тест: подтвердить оплату (Sandbox)</button>` : ""}
+              ${qr.error ? `<div class="small" style="color:var(--bad);font-weight:600">${esc(qr.error)}</div>` : ""}
+            </div>`;
+          })() : `<div class="bal-flat-sec">
             <b class="small">${isTutorDep ? "Как работает пополнение счёта" : "Как работает оплата и защита счёта"}</b>
             <p class="bal-flat-copy">${isTutorDep
               ? "Пополните счёт по СБП без комиссии (0%) или картой РФ (+3%). Средства сразу зачисляются на доступный баланс."
@@ -477,11 +551,13 @@
             </div>
             <div class="bal-fee-line" id="bal-fee-line">${esc(meta.feeText)}</div>
             ${ykActive ? `<div class="small muted">Оплата через ${payLabel} (СБП 0% / карта РФ +3%)${ykReceiptOn ? " · электронный чек по 54-ФЗ" : ""}</div>` : ""}
+            ${backendPayBlocked ? `<div class="small" style="padding:8px 10px;border-radius:10px;border:1px solid var(--line);background:var(--surface-2);color:var(--ink-2)">Онлайн-эквайринг (СБП / карта РФ) ещё не подключён. Показан реальный баланс из базы данных; тестовые бесплатные пополнения отключены.</div>` : ""}
             ${(ykActive && ykReceiptOn && !hasReceiptContact) ? `<div class="field"><label for="bal-receipt-email">Email для чека 54-ФЗ</label><input class="input" id="bal-receipt-email" name="receiptEmail" type="email" autocomplete="email" maxlength="254" value="${esc(bm.receiptEmail || "")}" placeholder="name@example.ru" required></div>` : ""}
             ${bm.error ? `<div class="small" style="color:var(--bad);font-weight:600">${esc(bm.error)}</div>` : ""}
-            <button type="submit" class="btn bal-submit-btn" id="bal-submit-btn"${bm.busy ? " disabled" : ""}>${bm.busy ? `Переходим в ${payLabel}…` : esc(meta.btnText)}</button>
+            <button type="submit" class="btn bal-submit-btn" id="bal-submit-btn"${(bm.busy || backendPayBlocked) ? " disabled" : ""}>${bm.busy ? `Переходим в ${payLabel}…` : (backendPayBlocked ? "Платёжный шлюз не подключён" : esc(meta.btnText))}</button>
             <p class="bal-legal-note small muted">Нажимая «<span id="bal-legal-btn-name">${esc(meta.btnText)}</span>», вы принимаете <a href="/terms" target="_blank" rel="noopener">Публичную оферту</a>, <a href="/refunds" target="_blank" rel="noopener">Правила возврата и эскроу</a> и <a href="/privacy" target="_blank" rel="noopener">Политику 152-ФЗ</a>.</p>
-          </form>
+          </form>`}
+          ${ledgerHTML}
         </div>
       </div>
     </div>`;
@@ -542,12 +618,60 @@
   }
 
   let _cvResendTimer = null;
+  let _tgBotPollTimer = null;
+  let _tgBotWakeCleanup = null;
+
+  function stopTgBotAuthPoll() {
+    if (_tgBotPollTimer && typeof clearInterval === "function") {
+      clearInterval(_tgBotPollTimer);
+    }
+    _tgBotPollTimer = null;
+    if (typeof _tgBotWakeCleanup === "function") {
+      try { _tgBotWakeCleanup(); } catch (e) { /* игнор */ }
+    }
+    _tgBotWakeCleanup = null;
+  }
+
+  function startTgBotAuthPoll(onTick) {
+    stopTgBotAuthPoll();
+    if (typeof onTick !== "function") return;
+    const runTick = () => {
+      const cv = getUi().contactVerifyModal;
+      if (!cv || cv.step !== "tg-bot") {
+        stopTgBotAuthPoll();
+        return;
+      }
+      Promise.resolve(onTick()).catch(() => {});
+    };
+    if (typeof setInterval === "function") {
+      _tgBotPollTimer = setInterval(runTick, 1500);
+    }
+    const onVis = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "visible") runTick();
+    };
+    const onFocus = () => runTick();
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      document.addEventListener("visibilitychange", onVis);
+    }
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      window.addEventListener("focus", onFocus);
+    }
+    _tgBotWakeCleanup = () => {
+      if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+        document.removeEventListener("visibilitychange", onVis);
+      }
+      if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
+        window.removeEventListener("focus", onFocus);
+      }
+    };
+  }
 
   function stopCvResendTimer() {
     if (_cvResendTimer && typeof clearInterval === "function") {
       clearInterval(_cvResendTimer);
     }
     _cvResendTimer = null;
+    stopTgBotAuthPoll();
   }
 
   function cvResendCooldownSec(cv) {
@@ -601,6 +725,22 @@
     return "WhatsApp";
   }
 
+  function availableOtpChannels(store) {
+    const oc = store && store.otpChannels;
+    if (oc && (oc.telegramGatewayLive || oc.telegramBotLive || oc.whatsappLive || oc.smsLive)) {
+      const list = [];
+      if (oc.telegramGatewayLive || oc.telegramBotLive) list.push("tg");
+      if (oc.smsLive) list.push("sms");
+      if (oc.whatsappLive) list.push("wa");
+      if (list.length) return list;
+    }
+    return ["wa", "tg", "sms"];
+  }
+
+  function preferredOtpChannel(store) {
+    return availableOtpChannels(store)[0] || "wa";
+  }
+
   function openContactVerifyModal(opts) {
     opts = opts || {};
     stopCvResendTimer();
@@ -611,27 +751,30 @@
       || "RU";
     const defCountry = phoneCountryByCode(countryCode);
     const seedContact = opts.contact || (existing && existing.value) || (defCountry.dial ? ("+" + defCountry.dial + " ") : "");
-    const ch = normalizeOtpChannel(opts.deliveredChannel || opts.channel || "wa");
+    const ch = normalizeOtpChannel(opts.deliveredChannel || opts.channel || preferredOtpChannel(getStore()));
     ui.contactVerifyModal = {
-      step: opts.step === "otp" ? "otp" : "input",
+      step: opts.step === "tg-bot" ? "tg-bot" : (opts.step === "otp" ? "otp" : "input"),
       channel: ch,
       deliveredChannel: opts.deliveredChannel ? normalizeOtpChannel(opts.deliveredChannel) : ch,
+      deliveredViaBot: !!opts.deliveredViaBot,
       fallbackUsed: !!opts.fallbackUsed,
       deliveryProvider: opts.deliveryProvider || null,
+      botAuthToken: opts.botAuthToken || "",
+      botAuthDeepLink: opts.botAuthDeepLink || "",
+      botUsername: opts.botUsername || "",
+      botAuthStatus: opts.botAuthStatus || "pending",
       country: defCountry.code,
       countryMenuOpen: false,
       contact: seedContact,
       digits: ["", "", "", ""],
-      expectedCode: typeof opts.expectedCode === "string"
-        ? opts.expectedCode
-        : (isDevDemoMode() ? "4829" : ""),
+      expectedCode: "",
       resendCount: 0,
       resendUntil: 0,
       required: opts.required !== false,
-      fromGoogleDemo: !!opts.fromGoogleDemo,
-      fromGithubDemo: !!opts.fromGithubDemo,
-      fromTelegramDemo: !!opts.fromTelegramDemo,
-      fromSocialDemo: !!(opts.fromSocialDemo || opts.fromGoogleDemo || opts.fromGithubDemo || opts.fromTelegramDemo),
+      fromGoogleDemo: false,
+      fromGithubDemo: false,
+      fromTelegramDemo: false,
+      fromSocialDemo: false,
       fromPhoneAuth: !!opts.fromPhoneAuth,
       authProvider: opts.authProvider || "phone",
       authMode: opts.authMode || "login",
@@ -648,12 +791,26 @@
     if (!cv) return "";
     const store = getStore();
     const isOtp = cv.step === "otp";
-    const ch = normalizeOtpChannel(cv.channel || "wa");
+    const isTgBot = cv.step === "tg-bot";
+    const isDirectSave = Boolean(store.backend && store.user && !cv.fromPhoneAuth && !cv.fromSocialDemo && !isOtp && !isTgBot);
+    const availCh = availableOtpChannels(store);
+    const rawCh = normalizeOtpChannel(cv.channel || preferredOtpChannel(store));
+    const ch = (!isOtp && !isTgBot && !availCh.includes(rawCh)) ? (availCh[0] || "wa") : rawCh;
     const chName = otpChannelName(ch);
-    const otherToggleCh = ch === "tg" ? "wa" : "tg";
-    const otherChName = otpChannelName(otherToggleCh);
+    const altChannels = availCh.filter((c) => c !== ch);
+    const hasTgBot = Boolean(store.authProviders && store.authProviders.telegram && store.telegramBotUsername);
+    const botUser = String(cv.botUsername || store.telegramBotUsername || "бот").replace(/^@+/, "");
+    const leadPrompt = isDirectSave
+      ? "Укажите номер телефона, чтобы завершить вход и привязать аккаунт. Подтверждать через Telegram не требуется."
+      : ((availCh.length === 1 && ch === "tg")
+        ? (hasTgBot
+          ? `Введите номер или подтвердите его в 1 клик через Telegram-бота @${esc(store.telegramBotUsername)}.`
+          : "Введите номер телефона — код из 4 цифр придёт в официальный чат Telegram «Verification Codes».")
+        : "Введите номер телефона и выберите способ доставки — код из 4 цифр придёт в WhatsApp, Telegram или по SMS.");
     const otpSentDesc = ch === "tg"
-      ? `Мы отправили код из 4 цифр в чат Telegram «Verification Codes» на номер <b>${esc(cv.contact)}</b>. Введите код из сообщения, чтобы продолжить.`
+      ? (cv.deliveredViaBot
+        ? `Мы отправили код из 4 цифр в ваш чат <b>Telegram-бота</b> для номера <b>${esc(cv.contact)}</b>. Введите код из сообщения, чтобы продолжить.`
+        : `Мы отправили код из 4 цифр в чат Telegram «Verification Codes» на номер <b>${esc(cv.contact)}</b>. Введите код из сообщения, чтобы продолжить.`)
       : (ch === "sms"
         ? (cv.fallbackUsed
           ? `Мессенджер оказался недоступен — мы отправили <b>SMS с кодом</b> из 4 цифр на номер <b>${esc(cv.contact)}</b>.`
@@ -682,15 +839,46 @@
           <span class="sheet-grabber"></span>
         </div>
         <div class="sheet-head is-booking-head">
-          ${isOtp
+          ${(isOtp || isTgBot)
             ? `<button type="button" class="sheet-back-btn" data-a="cv-back">${icon("back")}<span>Номер</span></button>`
             : `<span style="width:32px" aria-hidden="true"></span>`}
-          <b id="cv-modal-title">${isOtp ? (ch === "sms" ? "Код в SMS" : `Код в ${chName}`) : "Подтвердите номер телефона"}</b>
+          <b id="cv-modal-title">${isTgBot ? "Подтверждение в Telegram" : (isOtp ? (ch === "sms" ? "Код в SMS" : `Код в ${chName}`) : (isDirectSave ? "Укажите номер телефона" : "Подтвердите номер телефона"))}</b>
           <button type="button" class="icon-btn sm sheet-close-btn" data-a="cv-close" aria-label="Закрыть подтверждение номера">${icon("x")}</button>
         </div>
         <div class="sheet-body">
-          ${!isOtp ? `
-            <p class="small ink2" style="margin:0;line-height:1.48">Введите номер телефона и выберите способ доставки — код из 4 цифр придёт в WhatsApp, Telegram или по SMS.</p>
+          ${isTgBot ? `
+            <div class="cv-tg-bot-card">
+              <div class="cv-tg-bot-head">
+                <span class="cv-tg-bot-ico">${telegramSvg()}</span>
+                <div>
+                  <b>Подтвердите номер в Telegram</b>
+                  <p class="small ink2" style="margin:2px 0 0">Быстро и без СМС — номер проверит бот @${esc(botUser)}</p>
+                </div>
+              </div>
+              <ol class="cv-tg-steps small ink2">
+                <li class="cv-tg-step"><span class="cv-tg-step-num" aria-hidden="true">1</span><span>Нажмите кнопку ниже — откроется <b>@${esc(botUser)}</b>.</span></li>
+                <li class="cv-tg-step"><span class="cv-tg-step-num" aria-hidden="true">2</span><span>В Telegram нажмите <b>«Старт»</b> и <b>«📱 Поделиться телефоном»</b>.</span></li>
+                <li class="cv-tg-step"><span class="cv-tg-step-num" aria-hidden="true">3</span><span>Перейдите по ссылке от бота обратно в браузер — вы сразу войдёте в аккаунт.</span></li>
+              </ol>
+            </div>
+            ${cv.botAuthStatus === "expired" ? `
+              <div class="notice">Ссылка подтверждения истекла. Запросите новую.</div>
+              <button type="button" class="btn bal-submit-btn" data-a="cv-tg-bot-start">Запросить новую ссылку</button>
+            ` : `
+              ${cv.botAuthDeepLink ? `<a class="btn bal-submit-btn cv-tg-bot-open" href="${esc(cv.botAuthDeepLink)}" target="_blank" rel="noopener">${telegramSvg()}<span>Открыть @${esc(botUser)} в Telegram</span></a>` : ""}
+              <div class="cv-tg-bot-wait" aria-live="polite">
+                <span class="cv-tg-bot-dot" aria-hidden="true"></span>
+                <span>Ожидаем подтверждение в Telegram…</span>
+                <button type="button" class="link-btn small" data-a="cv-tg-bot-check">Проверить сейчас</button>
+              </div>
+            `}
+            ${cv.error ? `<div class="small" style="color:var(--bad);font-weight:600;text-align:center">${esc(cv.error)}</div>` : ""}
+            <div class="row center" style="gap:12px">
+              <button type="button" class="link-btn small" data-a="cv-back">Ввести номер вручную</button>
+              ${canBackToAuth ? `<button type="button" class="link-btn small" data-a="cv-close">Назад ко входу</button>` : ""}
+            </div>
+          ` : (!isOtp ? `
+            <p class="small ink2" style="margin:0;line-height:1.48">${leadPrompt}</p>
             <form class="stack" style="gap:12px" data-f="contact-verify-send">
               <div class="cv-phone-field" id="cv-phone-field">
                 <label for="cv-contact-inp">Номер телефона (${esc(country.name)})</label>
@@ -704,17 +892,20 @@
                 </div>
                 ${countryMenuHTML}
               </div>
-              <div class="field">
+              ${!isDirectSave && availCh.length > 1 ? `<div class="field">
                 <span class="label">Куда отправить код</span>
                 <div class="hh-seg equal auth-channel-seg" role="group" aria-label="Способ получения кода">
-                  <button type="button" data-a="cv-channel" data-v="wa" aria-pressed="${ch === "wa"}">${whatsappSvg()}<span>WhatsApp</span></button>
-                  <button type="button" data-a="cv-channel" data-v="tg" aria-pressed="${ch === "tg"}">${telegramSvg()}<span>Telegram</span></button>
-                  <button type="button" data-a="cv-channel" data-v="sms" aria-pressed="${ch === "sms"}">${icon("msg")}<span>SMS</span></button>
+                  ${availCh.map((c) => {
+                    if (c === "tg") return `<button type="button" data-a="cv-channel" data-v="tg" aria-pressed="${ch === "tg"}">${telegramSvg()}<span>Telegram</span></button>`;
+                    if (c === "sms") return `<button type="button" data-a="cv-channel" data-v="sms" aria-pressed="${ch === "sms"}">${icon("msg")}<span>SMS</span></button>`;
+                    return `<button type="button" data-a="cv-channel" data-v="wa" aria-pressed="${ch === "wa"}">${whatsappSvg()}<span>WhatsApp</span></button>`;
+                  }).join("")}
                 </div>
                 ${ch === "tg" ? `<span class="hint">Код придёт в бот или чат Telegram «Verification Codes» на указанный номер.</span>` : (ch === "sms" ? `<span class="hint">Код придёт в обычном SMS — подходит даже если на номере нет мессенджеров.</span>` : "")}
-              </div>
+              </div>` : ""}
               ${cv.error ? `<div class="small" style="color:var(--bad);font-weight:600">${esc(cv.error)}</div>` : ""}
-              <button type="submit" class="btn bal-submit-btn" id="cv-send-btn"${cv.busy ? " disabled" : ""}>${cv.busy ? "Отправляем…" : (ch === "sms" ? "Получить код по SMS" : `Получить код в ${chName}`)}</button>
+              <button type="submit" class="btn bal-submit-btn" id="cv-send-btn"${cv.busy ? " disabled" : ""}>${isDirectSave ? (cv.busy ? "Сохраняем…" : "Сохранить") : (cv.busy ? "Отправляем…" : (ch === "sms" ? "Получить код по SMS" : `Получить код в ${chName}`))}</button>
+              ${!isDirectSave && hasTgBot ? `<button type="button" class="btn ghost cv-tg-bot-alt" data-a="cv-tg-bot-start"${cv.busy ? " disabled" : ""}>${telegramSvg()}<span>Подтвердить через @${esc(store.telegramBotUsername)}</span></button>` : ""}
               <div class="row center" style="gap:12px">
                 ${canBackToAuth
                   ? `<button type="button" class="link-btn small" data-a="cv-close">Назад ко входу</button>`
@@ -723,13 +914,6 @@
             </form>
           ` : `
             <p class="small ink2" style="margin:0;line-height:1.48">${otpSentDesc}</p>
-            ${(isDevDemoMode() && cv.expectedCode) ? `<div class="cv-demo-push">
-              <div class="cv-demo-push-copy">
-                <b>${chName} · Вектор</b>
-                <span>Код подтверждения: <b class="num">${esc(cv.expectedCode)}</b></span>
-              </div>
-              <button type="button" class="chip-btn" data-a="cv-autofill">Подставить</button>
-            </div>` : ""}
             <form class="stack" style="gap:14px" data-f="contact-verify-check">
               <div class="otp-4-grid" aria-label="Код (${esc(chName)}, 4 цифры)">
                 ${[0, 1, 2, 3].map((idx) => `<input class="otp-digit-box" id="cv-d${idx}" data-otp-idx="${idx}" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="4" autocomplete="${idx === 0 ? "one-time-code" : "off"}" value="${esc(digits[idx] || "")}" aria-label="Цифра ${idx + 1}">`).join("")}
@@ -741,12 +925,13 @@
                 ${resendRem > 0
                   ? `<button type="button" class="link-btn small is-wait" id="cv-resend-wait" data-a="cv-resend" disabled>Повтор через ${resendTimerText}</button>`
                   : `<button type="button" class="link-btn small" data-a="cv-resend">Отправить снова</button>`}
-                <span class="muted">·</span>
-                <button type="button" class="link-btn small" data-a="cv-switch-channel" data-v="${otherToggleCh}">${ch === "sms" ? `В ${otherChName}` : `Отправить в ${otherChName}`}</button>
-                ${ch !== "sms" ? `<span class="muted">·</span><button type="button" class="link-btn small" data-a="cv-switch-channel" data-v="sms">По SMS</button>` : ""}
+                ${altChannels.map((altCh) => {
+                  const altLbl = altCh === "sms" ? "По SMS" : `${ch === "sms" ? "В " : "Отправить в "}${otpChannelName(altCh)}`;
+                  return `<span class="muted">·</span><button type="button" class="link-btn small" data-a="cv-switch-channel" data-v="${altCh}">${altLbl}</button>`;
+                }).join("")}
               </div>
             </form>
-          `}
+          `)}
         </div>
       </div>
     </div>`;
@@ -1091,7 +1276,9 @@
               ? getDraft("auth.phone", "")
               : (scope === "pf-phone"
                   ? getDraft("pf.phone", getProfile().phone || "")
-                  : (scope === "tc-contact" && ui.tutorContactModal ? (ui.tutorContactModal.value || "") : (scope === "lead-wa" && ui.leadDraft ? (ui.leadDraft.whatsapp || "") : ""))));
+                  : (scope === "adm-phone"
+                      ? getDraft("adm.phone", "")
+                      : (scope === "tc-contact" && ui.tutorContactModal ? (ui.tutorContactModal.value || "") : (scope === "lead-wa" && ui.leadDraft ? (ui.leadDraft.whatsapp || "") : "")))));
         const prevParsed = formatPhoneForCountry(prevVal, st.country || "RU");
         const nextCountry = phoneCountryByCode(nextCode);
         st.country = nextCountry.code;
@@ -1152,8 +1339,6 @@
                 resend: true
               })
             });
-            if (res && typeof res.demoMode === "boolean") store.demoMode = res.demoMode;
-            cv.expectedCode = (res && typeof res.demoCode === "string" && res.demoCode) ? res.demoCode : "";
             if (res && res.deliveredChannel) ch = normalizeOtpChannel(res.deliveredChannel);
             fallbackUsed = !!(res && res.fallbackUsed);
             cv.deliveryProvider = (res && res.deliveryProvider) || null;
@@ -1163,7 +1348,9 @@
             return;
           }
         } else {
-          cv.expectedCode = isDevDemoMode() ? (cv.expectedCode === "4829" ? "7391" : "4829") : "";
+          cv.error = "Не удалось отправить код без соединения с сервером.";
+          renderModal();
+          return;
         }
         cv.channel = ch;
         cv.deliveredChannel = ch;
@@ -1178,9 +1365,7 @@
         ensureCvResendTimer();
         notifySide(
           `Повторный код в ${chName} · Вектор`,
-          cv.expectedCode
-            ? `Отправили код ${cv.expectedCode} (${chName}) на ${cv.contact}`
-            : `Отправили 4-значный код (${chName}) на ${cv.contact}`,
+          `Отправили 4-значный код (${chName}) на ${cv.contact}`,
           { inbox: true }
         );
       },
@@ -1205,8 +1390,6 @@
                 resend: true
               })
             });
-            if (res && typeof res.demoMode === "boolean") store.demoMode = res.demoMode;
-            cv.expectedCode = (res && typeof res.demoCode === "string" && res.demoCode) ? res.demoCode : "";
             if (res && res.deliveredChannel) nextCh = normalizeOtpChannel(res.deliveredChannel);
             fallbackUsed = !!(res && res.fallbackUsed);
             cv.deliveryProvider = (res && res.deliveryProvider) || null;
@@ -1216,7 +1399,9 @@
             return;
           }
         } else {
-          cv.expectedCode = isDevDemoMode() ? (cv.expectedCode === "4829" ? "7391" : "4829") : "";
+          cv.error = "Не удалось отправить код без соединения с сервером.";
+          renderModal();
+          return;
         }
         const chName = otpChannelName(nextCh);
         cv.channel = nextCh;
@@ -1227,27 +1412,17 @@
         renderModal();
         notifySide(
           `Код в ${chName} · Вектор`,
-          cv.expectedCode
-            ? `Отправили код ${cv.expectedCode} (${chName}) на ${cv.contact}`
-            : `Отправили 4-значный код (${chName}) на ${cv.contact}`,
+          `Отправили 4-значный код (${chName}) на ${cv.contact}`,
           { inbox: true }
         );
-      },
-      "cv-autofill": () => {
-        const cv = getUi().contactVerifyModal;
-        if (!cv || !isDevDemoMode() || !cv.expectedCode) return;
-        const code = String(cv.expectedCode).padStart(4, "0").slice(0, 4);
-        cv.digits = code.split("");
-        cv.error = "";
-        renderModal();
-        const subBtn = typeof document !== "undefined" && document.getElementById ? document.getElementById("cv-check-btn") : null;
-        if (subBtn && typeof subBtn.focus === "function") subBtn.focus();
       },
       "cv-close": () => {
         const ui = getUi();
         const cv = ui.contactVerifyModal;
         if (!cv) return;
-        if (cv.fromSocialDemo || cv.fromPhoneAuth || cv.fromGoogleDemo || cv.fromGithubDemo || !cv.required) {
+        const st = getStore();
+        const mustVerifyUser = Boolean(st && st.user && needsMandatoryPhoneVerification(st.user));
+        if (!mustVerifyUser && (cv.fromSocialDemo || cv.fromPhoneAuth || cv.fromGoogleDemo || cv.fromGithubDemo || !cv.required)) {
           stopCvResendTimer();
           const backToAuth = Boolean(cv.fromSocialDemo || cv.fromPhoneAuth || cv.fromGoogleDemo || cv.fromGithubDemo);
           ui.contactVerifyModal = null;
@@ -1255,7 +1430,9 @@
           renderModal();
           return;
         }
-        cv.error = "Обязательный шаг: подтвердите номер телефона кодом из WhatsApp или Telegram.";
+        cv.error = (st && st.backend && st.user && !cv.fromPhoneAuth && !cv.fromSocialDemo)
+          ? "Обязательный шаг: укажите и сохраните номер телефона."
+          : "Обязательный шаг: подтвердите номер телефона кодом из WhatsApp, SMS или Telegram.";
         renderModal();
       }
     });
@@ -1351,6 +1528,25 @@
     };
   }
 
+  function needsMandatoryPhoneVerification(userObj) {
+    const st = getStore();
+    if (!st || !st.backend || !userObj) return false;
+    if (st.phoneRequired === false) return false;
+    if (typeof userObj.phoneVerified === "boolean") {
+      return !userObj.phoneVerified;
+    }
+    const prov = String(userObj.authProvider || "").toLowerCase();
+    if (prov === "google" || prov === "github") {
+      const m = getMkt();
+      const hasVerifiedContact = Boolean(
+        (st.docs && st.docs.profile && st.docs.profile.contactVerified) ||
+        (m && m.verifiedContact && m.verifiedContact.value)
+      );
+      return !hasVerifiedContact;
+    }
+    return false;
+  }
+
   EGE.phoneField = {
     PHONE_COUNTRIES,
     phoneCountryByCode,
@@ -1384,7 +1580,10 @@
     cardBindModalHTML,
     openContactVerifyModal,
     contactVerifyModalHTML,
+    needsMandatoryPhoneVerification,
     stopCvResendTimer,
+    startTgBotAuthPoll,
+    stopTgBotAuthPoll,
     openTutorContactModal,
     tutorContactModalHTML,
     handleBalanceFieldInput,

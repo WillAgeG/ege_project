@@ -105,9 +105,7 @@ REQUIRED_KEYS=(
   POSTGRES_DB
   POSTGRES_USER
   POSTGRES_PASSWORD
-  DB_MODE
   VEKTOR_ENV
-  DEV_DEMO_MODE
   SECURITY_HEADERS
   ADMIN_REQUIRE_AUTH
   ADMIN_API_TOKEN
@@ -166,8 +164,8 @@ else
   ok "VEKTOR_ENV=production"
 fi
 
-if [ "$DEV_DEMO_MODE_VAL" != "0" ] && [ "$DEV_DEMO_MODE_VAL" != "false" ]; then
-  err "DEV_DEMO_MODE в проде должен быть 0 (сейчас: '${DEV_DEMO_MODE_VAL:-empty}')"
+if [ -n "$DEV_DEMO_MODE_VAL" ] && [ "$DEV_DEMO_MODE_VAL" != "0" ] && [ "$DEV_DEMO_MODE_VAL" != "false" ]; then
+  err "DEV_DEMO_MODE в проде должен быть 0 (сейчас: '${DEV_DEMO_MODE_VAL}')"
 else
   ok "DEV_DEMO_MODE отключён"
 fi
@@ -184,10 +182,10 @@ else
   ok "SECURITY_HEADERS включён"
 fi
 
-if [ "$DB_MODE_VAL" != "postgres" ] && [ "$DB_MODE_VAL" != "dual" ]; then
-  err "DB_MODE для прод-контура должен быть postgres или dual (сейчас: '${DB_MODE_VAL:-empty}')"
+if [ -n "$DB_MODE_VAL" ] && [ "$DB_MODE_VAL" != "postgres" ]; then
+  err "В продакшене поддерживается только PostgreSQL (DB_MODE='${DB_MODE_VAL}')"
 else
-  ok "DB_MODE=${DB_MODE_VAL}"
+  ok "PostgreSQL (единственная БД)"
 fi
 
 if [ -n "$POSTGRES_PASSWORD_VAL" ]; then

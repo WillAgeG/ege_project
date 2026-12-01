@@ -53,7 +53,12 @@ def _open_client(base_url: str | None) -> Iterator[Any]:
     from backend.main import create_app
 
     with tempfile.TemporaryDirectory(prefix="vektor_ta_verify_") as tmp:
-        settings = Settings(db_path=Path(tmp) / "app.db", env="development", dev_demo_mode=True)
+        settings = Settings(
+            data_dir=Path(tmp),
+            database_url=os.environ.get("DATABASE_URL") or "postgresql://postgres@127.0.0.1:5433/vektor_ege",
+            env="development",
+            dev_demo_mode=True,
+        )
         app = create_app(settings)
         with TestClient(app) as client:
             yield _TestClientAdapter(client)

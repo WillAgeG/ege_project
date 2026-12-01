@@ -176,18 +176,21 @@
     sd.calAddEndHour = fmtEndValSafe(endMin);
     sd.calAddOpen = true;
     const prev = (opts.keepDraft && sd.calAddDraft && typeof sd.calAddDraft === "object") ? sd.calAddDraft : null;
+    const tc = getTcCal();
+    if (!opts.keepDraft && typeof tc.resetGcalPopPos === "function") tc.resetGcalPopPos();
     sd.calAddDraft = Object.assign({
+      editKey: String(opts.editKey || ""),
       type: (opts.type && ["event", "task"].includes(opts.type)) ? opts.type : "event",
-      title: "",
-      videoUrl: "",
-      location: "",
-      note: "",
-      weekly: false,
-      color: "blue",
-      colIdx: Number.isInteger(Number(opts.colIdx)) ? Number(opts.colIdx) : -1
+      title: opts.title != null ? String(opts.title) : "",
+      videoUrl: opts.videoUrl != null ? String(opts.videoUrl) : "",
+      location: opts.location != null ? String(opts.location) : "",
+      note: opts.note != null ? String(opts.note) : "",
+      weekly: Boolean(opts.weekly),
+      color: (opts.color && ["blue", "amber", "green", "purple", "rose"].includes(opts.color)) ? opts.color : "blue",
+      colIdx: Number.isInteger(Number(opts.colIdx)) ? Number(opts.colIdx) : -1,
+      _entering: !opts.keepDraft
     }, prev || {});
     if (opts.type && ["event", "task"].includes(opts.type)) sd.calAddDraft.type = opts.type;
-    const tc = getTcCal();
     if (typeof document !== "undefined" && typeof tc.setSavedGcalScrollTop === "function") {
       const sc = document.querySelector("#study-week-strip .tc-gcal-scroll");
       if (sc) {
@@ -201,8 +204,12 @@
     if (typeof setTimeout === "function" && typeof document !== "undefined" && typeof document.getElementById === "function") {
       setTimeout(() => {
         if (typeof tc.positionGcalPopover === "function") tc.positionGcalPopover();
-        const inp = document.getElementById("tc-add-name");
-        if (inp && typeof inp.focus === "function") inp.focus();
+        const gMod = getGcalMod();
+        if (typeof gMod.autoResizeGcalNote === "function") gMod.autoResizeGcalNote(document.getElementById("tc-add-note"));
+        if (!opts.editKey) {
+          const inp = document.getElementById("tc-add-name");
+          if (inp && typeof inp.focus === "function") inp.focus();
+        }
       }, 20);
     }
   }
@@ -224,8 +231,14 @@
   function closeStudyCalPopovers() {
     const sd = stuDraftState();
     if (!sd.calAddOpen) return;
+    const cs = sCalState();
+    if (sd.calAddDraft && sd.calAddDraft.editKey && cs.selectedEvKey === sd.calAddDraft.editKey) {
+      cs.selectedEvKey = "";
+    }
     sd.calAddOpen = false;
     sd.calAddDraft = null;
+    const tc = getTcCal();
+    if (typeof tc.resetGcalPopPos === "function") tc.resetGcalPopPos();
     if (typeof _ctx.scheduleRender === "function") _ctx.scheduleRender();
   }
 
@@ -367,6 +380,9 @@
         return true;
       }
       videoUrl = norm.url;
+      if (/^https:\/\/telemost\.yandex\.(ru|com)\//i.test(videoUrl)) {
+        cs.savedTelemostUrl = videoUrl;
+      }
     }
     const dayIso = String(sd.calAddDayIso || ui.studySelectedIso || "");
     let dow = sd.calAddDow !== "" ? String(sd.calAddDow) : "";
@@ -378,6 +394,59 @@
       }
     }
     if (!dow) dow = String(new Date().getDay());
+    const editKey = String(draft.editKey || "").trim();
+    const chosenColor = ["blue", "amber", "green", "purple", "rose"].includes(draft.color) ? draft.color : "blue";
+    if (editKey.startsWith("ev:")) {
+      const evId = editKey.slice(3);
+      const existingEv = (Array.isArray(cs.customEvents) ? cs.customEvents : []).find((x) => x && String(x.id) === evId);
+      if (existingEv) {
+        existingEv.eventType = evType;
+        existingEv.title = title.slice(0, 80);
+        existingEv.dow = dow;
+        existingEv.dayIso = draft.weekly ? "" : dayIso;
+        existingEv.startTime = startTime;
+        existingEv.endTime = endTime;
+        existingEv.endNextDay = endNextDay;
+        existingEv.weekly = Boolean(draft.weekly);
+        existingEv.color = chosenColor;
+        existingEv.videoUrl = videoUrl;
+        existingEv.location = location.slice(0, 80);
+        existingEv.note = note.slice(0, 500);
+        sd.calAddOpen = false;
+        sd.calAddDraft = null;
+        cs.selectedEvKey = "";
+        const tcClose = getTcCal();
+        if (typeof tcClose.resetGcalPopPos === "function") tcClose.resetGcalPopPos();
+        saveStudentCal();
+        if (typeof _ctx.toast === "function") _ctx.toast("Сохранено ✓");
+        if (typeof _ctx.scheduleRender === "function") _ctx.scheduleRender();
+        return true;
+      }
+    }
+    if (editKey.startsWith("bk:")) {
+      const bkId = editKey.slice(3);
+      const mktSt = getMkt();
+      const existingBk = (Array.isArray(mktSt.bookings) ? mktSt.bookings : []).find((b) => b && String(b.id) === bkId);
+      if (existingBk) {
+        existingBk.hour = startTime;
+        existingBk.endHour = endTime;
+        existingBk.endNextDay = endNextDay;
+        existingBk.durationMin = eMin - sMin;
+        existingBk.telemostUrl = videoUrl;
+        existingBk.format = location.slice(0, 80) || existingBk.format || "Онлайн";
+        existingBk.note = note.slice(0, 500);
+        sd.calAddOpen = false;
+        sd.calAddDraft = null;
+        cs.selectedEvKey = "";
+        const tcClose = getTcCal();
+        if (typeof tcClose.resetGcalPopPos === "function") tcClose.resetGcalPopPos();
+        if (typeof _ctx.saveMkt === "function") _ctx.saveMkt();
+        saveStudentCal();
+        if (typeof _ctx.toast === "function") _ctx.toast("Занятие обновлено ✓");
+        if (typeof _ctx.scheduleRender === "function") _ctx.scheduleRender();
+        return true;
+      }
+    }
     const evId = "stu-ev-" + Date.now() + "-" + Math.random().toString(36).slice(2, 6);
     cs.customEvents = Array.isArray(cs.customEvents) ? cs.customEvents : [];
     cs.customEvents.push({
@@ -385,15 +454,15 @@
       eventType: evType,
       title: title.slice(0, 80),
       dow,
-      dayIso,
+      dayIso: draft.weekly ? "" : dayIso,
       startTime,
       endTime,
       endNextDay,
       weekly: Boolean(draft.weekly),
-      color: ["blue", "amber", "green", "purple", "rose"].includes(draft.color) ? draft.color : "blue",
+      color: chosenColor,
       videoUrl,
       location: location.slice(0, 80),
-      note: note.slice(0, 140),
+      note: note.slice(0, 500),
       done: false
     });
     if (dayIso) ui.studySelectedIso = dayIso;
@@ -401,6 +470,8 @@
     cs.selectedEvKey = "ev:" + evId;
     sd.calAddOpen = false;
     sd.calAddDraft = null;
+    const tcClose = getTcCal();
+    if (typeof tcClose.resetGcalPopPos === "function") tcClose.resetGcalPopPos();
     saveStudentCal();
     if (typeof _ctx.toast === "function") {
       _ctx.toast(evType === "task" ? "Задача добавлена в календарь" : "Событие добавлено в календарь");
@@ -488,11 +559,7 @@
   }
 
   function isDevDemoMode() {
-    if (typeof _ctx.isDevDemoMode === "function") return !!_ctx.isDevDemoMode();
-    const st = _ctx && _ctx.store;
-    if (st && st.demoMode === false) return false;
-    if (root.EGE_HOST && root.EGE_HOST.demoMode === false) return false;
-    return true;
+    return false;
   }
 
   function renderDataTable(opts) {
@@ -548,7 +615,7 @@
     const sbpSteps = [
       ["01", "Оплата только через СБП", "QR-код или кнопка вашего банка (АЭБ, Сбер, Т-Банк, ВТБ) за 5 секунд — без привязки карт и карточных наценок."],
       ["02", "Поурочный эскроу-холд", "Деньги не уходят репетитору авансом за месяц: резервируется только сумма ближайшего урока до его завершения."],
-      ["03", "Шлюз контактов (WA · TG · MAX)", "Сразу после бронирования урока (от 490 ₽ или на бесплатном пробном) в «Учёбе» открываются прямые чаты в мессенджерах."],
+      ["03", "Шлюз контактов (WA · TG · MAX)", "Сразу после бронирования урока (от 490 ₽ или на бесплатном пробном) в «Общении» и «Календаре» открываются прямые чаты в мессенджерах."],
       ["04", "100% гарантия замены или возврат", "Если на пробном за 490 ₽ не совпал темп или занятие отменено за ≥ 4 ч — бесплатная замена репетитора либо возврат 100%."]
     ];
 
@@ -753,7 +820,7 @@
         </div>
         <div class="bid-sched-bot">
           <b>Бот напишет преподавателю на платформе:</b>
-          <span>«Ученик хочет заниматься ${esc(phrase)}. График сразу закрепится в «Учёбе» — при необходимости можно выбрать другие даты, и мы сразу предложим их ученику.»</span>
+          <span>«Ученик хочет заниматься ${esc(phrase)}. График сразу закрепится в «Календаре» — при необходимости можно выбрать другие даты, и мы сразу предложим их ученику.»</span>
         </div>
         <button type="button" class="btn sm bid-sched-submit" data-a="bid-sched-send" data-id="${esc(bk.id)}"${ready ? "" : " disabled"}>
           ${ready ? "Закрепить график" : "Выберите хотя бы 1 день"}
@@ -1235,95 +1302,226 @@
     const ui = getUi();
     const all = Array.isArray(st.bookings) ? st.bookings : [];
     const vc = st.verifiedContact && st.verifiedContact.value ? String(st.verifiedContact.value) : "";
-    if (!all.length) {
-      return `<section class="stack home-bids-wrap" id="home-bids-section" style="gap:12px" aria-label="Мои отклики преподавателям">
-        <div class="home-bids-head">
-          <h2 class="h2">Мои отклики преподавателям</h2>
-          <button type="button" class="btn soft sm" data-a="go" data-v="market">Поиск</button>
-        </div>
-        <div class="card pad-lg stack" style="gap:12px">
-          <p class="small ink2" style="margin:0">Откликов пока нет. Найдите преподавателя в разделе «Поиск» и предложите свою цену — здесь появится карточка преподавателя, единая постоянная ссылка на Яндекс Телемост (передаётся сама по WhatsApp или через Telegram-бот) и статус ответа.</p>
-          <div class="row" style="gap:8px;flex-wrap:wrap">
-            <button type="button" class="btn sm" data-a="go" data-v="market">Найти преподавателя</button>
-            <button type="button" class="btn soft sm" data-a="go-student-lead">Оставить заявку</button>
-          </div>
-        </div>
-      </section>`;
-    }
-    const unifiedTelemost = ensureUnifiedTelemostUrl(st);
-    const pendingCnt = all.filter((b) => b.status !== "accepted").length;
-    const acceptedCnt = all.length - pendingCnt;
-    const flt = ["all", "pending", "accepted"].includes(ui.homeBidFilter) ? ui.homeBidFilter : "all";
-    const rows = flt === "pending"
-      ? all.filter((b) => b.status !== "accepted")
-      : (flt === "accepted" ? all.filter((b) => b.status === "accepted") : all);
+    const mApi = EGE.views && EGE.views.messenger;
+    if (mApi && typeof mApi.bindCommSidebarResizer === "function") mApi.bindCommSidebarResizer();
+    const gAttrs = (mApi && typeof mApi.commGridAttrs === "function")
+      ? mApi.commGridAttrs()
+      : { styleAttr: "", compactCls: "" };
+    const resizerHTML = (mApi && typeof mApi.renderCommResizerHTML === "function")
+      ? mApi.renderCommResizerHTML()
+      : "";
+    const isMob = typeof window !== "undefined" && window.innerWidth > 0 && window.innerWidth <= 899;
+
+    const unifiedTelemost = all.length ? ensureUnifiedTelemostUrl(st) : "";
+    const rows = all;
     const expandedMap = ui.expandedBios || {};
     const hlBidId = String(ui.highlightBidId || "");
     const hlTutorId = String(ui.highlightBidTutorId || "");
-    let hlConsumed = false;
-    const cardsHTML = rows.length
-      ? `<div class="tutor-grid home-bid-grid">${rows.map((bk) => {
-          let isBidHighlighted = false;
-          if (!hlConsumed) {
-            if (hlBidId && String(bk.id) === hlBidId) {
-              isBidHighlighted = true;
-              hlConsumed = true;
-            } else if (!hlBidId && hlTutorId && String(bk.tutorId || "") === hlTutorId) {
-              isBidHighlighted = true;
-              hlConsumed = true;
-            }
-          }
-          const accepted = bk.status === "accepted";
-          const tutor = TDATA.LIST.find((x) => x.id === bk.tutorId) || {
-            id: bk.tutorId,
-            name: bk.tutorName,
-            subjectName: bk.subjectName,
-            city: "Онлайн",
-            exp: "Опытный преподаватель",
-            rating: 5.0,
-            reviews: 12,
-            bio: "Индивидуальные занятия по вашим целям и уровню подготовки.",
-            price: bk.tutorPrice || bk.offerPrice || 1200,
-            marketPrice: Math.round(((bk.tutorPrice || bk.offerPrice || 1200) * 1.25) / 50) * 50,
-            verified: true,
-            whatsapp: "79142100101"
-          };
-          const isFav = Array.isArray(st.favs) && st.favs.includes(tutor.id);
-          const isBioOpen = !!expandedMap["bid:" + bk.id];
-          const trialDefault = TDATA.TRIAL_PRICE != null ? Number(TDATA.TRIAL_PRICE) : 490;
-          const isTrial = !!bk.isTrial;
-          const trialRub = bk.offerPrice != null && Number.isFinite(Number(bk.offerPrice)) ? Number(bk.offerPrice) : trialDefault;
-          const offerNum = isTrial ? trialRub : Math.max(0, Number(bk.offerPrice || tutor.price || 1200));
-          const priceBlockHTML = isTrial
-            ? `<div class="tutor-rate num">${trialRub === 0 ? "Пробный · 0 ₽" : `Пробный · ${trialRub.toLocaleString("ru-RU")} ₽`}</div>`
-            : `${tutor.marketPrice && offerNum < tutor.marketPrice ? `<s class="hh-price-old num">${tutor.marketPrice.toLocaleString("ru-RU")} ₽</s>` : ""}<div class="tutor-rate num">${offerNum.toLocaleString("ru-RU")} ₽/ч</div>`;
-          const telemostUrl = String(bk.telemostUrl || unifiedTelemost || "").trim();
-          const isEditingTm = ui.telemostEditId === bk.id;
-          const tmHTML = telemostBlockHTML(bk, telemostUrl, isEditingTm, ui, "Яндекс Телемост · Подключиться");
-          const resolvedTutor = resolveTutorWithContacts(tutor);
-          const msgTxt = `Здравствуйте, ${bk.tutorName}! Напоминаю про занятие (${bk.subjectName}, ${bk.dayLabel} в ${bk.hour}, ${isTrial ? "пробный урок" : "ставка " + bk.offerPrice + " ₽/ч"}).${telemostUrl ? " Ссылка на Яндекс Телемост: " + telemostUrl : ""}`;
-          const waHref = TDATA.whatsappUrl(resolvedTutor, msgTxt);
-          const chAvail = tutorChannels(resolvedTutor);
-          const isJustSent = !!(ui.lastSentBookingId && ui.lastSentBookingId === bk.id);
-          const isJustAccepted = !!(ui.justAcceptedBookingId && ui.justAcceptedBookingId === bk.id);
-          return `<article class="card tutor-card is-home-bid${isJustSent ? " is-just-sent" : ""}${isJustAccepted ? " is-just-accepted" : ""}${isBidHighlighted ? " is-bid-highlighted" : ""}" data-tutor-id="${esc(tutor.id)}" data-booking-id="${esc(bk.id)}">
-            <div class="tutor-card-top">
-              <div class="tutor-head">
-                <div style="min-width:0">
-                  <h3 class="h3" style="font-size:17px">${esc(bk.subjectName || tutor.subjectName)}</h3>
-                  <div class="hh-price-row" style="margin-top:4px">${priceBlockHTML}</div>
-                </div>
-                <button type="button" class="fav-btn" data-a="mkt-fav" data-id="${esc(tutor.id)}" aria-pressed="${isFav}" aria-label="В избранное">${icon(isFav ? "heartFill" : "heart")}</button>
+    const trialDefault = TDATA.TRIAL_PRICE != null ? Number(TDATA.TRIAL_PRICE) : 490;
+
+    const resolveBidView = (bk) => {
+      const accepted = bk.status === "accepted";
+      const tutor = TDATA.LIST.find((x) => x.id === bk.tutorId) || {
+        id: bk.tutorId,
+        name: bk.tutorName,
+        subjectName: bk.subjectName,
+        city: "Онлайн",
+        exp: "Опытный преподаватель",
+        rating: 5.0,
+        reviews: 12,
+        bio: "Индивидуальные занятия по вашим целям и уровню подготовки.",
+        price: bk.tutorPrice || bk.offerPrice || 1200,
+        marketPrice: Math.round(((bk.tutorPrice || bk.offerPrice || 1200) * 1.25) / 50) * 50,
+        verified: true,
+        whatsapp: "79142100101"
+      };
+      const isTrial = !!bk.isTrial;
+      const trialRub = bk.offerPrice != null && Number.isFinite(Number(bk.offerPrice)) ? Number(bk.offerPrice) : trialDefault;
+      const offerNum = isTrial ? trialRub : Math.max(0, Number(bk.offerPrice || tutor.price || 1200));
+      const rateShort = isTrial
+        ? (trialRub === 0 ? "Пробный · 0 ₽" : `Пробный · ${trialRub.toLocaleString("ru-RU")} ₽`)
+        : `${offerNum.toLocaleString("ru-RU")} ₽/ч`;
+      return { accepted, tutor, isTrial, trialRub, offerNum, rateShort };
+    };
+
+    let activeBk = null;
+    if (rows.length) {
+      if (hlBidId) activeBk = rows.find((b) => b && String(b.id) === hlBidId) || null;
+      if (!activeBk && hlTutorId) activeBk = rows.find((b) => b && String(b.tutorId || "") === hlTutorId) || null;
+      if (!activeBk && ui.activeBidId) activeBk = rows.find((b) => b && String(b.id) === String(ui.activeBidId)) || null;
+      if (!activeBk && !isMob) {
+        const prefId = String(ui.justAcceptedBookingId || ui.lastSentBookingId || "");
+        if (prefId) activeBk = rows.find((b) => b && String(b.id) === prefId) || null;
+        if (!activeBk) activeBk = rows[0] || null;
+      }
+    }
+    const hasActive = Boolean(activeBk);
+
+    const listItemsHTML = rows.length
+      ? `<div class="mc-thread-list is-full bids-thread-list">${rows.map((bk) => {
+          const v = resolveBidView(bk);
+          const isAct = Boolean(activeBk && String(activeBk.id) === String(bk.id));
+          const slotShort = [bk.dayLabel, bk.hour].filter(Boolean).join(", ");
+          const subjLine = [bk.subjectName || v.tutor.subjectName, slotShort].filter(Boolean).join(" · ");
+          const stWord = v.accepted ? "Ответил" : "Ожидает";
+          return `<button type="button" class="mc-thread-item bids-thread-item${isAct ? " is-active" : ""}" data-a="home-bid-select" data-booking-id="${esc(bk.id)}" data-tutor-id="${esc(v.tutor.id)}">
+            <span class="mc-avatar-wrap">
+              <span class="avatar" aria-hidden="true">${esc(initials(v.tutor.name || bk.tutorName || "П"))}</span>
+              <span class="bids-status-dot ${v.accepted ? "is-accepted" : "is-pending"}" aria-hidden="true"></span>
+            </span>
+            <span class="mc-thread-copy">
+              <span class="mc-thread-top">
+                <b class="mc-thread-name">${esc(v.tutor.name || bk.tutorName || "Преподаватель")}</b>
+                <span class="mc-thread-time num">${esc(v.rateShort)}</span>
+              </span>
+              <span class="mc-thread-bottom">
+                <span class="mc-thread-prev">${esc(subjLine)}</span>
+                <span class="bids-mini-pill ${v.accepted ? "is-accepted" : "is-pending"}">${esc(stWord)}</span>
+              </span>
+            </span>
+          </button>`;
+        }).join("")}</div>`
+      : `<div class="empty"><b>Откликов пока нет</b><span>Выберите преподавателя в разделе «Поиск» и отправьте заявку.</span><button type="button" class="btn sm" data-a="go" data-v="market">Найти преподавателя</button></div>`;
+
+    const sidebarHTML = `<div class="comm-chat-sidebar bids-sidebar">
+      <div class="bids-side-head">
+        <h2 class="bids-side-title">Отклики</h2>
+        <button type="button" class="btn soft sm bids-find-btn" data-a="go" data-v="market">${all.length ? "Найти ещё" : "Поиск"}</button>
+      </div>
+      ${listItemsHTML}
+    </div>`;
+
+    let paneHTML = "";
+    if (!activeBk) {
+      paneHTML = all.length
+        ? `<div class="comm-chat-pane is-empty bids-detail-pane">
+            <div class="empty home-bid-empty"><b>Выберите отклик</b><span>Нажмите на карточку слева, чтобы открыть детали отклика и ссылку на занятие.</span></div>
+          </div>`
+        : `<div class="comm-chat-pane is-empty bids-detail-pane">
+            <div class="empty home-bid-empty">
+              <b>Откликов пока нет</b>
+              <span>Найдите преподавателя в разделе «Поиск» и предложите свою цену — здесь появится карточка отклика, ссылка на Яндекс Телемост и статус ответа.</span>
+              <div class="row" style="gap:8px;flex-wrap:wrap;justify-content:center">
+                <button type="button" class="btn sm" data-a="go" data-v="market">Найти преподавателя</button>
+                <button type="button" class="btn soft sm" data-a="go-student-lead">Оставить заявку</button>
               </div>
-              <div class="hh-diff-strip">${cardDiffTagsHTML(tutor, offerNum)}</div>
-              <div class="tutor-name-line">
-                ${tutorAvatarHTML(tutor)}
-                <div class="tutor-person-meta">
-                  <div class="tutor-title-inline">
-                    <b class="tutor-person-name">${esc(tutor.name || bk.tutorName)}</b>
-                    ${tutor.verified !== false ? `<span class="verified-badge" title="Преподаватель лично ведёт кабинет на платформе">${icon("check")}</span>` : ""}
+            </div>
+          </div>`;
+    } else {
+      const bk = activeBk;
+      const { accepted, tutor, isTrial, trialRub, offerNum } = resolveBidView(bk);
+      let isBidHighlighted = false;
+      if (hlBidId && String(bk.id) === hlBidId) {
+        isBidHighlighted = true;
+      } else if (!hlBidId && hlTutorId && String(bk.tutorId || "") === hlTutorId) {
+        isBidHighlighted = true;
+      }
+      const isFav = Array.isArray(st.favs) && st.favs.includes(tutor.id);
+      const isBioOpen = !!expandedMap["bid:" + bk.id];
+      const priceBlockHTML = isTrial
+        ? `<div class="tutor-rate num">${trialRub === 0 ? "Пробный · 0 ₽" : `Пробный · ${trialRub.toLocaleString("ru-RU")} ₽`}</div>`
+        : `${tutor.marketPrice && offerNum < tutor.marketPrice ? `<s class="hh-price-old num">${tutor.marketPrice.toLocaleString("ru-RU")} ₽</s>` : ""}<div class="tutor-rate num">${offerNum.toLocaleString("ru-RU")} ₽/ч</div>`;
+      const telemostUrl = String(bk.telemostUrl || unifiedTelemost || "").trim();
+      const isEditingTm = ui.telemostEditId === bk.id;
+      const tmJoinLabel = videoLinkLabel(telemostUrl, { long: true, telemostLabel: "Яндекс Телемост · Подключиться" });
+      const resolvedTutor = resolveTutorWithContacts(tutor);
+      const msgTxt = `Здравствуйте, ${bk.tutorName}! Напоминаю про занятие (${bk.subjectName}, ${bk.dayLabel} в ${bk.hour}, ${isTrial ? "пробный урок" : "ставка " + bk.offerPrice + " ₽/ч"}).${telemostUrl ? " Ссылка на Яндекс Телемост: " + telemostUrl : ""}`;
+      const waHref = TDATA.whatsappUrl(resolvedTutor, msgTxt);
+      const chAvail = tutorChannels(resolvedTutor);
+      const isJustSent = !!(ui.lastSentBookingId && ui.lastSentBookingId === bk.id);
+      const isJustAccepted = !!(ui.justAcceptedBookingId && ui.justAcceptedBookingId === bk.id);
+      const schedStatus = bk.schedulePlan && bk.schedulePlan.status;
+      const acceptedHint = schedStatus === "confirmed"
+        ? `Написали вам в СМС${vc ? ` (${esc(vc)})` : ""} · график закреплён в «Календаре»`
+        : schedStatus === "tutor_proposed"
+          ? "Преподаватель предложил другие даты · посмотрите ниже"
+          : `Написали вам в СМС${vc ? ` (${esc(vc)})` : ""} · выберите дни ниже`;
+
+      const tmEditorHTML = isEditingTm
+        ? `<form class="mc-tm-editor bid-telemost-form" data-f="bid-telemost" data-id="${esc(bk.id)}">
+            <label class="mc-tm-editor-lbl small muted" for="tm-inp-${esc(bk.id)}">Если Телемост не работает — вставьте Zoom, Google Meet, VK или любую https-ссылку</label>
+            <div class="mc-tm-editor-row">
+              <input class="input mc-tm-inp bid-telemost-inp" id="tm-inp-${esc(bk.id)}" name="url" type="url" autocomplete="off" placeholder="https://telemost.yandex.ru/j/... или https://zoom.us/j/..." value="${esc(telemostUrl)}">
+              <button type="submit" class="btn sm mc-tm-save-btn">Сохранить</button>
+            </div>
+            ${ui.telemostError ? `<div class="mc-tm-err" role="alert">${esc(ui.telemostError)}</div>` : ""}
+            <div class="mc-tm-editor-foot">
+              <button type="button" class="btn soft sm" data-a="bid-telemost-gen" data-id="${esc(bk.id)}">Создать новую</button>
+              <button type="button" class="btn ghost sm" data-a="bid-telemost-cancel">Отмена</button>
+            </div>
+          </form>`
+        : "";
+
+      const slotInfo = `${esc(bk.exam || "ЕГЭ")} · ${esc(bk.dayLabel)}, ${esc(bk.hour)} · ${esc(bk.format || "Онлайн")}`;
+      const paneSub = `${bk.subjectName || tutor.subjectName || "Занятие"}${bk.dayLabel ? ` · ${bk.dayLabel}` : ""}${bk.hour ? ` · ${bk.hour}` : ""}`;
+
+      paneHTML = `<div class="comm-chat-pane bids-detail-pane">
+        <div class="comm-pane-head">
+          <div class="comm-pane-person">
+            <button type="button" class="icon-btn sm comm-mobile-back" data-a="home-bid-back" aria-label="К списку откликов">${icon("back")}</button>
+            ${tutorAvatarHTML(tutor)}
+            <div class="stack" style="gap:1px;min-width:0">
+              <div class="bids-head-name-row">
+                <b class="mc-head-title">${esc(tutor.name || bk.tutorName || "Преподаватель")}</b>
+                ${tutor.verified !== false ? `<span class="verified-badge" title="Преподаватель лично ведёт кабинет на платформе">${icon("check")}</span>` : ""}
+              </div>
+              <span class="mc-head-sub">${esc(paneSub)}</span>
+            </div>
+          </div>
+          <div class="tc-pane-head-actions">
+            <span class="chip${accepted ? " ok" : ""}" style="flex:none">${accepted ? "Подтверждён" : "На рассмотрении"}</span>
+            <button type="button" class="fav-btn bids-head-fav" data-a="mkt-fav" data-id="${esc(tutor.id)}" aria-pressed="${isFav}" aria-label="В избранное">${icon(isFav ? "heartFill" : "heart")}</button>
+          </div>
+        </div>
+        <div class="mc-lesson-bar bids-lesson-bar">
+          <div class="mc-lesson-info">
+            <div class="mc-lesson-top">
+              <span class="mc-lesson-when">${icon("cal")}<span>Слот: <b class="num">${slotInfo}</b></span></span>
+              <span class="mc-pay-pill is-paid">${esc(isTrial ? (trialRub === 0 ? "Пробный · 0 ₽" : `Пробный · ${trialRub.toLocaleString("ru-RU")} ₽`) : `${offerNum.toLocaleString("ru-RU")} ₽/ч`)}</span>
+            </div>
+            <span class="mc-lesson-sub small muted">${esc(bk.subjectName || tutor.subjectName)}${bk.note ? ` · «${esc(bk.note)}»` : ""}</span>
+          </div>
+          <div class="mc-lesson-acts">
+            <button type="button" class="btn ghost sm mc-tm-edit-btn${isEditingTm ? " is-active" : ""}" data-a="bid-telemost-edit" data-id="${esc(bk.id)}" aria-expanded="${isEditingTm ? "true" : "false"}">${icon("repeat")}<span>Изменить ссылку</span></button>
+            <a class="btn soft sm mc-tm-btn" href="${esc(telemostUrl)}" target="_blank" rel="noopener noreferrer">${icon("video")}<span>${esc(tmJoinLabel)}</span></a>
+          </div>
+          ${tmEditorHTML}
+        </div>
+        <div class="mc-messages bids-detail-body">
+          <article class="bids-detail-card tutor-card is-home-bid${isJustSent ? " is-just-sent" : ""}${isJustAccepted ? " is-just-accepted" : ""}${isBidHighlighted ? " is-bid-highlighted" : ""}" data-tutor-id="${esc(tutor.id)}" data-booking-id="${esc(bk.id)}">
+            ${accepted
+              ? `<div class="home-bid-status is-accepted${isJustAccepted ? " is-just-accepted" : ""}">
+                  <span class="home-bid-status-ico" aria-hidden="true">${icon("check")}</span>
+                  <div class="home-bid-status-copy">
+                    <b>Преподаватель ответил · подтверждено</b>
+                    <span>${acceptedHint}</span>
                   </div>
-                  <span class="small muted">${esc(tutor.city || "Онлайн")} · ${esc(tutor.exp || "Репетитор")} · ${ratingBtnHTML(tutor)}</span>
+                </div>`
+              : `<div class="home-bid-status is-pending">
+                  <b>Ожидаем ответ преподавателя</b>
+                  <span>Придёт СМС${vc ? ` на ${esc(vc)}` : ""} · затем выберите дни</span>
+                </div>`}
+            <div class="bids-tm-note small muted">Единая постоянная ссылка · будет передана преподавателю сама (WhatsApp или Telegram-бот)</div>
+            ${accepted ? renderHomeScheduleBoxHTML(bk, tutor) : ""}
+            ${accepted ? ((EGE.kit && typeof EGE.kit.messengerLinksHTML === "function")
+              ? `<div class="bids-contacts-box">${EGE.kit.messengerLinksHTML({ entity: resolvedTutor, available: chAvail, allowHoldAdd: true, message: msgTxt, primaryLabel: "WhatsApp", compact: true })}<span class="study-hold-hint">Удерживайте WhatsApp, Telegram или MAX, чтобы указать или изменить контакт</span></div>`
+              : `<a class="btn confirm sm" href="${esc(waHref)}" target="_blank" rel="noopener">${icon("msg")}<span>WhatsApp</span></a>`) : ""}
+            ${bookingTrustActionsHTML(bk, tutor, st)}
+            <section class="bids-tutor-info" aria-label="О преподавателе">
+              <div class="bids-tutor-top">
+                <div class="tutor-name-line">
+                  ${tutorAvatarHTML(tutor)}
+                  <div class="tutor-person-meta">
+                    <div class="tutor-title-inline">
+                      <b class="tutor-person-name">${esc(tutor.name || bk.tutorName)}</b>
+                      ${tutor.verified !== false ? `<span class="verified-badge" title="Преподаватель лично ведёт кабинет на платформе">${icon("check")}</span>` : ""}
+                    </div>
+                    <span class="small muted">${esc(tutor.city || "Онлайн")} · ${esc(tutor.exp || "Репетитор")} · ${ratingBtnHTML(tutor)}</span>
+                  </div>
+                </div>
+                <div class="bids-price-meta">
+                  <div class="hh-price-row">${priceBlockHTML}</div>
+                  <div class="hh-diff-strip">${cardDiffTagsHTML(tutor, offerNum)}</div>
                 </div>
               </div>
               ${tutor.bio ? `<div class="tutor-bio-wrap${isBioOpen ? " is-open" : ""}">
@@ -1333,60 +1531,21 @@
                   ${icon("chevDown")}
                 </button>
               </div>` : ""}
-              <div class="home-bid-slot">
-                ${icon("cal")}
-                <span>${esc(bk.exam || "ЕГЭ")} · ${esc(bk.dayLabel)} · ${esc(bk.hour)} · ${esc(bk.format || "Онлайн")}${bk.note ? ` · «${esc(bk.note)}»` : ""}</span>
-              </div>
-            </div>
-            <div class="tutor-card-foot">
-              ${(() => {
-                const schedStatus = bk.schedulePlan && bk.schedulePlan.status;
-                const acceptedHint = schedStatus === "confirmed"
-                  ? `Написали вам в СМС${vc ? ` (${esc(vc)})` : ""} · график закреплён в «Календаре»`
-                  : schedStatus === "tutor_proposed"
-                    ? "Преподаватель предложил другие даты · посмотрите ниже"
-                    : `Написали вам в СМС${vc ? ` (${esc(vc)})` : ""} · выберите дни ниже`;
-                return accepted
-                  ? `<div class="home-bid-status is-accepted${isJustAccepted ? " is-just-accepted" : ""}">
-                      <span class="home-bid-status-ico" aria-hidden="true">${icon("check")}</span>
-                      <div class="home-bid-status-copy">
-                        <b>Преподаватель ответил · подтверждено</b>
-                        <span>${acceptedHint}</span>
-                      </div>
-                    </div>`
-                  : `<div class="home-bid-status is-pending">
-                      <b>Ожидаем ответ преподавателя</b>
-                      <span>Придёт СМС${vc ? ` на ${esc(vc)}` : ""} · затем выберите дни</span>
-                    </div>`;
-              })()}
-              ${accepted ? renderHomeScheduleBoxHTML(bk, tutor) : ""}
-              <div class="bid-telemost-box">${tmHTML}</div>
-              ${accepted ? ((EGE.kit && typeof EGE.kit.messengerLinksHTML === "function")
-                ? `${EGE.kit.messengerLinksHTML({ entity: resolvedTutor, available: chAvail, allowHoldAdd: true, message: msgTxt, primaryLabel: "WhatsApp", compact: true })}<span class="study-hold-hint">Удерживайте WhatsApp, Telegram или MAX, чтобы указать или изменить контакт</span>`
-                : `<a class="btn confirm sm" href="${esc(waHref)}" target="_blank" rel="noopener">${icon("msg")}<span>WhatsApp</span></a>`) : ""}
-              ${bookingTrustActionsHTML(bk, tutor, st)}
-              <div class="home-bid-actions">
-                <button type="button" class="btn soft sm" data-a="mc-open-thread" data-mc-mode="page" data-booking-id="${esc(bk.id)}" data-tutor-id="${esc(tutor.id)}">${icon("chat")}<span>Написать в чат</span></button>
-                ${accepted
-                  ? `<button type="button" class="btn soft sm" data-a="go" data-v="study">Открыть «Календарь»</button><button type="button" class="btn ghost sm" data-a="mkt-cancel-book" data-id="${esc(bk.id)}">Отменить</button>`
-                  : `${isDevDemoMode() ? `<button type="button" class="btn confirm sm" data-a="mkt-sim-accept" data-id="${esc(bk.id)}">${icon("check")}<span>Подтвердить</span></button>` : ""}<button type="button" class="btn ghost sm" data-a="mkt-cancel-book" data-id="${esc(bk.id)}">Отменить</button>`}
-              </div>
-            </div>
-          </article>`;
-        }).join("")}</div>`
-      : `<div class="empty home-bid-empty"><b>В этом фильтре откликов пока нет</b><span>Переключите вкладку выше или отправьте новый отклик преподавателю в «Поиске».</span></div>`;
-    return `<section class="stack home-bids-wrap" id="home-bids-section" style="gap:12px" aria-label="Мои отклики преподавателям">
-      <div class="home-bids-head">
-        <h2 class="h2">Мои отклики преподавателям</h2>
-        <button type="button" class="btn soft sm" data-a="go" data-v="market">Найти ещё</button>
-      </div>
-      <div class="hh-seg home-bid-seg" role="group" aria-label="Фильтр откликов">
-        <button type="button" data-a="home-bid-filter" data-v="all" aria-pressed="${flt === "all"}">Все (${all.length})</button>
-        <button type="button" data-a="home-bid-filter" data-v="pending" aria-pressed="${flt === "pending"}">Ожидаем ответ (${pendingCnt})</button>
-        <button type="button" data-a="home-bid-filter" data-v="accepted" aria-pressed="${flt === "accepted"}">Ответили (${acceptedCnt})</button>
-      </div>
-      ${cardsHTML}
-    </section>`;
+            </section>
+          </article>
+        </div>
+        <div class="bids-bottom-bar">
+          <button type="button" class="btn sm bids-chat-cta" data-a="mc-open-thread" data-mc-mode="page" data-booking-id="${esc(bk.id)}" data-tutor-id="${esc(tutor.id)}">${icon("chat")}<span>Написать в чат</span></button>
+          <div class="bids-bottom-right">
+            ${accepted
+              ? `<button type="button" class="btn soft sm" data-a="go" data-v="study">Открыть «Календарь»</button><button type="button" class="btn ghost sm" data-a="mkt-cancel-book" data-id="${esc(bk.id)}">Отменить</button>`
+              : `${isDevDemoMode() ? `<button type="button" class="btn confirm sm" data-a="mkt-sim-accept" data-id="${esc(bk.id)}">${icon("check")}<span>Подтвердить</span></button>` : ""}<button type="button" class="btn ghost sm" data-a="mkt-cancel-book" data-id="${esc(bk.id)}">Отменить</button>`}
+          </div>
+        </div>
+      </div>`;
+    }
+
+    return `<section class="card comm-chat-grid home-bids-grid${gAttrs.compactCls}${hasActive ? " has-active-thread" : ""}" id="home-bids-section"${gAttrs.styleAttr} aria-label="Мои отклики преподавателям">${sidebarHTML}${resizerHTML}${paneHTML}</section>`;
   }
 
   function activeFilterCount(st) {
@@ -1752,7 +1911,19 @@
     const days = TDATA.buildCalendarDays(7);
     const rawList = TDATA.filterTutors(st, days);
     const bookedIds = activeBookedTutorIds(st);
-    const list = bookedIds.size ? rawList.filter((t) => t && !bookedIds.has(String(t.id))) : rawList;
+    const baseList = bookedIds.size ? rawList.filter((t) => t && !bookedIds.has(String(t.id))) : rawList;
+    const favIds = Array.isArray(st.favs) ? st.favs.map(String) : [];
+    const list = favIds.length
+      ? baseList.slice().sort((a, b) => {
+          const ai = favIds.indexOf(String(a && a.id));
+          const bi = favIds.indexOf(String(b && b.id));
+          const af = ai >= 0 ? 1 : 0;
+          const bf = bi >= 0 ? 1 : 0;
+          if (af !== bf) return bf - af;
+          if (af && bf) return bi - ai;
+          return 0;
+        })
+      : baseList;
     const allMatchedBooked = !list.length && rawList.length > 0;
     const fCount = activeFilterCount(st);
     const pageSize = 8;
@@ -2729,7 +2900,6 @@
     const nowMin = nowInTz.getUTCHours() * 60 + nowInTz.getUTCMinutes();
     const nowTopPx = Math.round((nowMin / 60) * HOUR_H);
     const activeColIdx = Math.max(0, weekDays.findIndex((wd) => String(wd.iso) === String(selectedIso)));
-    const gcalTotalVisible = gcalCols.reduce((sum, col) => sum + col.events.length, 0);
 
     const gcalTopbarHTML = `<div class="tc-gcal-topbar" role="toolbar" aria-label="Управление календарём недели">
       <div class="tc-gcal-tb-left">
@@ -2770,15 +2940,41 @@
       </button>
     </div>`;
 
+    const draftStateCheck = (sd.calAddDraft && typeof sd.calAddDraft === "object") ? sd.calAddDraft : null;
+    if (sd.calAddOpen && draftStateCheck && String(draftStateCheck.editKey || "").startsWith("bk:")) {
+      const checkBkId = String(draftStateCheck.editKey).slice(3);
+      if (!(st.bookings || []).some((b) => b && String(b.id) === checkBkId)) {
+        sd.calAddOpen = false;
+        sd.calAddDraft = null;
+        if (cs.selectedEvKey === "bk:" + checkBkId) cs.selectedEvKey = "";
+      }
+    }
     const calAddPopoverHTML = sd.calAddOpen ? (() => {
+      const editKey = String(draftState.editKey || "").trim();
       const popSide = activeColIdx >= 3 ? "left" : "right";
       let calOwnerName = "Мой календарь";
       try {
         const pf = typeof _ctx.profile === "function" ? _ctx.profile() : null;
         if (pf && pf.name) calOwnerName = String(pf.name);
       } catch (_) {}
+      const shouldAnimatePop = Boolean(draftState._entering);
+      if (draftState._entering) draftState._entering = false;
+      const isDesktopPop = typeof window === "undefined" || !window.innerWidth || window.innerWidth > 899;
+      const savedPos = (isDesktopPop && typeof tc.getSavedGcalPopPos === "function") ? tc.getSavedGcalPopPos() : null;
+      const popStyle = savedPos ? `position:fixed;left:${savedPos.left}px;top:${savedPos.top}px;right:auto` : "";
+      const footerLeftHTML = editKey.startsWith("ev:")
+        ? `<button type="button" class="btn ghost sm tc-gcal-pop-del" data-a="study-cal-ev-del" data-id="${esc(editKey.slice(3))}">${icon("trash")}<span>Удалить</span></button>`
+        : (editKey.startsWith("bk:")
+          ? `<button type="button" class="btn ghost sm tc-gcal-pop-del" data-a="mkt-cancel-book" data-id="${esc(editKey.slice(3))}">${icon("trash")}<span>Отменить</span></button>`
+          : "");
       return gcalMod.renderGcalAddPopoverHTML({
+        editKey,
+        footerLeftHTML,
         popSide,
+        animateOpen: shouldAnimatePop,
+        popStyle,
+        popDragged: Boolean(savedPos && savedPos.dragged),
+        savedTelemostUrl: String((cs && cs.savedTelemostUrl) || "").trim(),
         closeAction: "study-cal-close-add",
         formAction: "study-cal-add",
         inputDataAttr: "data-study-cal",
@@ -2801,7 +2997,7 @@
         videoValue: draftState.videoUrl || "",
         telemostAction: "study-cal-add-telemost",
         locationValue: draftState.location || "",
-        locationPlaceholder: "Добавить место (Онлайн / Школа / Дом)",
+        locationPlaceholder: "Место (Онлайн / Школа / Дом)",
         locationChoices: ["Онлайн", "Школа", "Дом"],
         locationPickAction: "study-cal-add-loc-pick",
         noteValue: draftState.note || "",
@@ -2829,7 +3025,7 @@
       cellAction: "study-cal-open-add",
       showNowLine: true,
       nowTopPx,
-      draft: sd.calAddOpen ? {
+      draft: (sd.calAddOpen && !String((draftState && draftState.editKey) || "")) ? {
         title: String(draftState.title || "").trim(),
         startStr: draftStartStr,
         endStr: draftEndStr,
@@ -2845,12 +3041,7 @@
       isDraftNextColFn: (col) => Boolean(draftOverflowMin > 0 && draftNextDay && ((draftNextIso && col.day && col.day.iso && String(draftNextIso) === String(col.day.iso)) || (!draftNextIso && col.dowStr === draftNextDowStr))),
       selectedEvKey,
       eventAction: "study-gcal-select",
-      eventAttrsFn: (col, ev) => `data-iso="${esc(ev.origIso || (col.day && col.day.iso) || "")}" data-dow="${esc(ev.origDow || col.dowStr)}" data-ev-key="${esc(ev.key)}" data-ev-kind="${esc(ev.kind)}" data-start-min="${ev.fullStartMin != null ? ev.fullStartMin : ev.startMin}" data-end-min="${ev.fullEndMin != null ? ev.fullEndMin : ev.endMin}" data-ev-part="${ev.fromPrev ? "cont" : (ev.spansNext ? "start" : "single")}" data-ev-iso="${esc(ev.origIso || (col.day && col.day.iso) || "")}"`,
-      emptyHTML: gcalTotalVisible === 0 && !sd.calAddOpen ? `<div class="tc-gcal-empty-float">
-            <span>${!bookedList.length ? "Вы пока не записаны ни к одному преподавателю" : "На этой неделе событий нет"}</span>
-            <button type="button" class="btn soft sm" data-a="study-cal-open-add" data-hour="14:00">+ Добавить</button>
-            ${!bookedList.length ? `<button type="button" class="btn ghost sm" data-a="go" data-v="market">Найти репетитора</button>` : ""}
-          </div>` : ""
+      eventAttrsFn: (col, ev) => `data-iso="${esc(ev.origIso || (col.day && col.day.iso) || "")}" data-dow="${esc(ev.origDow || col.dowStr)}" data-ev-key="${esc(ev.key)}" data-ev-kind="${esc(ev.kind)}" data-start-min="${ev.fullStartMin != null ? ev.fullStartMin : ev.startMin}" data-end-min="${ev.fullEndMin != null ? ev.fullEndMin : ev.endMin}" data-ev-part="${ev.fromPrev ? "cont" : (ev.spansNext ? "start" : "single")}" data-ev-iso="${esc(ev.origIso || (col.day && col.day.iso) || "")}"`
     });
 
     if (desktopMode === "week" && typeof tc.scheduleRestoreGcalScroll === "function") {
@@ -2948,7 +3139,7 @@
     const d = (el && el.dataset) || {};
     const TDATA = getTDATA();
     if (act === "home-bid-filter") {
-      ui.homeBidFilter = ["all", "pending", "accepted"].includes(d.v) ? d.v : "all";
+      ui.homeBidFilter = "all";
       if (typeof _ctx.scheduleRender === "function") _ctx.scheduleRender();
       return true;
     }
@@ -3228,7 +3419,74 @@
     if (act === "study-gcal-select") {
       const cs = sCalState();
       if (d.iso) ui.studySelectedIso = String(d.iso);
-      cs.selectedEvKey = String(d.evKey || "");
+      const evKey = String(d.evKey || "");
+      if (evKey.startsWith("ev:")) {
+        const ev = (Array.isArray(cs.customEvents) ? cs.customEvents : []).find((x) => x && ("ev:" + x.id) === evKey);
+        if (ev) {
+          cs.selectedEvKey = evKey;
+          cs.inspectorOpen = false;
+          const startMin = d.startMin != null && Number.isFinite(Number(d.startMin))
+            ? Number(d.startMin)
+            : parseMinSafe(ev.startTime || "14:00", 14 * 60);
+          const endMin = d.endMin != null && Number.isFinite(Number(d.endMin))
+            ? Number(d.endMin)
+            : parseMinSafe(ev.endTime || "15:00", startMin + 60) + (ev.endNextDay ? 1440 : 0);
+          openStudyCalAddDraft({
+            editKey: evKey,
+            type: ev.eventType === "task" ? "task" : "event",
+            dayIso: d.iso || ev.dayIso || ui.studySelectedIso || "",
+            dow: d.dow || ev.dow || "",
+            startMin,
+            endMin,
+            title: ev.title || "",
+            videoUrl: ev.videoUrl || "",
+            location: ev.location || "",
+            note: ev.note || "",
+            weekly: Boolean(ev.weekly),
+            color: ev.color || "blue"
+          });
+          saveStudentCal();
+          return true;
+        }
+      }
+      if (evKey.startsWith("bk:")) {
+        const mktSt = getMkt();
+        const bk = (Array.isArray(mktSt.bookings) ? mktSt.bookings : []).find((b) => b && ("bk:" + b.id) === evKey);
+        if (bk) {
+          cs.selectedEvKey = evKey;
+          cs.inspectorOpen = false;
+          const sp = bk.schedulePlan;
+          const sHour = (sp && sp.hour) || bk.hour || "14:00";
+          const startMin = d.startMin != null && Number.isFinite(Number(d.startMin))
+            ? Number(d.startMin)
+            : parseMinSafe(sHour, 14 * 60);
+          const endMin = d.endMin != null && Number.isFinite(Number(d.endMin))
+            ? Number(d.endMin)
+            : (bk.endHour
+                ? parseMinSafe(bk.endHour, startMin + 60) + (bk.endNextDay ? 1440 : 0)
+                : startMin + Math.max(15, Number(bk.durationMin) || 60));
+          const TDATA = getTDATA();
+          const tutor = TDATA && TDATA.BY_ID && TDATA.BY_ID[bk.tutorId] ? TDATA.BY_ID[bk.tutorId] : null;
+          const tutorName = (tutor && tutor.name) || bk.tutorName || "Занятие";
+          openStudyCalAddDraft({
+            editKey: evKey,
+            type: "event",
+            dayIso: d.iso || bk.dayIso || ui.studySelectedIso || "",
+            dow: d.dow || bk.dow || "",
+            startMin,
+            endMin,
+            title: tutorName,
+            videoUrl: bk.telemostUrl || "",
+            location: bk.format || "Онлайн",
+            note: bk.note || "",
+            weekly: Boolean(sp ? sp.weekly !== false : !bk.dayIso),
+            color: bk.status === "accepted" ? "blue" : "amber"
+          });
+          saveStudentCal();
+          return true;
+        }
+      }
+      cs.selectedEvKey = evKey;
       cs.inspectorOpen = true;
       saveStudentCal();
       if (typeof _ctx.scheduleRender === "function") _ctx.scheduleRender();
@@ -3293,9 +3551,13 @@
     }
     if (act === "study-cal-add-telemost") {
       const sd = stuDraftState();
+      const cs = sCalState();
       if (sd.calAddDraft) {
-        sd.calAddDraft.videoUrl = generateTelemostUrl();
-        if (typeof _ctx.scheduleRender === "function") _ctx.scheduleRender();
+        const savedTm = String((cs && cs.savedTelemostUrl) || "").trim();
+        if (savedTm) {
+          sd.calAddDraft.videoUrl = savedTm;
+          if (typeof _ctx.scheduleRender === "function") _ctx.scheduleRender();
+        }
       }
       return true;
     }
@@ -3329,9 +3591,16 @@
     }
     if (act === "study-cal-ev-del") {
       const cs = sCalState();
+      const sd = stuDraftState();
       const id = String(d.id || "");
       cs.customEvents = (cs.customEvents || []).filter((x) => !x || x.id !== id);
       if (cs.selectedEvKey === ("ev:" + id)) cs.selectedEvKey = "";
+      if (sd.calAddDraft && sd.calAddDraft.editKey === ("ev:" + id)) {
+        sd.calAddOpen = false;
+        sd.calAddDraft = null;
+        const tcClose = getTcCal();
+        if (typeof tcClose.resetGcalPopPos === "function") tcClose.resetGcalPopPos();
+      }
       saveStudentCal();
       if (typeof _ctx.scheduleRender === "function") _ctx.scheduleRender();
       return true;
@@ -3388,7 +3657,10 @@
         }
         else if (scKey === "calAddVideo") sd.calAddDraft.videoUrl = String(el.value || "");
         else if (scKey === "calAddLocation") sd.calAddDraft.location = String(el.value || "");
-        else if (scKey === "calAddNote") sd.calAddDraft.note = String(el.value || "");
+        else if (scKey === "calAddNote") {
+          sd.calAddDraft.note = String(el.value || "").slice(0, 500);
+          if (EGE.gcal && typeof EGE.gcal.autoResizeGcalNote === "function") EGE.gcal.autoResizeGcalNote(el);
+        }
         return true;
       }
     }

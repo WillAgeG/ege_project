@@ -1,18 +1,20 @@
 # Databases — Слой баз данных и миграций «Вектор»
 
-Здесь изолированы операционные и аналитические хранилища данных проекта.
+Единое операционное хранилище платформы — **PostgreSQL 17** (`oltp.*`, `outbox.kafka_outbox`, `teacher_agent.*`, `ctx_index.*`) под управлением **Alembic** и задел под аналитику DuckDB.
 
-## Текущее и целевое разделение
+## Актуальная структура
 
 | Папка / файл | Статус | Назначение |
 | :--- | :--- | :--- |
-| [`sqlite/store.py`](sqlite/store.py) | **В проде** | Операционное WAL-хранилище **SQLite**: пользователи (`users`), OAuth-привязки (`user_identities`, `oauth_states`), cookie-сессии (`sessions`) и JSON-документы прогресса учеников (`docs`). |
-| [`migrations/001_initial_sqlite.sql`](migrations/001_initial_sqlite.sql) | **Актуально** | Декларативная SQL-схема всех таблиц SQLite и индексов, синхронизированная с `sqlite/store.py`. |
-| [`analytics/`](analytics) | **Задел под Big Data** | Локальное/облачное аналитическое хранилище (**DuckDB** поверх Parquet-витрин `etl/warehouse/gold/` и будущий коннектор **PostgreSQL** при масштабировании OLTP). |
+| [`common.py`](common.py) | **В проде** | Общие типы (`User`, `StorageError`), `scrypt`-криптография, валидаторы, расчёт комиссий `94%/5%+1%`, утилиты телефонного белого списка. |
+| [`postgres/`](postgres/store.py) | **В проде (PG 17 only)** | Модульный коннектор **PostgreSQL 17** (`schema`, `auth_docs`, `calendar_realtime`, `marketplace`, `payments`, `payouts`, `media`, `chat`, `telegram`, `admin`, `store.py`) с фабрикой `create_store(settings)`, пулом `psycopg_pool` и транзакционным аутбоксом `outbox.kafka_outbox` (`Canonical Event Envelope v1`). |
+| [`alembic/versions/`](alembic/versions) & [`migrations_status.py`](migrations_status.py) | **Актуально (`0001..0019`)** | 19 версионированных миграций Alembic (`20261123_0001_baseline_schema` … `20261201_0019_user_blacklist`) и диагностический хелпер статуса схемы. |
+| [`analytics/`](analytics) | **Задел под Big Data** | Каталог под локальное/облачное аналитическое хранилище (**DuckDB** поверх Parquet-витрин `etl/warehouse/gold/`). |
+
+> ИИ-помощник преподавателя `/teacher-agent` использует схему `teacher_agent` в той же PostgreSQL 17 БД (`23` таблицы `ta_*`, модули [`backend/teacher_agent/store.py`](../backend/teacher_agent/store.py)).
 
 ## Принципы работы со слоем БД
 
-1. Никаких прямых `sqlite3.connect(...)` внутри `backend/main.py` — HTTP-роуты вызывают методы класса `Database` из [`databases/sqlite/store.py`](sqlite/store.py).
-2. При переезде на PostgreSQL / ClickHouse / DuckDB достаточно реализовать совместимый интерфейс репозитория внутри `databases/` без переписывания эндпоинтов.
-3. Файлы баз данных (`.db`, `.duckdb`, `.wal`) не коммитятся в Git (добавлены в `.gitignore`).
-4. Подробная схема SQLite WAL + PostgreSQL 17 Dual-Write (`oltp.*`, `outbox.kafka_outbox`): [`../docs/context/databases.md`](../docs/context/databases.md).
+1. Никаких прямых `psycopg.connect(...)` внутри роутов `backend/api/` — эндпоинты работают через `PostgresDatabase`, возвращаемый `create_store(settings)`.
+2. Дампы и временные артефакты (`.dump`, `.wal`) не коммитятся в Git (в `.gitignore`).
+3. Подробная схема PostgreSQL 17 (`oltp.*`, `outbox.kafka_outbox`, `teacher_agent.*`): [`../docs/context/databases.md`](../docs/context/databases.md).

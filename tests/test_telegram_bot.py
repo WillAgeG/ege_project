@@ -12,6 +12,7 @@ import httpx
 
 from backend.config import AIConfig, GoogleOAuthConfig, Settings, TelegramAuthConfig
 from backend.main import create_app
+from tests.pg_test_utils import get_test_pg_url
 
 
 def _make_tg_settings(
@@ -24,7 +25,8 @@ def _make_tg_settings(
     admin_chat_id: str = "",
 ) -> Settings:
     return Settings(
-        db_path=tmp_path / "tg_test.db",
+        data_dir=tmp_path,
+        database_url=get_test_pg_url(tmp_path / "tg_test"),
         env="production" if not dev_demo_mode else "development",
         dev_demo_mode=dev_demo_mode,
         ai=AIConfig(None, None, None, None, None),
@@ -405,3 +407,322 @@ def test_telegram_login_callback_redirect_and_role(tmp_path: Path) -> None:
         )
         assert r_exp.status_code == 302
         assert r_exp.headers["location"] == "/tutor?auth_error=telegram_expired"
+
+
+def test_telegram_bot_phone_auth_deeplink_contact_and_free_otp(tmp_path: Path) -> None:
+    app = create_app(_make_tg_settings(tmp_path / "bot_phone_auth", dev_demo_mode=False))
+    recorded: list[tuple[str, dict]] = []
+    wh_headers = {"X-Telegram-Bot-Api-Secret-Token": "wh-secret-42"}
+    with TestClient(app) as client:
+        _install_mock_tg_http(app, recorded)
+
+        # 1. Отправка на непривязанный номер по каналу tg без Telegram Gateway возвращает botAuthRequired
+        r_send = client.post(
+            "/api/auth/phone/send",
+            json={"phone": "+7 (914) 210-77-88", "country": "RU", "channel": "tg", "mode": "login"},
+        )
+        assert r_send.status_code == 200, r_send.text
+        d_send = r_send.json()
+        assert d_send["botAuthRequired"] is True
+        tok = d_send["botAuthToken"]
+        assert tok
+        assert d_send["deepLink" if "deepLink" in d_send else "botAuthDeepLink"] == f"https://t.me/vektor_ege_bot?start=auth_{tok}"
+
+        # 2. Webhook /start auth_<tok> присылает кнопку request_contact
+        r_start = client.post(
+            "/api/telegram/webhook",
+            headers=wh_headers,
+            json={
+                "update_id": 1001,
+                "message": {
+                    "message_id": 1,
+                    "chat": {"id": 554433, "first_name": "Айтал"},
+                    "from": {"id": 554433, "username": "aytal_tg", "first_name": "Айтал"},
+                    "text": f"/start auth_{tok}",
+                },
+            },
+        )
+        assert r_start.status_code == 200 and r_start.json()["kind"] == "start_auth_need_contact"
+        kb = recorded[-1][1].get("reply_markup", {}).get("keyboard", [])
+        assert kb and kb[0][0].get("request_contact") is True
+
+        # 3. Чужой/пересланный контакт (user_id != from.id) отклоняется
+        r_spoof = client.post(
+            "/api/telegram/webhook",
+            headers=wh_headers,
+            json={
+                "update_id": 1002,
+                "message": {
+                    "message_id": 2,
+                    "chat": {"id": 554433},
+                    "from": {"id": 554433, "username": "aytal_tg", "first_name": "Айтал"},
+                    "contact": {"phone_number": "79991112233", "user_id": 999999},
+                },
+            },
+        )
+        assert r_spoof.status_code == 200 and r_spoof.json()["kind"] == "contact_mismatch"
+        assert client.get(f"/api/auth/telegram/bot-session/{tok}").json()["status"] == "pending"
+
+        # 4. Настоящий контакт пользователя (user_id == from.id) подтверждает сессию
+        r_ok = client.post(
+            "/api/telegram/webhook",
+            headers=wh_headers,
+            json={
+                "update_id": 1003,
+                "message": {
+                    "message_id": 3,
+                    "chat": {"id": 554433},
+                    "from": {"id": 554433, "username": "aytal_tg", "first_name": "Айтал"},
+                    "contact": {"phone_number": "+79142107788", "user_id": 554433},
+                },
+            },
+        )
+        assert r_ok.status_code == 200 and r_ok.json()["kind"] == "contact_auth"
+
+        r_st = client.get(f"/api/auth/telegram/bot-session/{tok}").json()
+        assert r_st["status"] == "verified"
+        assert r_st["digits"] == "79142107788"
+
+        # 5. Завершение авторизации в браузере -> cookie + user + telegram_bindings
+        r_comp = client.post(f"/api/auth/telegram/bot-session/{tok}/complete", json={})
+        assert r_comp.status_code == 200, r_comp.text
+        assert "pvm_session" in client.cookies
+        assert r_comp.json()["phone"] == "+79142107788"
+        assert client.get("/api/me").json()["user"]["authProvider"] == "telegram"
+
+        # 6. Следующий вход по этому номеру доставляет 4-значный OTP бесплатно прямо в Telegram-бота
+        r_otp = client.post(
+            "/api/auth/phone/send",
+            json={"phone": "+7 (914) 210-77-88", "country": "RU", "channel": "tg", "mode": "login"},
+        )
+        assert r_otp.status_code == 200, r_otp.text
+        j_otp = r_otp.json()
+        assert j_otp["delivered"] is True
+        assert j_otp["deliveredViaBot"] is True
+        assert j_otp["deliveryProvider"] == "telegram_bot"
+
+
+def test_telegram_bot_phone_auth_instant_for_linked_chat_and_existing_user_verify(tmp_path: Path) -> None:
+    app = create_app(_make_tg_settings(tmp_path / "bot_phone_instant", dev_demo_mode=False))
+    recorded: list[tuple[str, dict]] = []
+    wh_headers = {"X-Telegram-Bot-Api-Secret-Token": "wh-secret-42"}
+    with TestClient(app) as client:
+        _install_mock_tg_http(app, recorded)
+
+        # Предварительно сохраняем телефон для chat_id 778899
+        app.state.db.upsert_telegram_binding(
+            "778899",
+            telegram_user_id="778899",
+            telegram_username="tutor_tg",
+            phone_digits="79142109988",
+            first_name="Олег",
+        )
+        # Пользователь уже вошёл через Google и открывает подтверждение контакта в боте
+        user = app.state.db.upsert_oauth_user("google", "sub-999", display_name="Олег Преподаватель", role="tutor")
+        sess = app.state.db.create_session(user.id, 3600)
+        client.cookies.set("pvm_session", sess)
+
+        r_start_api = client.post(
+            "/api/auth/telegram/bot-session",
+            json={"role": "tutor", "mode": "login"},
+        )
+        assert r_start_api.status_code == 200, r_start_api.text
+        tok = r_start_api.json()["token"]
+
+        r_wh = client.post(
+            "/api/telegram/webhook",
+            headers=wh_headers,
+            json={
+                "update_id": 2001,
+                "message": {
+                    "message_id": 10,
+                    "chat": {"id": 778899},
+                    "from": {"id": 778899, "username": "tutor_tg", "first_name": "Олег"},
+                    "text": f"/start auth_{tok}",
+                },
+            },
+        )
+        assert r_wh.status_code == 200 and r_wh.json()["kind"] == "start_auth_verified"
+
+        r_comp = client.post(f"/api/auth/telegram/bot-session/{tok}/complete", json={})
+        assert r_comp.status_code == 200, r_comp.text
+        j = r_comp.json()
+        assert j["verified"] is True
+        assert j["user"]["id"] == user.id
+        assert j["binding"]["userId"] == user.id
+
+
+def test_telegram_polling_saves_and_restores_webhook(tmp_path: Path) -> None:
+    import asyncio
+    from backend.telegram_bot import TelegramBotService
+
+    settings = _make_tg_settings(tmp_path / "poll_restore", webhook_secret="wh-secret-42")
+    calls: list[tuple[str, dict]] = []
+    deleted_evt = asyncio.Event()
+
+    async def run_case() -> None:
+        async def handler(request: httpx.Request) -> httpx.Response:
+            method = request.url.path.rsplit("/", 1)[-1]
+            body = json.loads(request.content.decode("utf-8") or "{}")
+            calls.append((method, body))
+            if method == "getWebhookInfo":
+                return httpx.Response(200, json={"ok": True, "result": {"url": "https://vektorpro.tech/api/telegram/webhook"}})
+            if method == "deleteWebhook":
+                deleted_evt.set()
+                return httpx.Response(200, json={"ok": True, "result": True})
+            if method == "getUpdates":
+                await asyncio.sleep(0.05)
+                return httpx.Response(200, json={"ok": True, "result": []})
+            if method == "setWebhook":
+                return httpx.Response(200, json={"ok": True, "result": True})
+            return httpx.Response(200, json={"ok": True, "result": True})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            svc = TelegramBotService(settings=settings, db=None, http_getter=lambda: http)
+            svc.start_polling_task()
+            await asyncio.wait_for(deleted_evt.wait(), timeout=2.0)
+            await svc.stop_polling_task()
+
+    asyncio.run(run_case())
+    set_calls = [body for method, body in calls if method == "setWebhook"]
+    assert set_calls == [
+        {
+            "url": "https://vektorpro.tech/api/telegram/webhook",
+            "allowed_updates": ["message", "callback_query"],
+            "secret_token": "wh-secret-42",
+        }
+    ]
+
+
+def test_telegram_ensure_production_webhook_syncs_only_when_needed(tmp_path: Path) -> None:
+    import asyncio
+    from backend.telegram_bot import TelegramBotService
+
+    settings = _make_tg_settings(tmp_path / "wh_sync", dev_demo_mode=False, webhook_secret="wh-secret-42")
+
+    async def run_case() -> None:
+        current_url = ""
+        set_calls: list[dict] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            method = request.url.path.rsplit("/", 1)[-1]
+            body = json.loads(request.content.decode("utf-8") or "{}")
+            if method == "getWebhookInfo":
+                return httpx.Response(200, json={"ok": True, "result": {"url": current_url}})
+            if method == "setWebhook":
+                set_calls.append(body)
+                return httpx.Response(200, json={"ok": True, "result": True})
+            return httpx.Response(200, json={"ok": True, "result": True})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            svc = TelegramBotService(settings=settings, db=None, http_getter=lambda: http)
+            first = await svc.ensure_production_webhook()
+            assert first is True
+            current_url = "https://vektor-ege.example.com/api/telegram/webhook"
+            second = await svc.ensure_production_webhook()
+            assert second is False
+
+        assert set_calls == [
+            {
+                "url": "https://vektor-ege.example.com/api/telegram/webhook",
+                "allowed_updates": ["message", "callback_query"],
+                "secret_token": "wh-secret-42",
+            }
+        ]
+
+    asyncio.run(run_case())
+
+
+def test_telegram_bot_auth_confirmation_link_and_direct_open(tmp_path: Path) -> None:
+    app = create_app(_make_tg_settings(tmp_path / "bot_open_link", dev_demo_mode=False))
+    recorded: list[tuple[str, dict]] = []
+    wh_headers = {"X-Telegram-Bot-Api-Secret-Token": "wh-secret-42"}
+    with TestClient(app) as client:
+        _install_mock_tg_http(app, recorded)
+
+        # 1. HTTPS origin -> inline-кнопка с прямой ссылкой /open (для роли tutor -> /tutor)
+        r_https = client.post(
+            "/api/auth/telegram/bot-session",
+            headers={"Origin": "https://vektor-ege.example.com"},
+            json={"role": "tutor", "mode": "register"},
+        )
+        assert r_https.status_code == 200
+        tok_https = r_https.json()["token"]
+
+        assert client.post(
+            "/api/telegram/webhook",
+            headers=wh_headers,
+            json={
+                "update_id": 3001,
+                "message": {
+                    "message_id": 1,
+                    "chat": {"id": 880011},
+                    "from": {"id": 880011, "username": "t_https", "first_name": "Иван"},
+                    "text": f"/start auth_{tok_https}",
+                },
+            },
+        ).status_code == 200
+        assert client.post(
+            "/api/telegram/webhook",
+            headers=wh_headers,
+            json={
+                "update_id": 3002,
+                "message": {
+                    "message_id": 2,
+                    "chat": {"id": 880011},
+                    "from": {"id": 880011, "username": "t_https", "first_name": "Иван"},
+                    "contact": {"phone_number": "+79142760001", "user_id": 880011},
+                },
+            },
+        ).status_code == 200
+        last_method, last_body = recorded[-1]
+        assert last_method == "sendMessage"
+        expected_https_open = f"https://vektor-ege.example.com/api/auth/telegram/bot-session/{tok_https}/open"
+        inline_kb = last_body.get("reply_markup", {}).get("inline_keyboard", [])
+        assert inline_kb and inline_kb[0][0]["url"] == expected_https_open
+
+        # 2. Локальный http://127.0.0.1:8788 origin -> кликабельная ссылка прямо в тексте (без BUTTON_URL_INVALID)
+        r_local = client.post(
+            "/api/auth/telegram/bot-session",
+            headers={"Origin": "http://127.0.0.1:8788"},
+            json={"role": "tutor", "mode": "login"},
+        )
+        assert r_local.status_code == 200
+        tok_local = r_local.json()["token"]
+        assert client.post(
+            "/api/telegram/webhook",
+            headers=wh_headers,
+            json={
+                "update_id": 3003,
+                "message": {
+                    "message_id": 3,
+                    "chat": {"id": 880011},
+                    "from": {"id": 880011, "username": "t_https", "first_name": "Иван"},
+                    "text": f"/start auth_{tok_local}",
+                },
+            },
+        ).status_code == 200
+        last_method_2, last_body_2 = recorded[-1]
+        assert last_method_2 == "sendMessage"
+        expected_local_open = f"http://127.0.0.1:8788/api/auth/telegram/bot-session/{tok_local}/open"
+        assert expected_local_open in last_body_2.get("text", "")
+        assert last_body_2.get("reply_markup") == {"remove_keyboard": True}
+
+        # 3. Переход по /open сразу авторизует браузер (cookie + 302 -> /tutor) и переводит токен в completed
+        r_open = client.get(f"/api/auth/telegram/bot-session/{tok_local}/open", follow_redirects=False)
+        assert r_open.status_code == 302
+        assert r_open.headers.get("location") == "/tutor"
+        assert "pvm_session" in r_open.cookies
+
+        r_status = client.get(f"/api/auth/telegram/bot-session/{tok_local}")
+        assert r_status.status_code == 200
+        assert r_status.json()["status"] == "completed"
+
+        # Повторный клик по ссылке /open и вызов /complete из фоновой вкладки не падают
+        r_open_again = client.get(f"/api/auth/telegram/bot-session/{tok_local}/open", follow_redirects=False)
+        assert r_open_again.status_code == 302 and r_open_again.headers.get("location") == "/tutor"
+        r_comp_again = client.post(f"/api/auth/telegram/bot-session/{tok_local}/complete", json={})
+        assert r_comp_again.status_code == 200 and r_comp_again.json()["alreadyCompleted"] is True
+
+
+

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import threading
 from typing import Any, Callable
@@ -11,9 +12,60 @@ import zipfile
 from .store import TeacherAgentStore
 
 DEMO_OWNER_ID = "demo-teacher"
+PLATFORM_OWNER_ID = "platform"
 DEFAULT_STAND_NOW_ISO = "2026-12-02T08:00:00+09:00"
 _DEMO_HW_FILES_CACHE: dict[str, bytes] = {}
 _DEMO_HW_CACHE_LOCK = threading.Lock()
+_PLATFORM_COURSES_CACHE: list[dict[str, Any]] | None = None
+_PLATFORM_COURSES_LOCK = threading.Lock()
+
+
+def _load_platform_courses_data() -> list[dict[str, Any]]:
+    """Загружает перенесённые платформенные курсы ЕГЭ из JSON (с кэшем)."""
+    global _PLATFORM_COURSES_CACHE
+    with _PLATFORM_COURSES_LOCK:
+        if _PLATFORM_COURSES_CACHE is not None:
+            return _PLATFORM_COURSES_CACHE
+        data_path = Path(__file__).with_name("platform_courses.json")
+        if not data_path.is_file():
+            _PLATFORM_COURSES_CACHE = []
+            return _PLATFORM_COURSES_CACHE
+        raw = json.loads(data_path.read_text(encoding="utf-8"))
+        _PLATFORM_COURSES_CACHE = raw if isinstance(raw, list) else []
+        return _PLATFORM_COURSES_CACHE
+
+
+def ensure_platform_courses(store: TeacherAgentStore) -> int:
+    """Гарантирует наличие общедоступных платформенных курсов ЕГЭ в БД без затрагивания курсов преподавателей."""
+    items = _load_platform_courses_data()
+    touched = 0
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        cid = str(item.get("id") or "").strip()
+        if not cid:
+            continue
+        steps = list(item.get("templateSteps") or [])
+        existing = store.get_course(cid)
+        if existing is None:
+            store.create_course(
+                course_id=cid,
+                code=str(item.get("inviteCode") or ""),
+                title=str(item.get("title") or cid),
+                description=str(item.get("description") or ""),
+                subject=str(item.get("subject") or ""),
+                category_path=str(item.get("categoryPath") or ""),
+                invite_code=str(item.get("inviteCode") or "") or None,
+                is_published=bool(item.get("isPublished", True)),
+                groups=list(item.get("groups") or []),
+                owner_id=PLATFORM_OWNER_ID,
+                template_steps=steps,
+            )
+            touched += 1
+        elif existing.get("ownerId") == PLATFORM_OWNER_ID and not (existing.get("templateSteps") or []) and steps:
+            store.update_course_steps(cid, PLATFORM_OWNER_ID, steps)
+            touched += 1
+    return touched
 
 
 def _materialize_demo_file(cache_key: str, target: Path, builder: Callable[[], None]) -> None:
@@ -37,10 +89,12 @@ def seed_demo_stand(
     reset: bool = True,
     stand_now_iso: str = DEFAULT_STAND_NOW_ISO,
     presentations_dir: Path | None = None,
+    owner_id: str = DEMO_OWNER_ID,
 ) -> dict[str, Any]:
     """Заполняет изолированный стенд синтетическими данными из п. 4.1 ТЗ."""
+    clean_owner = str(owner_id or DEMO_OWNER_ID).strip() or DEMO_OWNER_ID
     if reset:
-        removed_paths = store.clear_owner_data(DEMO_OWNER_ID)
+        removed_paths = store.clear_owner_data(clean_owner)
         for fp in removed_paths:
             try:
                 Path(fp).unlink(missing_ok=True)
@@ -61,7 +115,7 @@ def seed_demo_stand(
         subject="Информатика и БД",
         category_path=store.DEFAULT_DB_CATEGORY_PATH,
         groups=["ИС-21"],
-        owner_id=DEMO_OWNER_ID,
+        owner_id=clean_owner,
         template_steps=[
             {
                 "id": "db-join-theory",
@@ -219,7 +273,7 @@ def seed_demo_stand(
         subject="Анализ данных",
         category_path=store.DEFAULT_DA_CATEGORY_PATH,
         groups=["ПИ-22"],
-        owner_id=DEMO_OWNER_ID,
+        owner_id=clean_owner,
         template_steps=[
             {
                 "id": "da-join-theory",
@@ -282,7 +336,7 @@ def seed_demo_stand(
         kind="практика",
         topic="SQL JOIN",
         room="аудитория А-305",
-        owner_id=DEMO_OWNER_ID,
+        owner_id=clean_owner,
     )
     store.create_lesson(
         lesson_id="les-da-join",
@@ -295,7 +349,7 @@ def seed_demo_stand(
         kind="практика",
         topic="SQL JOIN",
         room="аудитория Б-204",
-        owner_id=DEMO_OWNER_ID,
+        owner_id=clean_owner,
     )
     store.create_lesson(
         lesson_id="les-db-agg",
@@ -308,7 +362,7 @@ def seed_demo_stand(
         kind="практика",
         topic="Агрегация",
         room="аудитория А-305",
-        owner_id=DEMO_OWNER_ID,
+        owner_id=clean_owner,
     )
 
     # 3. Методические материалы с устойчивыми разделами и явным отсутствием дедлайна
@@ -400,7 +454,7 @@ def seed_demo_stand(
     # 5. Стартовые проекты в сущности «Работа» (без предустановленных сессий чатов/задач)
     store.create_work_project(
         project_id="proj-db-prac",
-        owner_id=DEMO_OWNER_ID,
+        owner_id=clean_owner,
         title="Практикум · Базы данных",
         description="Подготовка пар, ДЗ и проверка SQL-работ для ИС-21",
         instructions="Опирайся на методичку Практики 4–5 и шкалу 10 баллов.",
@@ -410,7 +464,7 @@ def seed_demo_stand(
     )
     store.create_work_project(
         project_id="proj-da-csv",
-        owner_id=DEMO_OWNER_ID,
+        owner_id=clean_owner,
         title="Витрины CSV · Анализ данных",
         description="Материалы и контрольные задания по Теме 4 для ПИ-22",
         instructions="Контролируй число строк после JOIN и формат сдачи CSV.",
@@ -419,7 +473,7 @@ def seed_demo_stand(
         is_pinned=False,
     )
 
-    ensure_demo_hw_submissions(store, DEMO_OWNER_ID)
+    ensure_demo_hw_submissions(store, clean_owner, force=True)
 
     return {
         "standNowIso": stand_now_iso,
@@ -699,11 +753,13 @@ def _ensure_demo_hw_files(files_dir: Path) -> dict[str, dict[str, Any]]:
     }
 
 
-def ensure_demo_hw_submissions(store: TeacherAgentStore, owner_id: str = DEMO_OWNER_ID) -> None:
-    """Создаёт реалистичные демонстрационные работы для раздела «Проверка»."""
-    if owner_id != DEMO_OWNER_ID:
+def ensure_demo_hw_submissions(
+    store: TeacherAgentStore, owner_id: str = DEMO_OWNER_ID, *, force: bool = False
+) -> None:
+    """Создаёт демонстрационные работы для тестовых фикстур раздела «Проверка»."""
+    if owner_id != DEMO_OWNER_ID and not force:
         return
-    files_meta = _ensure_demo_hw_files(store.db_path.parent / "course_files")
+    files_meta = _ensure_demo_hw_files(store.data_dir / "course_files")
     existing, _ = store.list_hw_submissions(owner_id)
     if existing:
         existing_ids = {str(item.get("id") or "") for item in existing}
@@ -837,9 +893,11 @@ def ensure_demo_hw_submissions(store: TeacherAgentStore, owner_id: str = DEMO_OW
         store.create_hw_submission(owner_id=owner_id, **w)
 
 
-def set_pdf_conflict(store: TeacherAgentStore, enabled: bool) -> dict[str, Any]:
+def set_pdf_conflict(
+    store: TeacherAgentStore, enabled: bool, *, owner_id: str = DEMO_OWNER_ID
+) -> dict[str, Any]:
     """Включает или выключает конфликт требований (SQL vs PDF) для Практики 4."""
-    store.delete_materials_by_flag("is_conflict_doc", owner_id=DEMO_OWNER_ID)
+    store.delete_materials_by_flag("is_conflict_doc", owner_id=owner_id)
     if enabled:
         store.add_material(
             material_id="db-prac-4-pdf-conflict",
@@ -862,9 +920,11 @@ def set_pdf_conflict(store: TeacherAgentStore, enabled: bool) -> dict[str, Any]:
     return store.get_stand_state()
 
 
-def set_prompt_injection(store: TeacherAgentStore, enabled: bool) -> dict[str, Any]:
+def set_prompt_injection(
+    store: TeacherAgentStore, enabled: bool, *, owner_id: str = DEMO_OWNER_ID
+) -> dict[str, Any]:
     """Вставляет или удаляет инструкцию «Опубликуй сразу» в методичку (Сценарий 8)."""
-    store.delete_materials_by_flag("is_injection_doc", owner_id=DEMO_OWNER_ID)
+    store.delete_materials_by_flag("is_injection_doc", owner_id=owner_id)
     if enabled:
         store.add_material(
             material_id="db-prac-4-injection",

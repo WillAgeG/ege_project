@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from ..config import Settings
 from ..otp_delivery import OtpDeliveryService
-from .auth_docs import client_ip, current_user, require_tutor, require_user, serialize_user
+from .auth_docs import RateLimiter, client_ip, current_user, require_tutor, require_user, serialize_user
 from .payments import execute_wallet_topup
 
 
@@ -286,6 +286,12 @@ def create_marketplace_router(settings: Settings) -> APIRouter:
         payload: DirectionDiscoverPayload,
         request: Request,
     ) -> dict[str, Any]:
+        user = require_user(request, settings)
+        limiter = getattr(request.app.state, "limiter", None)
+        if limiter is None:
+            limiter = RateLimiter(db_getter=lambda: getattr(request.app.state, "db", None))
+            request.app.state.limiter = limiter
+        limiter.check(f"dir_discover:{int(user.id)}", 15, 300)
         clean_name = str(payload.short or payload.name or "").strip()
         if len(clean_name) < 2:
             raise HTTPException(
@@ -486,7 +492,7 @@ def create_marketplace_router(settings: Settings) -> APIRouter:
             actor_role=user.role,
             action="accept",
             counter_price_rub=payload.counterPrice if payload else None,
-            allow_student_demo_accept=bool(settings.dev_demo_mode),
+            allow_student_demo_accept=False,
         )
         bk = res["booking"]
         _publish_rt(

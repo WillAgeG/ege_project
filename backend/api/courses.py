@@ -27,8 +27,7 @@ from pydantic_monty import (
 
 from ..config import Settings
 from ..teacher_agent.homework_grader import parse_rubric_items, run_homework_autocheck
-from ..teacher_agent.seed import DEMO_OWNER_ID
-from .auth_docs import RateLimiter, client_ip, current_user
+from .auth_docs import RateLimiter, client_ip, require_user
 
 ALLOWED_IMPORTS: frozenset[str] = frozenset(
     {
@@ -435,11 +434,13 @@ def create_courses_router(settings: Settings) -> APIRouter:
 
     @router.post("/api/courses/run-python")
     async def run_python_code(request: Request, body: RunPythonRequest) -> dict[str, Any]:
+        user = require_user(request, settings)
         limiter = getattr(request.app.state, "limiter", None)
         if limiter is None:
             limiter = RateLimiter(db_getter=lambda: getattr(request.app.state, "db", None))
             request.app.state.limiter = limiter
-        limiter.check(f"courses:py:{client_ip(request)}", limit=20, window_sec=60)
+        limiter.check(f"courses:py:u:{int(user.id)}", limit=18, window_sec=60)
+        limiter.check(f"courses:py:ip:{client_ip(request)}", limit=36, window_sec=60)
 
         code = body.code.strip("\ufeff")
         if not code.strip():
@@ -451,18 +452,12 @@ def create_courses_router(settings: Settings) -> APIRouter:
 
     @router.post("/api/courses/homework/submit")
     async def submit_course_homework(request: Request, body: SubmitCourseHomeworkRequest) -> dict[str, Any]:
-        user = current_user(request, settings)
-        if user is None and not settings.dev_demo_mode:
-            raise HTTPException(
-                status_code=401,
-                detail={"code": "auth_required", "message": "Войдите в аккаунт, чтобы отправить домашнее задание."},
-            )
+        user = require_user(request, settings)
         limiter = getattr(request.app.state, "limiter", None)
         if limiter is None:
             limiter = RateLimiter(db_getter=lambda: getattr(request.app.state, "db", None))
             request.app.state.limiter = limiter
-        actor = f"u:{user.id}" if user is not None else f"ip:{client_ip(request)}"
-        limiter.check(f"courses:hw_submit:{actor}", limit=20, window_sec=60)
+        limiter.check(f"courses:hw_submit:u:{user.id}", limit=20, window_sec=60)
 
         ta_store = getattr(request.app.state, "teacher_agent_store", None)
         if ta_store is None:
@@ -471,14 +466,13 @@ def create_courses_router(settings: Settings) -> APIRouter:
         raw_cid = body.courseId.strip()
         target_cid = raw_cid[3:] if raw_cid.startswith("ta-") else raw_cid
         ta_course = ta_store.get_course(target_cid)
-        owner_id = str(ta_course.get("ownerId") or DEMO_OWNER_ID) if ta_course else DEMO_OWNER_ID
-        course_title = str(ta_course.get("title") or "") if ta_course else "Курс Вектор"
+        if not ta_course or not str(ta_course.get("ownerId") or "").strip():
+            raise HTTPException(status_code=404, detail="Курс не найден.")
+        owner_id = str(ta_course["ownerId"]).strip()
+        course_title = str(ta_course.get("title") or "") or "Курс Вектор"
 
-        student_id = f"u-{user.id}" if user is not None else ""
-        if user is not None:
-            student_name = str(getattr(user, "display_name", "") or getattr(user, "username", "") or body.studentName or "Ученик").strip()
-        else:
-            student_name = body.studentName.strip() or "Ученик"
+        student_id = f"u-{user.id}"
+        student_name = str(getattr(user, "display_name", "") or getattr(user, "username", "") or body.studentName or "Ученик").strip()
 
         rubric = parse_rubric_items(None, body.rubricText, max_score=body.maxScore)
         req_step_id = body.stepId.strip()
@@ -531,7 +525,7 @@ def create_courses_router(settings: Settings) -> APIRouter:
                 submission=synthetic_sub,
                 model_id=None,
                 instructions="",
-                course_files_dir=ta_store.db_path.parent / "course_files",
+                course_files_dir=ta_store.data_dir / "course_files",
                 ta_cfg=getattr(request.app.state, "teacher_agent_config", None),
                 ai_cfg=settings.ai,
             )

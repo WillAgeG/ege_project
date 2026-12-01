@@ -9,6 +9,7 @@ import shutil
 import tempfile
 import time
 from typing import Any
+import uuid
 
 import typst
 
@@ -546,11 +547,17 @@ def _render_markdown_typst(
             i += 1
             continue
 
-        # 5. Headings
-        hm = re.match(r"^(#{1,4})\s+(.+)$", stripped)
+        # 5. Horizontal rule
+        if re.match(r"^[-*_]{3,}$", stripped):
+            out.append('#line(length: 100%, stroke: 0.5pt + rgb("#CBD5E1"))\n#v(4pt)\n')
+            i += 1
+            continue
+
+        # 6. Headings
+        hm = re.match(r"^(#{1,6})\s+(.+)$", stripped)
         if hm:
             lvl = len(hm.group(1))
-            fsize = {1: "12.5pt", 2: "11pt", 3: "10.2pt", 4: "9.8pt"}[lvl]
+            fsize = {1: "13pt", 2: "11.5pt", 3: "10.5pt", 4: "10pt", 5: "9.8pt", 6: "9.5pt"}[lvl]
             out.append(
                 f'#v(3pt)\n#text(size: {fsize}, weight: "bold", fill: rgb("#0B2545"))[{_format_inline_typst(hm.group(2), enable_math=enable_math)}]\n\n'
             )
@@ -1038,3 +1045,181 @@ def build_course_pdf(
         "pageCount": page_count,
         "dataBase64": base64.b64encode(pdf_bytes).decode("ascii"),
     }
+
+
+def _assemble_document_typst_source(
+    *,
+    title: str,
+    content_md: str,
+    subtitle: str,
+    tone: str,
+    header_left: str,
+    footer_left: str,
+    media_dir: Path | None,
+    assets_dir: Path,
+    staged_map: dict[str, str],
+    enable_math: bool,
+    plain_fallback: bool = False,
+) -> str:
+    accent_hex, accent_soft, accent_brd = _TONE_HEX.get(tone, _TONE_HEX["blue"])
+    hdr_left = header_left or title
+    ftr_left = footer_left or "Вектор · Документ"
+
+    parts: list[str] = [
+        '#set page(\n'
+        '  paper: "a4",\n'
+        '  margin: (top: 20mm, bottom: 18mm, x: 16mm),\n'
+        '  header: [\n'
+        '    #set text(size: 8pt, fill: rgb("#64748B"))\n'
+        f'    #grid(columns: (1fr, auto), [{_escape_typst(hdr_left)}], [Вектор])\n'
+        '  ],\n'
+        '  footer: [\n'
+        '    #set text(size: 8pt, fill: rgb("#64748B"))\n'
+        '    #line(length: 100%, stroke: 0.4pt + rgb("#CBD5E1"))\n'
+        '    #v(3pt)\n'
+        f'    #grid(columns: (1fr, auto), [{_escape_typst(ftr_left)}], [Стр. #context counter(page).display("1 / 1", both: true)])\n'
+        '  ],\n'
+        ')\n',
+        '#set text(lang: "ru", region: "RU", size: 10pt, fill: rgb("#141517"))\n',
+        '#set par(leading: 0.62em, spacing: 0.72em)\n',
+        '#show raw.where(block: false): it => box(fill: rgb("#F1F5F9"), inset: (x: 3pt, y: 1.5pt), outset: (y: 1pt), radius: 2.5pt, text(size: 8.8pt, fill: rgb("#0F172A"), it))\n',
+        "\n",
+        f'#block(width: 100%, fill: rgb("{accent_soft}"), stroke: (left: 4pt + rgb("{accent_hex}"), rest: 0.6pt + rgb("{accent_brd}")), inset: 12pt, radius: 6pt)[\n'
+        f'  #text(size: 16pt, weight: "bold", fill: rgb("#0B2545"))[{_escape_typst(title)}]\n',
+    ]
+    if subtitle:
+        parts.append(f'  #v(3pt)\n  #text(size: 9.5pt, fill: rgb("#475569"))[{_escape_typst(subtitle)}]\n')
+    parts.append("]\n#v(8pt)\n")
+
+    if plain_fallback:
+        safe_txt = strip_html_to_text(str(content_md or ""))
+        for para in re.split(r"\n{2,}", safe_txt):
+            clean_p = para.strip()
+            if clean_p:
+                parts.append(_escape_typst(clean_p) + "\n\n")
+    else:
+        body_chunks = _render_markdown_typst(
+            content_md,
+            accent_soft=accent_soft,
+            media_dir=media_dir,
+            assets_dir=assets_dir,
+            staged_map=staged_map,
+            enable_math=enable_math,
+        )
+        if body_chunks:
+            parts.extend(body_chunks)
+        else:
+            parts.append('#text(fill: rgb("#64748B"))[Содержимое документа не заполнено.]\n')
+
+    return "".join(parts)
+
+
+def build_document_pdf(
+    *,
+    title: str,
+    content_md: str,
+    subtitle: str = "",
+    filename: str = "",
+    tone: str = "blue",
+    header_left: str = "",
+    footer_left: str = "Вектор · Документ",
+    media_dir: Path | None = None,
+    save_dir: Path | None = None,
+    doc_id: str | None = None,
+    include_base64: bool = False,
+) -> dict[str, Any]:
+    """Компилирует произвольный Markdown-документ в PDF через embedded Rust Typst."""
+    t0 = time.perf_counter()
+    clean_title = strip_html_to_text(str(title or "")).strip() or "Документ"
+    clean_subtitle = strip_html_to_text(str(subtitle or "")).strip()
+    clean_tone = str(tone or "blue").strip().lower()
+    if clean_tone not in _TONE_HEX:
+        clean_tone = "blue"
+    clean_header = strip_html_to_text(str(header_left or "")).strip()
+    clean_footer = strip_html_to_text(str(footer_left or "")).strip() or "Вектор · Документ"
+
+    raw_fname = str(filename or "").strip()
+    if raw_fname:
+        stem = Path(raw_fname).stem
+        out_filename = f"{_safe_pptx_slug(stem, 'document')}.pdf"
+    else:
+        out_filename = f"{_safe_pptx_slug(clean_title, 'document')}.pdf"
+
+    with tempfile.TemporaryDirectory(prefix="vektor-typst-doc-") as tmpdir:
+        tmp_path = Path(tmpdir)
+        assets_dir = tmp_path / "assets"
+        staged_map: dict[str, str] = {}
+        main_typ = tmp_path / "main.typ"
+
+        src = _assemble_document_typst_source(
+            title=clean_title,
+            content_md=str(content_md or ""),
+            subtitle=clean_subtitle,
+            tone=clean_tone,
+            header_left=clean_header,
+            footer_left=clean_footer,
+            media_dir=media_dir,
+            assets_dir=assets_dir,
+            staged_map=staged_map,
+            enable_math=True,
+            plain_fallback=False,
+        )
+        main_typ.write_text(src, encoding="utf-8")
+        try:
+            pdf_bytes = typst.compile(str(main_typ), root=str(tmp_path))
+        except Exception:
+            try:
+                src_no_math = _assemble_document_typst_source(
+                    title=clean_title,
+                    content_md=str(content_md or ""),
+                    subtitle=clean_subtitle,
+                    tone=clean_tone,
+                    header_left=clean_header,
+                    footer_left=clean_footer,
+                    media_dir=media_dir,
+                    assets_dir=assets_dir,
+                    staged_map=staged_map,
+                    enable_math=False,
+                    plain_fallback=False,
+                )
+                main_typ.write_text(src_no_math, encoding="utf-8")
+                pdf_bytes = typst.compile(str(main_typ), root=str(tmp_path))
+            except Exception:
+                src_plain = _assemble_document_typst_source(
+                    title=clean_title,
+                    content_md=str(content_md or ""),
+                    subtitle=clean_subtitle,
+                    tone=clean_tone,
+                    header_left=clean_header,
+                    footer_left=clean_footer,
+                    media_dir=media_dir,
+                    assets_dir=assets_dir,
+                    staged_map=staged_map,
+                    enable_math=False,
+                    plain_fallback=True,
+                )
+                main_typ.write_text(src_plain, encoding="utf-8")
+                pdf_bytes = typst.compile(str(main_typ), root=str(tmp_path))
+
+    compile_ms = round((time.perf_counter() - t0) * 1000, 1)
+    page_count = max(1, len(_PDF_PAGE_RE.findall(pdf_bytes)))
+    out: dict[str, Any] = {
+        "ok": True,
+        "engine": PDF_ENGINE_NAME,
+        "filename": out_filename,
+        "title": clean_title,
+        "subtitle": clean_subtitle,
+        "sizeBytes": len(pdf_bytes),
+        "compileMs": compile_ms,
+        "pageCount": page_count,
+    }
+    if save_dir is not None:
+        dest_dir = Path(save_dir)
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        file_prefix = re.sub(r"[^A-Za-z0-9_-]", "", str(doc_id or "")) or uuid.uuid4().hex[:8]
+        out_path = dest_dir / f"{file_prefix}-{out_filename}"
+        out_path.write_bytes(pdf_bytes)
+        out["filePath"] = str(out_path)
+    if include_base64:
+        out["dataBase64"] = base64.b64encode(pdf_bytes).decode("ascii")
+    return out

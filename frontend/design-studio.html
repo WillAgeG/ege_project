@@ -171,7 +171,7 @@ button, a { font: inherit; color: inherit; }
 <body>
 <header class="studio-bar">
   <div class="studio-row">
-    <a class="studio-brand" href="/landing?guest=1">
+    <a class="studio-brand" href="/landing">
       <img src="/assets/logo-animated.svg" alt="Вектор">
       <div>
         <div style="font-family:'Google Sans','Onest','Outfit',Inter,sans-serif;font-weight:500">Вектор · Design Studio</div>
@@ -193,19 +193,19 @@ button, a { font: inherit; color: inherit; }
         <button type="button" data-theme-pick="light" aria-pressed="true">Светлая</button>
         <button type="button" data-theme-pick="dark" aria-pressed="false">OLED Dark</button>
       </div>
-      <a class="pill-btn primary" id="open-direct" href="/landing?guest=1" target="_blank" rel="noopener">↗ Открыть экран</a>
+      <a class="pill-btn primary" id="open-direct" href="/landing" target="_blank" rel="noopener">↗ Открыть экран</a>
     </div>
   </div>
   <div class="studio-row">
     <div class="seg" role="group" aria-label="Экраны приложения" id="screen-seg">
-      <button type="button" data-screen="/landing?guest=1" aria-pressed="true">Главная</button>
-      <button type="button" data-screen="/student?guest=1#market" aria-pressed="false">Каталог репетиторов</button>
-      <button type="button" data-screen="/student?guest=1#tests" aria-pressed="false">Ученик · Тесты</button>
-      <button type="button" data-screen="/tutor?guest=1#tutor-requests" aria-pressed="false">Преподаватель · Заявки</button>
-      <button type="button" data-screen="/tutor?guest=1#tutor-calendar" aria-pressed="false">Календарь</button>
-      <button type="button" data-screen="/tutor?guest=1#tutor-students" aria-pressed="false">Мои ученики</button>
-      <button type="button" data-screen="/tutor?guest=1#tutor-leads" aria-pressed="false">Ученики ищут</button>
-      <button type="button" data-screen="/brandbook/home?guest=1" aria-pressed="false">Брендбук</button>
+      <button type="button" data-screen="/landing" aria-pressed="true">Главная</button>
+      <button type="button" data-screen="/student#market" aria-pressed="false">Каталог репетиторов</button>
+      <button type="button" data-screen="/student#tests" aria-pressed="false">Ученик · Тесты</button>
+      <button type="button" data-screen="/tutor#tutor-requests" aria-pressed="false">Преподаватель · Заявки</button>
+      <button type="button" data-screen="/tutor#tutor-calendar" aria-pressed="false">Календарь</button>
+      <button type="button" data-screen="/tutor#tutor-students" aria-pressed="false">Мои ученики</button>
+      <button type="button" data-screen="/tutor#tutor-leads" aria-pressed="false">Ученики ищут</button>
+      <button type="button" data-screen="/brandbook/home" aria-pressed="false">Брендбук</button>
     </div>
   </div>
 </header>
@@ -219,11 +219,11 @@ button, a { font: inherit; color: inherit; }
     <div class="mac-frame">
       <div class="mac-bar">
         <div class="mac-dots"><i></i><i></i><i></i></div>
-        <div class="mac-url" id="desktop-url">/landing?guest=1</div>
+        <div class="mac-url" id="desktop-url">/landing</div>
         <span class="studio-sub">Desktop</span>
       </div>
       <div class="mac-viewport" id="desktop-viewport">
-        <iframe id="frame-desktop" title="Desktop предпросмотр Вектор" src="/landing?guest=1"></iframe>
+        <iframe id="frame-desktop" title="Desktop предпросмотр Вектор" src="/landing"></iframe>
       </div>
     </div>
   </section>
@@ -237,7 +237,7 @@ button, a { font: inherit; color: inherit; }
       <div class="iphone-bezel">
         <div class="iphone-island" aria-hidden="true"></div>
         <div class="iphone-screen" id="mobile-screen" style="width:390px;height:780px">
-          <iframe id="frame-mobile" title="Mobile предпросмотр Вектор" src="/landing?guest=1"></iframe>
+          <iframe id="frame-mobile" title="Mobile предпросмотр Вектор" src="/landing"></iframe>
         </div>
         <div class="iphone-home" aria-hidden="true"></div>
       </div>
@@ -255,7 +255,7 @@ button, a { font: inherit; color: inherit; }
   };
 
   let mode = "split";
-  let screen = "/landing?guest=1";
+  let screen = "/landing";
   let mobWidth = 390;
   let theme = "light";
 

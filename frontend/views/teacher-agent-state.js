@@ -89,6 +89,77 @@
     } catch (e) { /* игнор */ }
   }
 
+  const TA_DISMISSED_PROPOSALS_LS = "vektor-ta:dismissed-proposals";
+  function readDismissedProposals() {
+    try {
+      if (typeof localStorage === "undefined" || typeof localStorage.getItem !== "function") return [];
+      const raw = localStorage.getItem(TA_DISMISSED_PROPOSALS_LS);
+      const parsed = raw ? JSON.parse(raw) : null;
+      return Array.isArray(parsed) ? parsed.filter((x) => typeof x === "string" && x) : [];
+    } catch (e) {
+      return [];
+    }
+  }
+  function proposalDismissKey(msgId, kind) {
+    const id = String(msgId || "").trim();
+    if (!id) return "";
+    return `${kind === "publish" ? "publish" : "course"}:${id}`;
+  }
+  function isProposalDismissed(msgId, kind) {
+    const key = proposalDismissKey(msgId, kind);
+    if (!key) return false;
+    return readDismissedProposals().includes(key);
+  }
+  function markProposalDismissed(msgId, kind) {
+    const key = proposalDismissKey(msgId, kind);
+    if (!key) return;
+    try {
+      if (typeof localStorage === "undefined" || typeof localStorage.setItem !== "function") return;
+      const prev = readDismissedProposals().filter((x) => x !== key);
+      prev.push(key);
+      const next = prev.length > 200 ? prev.slice(prev.length - 200) : prev;
+      localStorage.setItem(TA_DISMISSED_PROPOSALS_LS, JSON.stringify(next));
+    } catch (e) { /* игнор */ }
+  }
+
+  const TA_UNREAD_SESSIONS_LS = "vektor-ta:unread-sessions";
+  function readUnreadSessions() {
+    try {
+      if (typeof localStorage === "undefined" || typeof localStorage.getItem !== "function") return {};
+      const raw = localStorage.getItem(TA_UNREAD_SESSIONS_LS);
+      const parsed = raw ? JSON.parse(raw) : null;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+      const clean = {};
+      Object.keys(parsed).forEach((k) => {
+        if (k && parsed[k]) clean[k] = true;
+      });
+      return clean;
+    } catch (e) {
+      return {};
+    }
+  }
+  function saveUnreadSessions(map) {
+    try {
+      if (typeof localStorage === "undefined" || typeof localStorage.setItem !== "function") return;
+      localStorage.setItem(TA_UNREAD_SESSIONS_LS, JSON.stringify(map || {}));
+    } catch (e) { /* игнор */ }
+  }
+  function markSessionUnread(sid) {
+    const cleanId = String(sid || "").trim();
+    if (!cleanId || cleanId === "new") return;
+    if (!state.unreadSessions || typeof state.unreadSessions !== "object") state.unreadSessions = {};
+    if (state.unreadSessions[cleanId]) return;
+    state.unreadSessions[cleanId] = true;
+    saveUnreadSessions(state.unreadSessions);
+  }
+  function clearSessionUnread(sid) {
+    const cleanId = String(sid || "").trim();
+    if (!cleanId || !state.unreadSessions || typeof state.unreadSessions !== "object") return;
+    if (!state.unreadSessions[cleanId]) return;
+    delete state.unreadSessions[cleanId];
+    saveUnreadSessions(state.unreadSessions);
+  }
+
   function sdoYears(maxYears) {
     const n = Math.max(1, Number(maxYears) || 4);
     return Array.from({ length: n }, (_, i) => ({ name: `${i + 1} курс` }));
@@ -96,10 +167,23 @@
 
   const SVFU_SDO_DEFAULT_PATHS = {
     db: "Педагогический институт / Бакалавриат / 4 курс",
-    da: "Институт математики и информатики / Бакалавриат / 4 курс"
+    da: "Институт математики и информатики / Бакалавриат / 4 курс",
+    "rus-ege": "ЕГЭ и ОГЭ / Русский язык",
+    "math-ege": "ЕГЭ и ОГЭ / Математика",
+    "bio-ege": "ЕГЭ и ОГЭ / Биология",
+    "chem-ege": "ЕГЭ и ОГЭ / Химия"
   };
 
   const SVFU_SDO_TREE = [
+    {
+      name: "ЕГЭ и ОГЭ",
+      children: [
+        { name: "Русский язык" },
+        { name: "Математика" },
+        { name: "Биология" },
+        { name: "Химия" }
+      ]
+    },
     {
       name: "ИОТ СВФУ 2026",
       children: [
@@ -214,18 +298,14 @@
   ];
 
   const DEFAULT_DATA = {
-    standState: {
-      stand_now_iso: "2026-12-02T08:00:00+09:00",
-      schedule_outage: "0",
-      pdf_conflict_enabled: "0",
-      prompt_injection_enabled: "0"
-    },
+    standState: {},
     config: {
       model: "ai-sage/GigaChat3-10B-A1.8B",
       baseUrl: "https://contest.ctai.dev/v1",
       gigachatEnabled: false,
       tzName: "Asia/Yakutsk"
     },
+    catalogCourses: [],
     courses: [
       {
         id: "db",
@@ -499,7 +579,7 @@
   const THINKING_LEVELS = ["Low", "Medium", "High", "Extra High"];
 
   const PERM_MODES = [
-    { id: "review", name: "Request Review", desc: "Подтверждать каждое действие агента." },
+    { id: "review", name: "Request Review", desc: "Ревью: подтверждать команды и запись файлов в песочнице." },
     { id: "default", name: "Default", desc: "Спрашивать перед важными действиями." },
     { id: "auto", name: "Auto", desc: "Сам решает, какие инструменты запускать." },
     { id: "turbo", name: "Turbo", badge: "Default", desc: "Выполнять все инструменты без ограничений." }
@@ -607,12 +687,14 @@
   ];
 
   const QUIZ_FORMATS = [
-    { id: "single", label: "Один ответ" },
-    { id: "multi", label: "Несколько" },
-    { id: "input", label: "Краткий ответ" },
+    { id: "single", label: "Выбор ответа" },
+    { id: "multi", label: "Несколько ответов" },
+    { id: "input", label: "Ввод ответа" },
     { id: "match", label: "Соответствие" },
     { id: "order", label: "Порядок" },
-    { id: "classify", label: "Категории" }
+    { id: "classify", label: "Распределение" },
+    { id: "gaps", label: "Пропуски в тексте" },
+    { id: "punct", label: "Расстановка знаков" }
   ];
 
   const CODE_LANGS = [
@@ -696,7 +778,14 @@
     image: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="m21 16-5-5-6 6-2-2-5 5"/></svg>',
     paperclip: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>',
     download: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>',
-    slides: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 3h20"/><path d="M4 3v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V3"/><path d="M12 16v5"/><path d="M8 21h8"/><path d="M8 11V9"/><path d="M12 11V7"/><path d="M16 11v-3"/></svg>'
+    slides: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 3h20"/><path d="M4 3v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V3"/><path d="M12 16v5"/><path d="M8 21h8"/><path d="M8 11V9"/><path d="M12 11V7"/><path d="M16 11v-3"/></svg>',
+    radio: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3.5" fill="currentColor" stroke="none"/></svg>',
+    inputBox: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="6" width="18" height="12" rx="3"/><path d="M8 10v4"/><path d="M11.5 14h5"/></svg>',
+    match: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m17 3 4 4-4 4"/><path d="M3 7h18"/><path d="m7 21-4-4 4-4"/><path d="M21 17H3"/></svg>',
+    order: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3 8 3-3 3 3"/><path d="M6 5v14"/><path d="m9 16-3 3-3-3"/><path d="M13 7h8"/><path d="M13 12h8"/><path d="M13 17h6"/></svg>',
+    columns: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="7.5" height="16" rx="2"/><rect x="13.5" y="4" width="7.5" height="16" rx="2"/></svg>',
+    gapSlot: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h3"/><rect x="8.5" y="7" width="7" height="10" rx="2" stroke-dasharray="2.5 2"/><path d="M18 12h3"/></svg>',
+    comma: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 5C6 7 6 17 8 19"/><path d="M16 5c2 2 2 12 0 14"/><circle cx="12" cy="11.5" r="1.4" fill="currentColor" stroke="none"/><path d="M12.6 12.6c0 1.8-.8 3-2 3.6"/></svg>'
   };
 
   function uiIcon(name) {
@@ -735,6 +824,10 @@
       orderItems: ["", "", ""],
       classifyCats: ["Верно", "Неверно"],
       classifyRows: [{ text: "", answer: 0 }, { text: "", answer: 1 }],
+      gapsText: "",
+      gapsDistractors: "",
+      punctText: "",
+      punctAnswer: [],
       lang: "python",
       starterCode: "",
       solutionCode: "",
@@ -780,6 +873,9 @@
     subModalOpen: false,
     subHighlightPlan: "pro",
     subBusyPlanId: "",
+    subPayMethod: "sbp",
+    subError: "",
+    subQr: null,
     subscription: null,
     subscriptionPlans: [],
     mentionMenuOpen: false,
@@ -816,8 +912,12 @@
     workMessages: [],
     chatNewBlank: false,
     workNewBlank: false,
+    unreadSessions: readUnreadSessions(),
+    sourcePreview: null,
     pendingChatScroll: "",
     streamMsg: null,
+    queuedBySession: {},
+    queueCollapsed: false,
     traceOpenMap: {},
     traceDiffOpenMap: {},
     sessionMenuOpen: false,
@@ -848,6 +948,14 @@
     activeDraftId: "",
     draftEdits: {},
     activePreview: null,
+    stalePreview: null,
+    lastSentAttachment: null,
+    docPreviews: {},
+    docLightbox: null,
+    approvalBusyIds: {},
+    workTools: { subagent: true, subagentFork: true, agentTeam: true, workflow: true, skills: true, web: true, askUser: true, mcpResources: true },
+    questionDrafts: {},
+    questionBusyIds: {},
     activeCourseId: "db",
     courseOpenId: "",
     courseTopicId: "",
@@ -909,6 +1017,7 @@
     cancelLessonId: "",
     chatGroupKey: "db::ИС-21",
     groupMsgText: "",
+    ownerId: "",
     newCourse: { code: "", codeTouched: false, title: "", subject: "", tone: "blue", accessMode: "invite", groups: [], groupDraft: "", description: "", isPublished: true, preset: "module", steps: [] },
     editCourse: { code: "", title: "", subject: "", tone: "blue", groups: [], groupDraft: "", description: "", isPublished: true },
     newStep: defaultNewStep(),
@@ -975,6 +1084,56 @@
     if (typeof _ctx.toast === "function") _ctx.toast(msg);
   }
 
+  const SUB_EXP_NOTICE_LS = "vektor-ege:ta-sub-exp-notified";
+  const ONE_DAY_MS = 24 * 60 * 60 * 1000;
+
+  function formatSubExpiresDate(isoStr) {
+    const raw = String(isoStr || "").trim();
+    if (!raw) return "";
+    const ms = Date.parse(raw);
+    if (!Number.isFinite(ms)) return "";
+    const d = new Date(ms);
+    const dd = String(d.getUTCDate()).padStart(2, "0");
+    const mm = String(d.getUTCMonth() + 1).padStart(2, "0");
+    const yyyy = d.getUTCFullYear();
+    return `${dd}.${mm}.${yyyy}`;
+  }
+
+  function isSubExpiringSoon(sub, nowMs) {
+    if (!sub || typeof sub !== "object") return false;
+    const pid = String(sub.planId || "free").toLowerCase();
+    if (!pid || pid === "free" || !sub.expiresAt) return false;
+    const expMs = Date.parse(String(sub.expiresAt));
+    if (!Number.isFinite(expMs)) return false;
+    const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+    const diff = expMs - now;
+    return diff > 0 && diff <= ONE_DAY_MS;
+  }
+
+  function checkSubscriptionExpiryNotice(sub, nowMs) {
+    if (!isSubExpiringSoon(sub, nowMs)) return false;
+    const dateStr = formatSubExpiresDate(sub.expiresAt);
+    if (!dateStr) return false;
+    const owner = String(sub.ownerId || "default");
+    const pid = String(sub.planId || "start");
+    const sig = `${owner}:${pid}:${dateStr}`;
+    try {
+      if (typeof localStorage !== "undefined" && localStorage.getItem(SUB_EXP_NOTICE_LS) === sig) {
+        return false;
+      }
+      if (typeof localStorage !== "undefined") localStorage.setItem(SUB_EXP_NOTICE_LS, sig);
+    } catch (e) { /* игнор */ }
+    const planName = String(sub.planName || pid);
+    const title = "Пора продлить подписку";
+    const msg = `Тариф «${planName}» действует до ${dateStr} (остался 1 день). Продлите подписку, чтобы сохранить доступ к моделям.`;
+    if (typeof _ctx.notifySide === "function") {
+      _ctx.notifySide(title, msg, { inbox: true });
+    } else if (typeof _ctx.pushNotification === "function") {
+      _ctx.pushNotification(title, msg, { kind: "sub-expiry" });
+    }
+    return true;
+  }
+
   function syncActiveDraftEdits(draft) {
     if (!draft) return;
     state.activeDraftId = draft.id;
@@ -991,14 +1150,14 @@
   }
 
   function activeScope(opts) {
-    if (state.scope === "workspace" || state.scope === "demo") return state.scope;
-    const standalone = opts ? (opts.inside === false) : _isStandalone;
-    if (!standalone && currentCtxUser()) return "workspace";
-    return "demo";
+    del_unused(opts);
+    return "workspace";
   }
 
-  function scopeQuery(opts) {
-    return `?scope=${encodeURIComponent(activeScope(opts))}`;
+  function del_unused() {}
+
+  function scopeQuery() {
+    return "";
   }
 
   function resetTransientStepUiState() {
@@ -1029,21 +1188,37 @@
       ? m.toolsCalled
       : (Array.isArray(meta.toolsCalled) ? meta.toolsCalled : []);
     let courseProposal = meta.courseProposal || null;
-    if (courseProposal && typeof courseProposal === "object" && meta.appliedPractice && typeof meta.appliedPractice === "object") {
-      courseProposal = Object.assign({}, courseProposal, {
-        uiState: Object.assign({}, courseProposal.uiState || {}, {
-          appliedResult: meta.appliedPractice,
-          expanded: true
-        })
-      });
+    if (courseProposal && typeof courseProposal === "object") {
+      if (meta.appliedPractice && typeof meta.appliedPractice === "object") {
+        courseProposal = Object.assign({}, courseProposal, {
+          uiState: Object.assign({}, courseProposal.uiState || {}, {
+            appliedResult: meta.appliedPractice,
+            expanded: true
+          })
+        });
+      } else if (m.id && isProposalDismissed(m.id, "course")) {
+        courseProposal = Object.assign({}, courseProposal, {
+          uiState: Object.assign({}, courseProposal.uiState || {}, {
+            dismissed: true
+          })
+        });
+      }
     }
     let publishProposal = meta.publishProposal || null;
-    if (publishProposal && typeof publishProposal === "object" && meta.publishedAssignment && typeof meta.publishedAssignment === "object") {
-      publishProposal = Object.assign({}, publishProposal, {
-        uiState: Object.assign({}, publishProposal.uiState || {}, {
-          publishedResult: meta.publishedAssignment
-        })
-      });
+    if (publishProposal && typeof publishProposal === "object") {
+      if (meta.publishedAssignment && typeof meta.publishedAssignment === "object") {
+        publishProposal = Object.assign({}, publishProposal, {
+          uiState: Object.assign({}, publishProposal.uiState || {}, {
+            publishedResult: meta.publishedAssignment
+          })
+        });
+      } else if (m.id && isProposalDismissed(m.id, "publish")) {
+        publishProposal = Object.assign({}, publishProposal, {
+          uiState: Object.assign({}, publishProposal.uiState || {}, {
+            dismissed: true
+          })
+        });
+      }
     }
     let announcementProposal = meta.announcementProposal || null;
     if (announcementProposal && typeof announcementProposal === "object" && meta.sentAnnouncement && typeof meta.sentAnnouncement === "object") {
@@ -1060,6 +1235,7 @@
       modelLabel: m.modelLabel || "",
       toolsCalled,
       sources: Array.isArray(m.sources) ? m.sources : [],
+      uiBlocks: Array.isArray(meta.uiBlocks) ? meta.uiBlocks : [],
       attachments: Array.isArray(meta.attachments) ? meta.attachments : (Array.isArray(m.attachments) ? m.attachments : []),
       scheduleCard: meta.scheduleCard || null,
       searchCard: meta.searchCard || null,
@@ -1070,6 +1246,7 @@
       publishedAssignment: meta.publishedAssignment || null,
       announcementProposal,
       sentAnnouncement: meta.sentAnnouncement || null,
+      reviewCard: meta.reviewCard || null,
       requirementsCard: Array.isArray(meta.requirementsCard) ? meta.requirementsCard : null,
       triggeredCommand: meta.triggeredCommand || "",
       triggeredAuto: !!meta.triggeredAuto,
@@ -1077,6 +1254,8 @@
       canGoCourses: !!meta.canGoCourses,
       courseChoices: Array.isArray(meta.courseChoices) ? meta.courseChoices : [],
       presentation: meta.presentation || null,
+      pdfDocument: meta.pdfDocument || null,
+      generatedFiles: Array.isArray(meta.generatedFiles) ? meta.generatedFiles : [],
       hasDraft: !!meta.hasDraft,
       traceId: meta.traceId || "",
       origQuery: meta.origQuery || "",
@@ -1084,6 +1263,7 @@
       canRetryLocal: !!meta.canRetryLocal,
       readOnlyBlocked: !!meta.readOnlyBlocked,
       suggestedMode: meta.suggestedMode || null,
+      automationsChanged: !!meta.automationsChanged,
       dshWorker: meta.dshWorker || null,
       activityTrace: (meta.activityTrace && typeof meta.activityTrace === "object") ? meta.activityTrace : null
     };
@@ -1096,6 +1276,11 @@
     state.mainMode = target;
     state.chatInput = target === "work" ? (state.workDraftInput || "") : (state.chatDraftInput || "");
     state.messages = target === "work" ? state.workMessages : state.chatMessages;
+    if (target === "work" && !state.workNewBlank && state.activeWorkSessionId) {
+      clearSessionUnread(state.activeWorkSessionId);
+    } else if (target === "chat" && !state.chatNewBlank && state.activeChatSessionId) {
+      clearSessionUnread(state.activeChatSessionId);
+    }
     state.modelMenuOpen = false;
     state.modelSubmenu = "";
     state.modelSlideDir = "";
@@ -1135,6 +1320,8 @@
     state.subModalOpen = false;
     state.subHighlightPlan = "pro";
     state.subBusyPlanId = "";
+    state.subQr = null;
+    if (typeof TA.stopSubQrPoll === "function") TA.stopSubQrPoll();
     state.subscription = null;
     state.subscriptionPlans = [];
     state.mentionMenuOpen = false;
@@ -1171,6 +1358,8 @@
     state.chatNewBlank = false;
     state.workNewBlank = false;
     state.pendingChatScroll = "";
+    state.queuedBySession = {};
+    state.queueCollapsed = false;
     state.streamMsg = null;
     state.traceOpenMap = {};
     state.traceDiffOpenMap = {};
@@ -1202,6 +1391,14 @@
     state.activeDraftId = "";
     state.draftEdits = {};
     state.activePreview = null;
+    state.stalePreview = null;
+    state.lastSentAttachment = null;
+    state.docPreviews = {};
+    state.docLightbox = null;
+    state.approvalBusyIds = {};
+    state.workTools = { subagent: true, subagentFork: true, agentTeam: true, workflow: true, skills: true, web: true, askUser: true, mcpResources: true };
+    state.questionDrafts = {};
+    state.questionBusyIds = {};
     state.activeCourseId = "db";
     state.courseOpenId = "";
     state.courseTopicId = "";
@@ -1259,6 +1456,11 @@
     state.matFormOpen = false;
     state.newMat = defaultNewMat();
     state.chatGroupKey = "db::ИС-21";
+    state.autoModalOpen = false;
+    state.resModalOpen = false;
+    state.sourcePreview = null;
+    _knownSessionMsgCounts = null;
+    if (typeof TA.stopAutoPolling === "function") TA.stopAutoPolling();
     state.data = JSON.parse(JSON.stringify(DEFAULT_DATA));
   }
 
@@ -1270,12 +1472,15 @@
     }
   }
 
+  let _knownSessionMsgCounts = null;
+
   function applyServerState(payload) {
     if (!payload || typeof payload !== "object") return;
     state.loaded = true;
     state.resolvedScope = payload.scope || activeScope();
     state.authenticated = !!payload.authenticated;
     state.user = payload.user || null;
+    state.ownerId = payload.ownerId || "";
     const rawCourses = Array.isArray(payload.courses) ? payload.courses : DEFAULT_DATA.courses;
     const upgradedCourses = rawCourses.map((c) => {
       if (!c || state.resolvedScope !== "demo") return c;
@@ -1291,6 +1496,7 @@
     state.data = {
       standState: payload.standState || DEFAULT_DATA.standState,
       config: payload.config || DEFAULT_DATA.config,
+      catalogCourses: Array.isArray(payload.catalogCourses) ? payload.catalogCourses : [],
       courses: upgradedCourses,
       schedule: Array.isArray(payload.schedule) ? payload.schedule : DEFAULT_DATA.schedule,
       materials: Array.isArray(payload.materials) ? payload.materials : DEFAULT_DATA.materials,
@@ -1306,6 +1512,18 @@
       remoteOauth: (payload.remoteOauth && typeof payload.remoteOauth === "object") ? payload.remoteOauth : { google: false, github: false }
     };
     state.subscription = payload.subscription || state.subscription || null;
+    if (payload.automationsSummary && typeof payload.automationsSummary === "object") {
+      if (!state.automations || typeof state.automations !== "object") {
+        state.automations = { schedules: [], jobs: [], summary: {} };
+      }
+      state.automations.summary = Object.assign(
+        { activeSchedules: 0, totalSchedules: 0, runningJobs: 0, completedJobs: 0, failedJobs: 0, totalJobs: 0 },
+        state.automations.summary || {},
+        payload.automationsSummary
+      );
+      if (typeof TA.syncAutoPolling === "function") TA.syncAutoPolling();
+    }
+    checkSubscriptionExpiryNotice(state.subscription);
     if (Array.isArray(payload.subscriptionPlans)) {
       state.subscriptionPlans = payload.subscriptionPlans;
     }
@@ -1369,6 +1587,46 @@
       if (pCur && pCur.sourceMode) state.workEnvMode = pCur.sourceMode;
     }
     state.messages = state.mainMode === "work" ? state.workMessages : state.chatMessages;
+    const validIds = new Set();
+    cList.forEach((s) => { if (s && s.id) validIds.add(s.id); });
+    wList.forEach((s) => { if (s && s.id) validIds.add(s.id); });
+    if (state.unreadSessions && typeof state.unreadSessions === "object") {
+      let pruned = false;
+      Object.keys(state.unreadSessions).forEach((id) => {
+        if (!validIds.has(id)) {
+          delete state.unreadSessions[id];
+          pruned = true;
+        }
+      });
+      if (pruned) saveUnreadSessions(state.unreadSessions);
+    }
+    const curMode = activeSessionMode();
+    if (_knownSessionMsgCounts !== null) {
+      const lists = [
+        ["chat", cList, state.activeChatSessionId, state.chatNewBlank],
+        ["work", wList, state.activeWorkSessionId, state.workNewBlank]
+      ];
+      lists.forEach(([mode, list, activeSid, isBlank]) => {
+        list.forEach((s) => {
+          if (!s || !s.id) return;
+          const prevCount = _knownSessionMsgCounts[s.id];
+          const curCount = Number(s.messageCount || 0);
+          const isViewed = (curMode === mode) && (activeSid === s.id) && !isBlank;
+          if (!isViewed && ((prevCount != null && curCount > prevCount) || (prevCount == null && curCount >= 2))) {
+            markSessionUnread(s.id);
+          }
+        });
+      });
+    }
+    if (curMode === "work" && !state.workNewBlank && state.activeWorkSessionId) {
+      clearSessionUnread(state.activeWorkSessionId);
+    } else if (curMode === "chat" && !state.chatNewBlank && state.activeChatSessionId) {
+      clearSessionUnread(state.activeChatSessionId);
+    }
+    const nextCounts = {};
+    cList.forEach((s) => { if (s && s.id) nextCounts[s.id] = Number(s.messageCount || 0); });
+    wList.forEach((s) => { if (s && s.id) nextCounts[s.id] = Number(s.messageCount || 0); });
+    _knownSessionMsgCounts = nextCounts;
     if (!state.activeDraftId && state.data.drafts.length) {
       syncActiveDraftEdits(state.data.drafts[0]);
     } else if (state.activeDraftId) {
@@ -1377,7 +1635,12 @@
       else if (state.data.drafts.length) syncActiveDraftEdits(state.data.drafts[0]);
       else { state.activeDraftId = ""; state.draftEdits = {}; }
     }
-    if (state.courseOpenId && !state.data.courses.some((c) => c.id === state.courseOpenId)) {
+    const hasCatalogCourse = (id) => (
+      state.data.courses.some((c) => c.id === id)
+      || (Array.isArray(state.data.catalogCourses) && state.data.catalogCourses.some((c) => c.id === id))
+      || (Array.isArray(EGE.courses) && EGE.courses.some((c) => c.id === id))
+    );
+    if (state.courseOpenId && !hasCatalogCourse(state.courseOpenId)) {
       state.courseOpenId = "";
       state.coursePreviewMode = false;
     }
@@ -1411,11 +1674,36 @@
     return data;
   }
 
+  let _subOrderReturnChecked = false;
+  function checkSubOrderReturnOnLoad() {
+    if (_subOrderReturnChecked || typeof URLSearchParams !== "function" || !root.location || !root.location.search) return;
+    const sp = new URLSearchParams(root.location.search);
+    const subOrderId = String(sp.get("sub_order") || "").trim();
+    if (!subOrderId) return;
+    _subOrderReturnChecked = true;
+    const payStatus = String(sp.get("pay_status") || "").trim().toLowerCase();
+    sp.delete("sub_order");
+    sp.delete("pay_status");
+    const q = sp.toString();
+    try {
+      if (root.history && typeof root.history.replaceState === "function") {
+        root.history.replaceState(null, "", (root.location.pathname || "/") + (q ? "?" + q : "") + (root.location.hash || ""));
+      }
+    } catch (e) { /* игнор */ }
+    if (payStatus === "fail") {
+      notify("Оплата подписки отменена.");
+      return;
+    }
+    if (typeof TA.checkSubQrOrder === "function") {
+      TA.checkSubQrOrder(subOrderId);
+    }
+  }
+
   function ensureLoaded(force) {
     if ((state.loaded && !force) || _loadPromise) return _loadPromise;
     if (typeof fetch !== "function") return null;
     _loadPromise = apiCall("/api/teacher-agent/state")
-      .then((res) => { applyServerState(res); renderApp(); return res; })
+      .then((res) => { applyServerState(res); renderApp(); checkSubOrderReturnOnLoad(); return res; })
       .catch(() => null)
       .finally(() => { _loadPromise = null; });
     return _loadPromise;
@@ -1483,6 +1771,8 @@
     saveLimitsNoticeDismissed,
     readModelEfforts,
     saveModelEfforts,
+    isProposalDismissed,
+    markProposalDismissed,
     state,
     loadStoredTones,
     saveStoredTones,
@@ -1518,6 +1808,11 @@
     ensureLoaded,
     refreshState,
     currentDraft,
-    lessonStatusLabel
+    lessonStatusLabel,
+    formatSubExpiresDate,
+    isSubExpiringSoon,
+    checkSubscriptionExpiryNotice,
+    markSessionUnread,
+    clearSessionUnread
   });
 })();

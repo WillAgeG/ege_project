@@ -5,7 +5,18 @@
   const root = typeof globalThis !== "undefined" ? globalThis : (typeof window !== "undefined" ? window : {});
   const EGE = (root.EGE = root.EGE || {});
   const { esc } = EGE.utils || { esc: (s) => String(s == null ? "" : s) };
-  const { icon } = EGE.ui || { icon: () => "" };
+  const GCAL_ICON_FALLBACKS = {
+    x: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>',
+    video: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2" ry="2"/></svg>',
+    cal: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/></svg>'
+  };
+  function icon(name) {
+    if (EGE.ui && typeof EGE.ui.icon === "function") {
+      const svg = EGE.ui.icon(name);
+      if (svg) return svg;
+    }
+    return GCAL_ICON_FALLBACKS[name] || "";
+  }
 
   const GCAL_MONTHS_NOM = [
     "Январь", "Февраль", "Март", "Апрель", "Май", "Июнь",
@@ -332,9 +343,16 @@
     const draftColor = opts.color || "blue";
     const locChoices = Array.isArray(opts.locationChoices) ? opts.locationChoices : [];
     const tabs = Array.isArray(opts.tabs) ? opts.tabs : [];
+    if (opts.noteValue && typeof Promise === "function" && typeof document !== "undefined") {
+      Promise.resolve().then(() => {
+        if (typeof document.getElementById === "function") autoResizeGcalNote(document.getElementById("tc-add-note"));
+      });
+    }
+    const editKey = String(opts.editKey || "").trim();
+    const ariaLabel = editKey ? "Редактировать запись в календаре" : "Создать запись в календаре";
     return `<div class="tc-gcal-pop-wrap" id="tc-gcal-pop-wrap">
       <button type="button" class="tc-gcal-pop-backdrop" data-a="${esc(opts.closeAction)}" aria-label="Закрыть окно создания"></button>
-      <form class="tc-gcal-pop is-side-${esc(opts.popSide || "right")}" id="tc-gcal-pop" data-f="${esc(opts.formAction)}" role="dialog" aria-label="Создать запись в календаре">
+      <form class="tc-gcal-pop is-side-${esc(opts.popSide || "right")}${opts.animateOpen ? " is-opening" : ""}" id="tc-gcal-pop" data-f="${esc(opts.formAction)}"${editKey ? ` data-edit-key="${esc(editKey)}"` : ""}${opts.popDragged ? ' data-dragged="1"' : ""}${opts.popStyle ? ` style="${esc(opts.popStyle)}"` : ""} role="dialog" aria-label="${ariaLabel}">
         <div class="tc-gcal-pop-head">
           <button type="button" class="tc-gcal-pop-drag" data-gcal-pop-drag="1" title="Перетащить окно" aria-label="Перетащить окно">
             <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M5 9h14M5 15h14"/></svg>
@@ -374,9 +392,8 @@
           ${opts.extraRowsAfterTimeHTML || ""}
           <div class="tc-gcal-pop-row">
             <span class="tc-gcal-pop-ico is-video" aria-hidden="true">${icon("video")}</span>
-            <div class="tc-gcal-pop-cell tc-gcal-pop-inline">
-              <input class="tc-gcal-pop-inp" name="videoUrl" ${fieldAttr}="calAddVideo" value="${esc(opts.videoValue || "")}" maxlength="180" placeholder="Добавить видеосвязь (Телемост / Zoom)">
-              <button type="button" class="chip-btn tc-gcal-pop-qbtn" data-a="${esc(opts.telemostAction)}">Телемост</button>
+            <div class="tc-gcal-pop-cell">
+              <input class="tc-gcal-pop-inp" name="videoUrl" ${fieldAttr}="calAddVideo" value="${esc(opts.videoValue || "")}" maxlength="180" placeholder="Ссылка на видеовстречу">
             </div>
           </div>
           <div class="tc-gcal-pop-row">
@@ -391,7 +408,7 @@
           <div class="tc-gcal-pop-row">
             <span class="tc-gcal-pop-ico" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h10"/></svg></span>
             <div class="tc-gcal-pop-cell">
-              <input class="tc-gcal-pop-inp" id="tc-add-note" name="note" ${fieldAttr}="calAddNote" value="${esc(opts.noteValue || "")}" maxlength="140" placeholder="${esc(opts.notePlaceholder || "Добавить описание")}">
+              <textarea class="tc-gcal-pop-inp tc-gcal-pop-ta" id="tc-add-note" name="note" ${fieldAttr}="calAddNote" rows="1" maxlength="500" placeholder="${esc(opts.notePlaceholder || "Добавить описание")}">${esc(opts.noteValue || "")}</textarea>
             </div>
           </div>
           <div class="tc-gcal-pop-row">
@@ -409,8 +426,11 @@
           </div>
         </div>
         <div class="tc-gcal-pop-foot">
-          <button type="button" class="btn ghost sm" data-a="${esc(opts.closeAction)}">Отмена</button>
-          <button type="submit" class="btn primary sm tc-gcal-pop-save">Сохранить</button>
+          ${opts.footerLeftHTML ? `<div class="tc-gcal-pop-foot-left">${opts.footerLeftHTML}</div>` : ""}
+          <div class="tc-gcal-pop-foot-right">
+            <button type="button" class="btn ghost sm" data-a="${esc(opts.closeAction)}">Отмена</button>
+            <button type="submit" class="btn primary sm tc-gcal-pop-save">Сохранить</button>
+          </div>
         </div>
       </form>
     </div>`;
@@ -501,7 +521,6 @@
               </div>`;
             }).join("")}
           </div>
-          ${opts.emptyHTML || ""}
         </div>
       </div>
     </div>`;
@@ -750,6 +769,19 @@
         closeInspectorByAction(closeAction);
       }
     });
+    document.addEventListener("input", (e) => {
+      const target = e && e.target;
+      if (target && target.id === "tc-add-note") autoResizeGcalNote(target);
+    });
+  }
+
+  function autoResizeGcalNote(el) {
+    if (!el || !el.style) return;
+    el.style.height = "auto";
+    const sh = Number(el.scrollHeight) || 32;
+    const nextH = Math.min(180, Math.max(32, sh));
+    el.style.height = `${nextH}px`;
+    el.style.overflowY = sh > 180 ? "auto" : "hidden";
   }
 
   Object.assign(EGE.gcal, {
@@ -757,7 +789,8 @@
     clampInspectorWidth,
     applyInspectorWidth,
     renderGcalResizerHTML,
-    bindGcalInspectorResizer
+    bindGcalInspectorResizer,
+    autoResizeGcalNote
   });
   bindGcalInspectorResizer();
 })();
