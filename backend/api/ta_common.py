@@ -621,6 +621,20 @@ def _is_subscription_demo_allowed(settings: Settings | None) -> bool:
     return False
 
 
+def _is_payments_configured(pay_cfg: Any) -> tuple[bool, str]:
+    """Проверяет, включён ли активный провайдер оплаты и заданы ли его ключи."""
+    if pay_cfg is None:
+        return False, "none"
+    active_prov = str(getattr(pay_cfg, "active_provider", "none") or "none").strip().lower()
+    if active_prov == "tbank" and bool(getattr(pay_cfg, "tbank_configured", False)):
+        return True, "tbank"
+    if active_prov == "pally" and bool(getattr(pay_cfg, "pally_configured", False)):
+        return True, "pally"
+    if active_prov == "yookassa" and bool(getattr(pay_cfg, "yookassa_configured", False)):
+        return True, "yookassa"
+    return False, "none"
+
+
 def _build_state_payload(
     store: TeacherAgentStore,
     cfg: TeacherAgentConfig,
@@ -652,8 +666,7 @@ def _build_state_payload(
     available_models = decorate_available_models(raw_models, sub["planId"])
     plans_public = list_paid_plans_public(sub["planId"], available_models, overrides=overrides)
     pay_cfg = getattr(settings, "payments", None) if settings is not None else None
-    active_prov = str(getattr(pay_cfg, "active_provider", "none") or "none")
-    payments_configured = active_prov in ("tbank", "yookassa", "pally")
+    payments_configured, active_prov = _is_payments_configured(pay_cfg)
     return {
         "ok": True,
         "ownerId": owner_id,
@@ -702,7 +715,8 @@ def _build_state_payload(
             "dshWorker": dsh_status,
             "subscriptionDemoEnabled": False,
             "paymentsConfigured": payments_configured,
-            "paymentProvider": active_prov if payments_configured else "none",
+            "paymentProvider": active_prov,
+            "supportTelegram": "willagex",
             "enforceSubscriptions": bool(getattr(cfg, "enforce_subscriptions", False)),
         },
     }

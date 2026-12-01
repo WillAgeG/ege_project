@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import hashlib
+import os
 from pathlib import Path
 import re
 import secrets
 import threading
 from typing import Any, Iterator
+import zlib
 
 import psycopg
 from psycopg.rows import dict_row
@@ -24,6 +26,16 @@ from .store_sessions import _StoreSessionsMixin
 
 _SCHEMA_NAME_RE = re.compile(r"^[a-z_][a-z0-9_]*$")
 _SAFE_IDENT_RE = re.compile(r"^[a-z_][a-z0-9_]*$")
+
+
+def _resolve_ta_pool_max_size(env_name: str, default: int) -> int:
+    raw = os.environ.get(env_name, "").strip()
+    if raw:
+        try:
+            return max(2, min(50, int(raw)))
+        except ValueError:
+            pass
+    return max(2, min(50, int(default)))
 
 
 class TeacherAgentStore(
@@ -57,7 +69,7 @@ class TeacherAgentStore(
         data_dir: Path | None = None,
         schema: str = "teacher_agent",
         min_size: int = 1,
-        max_size: int = 10,
+        max_size: int | None = None,
     ) -> None:
         dsn = str(database_url or "").strip()
         if not dsn:
@@ -68,22 +80,41 @@ class TeacherAgentStore(
 
         self.database_url = dsn
         self.schema = clean_schema
+        self._schema_lock_key = 8240002 + (zlib.crc32(clean_schema.encode("utf-8")) & 0x7FFFFFFF)
         self.data_dir = Path(data_dir) if data_dir is not None else (ROOT_DIR / ".local_data")
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._local = threading.local()
         self._code_registry: set[str] = set()
 
-        with psycopg.connect(dsn, autocommit=True) as bootstrap_conn:
-            bootstrap_conn.execute(f"CREATE SCHEMA IF NOT EXISTS {clean_schema}")
+        with psycopg.connect(dsn, connect_timeout=10) as bootstrap_conn:
+            with bootstrap_conn.transaction():
+                bootstrap_conn.execute("SELECT pg_advisory_xact_lock(%s)", (self._schema_lock_key,))
+                bootstrap_conn.execute(f"CREATE SCHEMA IF NOT EXISTS {clean_schema}")
 
+        eff_max_size = (
+            max(2, min(50, int(max_size)))
+            if max_size is not None
+            else _resolve_ta_pool_max_size("TA_DB_POOL_MAX_SIZE", 8)
+        )
+        eff_min_size = max(1, min(int(min_size), eff_max_size))
         self._pool = ConnectionPool(
             conninfo=dsn,
-            min_size=min_size,
-            max_size=max_size,
+            min_size=eff_min_size,
+            max_size=eff_max_size,
+            max_idle=180.0,
+            max_lifetime=1800.0,
+            timeout=20.0,
+            reconnect_timeout=30.0,
+            check=ConnectionPool.check_connection,
             kwargs={
                 "row_factory": dict_row,
                 "options": f"-c search_path={clean_schema},public",
+                "connect_timeout": 10,
+                "keepalives": 1,
+                "keepalives_idle": 30,
+                "keepalives_interval": 10,
+                "keepalives_count": 3,
             },
             open=True,
         )
@@ -610,6 +641,7 @@ class TeacherAgentStore(
             "CREATE INDEX IF NOT EXISTS idx_ta_phone_subs_status ON ta_phone_subscriptions(status, updated_at)",
         )
         with self.transaction() as conn:
+            conn.execute("SELECT pg_advisory_xact_lock(%s)", (self._schema_lock_key,))
             for stmt in ddl_statements:
                 conn.execute(stmt)
             self._ensure_column("ta_trace_logs", "owner_id", "TEXT NOT NULL DEFAULT 'demo-teacher'", conn=conn)

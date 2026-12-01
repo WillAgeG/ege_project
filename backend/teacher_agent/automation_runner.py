@@ -91,7 +91,10 @@ class TeacherAgentAutomationRunner:
             self._get_semaphore()
         except RuntimeError:
             self._loop = None
-        return self.store.fail_stale_running_jobs()
+        return self.store.fail_stale_running_jobs(
+            "Выполнение прервано из-за перезапуска сервера.",
+            stale_after_sec=900,
+        )
 
     async def stop(self) -> None:
         """Корректно отменяет активные фоновые задачи при остановке сервера."""
@@ -684,29 +687,34 @@ class TeacherAgentAutomationRunner:
                     next_run = None
                     next_active = False
 
-                job = self._prepare_job_record(
-                    sched["ownerId"],
-                    title=sched["title"],
-                    prompt=sched["prompt"],
-                    kind="scheduled",
-                    schedule_id=sched["id"],
-                    project_id=sched.get("projectId"),
-                    model_id=sched.get("modelId") or None,
-                    perm_mode=sched.get("permMode") or "turbo",
-                )
-                self.store.mark_scheduled_task_triggered(
+                claimed = self.store.claim_due_scheduled_task(
                     sched["id"],
-                    last_run_at=now_iso,
-                    last_job_id=job["id"],
+                    now_iso,
                     next_run_at=next_run,
-                    update_next_run=True,
                     active=next_active,
                     last_status="running",
+                )
+                if claimed is None:
+                    continue
+
+                job = self._prepare_job_record(
+                    claimed["ownerId"],
+                    title=claimed["title"],
+                    prompt=claimed["prompt"],
+                    kind="scheduled",
+                    schedule_id=claimed["id"],
+                    project_id=claimed.get("projectId"),
+                    model_id=claimed.get("modelId") or None,
+                    perm_mode=claimed.get("permMode") or "turbo",
+                )
+                self.store.attach_scheduled_task_job(
+                    claimed["id"],
+                    last_job_id=job["id"],
                     session_id=job.get("sessionId"),
                 )
                 self._schedule_existing_job_on_loop(job["id"], force_local=force_local)
                 job_ids.append(job["id"])
-                triggered_ids.append(sched["id"])
+                triggered_ids.append(claimed["id"])
             except Exception as exc:
                 logger.warning("Failed to trigger scheduled task %s: %s", sched.get("id"), exc)
 

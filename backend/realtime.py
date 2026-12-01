@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 import logging
 import os
 import threading
+import time
 from typing import Any, AsyncIterator, Callable
 import uuid
 
@@ -63,6 +64,7 @@ class RealtimeBroker:
         self._pg_listener_stop = threading.Event()
         self._pg_listener_thread: threading.Thread | None = None
         self._pg_listener_connected = False
+        self._pg_listener_connects = 0
         self._pg_notifications_sent = 0
         self._pg_notifications_received = 0
         self._pg_listener_error: str | None = None
@@ -81,6 +83,7 @@ class RealtimeBroker:
                 self._pg_listener_thread is not None and self._pg_listener_thread.is_alive()
             ),
             "pgListenerConnected": bool(self._pg_listener_connected),
+            "pgListenerConnects": int(self._pg_listener_connects),
             "pgNotificationsSent": int(self._pg_notifications_sent),
             "pgNotificationsReceived": int(self._pg_notifications_received),
             "pgListenerError": self._pg_listener_error,
@@ -275,18 +278,40 @@ class RealtimeBroker:
             import psycopg
 
             safe_ch = _re.sub(r"[^A-Za-z0-9_]", "_", self.pg_channel)[:63] or "vektor_realtime_events"
+            backoff = 0.5
             while not self._pg_listener_stop.is_set():
                 conn = None
                 try:
-                    conn = psycopg.connect(dsn, autocommit=True)
+                    conn = psycopg.connect(
+                        dsn,
+                        autocommit=True,
+                        connect_timeout=10,
+                        keepalives=1,
+                        keepalives_idle=30,
+                        keepalives_interval=10,
+                        keepalives_count=3,
+                    )
                     conn.execute(f"LISTEN {safe_ch}")
+                    self._pg_listener_connects += 1
                     self._pg_listener_connected = True
                     self._pg_listener_error = None
-                    for notify in conn.notifies(timeout=0.25):
+                    backoff = 0.5
+                    last_activity = time.monotonic()
+                    while not self._pg_listener_stop.is_set():
+                        got_notify = False
+                        for notify in conn.notifies(timeout=0.5):
+                            if self._pg_listener_stop.is_set():
+                                break
+                            last_activity = time.monotonic()
+                            got_notify = True
+                            if notify is not None and getattr(notify, "payload", None):
+                                self.handle_pg_notification(str(notify.payload), db=db)
                         if self._pg_listener_stop.is_set():
                             break
-                        if notify is not None and getattr(notify, "payload", None):
-                            self.handle_pg_notification(str(notify.payload), db=db)
+                        now_mono = time.monotonic()
+                        if not got_notify and (now_mono - last_activity) >= 30.0:
+                            conn.execute("SELECT 1").fetchone()
+                            last_activity = now_mono
                 except Exception as exc:
                     self._pg_listener_connected = False
                     self._pg_listener_error = str(exc)
@@ -300,7 +325,8 @@ class RealtimeBroker:
                         except Exception:
                             pass
                 if not self._pg_listener_stop.is_set():
-                    self._pg_listener_stop.wait(0.5)
+                    self._pg_listener_stop.wait(backoff)
+                    backoff = min(backoff * 2.0, 5.0)
 
         t = threading.Thread(target=_worker, name="vektor-rt-pg-listen", daemon=True)
         self._pg_listener_thread = t

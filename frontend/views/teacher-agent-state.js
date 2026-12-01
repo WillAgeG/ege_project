@@ -874,6 +874,7 @@
     subHighlightPlan: "pro",
     subBusyPlanId: "",
     subPayMethod: "sbp",
+    subPaymentsUnavailable: false,
     subError: "",
     subQr: null,
     subscription: null,
@@ -1320,6 +1321,7 @@
     state.subModalOpen = false;
     state.subHighlightPlan = "pro";
     state.subBusyPlanId = "";
+    state.subPaymentsUnavailable = false;
     state.subQr = null;
     if (typeof TA.stopSubQrPoll === "function") TA.stopSubQrPoll();
     state.subscription = null;

@@ -88,22 +88,37 @@ class PgPayoutsMixin:
             ).fetchone()
         return self._admin_payout_row_to_dict(row) if row else None
 
-    def list_pending_provider_payouts(self, limit: int = 100) -> list[dict[str, Any]]:
+    def list_pending_provider_payouts(
+        self,
+        limit: int = 100,
+        *,
+        provider: str | None = None,
+    ) -> list[dict[str, Any]]:
         lim = max(1, min(int(limit), 500))
+        clean_prov = str(provider or "").strip().lower()
+        conds = [
+            "p.provider_payout_id IS NOT NULL",
+            "p.provider_payout_id <> ''",
+            "p.status IN ('processing', 'pending')",
+        ]
+        args: list[Any] = []
+        if clean_prov:
+            conds.insert(0, "p.provider = %s")
+            args.append(clean_prov)
+        else:
+            conds.insert(0, "p.provider IN ('yookassa', 'pally')")
+        args.append(lim)
         with self._pool.connection() as conn:
             rows = conn.execute(
-                """
+                f"""
                 SELECT p.*, COALESCE(t.full_name, '') AS tutor_name
                 FROM oltp.payout_requests p
                 LEFT JOIN oltp.tutors t ON t.id = p.tutor_id
-                WHERE p.provider = 'yookassa'
-                  AND p.provider_payout_id IS NOT NULL
-                  AND p.provider_payout_id <> ''
-                  AND p.status IN ('processing', 'pending')
+                WHERE {' AND '.join(conds)}
                 ORDER BY p.created_at ASC, p.id ASC
                 LIMIT %s
                 """,
-                (lim,),
+                tuple(args),
             ).fetchall()
         return [self._admin_payout_row_to_dict(r) for r in rows]
 

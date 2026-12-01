@@ -51,8 +51,8 @@ ENV PYTHONUNBUFFERED=1 \
 
 EXPOSE 8000
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+HEALTHCHECK --interval=30s --timeout=5s --start-period=35s --retries=3 \
   CMD ["python", "-c", "import os, urllib.request; urllib.request.urlopen(f'http://127.0.0.1:{os.environ.get(\"PORT\", \"8000\")}/api/health', timeout=3)"]
 
 # Мультиворкерный режим безопасен: BackgroundScheduler берёт pg_try_advisory_lock, RealtimeBroker использует PG LISTEN/NOTIFY.
-CMD ["sh", "-c", "exec granian --interface asgi --host 0.0.0.0 --port ${PORT:-8000} --workers ${WEB_CONCURRENCY:-2} --http auto --ws --respawn-failed-workers backend.main:app"]
+CMD ["sh", "-c", "if [ \"${RUN_MIGRATIONS_ON_START:-1}\" = \"1\" ] && [ -n \"${DATABASE_URL:-}\" ]; then alembic upgrade head; fi && exec granian --interface asgi --host 0.0.0.0 --port ${PORT:-8000} --workers ${WEB_CONCURRENCY:-2} --http auto --ws --respawn-failed-workers backend.main:app"]

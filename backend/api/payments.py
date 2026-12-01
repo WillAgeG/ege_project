@@ -1067,7 +1067,11 @@ def create_payments_router(settings: Settings) -> APIRouter:
             except (TypeError, ValueError):
                 parsed_amt = 0.0
             currency = str(amt_obj.get("currency") or "RUB").upper()
-            if currency != "RUB" or (parsed_amt > 0 and parsed_amt + 0.01 < float(sub_order["amountRub"])):
+            if (
+                currency != "RUB"
+                or (parsed_amt > 0 and parsed_amt + 0.01 < float(sub_order["amountRub"]))
+                or (remote_status == "succeeded" and float(sub_order["amountRub"]) > 0 and parsed_amt <= 0)
+            ):
                 ta_store.mark_subscription_order_canceled(sub_order["orderId"], reason="amount_mismatch")
                 return {"ok": True, "status": "canceled", "activatedNow": False}
             if remote_status == "succeeded" and bool(remote_sub.get("paid")):
@@ -1211,15 +1215,28 @@ def create_payments_router(settings: Settings) -> APIRouter:
                 paid_amt = 0.0
             if currency_in != "RUB" or (paid_amt + 0.01) < float(plan["priceRub"]):
                 return {"ok": True, "ignored": True, "reason": "amount_mismatch"}
-            ta_store.set_subscription(
-                owner_id,
-                plan["id"],
-                price_rub=int(plan["priceRub"]),
+            fallback_oid = inv_id or f"sub-pally-{trs_id}"
+            ta_store.create_subscription_order(
+                order_id=fallback_oid,
+                owner_id=owner_id,
+                plan_id=plan["id"],
                 provider="pally",
-                duration_days=30,
-                extend=True,
+                provider_payment_id=trs_id or None,
+                method="sbp",
+                amount_rub=int(plan["priceRub"]),
+                status="pending",
+                ignore_conflict=True,
             )
-            return {"ok": True, "status": "succeeded", "subscriptionPlan": plan["id"]}
+            done = ta_store.complete_subscription_order_succeeded(
+                fallback_oid,
+                provider_payment_id=trs_id,
+            )
+            return {
+                "ok": True,
+                "status": "succeeded",
+                "subscriptionPlan": (done.get("subscription") or {}).get("planId") or plan["id"],
+                "activatedNow": bool(done.get("activatedNow")),
+            }
 
         db = request.app.state.db
         intent = db.get_payment_intent(inv_id) if inv_id else None
@@ -1290,7 +1307,7 @@ def create_payments_router(settings: Settings) -> APIRouter:
 
         expected_term = str(settings.payments.tbank_terminal_key or "").strip()
         incoming_term = str(body.get("TerminalKey") or "").strip()
-        if expected_term and incoming_term and incoming_term != expected_term:
+        if expected_term and incoming_term != expected_term:
             raise HTTPException(
                 status_code=403,
                 detail={"code": "invalid_terminal", "message": "Некорректный TerminalKey Т-Кассы."},
@@ -1322,7 +1339,9 @@ def create_payments_router(settings: Settings) -> APIRouter:
             if order is None:
                 return PlainTextResponse("OK", status_code=200, media_type="text/plain")
             if norm_status == "succeeded" and success_flag:
-                if amount_kopecks > 0 and amount_kopecks < int(order["amountRub"]) * 100:
+                if (int(order["amountRub"]) > 0 and amount_kopecks <= 0) or (
+                    amount_kopecks > 0 and amount_kopecks < int(order["amountRub"]) * 100
+                ):
                     ta_store.mark_subscription_order_canceled(order["orderId"], reason="amount_mismatch")
                 else:
                     ta_store.complete_subscription_order_succeeded(
@@ -1374,7 +1393,9 @@ def create_payments_router(settings: Settings) -> APIRouter:
             return PlainTextResponse("OK", status_code=200, media_type="text/plain")
 
         expected_kopecks = int(intent["totalRub"]) * 100
-        if amount_kopecks > 0 and amount_kopecks != expected_kopecks:
+        if (amount_kopecks > 0 and amount_kopecks != expected_kopecks) or (
+            norm_status == "succeeded" and success_flag and expected_kopecks > 0 and amount_kopecks <= 0
+        ):
             db.mark_payment_intent_canceled(intent["id"], reason="amount_mismatch")
             return PlainTextResponse("OK", status_code=200, media_type="text/plain")
 

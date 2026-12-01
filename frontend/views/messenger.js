@@ -220,7 +220,7 @@
       threadId: SUPPORT_THREAD_ID,
       senderRole: "support",
       senderName: "Техподдержка Вектор",
-      body: "Здравствуйте! Это техподдержка Вектор. Напишите любой вопрос по занятиям, оплате, курсам или работе сайта — можно прикрепить скриншот или файл.",
+      body: "Здравствуйте! Это техподдержка Вектор. Напишите любой вопрос по занятиям, оплате, курсам или работе сайта — можно прикрепить скриншот или файл. Ответ будет быстрее, если написать напрямую в Telegram @willagex.",
       attachments: [],
       readByStudent: true,
       readByTutor: true,
@@ -2530,7 +2530,16 @@
       ? `<div class="mc-notice-bar" role="status">${icon("check")}<span>${esc(ms.notice)}</span><button type="button" class="mc-notice-x" data-a="mc-notice-close" aria-label="Скрыть уведомление">${icon("x")}</button></div>`
       : "";
 
+    const tgSupportBarHTML = (isSup && !isAdmSup)
+      ? `<div class="mc-tg-fast-bar">
+          <span class="mc-tg-fast-ico" aria-hidden="true">${(EGE.ui && EGE.ui.TELEGRAM_SVG) || ""}</span>
+          <span class="mc-tg-fast-copy">Ответ будет быстрее, если написать напрямую в Telegram</span>
+          <a class="mc-tg-fast-link" href="https://t.me/willagex" target="_blank" rel="noopener">@willagex</a>
+        </div>`
+      : "";
+
     return `${renderLessonBarHTML(th, viewerRole)}
+      ${tgSupportBarHTML}
       <div class="mc-messages" data-mc-key="${esc(th.threadId)}" data-msg-count="${msgs.length}" aria-live="polite">
         ${ms.loading ? '<div class="small muted">Загружаем сообщения…</div>' : bubblesHTML}
       </div>

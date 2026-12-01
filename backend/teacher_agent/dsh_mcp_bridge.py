@@ -281,7 +281,7 @@ class VektorMcpHttpBridge:
                         try:
                             res = list_mcp_resources(store_obj, eff_owner, include_ui_meta=False)
                             self._send_json(200, {"jsonrpc": "2.0", "id": rpc_id, "result": res})
-                        except Exception as exc:  # noqa: BLE001
+                        except (ValueError, LookupError, PermissionError) as exc:
                             self._send_json(
                                 200,
                                 {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": -32602, "message": str(exc)}},

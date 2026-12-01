@@ -30,6 +30,7 @@ _TZ_OFFSET_RE = re.compile(r"^(?:UTC|GMT)?\s*([+-])\s*(\d{1,2})(?::?(\d{2}))?$",
 _HOUR_RE = re.compile(r"^(\d{1,2}):(\d{2})$")
 SCHEDULER_MAIN_LOCK_KEY = 481516234201
 SCHEDULER_CHAT_LOCK_KEY = 481516234202
+SCHEDULER_TA_AUTOMATIONS_LOCK_KEY = 8241103
 
 
 def parse_tz_offset(raw: str | None) -> timezone:
@@ -132,6 +133,7 @@ class BackgroundScheduler:
         self.new_api_monitor = new_api_monitor
         self._run_lock = asyncio.Lock()
         self._chat_lock = asyncio.Lock()
+        self._ta_lock = asyncio.Lock()
         self._stop_event: asyncio.Event | None = None
         self._task: asyncio.Task[Any] | None = None
         self._chat_task: asyncio.Task[Any] | None = None
@@ -350,15 +352,20 @@ class BackgroundScheduler:
         runner = self.ta_automation_runner
         if runner is None or not hasattr(runner, "tick_due_schedules"):
             return 0
-        try:
-            res = await runner.tick_due_schedules(now_utc=now_utc)
-            count = int((res or {}).get("triggeredCount") or 0)
-            if count > 0:
-                self._totals["taSchedulesTriggered"] += count
-            return count
-        except Exception as exc:
-            logger.warning("Teacher agent automations tick failed: %s", exc)
-            return 0
+        async with self._ta_lock:
+            with self._try_advisory_lock(SCHEDULER_TA_AUTOMATIONS_LOCK_KEY) as acquired:
+                if not acquired:
+                    self._totals["lockSkipped"] += 1
+                    return 0
+                try:
+                    res = await runner.tick_due_schedules(now_utc=now_utc)
+                    count = int((res or {}).get("triggeredCount") or 0)
+                    if count > 0:
+                        self._totals["taSchedulesTriggered"] += count
+                    return count
+                except Exception as exc:
+                    logger.warning("Teacher agent automations tick failed: %s", exc)
+                    return 0
 
     async def run_chat_unanswered_once(self, *, now: datetime | None = None) -> dict[str, Any]:
         now_utc = (

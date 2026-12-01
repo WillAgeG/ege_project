@@ -551,7 +551,11 @@
             </div>
             <div class="bal-fee-line" id="bal-fee-line">${esc(meta.feeText)}</div>
             ${ykActive ? `<div class="small muted">Оплата через ${payLabel} (СБП 0% / карта РФ +3%)${ykReceiptOn ? " · электронный чек по 54-ФЗ" : ""}</div>` : ""}
-            ${backendPayBlocked ? `<div class="small" style="padding:8px 10px;border-radius:10px;border:1px solid var(--line);background:var(--surface-2);color:var(--ink-2)">Онлайн-эквайринг (СБП / карта РФ) ещё не подключён. Показан реальный баланс из базы данных; тестовые бесплатные пополнения отключены.</div>` : ""}
+            ${backendPayBlocked ? `<div class="bal-tg-notice">
+              <div class="small">Онлайн-эквайринг (СБП / карта РФ) ещё не подключён. Показан реальный баланс из базы данных; тестовые бесплатные пополнения отключены.</div>
+              <div class="small">Напишите в Telegram <a href="https://t.me/willagex?text=${encodeURIComponent("Здравствуйте! Хочу пополнить баланс или подключить подписку в Вектор.")}" target="_blank" rel="noopener">@willagex</a> — подключу вручную.</div>
+              <a class="btn bal-tg-btn" href="https://t.me/willagex?text=${encodeURIComponent("Здравствуйте! Хочу пополнить баланс или подключить подписку в Вектор.")}" target="_blank" rel="noopener">${telegramSvg()}<span>Написать в Telegram @willagex</span></a>
+            </div>` : ""}
             ${(ykActive && ykReceiptOn && !hasReceiptContact) ? `<div class="field"><label for="bal-receipt-email">Email для чека 54-ФЗ</label><input class="input" id="bal-receipt-email" name="receiptEmail" type="email" autocomplete="email" maxlength="254" value="${esc(bm.receiptEmail || "")}" placeholder="name@example.ru" required></div>` : ""}
             ${bm.error ? `<div class="small" style="color:var(--bad);font-weight:600">${esc(bm.error)}</div>` : ""}
             <button type="submit" class="btn bal-submit-btn" id="bal-submit-btn"${(bm.busy || backendPayBlocked) ? " disabled" : ""}>${bm.busy ? `Переходим в ${payLabel}…` : (backendPayBlocked ? "Платёжный шлюз не подключён" : esc(meta.btnText))}</button>

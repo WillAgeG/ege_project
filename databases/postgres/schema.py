@@ -117,11 +117,15 @@ def _row_to_user(row: dict[str, Any]) -> User:
     )
 
 
+SCHEMA_INIT_LOCK_KEY = 8240001
+
+
 class PgSchemaMixin:
     def _init_schema(self) -> None:
         run_constraint_migrations = bool(getattr(self, "_run_constraint_migrations", True))
         with self._pool.connection() as conn:
             with conn.transaction():
+                conn.execute("SELECT pg_advisory_xact_lock(%s)", (SCHEMA_INIT_LOCK_KEY,))
                 conn.execute("CREATE SCHEMA IF NOT EXISTS oltp")
                 conn.execute("CREATE SCHEMA IF NOT EXISTS outbox")
                 conn.execute(

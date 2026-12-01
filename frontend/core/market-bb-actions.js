@@ -507,7 +507,7 @@
         return;
       }
       if (store && store.backend && !isDemoPaymentsAllowed()) {
-        const msg = "Онлайн-оплата временно недоступна: платёжный шлюз (СБП / карта РФ) ещё не подключён.";
+        const msg = "Онлайн-оплата временно недоступна: платёжный шлюз (СБП / карта РФ) ещё не подключён. Напишите в Telegram @willagex — поможем подключить вручную.";
         if (ui.balanceModal) {
           ui.balanceModal.error = msg;
           renderModal();

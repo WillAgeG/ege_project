@@ -9,8 +9,8 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 import pytest
 
-from backend.api.ta_common import _assert_model_subscription_allowed
-from backend.config import AIConfig, GoogleOAuthConfig, Settings
+from backend.api.ta_common import _assert_model_subscription_allowed, _is_payments_configured
+from backend.config import AIConfig, GoogleOAuthConfig, PaymentsConfig, Settings
 from backend.main import create_app
 from backend.teacher_agent import TeacherAgentStore
 from backend.teacher_agent.subscriptions import (
@@ -283,3 +283,36 @@ def test_admin_plan_limits_api_roundtrip(tmp_path: Path) -> None:
         r_reset_all = client.post("/api/admin/plan-limits/reset", headers=hdr, json={"planId": "all"})
         assert r_reset_all.status_code == 200
         assert all(it["isCustom"] is False for it in r_reset_all.json()["items"])
+
+
+def test_payments_auto_detection_and_telegram_fallback(tmp_path: Path) -> None:
+    # 1. Провайдер none -> False
+    assert _is_payments_configured(PaymentsConfig(provider="none")) == (False, "none")
+    # 2. Провайдер указан (tbank), но ключи не заданы -> False (не даёт ложное paymentsConfigured=True)
+    assert _is_payments_configured(PaymentsConfig(provider="tbank")) == (False, "none")
+    # 3. Провайдер tbank с реальными ключами -> True
+    assert _is_payments_configured(
+        PaymentsConfig(provider="tbank", tbank_terminal_key="TBankTest", tbank_password="secret")
+    ) == (True, "tbank")
+
+    # API /subscription и /checkout при нерабочей платёжке отдают paymentsConfigured=False и 503 с @willagex
+    settings = Settings(
+        data_dir=tmp_path,
+        database_url=get_test_pg_url(tmp_path / "pay_detect", seed_demo=False),
+        payments=PaymentsConfig(provider="tbank"),
+        ai=AIConfig(None, None, None, None, None),
+        google=GoogleOAuthConfig(None, None),
+    )
+    app = create_app(settings)
+    with TestClient(app) as client:
+        assert client.post("/api/auth/register", json={"username": "pay_chk1", "password": "secret123"}).status_code == 200
+        r_sub = client.get("/api/teacher-agent/subscription")
+        assert r_sub.status_code == 200
+        sub_json = r_sub.json()
+        assert sub_json["paymentsConfigured"] is False
+        assert sub_json["paymentProvider"] == "none"
+        assert sub_json["supportTelegram"] == "willagex"
+
+        r_chk = client.post("/api/teacher-agent/subscription/checkout", json={"planId": "pro", "method": "sbp"})
+        assert r_chk.status_code == 503
+        assert "@willagex" in r_chk.json()["detail"]["message"]

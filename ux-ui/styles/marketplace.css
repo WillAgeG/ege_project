@@ -10886,3 +10886,169 @@ a.tc-gcal-pop-qbtn {
   padding-top: 12px;
   border-top: 1px solid var(--line);
 }
+
+/* Быстрый переход в Telegram @willagex для оплаты, багов и техподдержки */
+.bal-tg-notice {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, #229ED9 32%, var(--line));
+  background: color-mix(in srgb, #229ED9 8%, var(--surface-2));
+  color: var(--ink);
+  line-height: 1.4;
+}
+.bal-tg-notice a:not(.bal-tg-btn) {
+  color: #168acd;
+  font-weight: 700;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.bal-tg-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  width: 100%;
+  text-decoration: none;
+  background: #229ED9;
+  border-color: #229ED9;
+  color: #ffffff;
+}
+.bal-tg-btn svg {
+  width: 15px;
+  height: 15px;
+  flex: none;
+}
+.bal-tg-btn:hover {
+  opacity: 0.92;
+}
+
+.fb-tg-callout {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, #229ED9 32%, var(--line));
+  background: color-mix(in srgb, #229ED9 9%, var(--surface-2));
+  color: var(--ink);
+  margin: 2px 0;
+}
+.fb-tg-ico {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  background: color-mix(in srgb, #229ED9 18%, var(--surface));
+  color: #168acd;
+}
+.fb-tg-ico svg {
+  width: 15px;
+  height: 15px;
+  display: block;
+}
+.fb-tg-copy {
+  display: grid;
+  gap: 2px;
+  flex: 1 1 200px;
+  min-width: 0;
+  font-size: 12.5px;
+  line-height: 1.38;
+}
+.fb-tg-copy b {
+  font-weight: 700;
+  color: var(--ink);
+}
+.fb-tg-copy a {
+  color: #168acd;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.fb-tg-copy span {
+  color: var(--muted);
+  font-size: 12px;
+}
+.fb-tg-pill {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 9px;
+  background: #229ED9;
+  color: #ffffff;
+  font-size: 12.5px;
+  font-weight: 700;
+  text-decoration: none;
+  white-space: nowrap;
+}
+.fb-tg-pill:hover {
+  opacity: 0.92;
+}
+
+.mc-tg-fast-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 12px;
+  border-bottom: 1px solid color-mix(in srgb, #229ED9 24%, var(--line));
+  background: color-mix(in srgb, #229ED9 9%, var(--surface-2));
+  color: var(--ink);
+  font-size: 12px;
+  line-height: 1.35;
+  flex: none;
+}
+.mc-tg-fast-ico {
+  color: #168acd;
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+}
+.mc-tg-fast-ico svg {
+  width: 14px;
+  height: 14px;
+  display: block;
+}
+.mc-tg-fast-copy {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--ink-2);
+}
+.mc-tg-fast-link {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: color-mix(in srgb, #229ED9 16%, var(--surface));
+  border: 1px solid color-mix(in srgb, #229ED9 34%, transparent);
+  color: #168acd;
+  font-weight: 700;
+  font-size: 11.5px;
+  text-decoration: none;
+  white-space: nowrap;
+}
+.mc-tg-fast-link:hover {
+  background: #229ED9;
+  border-color: #229ED9;
+  color: #ffffff;
+}
+
+:root[data-theme="dark"] .bal-tg-notice,
+:root[data-theme="dark"] .fb-tg-callout,
+:root[data-theme="dark"] .mc-tg-fast-bar {
+  background: rgba(34, 158, 217, 0.14);
+  border-color: rgba(56, 189, 248, 0.3);
+}
+:root[data-theme="dark"] .bal-tg-notice a:not(.bal-tg-btn),
+:root[data-theme="dark"] .fb-tg-ico,
+:root[data-theme="dark"] .fb-tg-copy a,
+:root[data-theme="dark"] .mc-tg-fast-ico,
+:root[data-theme="dark"] .mc-tg-fast-link {
+  color: #7dd3fc;
+}

@@ -1341,19 +1341,23 @@ class DshSandboxWorker:
                 )
                 stop_pump = threading.Event()
                 if review_mode and apr_handler is not None:
-                    def _sync_pump() -> None:
-                        while not stop_pump.is_set():
+                    def _sync_pump(
+                        _stop: threading.Event = stop_pump,
+                        _apr: Callable[[Any], Any] = apr_handler,
+                        _harness: Any = harness,
+                    ) -> None:
+                        while not _stop.is_set():
                             try:
-                                req = harness.client.next_request()
+                                req = _harness.client.next_request()
                             except Exception:
                                 break
-                            if stop_pump.is_set():
+                            if _stop.is_set():
                                 break
                             try:
                                 if getattr(req, "method", "") == "approval/request":
-                                    threading.Thread(target=apr_handler, args=(req,), daemon=True).start()
+                                    threading.Thread(target=_apr, args=(req,), daemon=True).start()
                                 else:
-                                    harness.client.respond_error(
+                                    _harness.client.respond_error(
                                         req.id,
                                         code=-32601,
                                         message=f"Unsupported client request: {getattr(req, 'method', '')}",

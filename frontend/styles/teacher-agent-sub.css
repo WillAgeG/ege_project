@@ -863,3 +863,105 @@
   background: rgba(255, 255, 255, 0.035);
 }
 
+.ta-sub-tg-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, #229ED9 34%, var(--line));
+  background: color-mix(in srgb, #229ED9 10%, var(--surface-2));
+  color: var(--ink);
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.ta-sub-tg-ico {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  background: color-mix(in srgb, #229ED9 18%, var(--surface));
+  color: #168acd;
+}
+
+.ta-sub-tg-ico svg {
+  width: 15px;
+  height: 15px;
+  display: block;
+}
+
+.ta-sub-tg-copy {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.ta-sub-tg-copy b {
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.ta-sub-tg-copy a {
+  color: #168acd;
+  font-weight: 700;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.ta-sub-buy-btn.is-tg {
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  text-decoration: none;
+  background: color-mix(in srgb, #229ED9 14%, var(--surface-2));
+  border-color: color-mix(in srgb, #229ED9 38%, var(--line));
+  color: #147db8;
+}
+
+.ta-sub-buy-btn.is-tg svg {
+  width: 15px;
+  height: 15px;
+  flex: none;
+}
+
+.ta-sub-card.is-popular .ta-sub-buy-btn.is-tg,
+.ta-sub-card.is-highlight .ta-sub-buy-btn.is-tg {
+  background: #229ED9;
+  border-color: #229ED9;
+  color: #ffffff;
+}
+
+.ta-sub-buy-btn.is-tg:hover {
+  opacity: 0.94;
+  border-color: #229ED9;
+}
+
+:root[data-theme="dark"] .ta-sub-tg-notice {
+  background: rgba(34, 158, 217, 0.14);
+  border-color: rgba(56, 189, 248, 0.34);
+}
+
+:root[data-theme="dark"] .ta-sub-tg-ico,
+:root[data-theme="dark"] .ta-sub-tg-copy a {
+  color: #38bdf8;
+}
+
+:root[data-theme="dark"] .ta-sub-buy-btn.is-tg {
+  background: rgba(34, 158, 217, 0.18);
+  border-color: rgba(56, 189, 248, 0.38);
+  color: #7dd3fc;
+}
+
+:root[data-theme="dark"] .ta-sub-card.is-popular .ta-sub-buy-btn.is-tg,
+:root[data-theme="dark"] .ta-sub-card.is-highlight .ta-sub-buy-btn.is-tg {
+  background: #229ED9;
+  border-color: #229ED9;
+  color: #ffffff;
+}
+

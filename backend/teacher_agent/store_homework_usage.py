@@ -948,6 +948,7 @@ class _StoreHomeworkUsageMixin:
                     SELECT owner_id, plan_id, status, provider, price_rub, started_at, expires_at, updated_at
                     FROM ta_subscriptions
                     WHERE owner_id = %s
+                    FOR UPDATE
                     """,
                     (clean_owner,),
                 ).fetchone()
@@ -1008,6 +1009,7 @@ class _StoreHomeworkUsageMixin:
         confirmation_url: str = "",
         sbp_payload: str = "",
         status: str = "pending",
+        ignore_conflict: bool = False,
     ) -> dict[str, Any]:
         clean_oid = str(order_id or "").strip()
         clean_owner = str(owner_id or "demo-teacher").strip() or "demo-teacher"
@@ -1015,14 +1017,16 @@ class _StoreHomeworkUsageMixin:
         clean_prov = str(provider or "tbank").strip().lower()[:32] or "tbank"
         clean_method = "card" if str(method or "").strip().lower() == "card" else "sbp"
         now_iso = datetime.now(timezone.utc).isoformat()
+        conflict_sql = "ON CONFLICT (order_id) DO NOTHING" if ignore_conflict else ""
         with self.transaction() as conn:
             conn.execute(
-                """
+                f"""
                 INSERT INTO ta_subscription_orders (
                     order_id, owner_id, plan_id, provider, provider_payment_id,
                     method, amount_rub, status, confirmation_url, sbp_payload,
                     error_message, created_at, updated_at, paid_at
                 ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, '', %s, %s, NULL)
+                {conflict_sql}
                 """,
                 (
                     clean_oid,
@@ -1108,7 +1112,7 @@ class _StoreHomeworkUsageMixin:
             eff_price = int(row["amount_rub"] or plan["priceRub"])
             eff_provider = str(row["provider"] or "tbank")[:32]
             existing_sub_row = conn.execute(
-                "SELECT owner_id, plan_id, status, provider, price_rub, started_at, expires_at, updated_at FROM ta_subscriptions WHERE owner_id = %s",
+                "SELECT owner_id, plan_id, status, provider, price_rub, started_at, expires_at, updated_at FROM ta_subscriptions WHERE owner_id = %s FOR UPDATE",
                 (owner_id,),
             ).fetchone()
             started_iso, expires_iso = self._compute_subscription_period(

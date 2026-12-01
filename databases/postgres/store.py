@@ -1,5 +1,7 @@
 """Фасад PostgreSQL 17 хранилища (psycopg_pool) и Transactional Outbox."""
 
+import os
+
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
@@ -26,6 +28,16 @@ from .schema import (
 from .telegram import PgTelegramMixin
 
 
+def _resolve_pool_max_size(env_name: str, default: int) -> int:
+    raw = os.environ.get(env_name, "").strip()
+    if raw:
+        try:
+            return max(2, min(50, int(raw)))
+        except ValueError:
+            pass
+    return max(2, min(50, int(default)))
+
+
 class PostgresDatabase(
     PgSchemaMixin,
     PgAuthDocsMixin,
@@ -45,7 +57,7 @@ class PostgresDatabase(
         database_url: str,
         *,
         min_size: int = 1,
-        max_size: int = 10,
+        max_size: int | None = None,
         seed_demo: bool = False,
         run_constraint_migrations: bool = True,
         skip_schema_init: bool = False,
@@ -56,11 +68,29 @@ class PostgresDatabase(
         self.database_url = dsn
         self._seed_demo = bool(seed_demo)
         self._run_constraint_migrations = bool(run_constraint_migrations)
+        eff_max_size = (
+            max(2, min(50, int(max_size)))
+            if max_size is not None
+            else _resolve_pool_max_size("DB_POOL_MAX_SIZE", 10)
+        )
+        eff_min_size = max(1, min(int(min_size), eff_max_size))
         self._pool = ConnectionPool(
             conninfo=dsn,
-            min_size=min_size,
-            max_size=max_size,
-            kwargs={"row_factory": dict_row},
+            min_size=eff_min_size,
+            max_size=eff_max_size,
+            max_idle=180.0,
+            max_lifetime=1800.0,
+            timeout=20.0,
+            reconnect_timeout=30.0,
+            check=ConnectionPool.check_connection,
+            kwargs={
+                "row_factory": dict_row,
+                "connect_timeout": 10,
+                "keepalives": 1,
+                "keepalives_idle": 30,
+                "keepalives_interval": 10,
+                "keepalives_count": 3,
+            },
             open=True,
         )
         if not skip_schema_init:

@@ -70,6 +70,9 @@ def run_migrations_offline() -> None:
         context.run_migrations()
 
 
+ALEMBIC_MIGRATION_LOCK_KEY = 8240003
+
+
 def run_migrations_online() -> None:
     url = _resolve_database_url()
     cfg_section = dict(config.get_section(config.config_ini_section) or {})
@@ -82,20 +85,33 @@ def run_migrations_online() -> None:
     )
 
     with connectable.connect() as connection:
-        connection.execute(text("CREATE SCHEMA IF NOT EXISTS oltp"))
-        connection.execute(text("CREATE SCHEMA IF NOT EXISTS outbox"))
-        connection.execute(text("CREATE SCHEMA IF NOT EXISTS teacher_agent"))
+        connection.execute(text("SELECT pg_advisory_lock(:k)"), {"k": ALEMBIC_MIGRATION_LOCK_KEY})
         connection.commit()
+        try:
+            connection.execute(text("CREATE SCHEMA IF NOT EXISTS oltp"))
+            connection.execute(text("CREATE SCHEMA IF NOT EXISTS outbox"))
+            connection.execute(text("CREATE SCHEMA IF NOT EXISTS teacher_agent"))
+            connection.commit()
 
-        context.configure(
-            connection=connection,
-            target_metadata=None,
-            version_table="alembic_version",
-            version_table_schema="oltp",
-            render_as_batch=False,
-        )
-        with context.begin_transaction():
-            context.run_migrations()
+            context.configure(
+                connection=connection,
+                target_metadata=None,
+                version_table="alembic_version",
+                version_table_schema="oltp",
+                render_as_batch=False,
+            )
+            with context.begin_transaction():
+                context.run_migrations()
+        finally:
+            try:
+                connection.rollback()
+            except Exception:
+                pass
+            try:
+                connection.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": ALEMBIC_MIGRATION_LOCK_KEY})
+                connection.commit()
+            except Exception:
+                pass
 
 
 if context.is_offline_mode():

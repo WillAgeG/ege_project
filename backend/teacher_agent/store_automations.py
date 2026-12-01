@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from typing import Any
 import uuid
 
@@ -269,6 +270,71 @@ class _StoreAutomationsMixin:
             ).fetchall()
             return [self._row_to_schedule(r) for r in rows]
 
+    def claim_due_scheduled_task(
+        self,
+        schedule_id: str,
+        now_utc_iso: str,
+        *,
+        next_run_at: str | None,
+        active: bool,
+        last_status: str = "running",
+    ) -> dict[str, Any] | None:
+        now = _utc_iso()
+        with self.transaction() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM ta_scheduled_tasks
+                WHERE id = %s AND active = 1 AND next_run_at IS NOT NULL AND next_run_at != '' AND next_run_at <= %s
+                FOR UPDATE SKIP LOCKED
+                """,
+                (str(schedule_id or "").strip(), str(now_utc_iso)),
+            ).fetchone()
+            if not row:
+                return None
+            conn.execute(
+                """
+                UPDATE ta_scheduled_tasks
+                SET last_run_at = %s,
+                    last_status = %s,
+                    next_run_at = %s,
+                    active = %s,
+                    run_count = run_count + 1,
+                    updated_at = %s
+                WHERE id = %s
+                """,
+                (now_utc_iso, last_status, next_run_at, 1 if active else 0, now, row["id"]),
+            )
+            updated = conn.execute("SELECT * FROM ta_scheduled_tasks WHERE id = %s", (row["id"],)).fetchone()
+            return self._row_to_schedule(updated) if updated else None
+
+    def attach_scheduled_task_job(
+        self,
+        schedule_id: str,
+        *,
+        last_job_id: str,
+        session_id: str | None = None,
+    ) -> None:
+        now = _utc_iso()
+        with self.transaction() as conn:
+            if session_id is not None:
+                conn.execute(
+                    """
+                    UPDATE ta_scheduled_tasks
+                    SET last_job_id = %s, session_id = %s, updated_at = %s
+                    WHERE id = %s
+                    """,
+                    (str(last_job_id), session_id, now, str(schedule_id)),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE ta_scheduled_tasks
+                    SET last_job_id = %s, updated_at = %s
+                    WHERE id = %s
+                    """,
+                    (str(last_job_id), now, str(schedule_id)),
+                )
+
     def mark_scheduled_task_triggered(
         self,
         schedule_id: str,
@@ -501,9 +567,48 @@ class _StoreAutomationsMixin:
             )
             return True
 
-    def fail_stale_running_jobs(self, reason: str = "Прервано при перезапуске сервера") -> int:
+    def fail_stale_running_jobs(
+        self,
+        reason: str = "Прервано при перезапуске сервера",
+        *,
+        stale_after_sec: int | None = None,
+    ) -> int:
         now = _utc_iso()
         with self.transaction() as conn:
+            if stale_after_sec is not None and int(stale_after_sec) > 0:
+                cutoff_dt = datetime.now(timezone.utc) - timedelta(seconds=int(stale_after_sec))
+                rows = conn.execute(
+                    "SELECT id, updated_at FROM ta_background_jobs WHERE status IN ('queued', 'running') FOR UPDATE"
+                ).fetchall()
+                stale_ids: list[str] = []
+                for row in rows:
+                    raw_ts = str(row.get("updated_at") or "").strip()
+                    if raw_ts.endswith("Z"):
+                        raw_ts = raw_ts[:-1] + "+00:00"
+                    try:
+                        row_dt = datetime.fromisoformat(raw_ts) if raw_ts else None
+                        if row_dt is not None and row_dt.tzinfo is None:
+                            row_dt = row_dt.replace(tzinfo=timezone.utc)
+                    except ValueError:
+                        row_dt = None
+                    if row_dt is None or row_dt <= cutoff_dt:
+                        stale_ids.append(str(row["id"]))
+                if not stale_ids:
+                    return 0
+                cur = conn.execute(
+                    """
+                    UPDATE ta_background_jobs
+                    SET status = 'failed',
+                        progress_label = %s,
+                        error_text = %s,
+                        finished_at = COALESCE(finished_at, %s),
+                        updated_at = %s
+                    WHERE id = ANY(%s)
+                    """,
+                    (reason[:160], reason[:2000], now, now, stale_ids),
+                )
+                return int(cur.rowcount or 0)
+
             cur = conn.execute(
                 """
                 UPDATE ta_background_jobs

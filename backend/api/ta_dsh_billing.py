@@ -79,6 +79,7 @@ from .ta_common import (
     _build_state_payload,
     _components,
     _dsh_worker,
+    _is_payments_configured,
     _is_subscription_demo_allowed,
     _resolve_context,
     _safe_att_list,
@@ -311,13 +312,13 @@ def register_dsh_billing_routes(router: APIRouter, settings: Settings) -> None:
         owner_id, _, _ = _resolve_context(request, settings)
         snap = _subscription_snapshot(request, store, cfg, owner_id)
         pay_cfg = getattr(settings, "payments", None)
-        active_prov = str(getattr(pay_cfg, "active_provider", "none") or "none")
-        payments_configured = active_prov in ("tbank", "yookassa", "pally")
+        payments_configured, active_prov = _is_payments_configured(pay_cfg)
         return {
             "ok": True,
             **snap,
             "paymentsConfigured": payments_configured,
-            "paymentProvider": active_prov if payments_configured else "none",
+            "paymentProvider": active_prov,
+            "supportTelegram": "willagex",
             "demoActivationAllowed": False,
         }
 
@@ -340,7 +341,7 @@ def register_dsh_billing_routes(router: APIRouter, settings: Settings) -> None:
             )
 
         pay_cfg = getattr(settings, "payments", None)
-        if pay_cfg is not None and pay_cfg.active_provider == "tbank":
+        if pay_cfg is not None and pay_cfg.active_provider == "tbank" and bool(getattr(pay_cfg, "tbank_configured", False)):
             tbank = getattr(request.app.state, "tbank", None)
             if tbank is None:
                 tbank = TBankClient(
@@ -408,7 +409,7 @@ def register_dsh_billing_routes(router: APIRouter, settings: Settings) -> None:
                 "plan": plan,
             }
 
-        if pay_cfg is not None and pay_cfg.active_provider == "pally":
+        if pay_cfg is not None and pay_cfg.active_provider == "pally" and bool(getattr(pay_cfg, "pally_configured", False)):
             pally = getattr(request.app.state, "pally", None)
             if pally is None:
                 pally = PallyClient(
@@ -458,7 +459,7 @@ def register_dsh_billing_routes(router: APIRouter, settings: Settings) -> None:
                 "plan": plan,
             }
 
-        if pay_cfg is not None and pay_cfg.active_provider == "yookassa":
+        if pay_cfg is not None and pay_cfg.active_provider == "yookassa" and bool(getattr(pay_cfg, "yookassa_configured", False)):
             yk = getattr(request.app.state, "yookassa", None)
             if yk is None:
                 yk = YooKassaClient(
@@ -517,7 +518,7 @@ def register_dsh_billing_routes(router: APIRouter, settings: Settings) -> None:
             status_code=503,
             detail={
                 "code": "payments_not_configured",
-                "message": "Онлайн-оплата временно недоступна: платёжный шлюз (СБП / карта РФ) ещё не подключён.",
+                "message": "Онлайн-оплата временно недоступна: напишите в Telegram @willagex, и мы подключим подписку вручную.",
             },
         )
 

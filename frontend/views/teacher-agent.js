@@ -645,6 +645,12 @@
     const cardSvg = `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="5" width="19" height="14" rx="2.5"/><path d="M2.5 10h19"/><path d="M7 15h4"/></svg>`;
     const sparkSubSvg = `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/></svg>`;
     const clockSubSvg = `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>`;
+    const tgPlaneSvg = (EGE.ui && EGE.ui.TELEGRAM_SVG) || `<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.5 3.5-19 7.3 6.8 2.6 2.7 6.8 3.6-4.5 5.3 3.9 1.6-16.1Z"/><path d="m9.3 13.4 9-6.6"/></svg>`;
+    const OWNER_TG_HANDLE = String((cfg && cfg.supportTelegram) || "willagex").replace(/^@/, "") || "willagex";
+    const ownerTelegramUrl = (text) => {
+      const base = `https://t.me/${encodeURIComponent(OWNER_TG_HANDLE)}`;
+      return text ? `${base}?text=${encodeURIComponent(text)}` : base;
+    };
     const closeMiniSvg = `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>`;
     const calSvg = `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="3"/><path d="M16 2v4M8 2v4M3 10h18"/></svg>`;
     const searchSvg = `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>`;
@@ -1648,7 +1654,7 @@
       ? state.subscriptionPlans
       : fallbackPlans;
     const subDemoEnabled = false;
-    const paymentsConfigured = Boolean(cfg && cfg.paymentsConfigured === true);
+    const paymentsConfigured = Boolean(cfg && cfg.paymentsConfigured === true && !state.subPaymentsUnavailable);
     const subPayMethod = state.subPayMethod === "card" ? "card" : "sbp";
     const activeExpDateStr = activePlanId !== "free" ? formatSubExpiresDate(activeSub && activeSub.expiresAt) : "";
     const subModalHTML = state.subModalOpen
@@ -1658,7 +1664,9 @@
               <div class="ta-sub-title-wrap">
                 <div class="ta-sub-kickers">
                   <span class="ta-sub-kicker">${globeSvg}<span>Работает в РФ из браузера</span></span>
-                  <span class="ta-sub-kicker">${cardSvg}<span>Прямая оплата по СБП и картой РФ (МИР)</span></span>
+                  ${paymentsConfigured
+                    ? `<span class="ta-sub-kicker">${cardSvg}<span>Прямая оплата по СБП и картой РФ (МИР)</span></span>`
+                    : `<span class="ta-sub-kicker">${tgPlaneSvg}<span>Подключение вручную в Telegram @${esc(OWNER_TG_HANDLE)}</span></span>`}
                 </div>
                 <h2 id="ta-sub-modal-title">Выберите подписку на «Вектор ИИ»</h2>
                 <p class="ta-sub-sub">Доступ ко всем ИИ-моделям платформы на 30 дней с расширенными квотами за счёт умного кэширования контекста.</p>
@@ -1670,9 +1678,13 @@
                       <button type="button" class="adm-filter-btn" data-a="ta-sub-method" data-v="sbp" aria-pressed="${subPayMethod === "sbp" ? "true" : "false"}">СБП (0%)</button>
                       <button type="button" class="adm-filter-btn" data-a="ta-sub-method" data-v="card" aria-pressed="${subPayMethod === "card" ? "true" : "false"}">Карта РФ (МИР / Visa / MC)</button>
                     </div>`
-                  : (!subDemoEnabled
-                    ? `<div class="small" style="margin-top:8px;padding:8px 10px;border-radius:10px;border:1px solid var(--line,rgba(0,0,0,.12));background:var(--surface-2,rgba(0,0,0,.04));color:var(--ink-2)">Онлайн-оплата (СБП / карта РФ) ещё подключается — бесплатная/автоматическая активация тарифов отключена.</div>`
-                    : "")}
+                  : `<div class="ta-sub-tg-notice">
+                      <span class="ta-sub-tg-ico" aria-hidden="true">${tgPlaneSvg}</span>
+                      <div class="ta-sub-tg-copy">
+                        <b>Онлайн-оплата временно не работает — подключим подписку вручную</b>
+                        <span>Напишите мне в Telegram <a href="${esc(ownerTelegramUrl("Здравствуйте! Хочу подключить подписку на «Вектор ИИ».") )}" target="_blank" rel="noopener">@${esc(OWNER_TG_HANDLE)}</a>, и я сам активирую выбранный тариф для вашего аккаунта.</span>
+                      </div>
+                    </div>`}
                 ${state.subError ? `<div class="small" style="margin-top:8px;color:var(--bad,#d92d20);font-weight:600">${esc(state.subError)}</div>` : ""}
               </div>
               <button type="button" class="ta-sub-close-btn" data-a="ta-sub-close" aria-label="Закрыть окно подписки" title="Закрыть">${closeMiniSvg}</button>
@@ -1752,7 +1764,13 @@
                       return `<li>${checkSvg}<span>${esc(s)}</span></li>`;
                     }).join("")}
                   </ul>
-                  <button type="button" class="ta-sub-buy-btn" data-a="ta-sub-buy" data-plan="${esc(p.id)}"${Boolean(state.subBusyPlanId) ? " disabled" : ""}>${esc(btnLabel)}</button>
+                  ${paymentsConfigured
+                    ? `<button type="button" class="ta-sub-buy-btn" data-a="ta-sub-buy" data-plan="${esc(p.id)}"${Boolean(state.subBusyPlanId) ? " disabled" : ""}>${esc(btnLabel)}</button>`
+                    : (() => {
+                        const tgText = `Здравствуйте! Хочу ${isCur ? "продлить" : "подключить"} подписку «${p.name}» (${priceLabel}/мес) в «Вектор ИИ».`;
+                        const tgHref = ownerTelegramUrl(tgText);
+                        return `<a class="ta-sub-buy-btn is-tg" href="${esc(tgHref)}" target="_blank" rel="noopener">${tgPlaneSvg}<span>Написать @${esc(OWNER_TG_HANDLE)} · ${esc(priceLabel)}</span></a>`;
+                      })()}
                 </article>`;
               }).join("")}
             </div>`}
@@ -1761,7 +1779,7 @@
               ${(subDemoEnabled && activePlanId !== "free")
                 ? `<button type="button" class="ta-sub-free-reset" data-a="ta-sub-buy" data-plan="free"${state.subBusyPlanId ? " disabled" : ""}>Вернуться на Бесплатный (демо)</button>`
                 : ""}
-              <div class="ta-sub-legal-links">Оплачивая подписку, вы принимаете <a href="/terms" target="_blank" rel="noopener">Публичную оферту</a>, <a href="/refunds" target="_blank" rel="noopener">Правила оплаты и возврата</a> и <a href="/privacy" target="_blank" rel="noopener">Политику 152-ФЗ</a> · Принимаем СБП (0%) и карты РФ (МИР, Visa, Mastercard) через Т-Кассу.</div>
+              <div class="ta-sub-legal-links">Оплачивая подписку, вы принимаете <a href="/terms" target="_blank" rel="noopener">Публичную оферту</a>, <a href="/refunds" target="_blank" rel="noopener">Правила оплаты и возврата</a> и <a href="/privacy" target="_blank" rel="noopener">Политику 152-ФЗ</a>${paymentsConfigured ? " · Принимаем СБП (0%) и карты РФ (МИР, Visa, Mastercard) через Т-Кассу." : ` · Пока платёжка не работает, напишите в Telegram <a href="${esc(ownerTelegramUrl())}" target="_blank" rel="noopener">@${esc(OWNER_TG_HANDLE)}</a> — подключу вручную.`}</div>
             </div>
           </div>
         </div>`

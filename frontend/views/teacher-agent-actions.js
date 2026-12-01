@@ -1587,6 +1587,25 @@
       state.subError = "";
       state.subModalOpen = true;
       renderApp();
+      if (typeof fetch === "function") {
+        apiCall("/api/teacher-agent/subscription", { method: "GET" })
+          .then((res) => {
+            if (!res || typeof res !== "object") return;
+            if (Array.isArray(res.plans) && res.plans.length) state.subscriptionPlans = res.plans;
+            if (res.subscription) state.subscription = res.subscription;
+            if (typeof res.paymentsConfigured === "boolean") {
+              state.data = state.data || {};
+              state.data.config = Object.assign({}, state.data.config || {}, {
+                paymentsConfigured: res.paymentsConfigured,
+                paymentProvider: res.paymentProvider || "none",
+                supportTelegram: res.supportTelegram || "willagex"
+              });
+              state.subPaymentsUnavailable = !res.paymentsConfigured;
+            }
+            if (state.subModalOpen) renderApp();
+          })
+          .catch(() => {});
+      }
     };
     ACTIONS["ta-sub-method"] = (el) => {
       const m = String((el && el.dataset && el.dataset.v) || "").trim().toLowerCase();
@@ -1700,7 +1719,17 @@
         }
         await refreshState();
       } catch (err) {
-        const msg = (err && err.message) || "Не удалось оформить подписку.";
+        const rawMsg = (err && err.message) || "Не удалось оформить подписку.";
+        const payDown = Boolean(
+          (err && (err.status === 503 || err.status === 502)) ||
+          /payments_not_configured|недоступн|не подключ/i.test(rawMsg)
+        );
+        if (payDown) {
+          state.subPaymentsUnavailable = true;
+        }
+        const msg = (payDown && !rawMsg.includes("@willagex"))
+          ? `${rawMsg} Напишите в Telegram @willagex — подключим подписку вручную.`
+          : rawMsg;
         state.subError = msg;
         notify(msg);
       } finally {

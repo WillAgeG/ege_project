@@ -906,7 +906,7 @@
         <div class="qfoot">
           <div class="row" style="gap:8px;flex-wrap:wrap">
             <button type="button" class="btn ghost sm" data-a="quiz-hint" aria-expanded="${!!it.hintOpen}">${icon("hint")}${it.hintOpen ? "Скрыть подсказку" : "Подсказка"}</button>
-            <button type="button" class="btn ghost sm" data-a="bug-q" data-qid="${esc(q.id)}" data-qnum="${esc(qNum)}" aria-label="Сообщить о баге в задании" title="Сообщить о баге на willagegg@gmail.com">${icon("bug")}<span>Баг</span></button>
+            <button type="button" class="btn ghost sm" data-a="bug-q" data-qid="${esc(q.id)}" data-qnum="${esc(qNum)}" aria-label="Сообщить о баге в задании" title="Сообщить о баге (быстрее в Telegram @willagex)">${icon("bug")}<span>Баг</span></button>
             <span class="kbd">${keys}Enter — ${qz.checked ? "дальше" : exam ? "ответить" : "проверить"}</span>
           </div>
           ${qz.checked
@@ -932,7 +932,7 @@
         ${tile("Время", qz.spent < 30000 ? "меньше минуты" : minutesText(Math.round(qz.spent / 60000)), timeNote)}
       </div>
       ${wrong.length ? `<section class="section"><h2 class="h2">Разбор ошибок</h2><div class="review-list">${wrong.map((it) => { const tp = TOPICS[it.q.topic]; const qn = it.q.kim ? String(it.q.kim) : (tp && /^\d+$/.test(tp.code || "") ? tp.code : String(qz.items.indexOf(it) + 1)); return `<div class="review-item">
-          <div class="row between"><span class="small muted">${esc(typeLabel(it.q))}</span><button type="button" class="btn ghost sm" data-a="bug-q" data-qid="${esc(it.q.id)}" data-qnum="${esc(qn)}" title="Сообщить о баге на willagegg@gmail.com">${icon("bug")}<span>Баг</span></button></div>
+          <div class="row between"><span class="small muted">${esc(typeLabel(it.q))}</span><button type="button" class="btn ghost sm" data-a="bug-q" data-qid="${esc(it.q.id)}" data-qnum="${esc(qn)}" title="Сообщить о баге (быстрее в Telegram @willagex)">${icon("bug")}<span>Баг</span></button></div>
           <div class="entry-title">${esc(it.q.q)}</div>
           ${tableHTML(it.q)}
           <div class="small"><b>Правильно:</b> ${esc(correctText(it.q))}</div>
@@ -969,7 +969,7 @@
       <section class="card stack"><h2 class="h2">Задания</h2><div class="vgrid">${sc.cells.map(cell).join("")}</div>
         <div class="qlegend"><span><i class="qdot" data-s="2"></i>верно</span><span><i class="qdot" data-s="1"></i>1 балл из 2</span><span><i class="qdot" data-s="0"></i>неверно</span><span><i class="qdot" data-s="-1"></i>пропущено</span></div></section>
       ${bad.length ? `<section class="section"><h2 class="h2">Разбор ошибок</h2><div class="review-list">${bad.map((c) => `<div class="review-item">
-          <div class="row between"><span class="small muted">Задание ${c.n} · ${c.p} из ${c.m}</span><button type="button" class="btn ghost sm" data-a="bug-q" data-qid="${esc(c.it.q.id)}" data-qnum="${esc(c.n)}" title="Сообщить о баге на willagegg@gmail.com">${icon("bug")}<span>Баг</span></button></div>
+          <div class="row between"><span class="small muted">Задание ${c.n} · ${c.p} из ${c.m}</span><button type="button" class="btn ghost sm" data-a="bug-q" data-qid="${esc(c.it.q.id)}" data-qnum="${esc(c.n)}" title="Сообщить о баге (быстрее в Telegram @willagex)">${icon("bug")}<span>Баг</span></button></div>
           ${passageOf(c.it.q) && !shown.has(passageOf(c.it.q)) && shown.add(passageOf(c.it.q)) ? `<div class="passage"><div class="eyebrow">Текст</div><p>${esc(passageOf(c.it.q))}</p></div>` : ""}
           <div class="entry-title">${esc(c.it.q.q)}</div>
           ${tableHTML(c.it.q)}
@@ -978,7 +978,7 @@
           ${c.it.q.e ? `<div class="small ink2">${esc(c.it.q.e)}</div>` : ""}
         </div>`).join("")}</div></section>` : ""}
       ${selfs.length ? `<section class="section"><h2 class="h2">Часть 2: проверь себя по эталону</h2><p class="small muted">Сравни свой ответ с эталоном и отметь элементы, которые в нём есть: 1 балл за каждый. Итог вверху пересчитается сам.</p><div class="review-list">${selfs.map((c) => { const k = qz.items.indexOf(c.it); return `<div class="review-item">
-          <div class="row between"><span class="small muted">Задание ${c.n} · ${c.p} из ${c.m}</span><button type="button" class="btn ghost sm" data-a="bug-q" data-qid="${esc(c.it.q.id)}" data-qnum="${esc(c.n)}" title="Сообщить о баге на willagegg@gmail.com">${icon("bug")}<span>Баг</span></button></div>
+          <div class="row between"><span class="small muted">Задание ${c.n} · ${c.p} из ${c.m}</span><button type="button" class="btn ghost sm" data-a="bug-q" data-qid="${esc(c.it.q.id)}" data-qnum="${esc(c.n)}" title="Сообщить о баге (быстрее в Telegram @willagex)">${icon("bug")}<span>Баг</span></button></div>
           <div class="entry-title">${esc(c.it.q.q)}</div>
           ${tableHTML(c.it.q)}
           <div class="small"><b>Твой ответ:</b> ${esc(userText(c.it))}</div>

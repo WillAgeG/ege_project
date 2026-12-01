@@ -2392,6 +2392,8 @@
     if (store.ready || !store.backend || (IS_ADMIN_SITE && adminReady)) dismissSiteBootLoader();
   }
   const BUG_EMAIL = "willagegg@gmail.com";
+  const SUPPORT_TG_HANDLE = "willagex";
+  const SUPPORT_TG_URL = "https://t.me/willagex";
   const FEEDBACK_MAX_BYTES = 20 * 1024 * 1024;
   const FEEDBACK_MAX_FILES = 5;
   const FEEDBACK_ALLOWED_MIME = new Set(["image/jpeg", "image/png", "image/webp", "image/gif", "application/pdf"]);
@@ -3132,6 +3134,14 @@
         </div>
         <div class="sheet-body">
           <div class="small muted">Обращение сразу попадёт команде Вектор · Тема: ${esc(ui.bug.subject)}</div>
+          <div class="fb-tg-callout">
+            <span class="fb-tg-ico" aria-hidden="true">${EGE.ui && EGE.ui.TELEGRAM_SVG ? EGE.ui.TELEGRAM_SVG : ""}</span>
+            <div class="fb-tg-copy">
+              <b>Быстрее всего в Telegram: <a href="${SUPPORT_TG_URL}" target="_blank" rel="noopener">@${SUPPORT_TG_HANDLE}</a></b>
+              <span>Если написать мне напрямую в Telegram @${SUPPORT_TG_HANDLE}, разберу и исправлю баг быстрее.</span>
+            </div>
+            <a class="fb-tg-pill" href="${esc(`${SUPPORT_TG_URL}?text=${encodeURIComponent(`Баг на Вектор: ${ui.bug.subject || ""}`)}`)}" target="_blank" rel="noopener">Написать @${SUPPORT_TG_HANDLE}</a>
+          </div>
           <form class="stack" style="gap:10px" data-f="bug-submit">
             <fieldset class="stu-notch-field is-textarea">
               <legend><label for="bug-body">Описание ошибки или шаблон отчёта</label></legend>
@@ -3304,7 +3314,7 @@
         <div class="side-dock-acts">
           <button type="button" class="side-dock-btn top-notif-btn${notifCnt > 0 ? " has-unread" : ""}" data-a="notif-open" id="side-notifs" aria-label="Уведомления" title="Уведомления">${icon("bell")}<span class="top-notif-badge num" id="side-notifs-cnt"${notifCnt > 0 ? "" : " hidden"}>${notifCnt > 99 ? "99+" : notifCnt}</span></button>
           <button type="button" class="side-dock-btn" data-a="theme-toggle" aria-label="${esc(themeLabel)}" title="${esc(themeLabel)}">${icon(dark ? "sun" : "moon")}</button>
-          <button type="button" class="side-dock-btn" data-a="bug-site" aria-label="Сообщить о баге" title="Сообщить о баге на willagegg@gmail.com">${icon("bug")}</button>
+          <button type="button" class="side-dock-btn" data-a="bug-site" aria-label="Сообщить о баге" title="Сообщить о баге (быстрее в Telegram @willagex)">${icon("bug")}</button>
           ${IS_ADMIN_SITE
             ? `<button type="button" class="side-dock-btn" data-a="admin-auth-logout" aria-label="Выйти из админки" title="Выйти из админки">${icon("logout")}</button>`
             : `<button type="button" class="side-dock-btn" data-a="go" data-v="${profileTarget}"${inUserProfile ? ' aria-current="page"' : ""} aria-label="Настройки" title="Настройки">${icon("gear")}</button>`}
@@ -5888,7 +5898,7 @@
         return;
       }
       if (store.backend && !isDemoPaymentsAllowed()) {
-        bm.error = "Онлайн-оплата временно недоступна: платёжный шлюз (СБП / карта РФ) ещё не подключён. Пополнение возможно после подключения эквайринга или через администратора.";
+        bm.error = "Онлайн-оплата временно недоступна: платёжный шлюз (СБП / карта РФ) ещё не подключён. Напишите в Telegram @willagex — поможем подключить вручную.";
         renderModal();
         return;
       }
