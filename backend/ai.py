@@ -9,6 +9,8 @@ from . import fast_json as json
 from .config import AIConfig
 from .llm_gateway import (
     GATEWAY_TELEMETRY,
+    apply_anthropic_prompt_cache_markers,
+    apply_session_cache_routing,
     normalize_new_api_v1_base,
     post_chat_completions_same_model,
     stream_openai_with_continuation,
@@ -154,6 +156,8 @@ async def stream_ai_text(
     cfg: AIConfig,
     raw_messages: str | list[dict[str, Any]],
     model_tier: str | None = None,
+    *,
+    session_key: str | None = None,
 ) -> AsyncIterator[str]:
     if not cfg.enabled:
         raise AIError("not_granted", "ИИ-помощник не настроен на сервере.", 503)
@@ -193,7 +197,11 @@ async def stream_ai_text(
                 "stream": True,
             }
             if system_prompt:
-                payload["system"] = system_prompt
+                payload["system"] = (
+                    [{"type": "text", "text": system_prompt, "cache_control": {"type": "ephemeral"}}]
+                    if len(system_prompt) >= 800
+                    else system_prompt
+                )
             async with client.stream("POST", url, headers=headers, json=payload) as resp:
                 if resp.status_code >= 400:
                     raise _map_http_error(resp.status_code)
@@ -206,7 +214,18 @@ async def stream_ai_text(
 
         # openai / openrouter / newapi (строго на той же модели, с повторами и бесшовной доклейкой стрима)
         url, headers = _openai_endpoint(cfg)
-        msgs = ([{"role": "system", "content": system_prompt}] if system_prompt else []) + turns
+        msgs: list[dict[str, Any]] = ([{"role": "system", "content": system_prompt}] if system_prompt else []) + list(turns)
+        if cfg.provider == "newapi":
+            msgs, _ = apply_anthropic_prompt_cache_markers(msgs, provider=cfg.provider, model=model)
+        extra_payload: dict[str, Any] = {}
+        apply_session_cache_routing(
+            headers,
+            extra_payload,
+            session_key=session_key,
+            provider=cfg.provider,
+            model=model,
+            via_gateway=(cfg.provider == "newapi"),
+        )
         max_pre = 2 if cfg.provider == "newapi" else 1
         async for chunk in stream_openai_with_continuation(
             client,
@@ -216,6 +235,7 @@ async def stream_ai_text(
             messages=msgs,
             max_pre_stream_retries=max_pre,
             max_continuations=2,
+            extra_payload=extra_payload or None,
             telemetry=GATEWAY_TELEMETRY,
         ):
             yield chunk
@@ -234,6 +254,8 @@ async def complete_ai_json(
     cfg: AIConfig,
     raw_messages: str | list[dict[str, Any]],
     model_tier: str | None = None,
+    *,
+    session_key: str | None = None,
 ) -> Any:
     if not cfg.enabled:
         raise AIError("not_granted", "ИИ-помощник не настроен на сервере.", 503)
@@ -265,7 +287,11 @@ async def complete_ai_json(
             }
             payload = {"model": model, "max_tokens": 4096, "messages": turns}
             if system_prompt:
-                payload["system"] = system_prompt
+                payload["system"] = (
+                    [{"type": "text", "text": system_prompt, "cache_control": {"type": "ephemeral"}}]
+                    if len(system_prompt) >= 800
+                    else system_prompt
+                )
             resp = await client.post(url, headers=headers, json=payload)
             if resp.status_code >= 400:
                 raise _map_http_error(resp.status_code)
@@ -278,12 +304,23 @@ async def complete_ai_json(
             return extract_json(text)
 
         url, headers = _openai_endpoint(cfg)
-        msgs = ([{"role": "system", "content": system_prompt}] if system_prompt else []) + turns
+        msgs: list[dict[str, Any]] = ([{"role": "system", "content": system_prompt}] if system_prompt else []) + list(turns)
+        if cfg.provider == "newapi":
+            msgs, _ = apply_anthropic_prompt_cache_markers(msgs, provider=cfg.provider, model=model)
+        extra_payload: dict[str, Any] = {}
+        apply_session_cache_routing(
+            headers,
+            extra_payload,
+            session_key=session_key,
+            provider=cfg.provider,
+            model=model,
+            via_gateway=(cfg.provider == "newapi"),
+        )
         resp = await post_chat_completions_same_model(
             client,
             url=url,
             headers=headers,
-            payload={"model": model, "messages": msgs},
+            payload={**extra_payload, "model": model, "messages": msgs},
             max_retries=2 if cfg.provider == "newapi" else 1,
             telemetry=GATEWAY_TELEMETRY,
         )

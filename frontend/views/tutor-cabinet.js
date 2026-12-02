@@ -516,20 +516,22 @@
     const linkDrafts = st.msgrLinkDraft && typeof st.msgrLinkDraft === "object" ? st.msgrLinkDraft : {};
 
     const googleOAuthLinked = Boolean((ctxUser && ctxUser.authProvider === "google") || (ctxLp.google && ctxLp.google.connected));
-    const googleManualEmail = String(acc.google || "").trim();
+    const profGoogleEmail = (profDoc.linkedGoogle && profDoc.linkedGoogle.connected) ? String(profDoc.linkedGoogle.email || "").trim() : "";
+    const googleManualEmail = String(acc.google || profGoogleEmail || "").trim();
     const googleLinked = Boolean(googleOAuthLinked || googleManualEmail);
     const googleEmail = String((ctxLp.google && ctxLp.google.email) || googleManualEmail || (ctxUser && ctxUser.email) || "").trim();
     const canUnlinkGoogle = Boolean(googleLinked && !googleOAuthLinked);
     const hasServerGoogle = Boolean(ctxStore.authProviders && ctxStore.authProviders.google);
-    const googleNextUrl = encodeURIComponent(((typeof location !== "undefined" && location.pathname) || "/tutor") + "#profile");
+    const googleNextUrl = encodeURIComponent(((typeof location !== "undefined" && location.pathname) || "/tutor") + "#tutor-profile");
 
     const githubOAuthLinked = Boolean((ctxUser && ctxUser.authProvider === "github") || (ctxLp.github && ctxLp.github.connected));
-    const githubManualHandle = String(acc.github || "").trim();
+    const profGithubHandle = (profDoc.linkedGithub && profDoc.linkedGithub.connected) ? String(profDoc.linkedGithub.username || "").trim() : "";
+    const githubManualHandle = String(acc.github || profGithubHandle || "").trim();
     const githubLinked = Boolean(githubOAuthLinked || githubManualHandle);
     const githubHandle = String((ctxLp.github && ctxLp.github.username) || githubManualHandle || (ctxLp.github && ctxLp.github.email) || (ctxUser && ctxUser.authProvider === "github" && ctxUser.username) || "").trim();
     const canUnlinkGithub = Boolean(githubLinked && !githubOAuthLinked);
     const hasServerGithub = Boolean(ctxStore.authProviders && ctxStore.authProviders.github);
-    const githubNextUrl = encodeURIComponent(((typeof location !== "undefined" && location.pathname) || "/tutor") + "#profile");
+    const githubNextUrl = encodeURIComponent(((typeof location !== "undefined" && location.pathname) || "/tutor") + "#tutor-profile");
 
     const tgBot = ctxStore.telegramBinding && ctxStore.telegramBinding.chatId ? ctxStore.telegramBinding : null;
     const tgBotConnected = Boolean(tgBot);
@@ -631,6 +633,7 @@
                       <input class="input" id="tc-hh-google" type="email" name="google" data-tc="google" value="${esc(linkDrafts.google != null ? linkDrafts.google : (acc.google || ""))}" placeholder="name@gmail.com">
                       <button type="button" class="btn sm" data-a="tc-messenger-link" data-ch="google">Привязать</button>
                       <button type="button" class="btn ghost sm" data-a="tc-messenger-cancel">Отмена</button>
+                      ${ctxStore.backend && !hasServerGoogle ? `<span class="small muted" style="flex:1 0 100%">Google OAuth не настроен на этом сервере — укажите email вручную.</span>` : ""}
                     </div>`
                   : (hasServerGoogle
                       ? `<a class="btn soft sm" href="/api/auth/google/start?${ctxUser ? "mode=link&" : ""}role=tutor&next=${googleNextUrl}">Привязать Google</a>`
@@ -654,6 +657,7 @@
                       <input class="input" id="tc-hh-github" type="text" name="github" data-tc="github" value="${esc(linkDrafts.github != null ? linkDrafts.github : (acc.github || ""))}" placeholder="username или github.com/user">
                       <button type="button" class="btn sm" data-a="tc-messenger-link" data-ch="github">Привязать</button>
                       <button type="button" class="btn ghost sm" data-a="tc-messenger-cancel">Отмена</button>
+                      ${ctxStore.backend && !hasServerGithub ? `<span class="small muted" style="flex:1 0 100%">GitHub OAuth не настроен на этом сервере — укажите логин вручную.</span>` : ""}
                     </div>`
                   : (hasServerGithub
                       ? `<a class="btn soft sm" href="/api/auth/github/start?${ctxUser ? "mode=link&scope=repo&" : ""}role=tutor&next=${githubNextUrl}">Привязать GitHub</a>`
@@ -1128,10 +1132,14 @@
       }
       if (res && res.account) {
         if (!ctxStore.docs || typeof ctxStore.docs !== "object") ctxStore.docs = {};
-        ctxStore.docs.profile = Object.assign({}, ctxStore.docs.profile || {}, res.account);
+        const prevDoc = (ctxStore.docs.profile && typeof ctxStore.docs.profile === "object") ? ctxStore.docs.profile : {};
+        const mergedDoc = Object.assign({}, prevDoc, res.account);
+        if (prevDoc.linkedGoogle && typeof prevDoc.linkedGoogle === "object") mergedDoc.linkedGoogle = prevDoc.linkedGoogle;
+        if (prevDoc.linkedGithub && typeof prevDoc.linkedGithub === "object") mergedDoc.linkedGithub = prevDoc.linkedGithub;
+        ctxStore.docs.profile = mergedDoc;
       }
       if (res && Array.isArray(res.profiles)) {
-        applyServerProfiles(res.profiles, st, res.account || (ctxStore.docs && ctxStore.docs.profile));
+        applyServerProfiles(res.profiles, st, (ctxStore.docs && ctxStore.docs.profile) || res.account);
       }
       saveState();
       refreshPublicTutorsFromServer();
@@ -1359,17 +1367,6 @@
   }
 
   function renderCommGroupsHTML(st, groups) {
-    if (!groups.length) {
-      return `<section class="card comm-chat-grid tc-grp-grid" id="tc-comm-groups" aria-label="Учебные группы и чаты">
-        <div class="comm-chat-pane is-empty">
-          <div class="empty">
-            <b>Учебных групп пока нет</b>
-            <span>Создайте курс в разделе «Курсы», чтобы вести групповой чат и список участников.</span>
-            <button type="button" class="btn sm" data-a="go" data-v="tutor-courses">Открыть «Курсы»</button>
-          </div>
-        </div>
-      </section>`;
-    }
     const isMobile = typeof window !== "undefined" && window.innerWidth > 0 && window.innerWidth <= 899;
     const favGroups = Array.isArray(st.favoriteGroups) ? st.favoriteGroups : [];
     const sortedGroups = groups.slice().sort((a, b) => Number(favGroups.includes(b.key)) - Number(favGroups.includes(a.key)));
@@ -1385,19 +1382,36 @@
     const hasActive = Boolean(activeGroup);
     const mApi = EGE.views && EGE.views.messenger;
 
+    const emptyGroupsSidebarHTML = `<div class="empty">
+      <b>Учебных групп пока нет</b>
+      <span>Создайте курс в разделе «Курсы», чтобы вести групповой чат и список участников.</span>
+      <button type="button" class="btn sm" data-a="go" data-v="tutor-courses">Открыть «Курсы»</button>
+    </div>`;
+
+    const listBodyHTML = !groups.length
+      ? emptyGroupsSidebarHTML
+      : `<div class="tc-grp-list">
+        ${visibleGroups.length
+          ? visibleGroups.map((g) => renderGroupItemHTML(g, Boolean(activeGroup && g.key === activeGroup.key), favGroups.includes(g.key), mApi)).join("")
+          : `<div class="small muted" style="padding:14px">${grpQuery ? "Группа не найдена. Попробуйте другой запрос." : "Нет избранных групп — нажмите ☆ рядом с группой."}</div>`}
+      </div>`;
+
     const sidebarHTML = `<div class="comm-chat-sidebar tc-grp-sidebar">
       <div class="mc-search-wrap">
         <span class="mc-search-ico">${icon("search")}</span>
         <input class="input mc-search-inp" id="tc-grp-search" data-tc="grp-search" type="search" autocomplete="off" placeholder="Поиск чатов" value="${esc(st.grpSearchQuery || "")}">
       </div>
-      <div class="tc-grp-list">
-        ${visibleGroups.length
-          ? visibleGroups.map((g) => renderGroupItemHTML(g, Boolean(activeGroup && g.key === activeGroup.key), favGroups.includes(g.key), mApi)).join("")
-          : `<div class="small muted" style="padding:14px">${grpQuery ? "Группа не найдена. Попробуйте другой запрос." : "Нет избранных групп — нажмите ☆ рядом с группой."}</div>`}
-      </div>
+      ${listBodyHTML}
     </div>`;
 
-    const paneHTML = renderGroupPaneHTML(st, activeGroup, "tc-group-back");
+    const paneHTML = !groups.length
+      ? `<div class="comm-chat-pane tc-grp-pane is-empty">
+          <div class="empty">
+            <b>Учебных групп пока нет</b>
+            <span>После создания курса здесь откроется групповой чат и список участников.</span>
+          </div>
+        </div>`
+      : renderGroupPaneHTML(st, activeGroup, "tc-group-back");
     return renderCommGridSectionHTML({
       id: "tc-comm-groups",
       extraCls: "tc-grp-grid",
@@ -2038,7 +2052,9 @@
         syncProfileMirror(st);
         syncPublishedTutor(st);
         saveState();
-        persistTutorAccountToServer(st, { silent: true });
+        if (ch !== "google" && ch !== "github") {
+          persistTutorAccountToServer(st, { silent: true });
+        }
         if (typeof getCtx().scheduleRender === "function") getCtx().scheduleRender();
         if (typeof getCtx().notifySide === "function") {
           getCtx().notifySide(`Аккаунт ${meta.label} отвязан`, "Вы можете привязать его снова в профиле.");
@@ -2099,7 +2115,9 @@
       syncProfileMirror(st);
       syncPublishedTutor(st);
       saveState();
-      persistTutorAccountToServer(st, { silent: true });
+      if (ch !== "google" && ch !== "github") {
+        persistTutorAccountToServer(st, { silent: true });
+      }
       if (typeof getCtx().scheduleRender === "function") getCtx().scheduleRender();
       if (typeof getCtx().notifySide === "function") {
         getCtx().notifySide(`Аккаунт ${meta.label} привязан`, `Аккаунт ${curVal} добавлен в ваш профиль.`);
@@ -4262,6 +4280,13 @@
       } else {
         acc.google = val;
       }
+    } else if (key === "github") {
+      const val = String(el.value || "").trim().slice(0, 80);
+      if (st.msgrLinkOpen === "github") {
+        (st.msgrLinkDraft || (st.msgrLinkDraft = {})).github = val;
+      } else {
+        acc.github = val;
+      }
     } else if (key === "telegram") {
       const tgFormatted = formatTelegram(el.value);
       if (el.value !== tgFormatted) el.value = tgFormatted;
@@ -4922,6 +4947,24 @@
       const act = (d && d.a) || (el && el.id) || "";
       if (act === "tc-req-tbl-q" || act === "tc-st-tbl-q" || act === "tc-leads-tbl-q") {
         handleInput(el);
+      }
+    });
+    document.addEventListener("keydown", (e) => {
+      const el = e && e.target;
+      const id = el && el.id;
+      const chMap = {
+        "tc-hh-google": "google",
+        "tc-hh-github": "github",
+        "tc-hh-tg": "telegram"
+      };
+      const ch = id && chMap[id];
+      if (!ch) return;
+      if (e.key === "Enter") {
+        if (typeof e.preventDefault === "function") e.preventDefault();
+        handleAction("tc-messenger-link", { dataset: { ch } });
+      } else if (e.key === "Escape") {
+        if (typeof e.preventDefault === "function") e.preventDefault();
+        handleAction("tc-messenger-cancel", {});
       }
     });
   }

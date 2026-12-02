@@ -19,6 +19,8 @@ MAX_SNAPSHOT_BYTES = 131_072
 _IGNORED_DIRS = frozenset({".git", "__pycache__", "node_modules", ".venv", ".dsh_tmp"})
 
 VEKTOR_MCP_TOOL_NAMES = frozenset({
+    "search_tools",
+    "execute_code",
     "get_current_time",
     "get_schedule",
     "show_schedule_card",
@@ -360,7 +362,44 @@ def build_mcp_tool_step(
     if duration_ms is not None:
         step["durationMs"] = max(1, int(duration_ms))
 
-    if clean_name in {"search_course", "show_course_requirements"}:
+    if clean_name == "search_tools":
+        q = str(a.get("query") or a.get("category") or "каталог Vektor").strip()
+        step["kind"] = "search"
+        step["title"] = "Поиск инструментов"
+        step["target"] = q[:90]
+        step["label"] = "Ищу подходящие инструменты…"
+        cnt = res.get("count")
+        if status == "done" and cnt is not None:
+            step["summary"] = f"{int(cnt)} инстр."
+    elif clean_name == "execute_code":
+        code_str = str(a.get("code") or "")
+        summary_hint = str(a.get("summary") or "").strip()
+        if not summary_hint and code_str:
+            for ln in code_str.splitlines():
+                s_ln = ln.strip()
+                if s_ln and not s_ln.startswith("#") and not s_ln.startswith("import ") and not s_ln.startswith("from "):
+                    summary_hint = s_ln
+                    break
+        step["kind"] = "mcp"
+        step["title"] = "Code Mode · Python"
+        step["file"] = "code_mode.py"
+        step["ext"] = "py"
+        step["target"] = (summary_hint or "vektor.py")[:72]
+        step["label"] = "Выполняю Python-скрипт (Code Mode)…"
+        diff, added, lrange = _preview_diff_from_text(code_str, max_lines=14)
+        if diff:
+            step["diff"] = diff
+            step["added"] = added
+            step["lineRange"] = lrange
+        if status == "done":
+            c_cnt = res.get("callsCount")
+            if c_cnt is None and isinstance(res.get("calls"), list):
+                c_cnt = len(res["calls"])
+            if c_cnt is not None:
+                step["summary"] = f"{int(c_cnt)} выз."
+        elif status == "error":
+            step["summary"] = "ошибка"
+    elif clean_name in {"search_course", "show_course_requirements"}:
         q = str(a.get("query") or a.get("course") or "материалы курса").strip()
         step["kind"] = "search"
         step["title"] = "Требования курса" if clean_name == "show_course_requirements" else "Поиск по курсу"

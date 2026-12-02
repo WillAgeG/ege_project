@@ -279,7 +279,7 @@ class RequestObservabilityMiddleware:
                 metrics.observe_http(method, route_lbl, captured_status, dur_sec)
             else:
                 route_lbl = normalize_route_label(scope)
-            if path != "/metrics":
+            if path != "/metrics" and not path.startswith("/__dev__/"):
                 _http_logger.info(
                     "%s %s -> %s (%.1fms)",
                     method,

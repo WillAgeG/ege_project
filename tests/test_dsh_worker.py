@@ -1866,6 +1866,7 @@ def test_dsh_worker_work_tools_subagent_web_fetch_and_ask_user_question(
         "web": False,
         "askUser": False,
         "mcpResources": True,
+        "codeMode": True,
     }
     assert normalize_work_tools(None, "work") == {
         "subagent": True,
@@ -1876,6 +1877,7 @@ def test_dsh_worker_work_tools_subagent_web_fetch_and_ask_user_question(
         "web": True,
         "askUser": True,
         "mcpResources": True,
+        "codeMode": True,
     }
 
     p_chat, _ = write_unified_patch(

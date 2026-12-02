@@ -18,7 +18,7 @@ from databases.migrations_status import get_migration_status
 from ..ai_analytics import build_ai_analytics_payload, estimate_smart_key_capacity
 from ..ai_key_vault import AiKeyVault, POOL_LABELS, normalize_pool, parse_smart_key_input
 from ..backups import BackupManager
-from ..config import Settings
+from ..config import Settings, env_or_dotenv
 from ..llm_gateway import GATEWAY_TELEMETRY, NewApiChannelMonitor
 from ..media_storage import create_media_storage
 from ..npd_fns import FnsNpdClient
@@ -28,6 +28,12 @@ from ..pally import PallyClient
 from ..payouts import YooKassaPayoutsClient
 from ..tbank import TBankClient
 from ..teacher_agent.dsh_events import get_usd_rub_rate
+from ..teacher_agent.model_catalog import (
+    PROVIDER_META,
+    infer_model_metadata,
+    normalize_provider_key,
+    resolve_live_model_catalog,
+)
 from ..teacher_agent.subscriptions import (
     PAID_PLAN_ORDER,
     SUBSCRIPTION_PLANS,
@@ -181,6 +187,41 @@ class AdminModelPricePayload(BaseModel):
 
 class AdminModelPriceResetPayload(BaseModel):
     modelId: str | None = Field(default=None, max_length=96)
+
+
+class AdminAiModelPreviewPayload(BaseModel):
+    modelId: str = Field(..., min_length=1, max_length=128)
+
+
+class AdminAiModelUpsertPayload(BaseModel):
+    modelId: str = Field(..., min_length=1, max_length=128)
+    name: str | None = Field(default=None, max_length=120)
+    apiModel: str | None = Field(default=None, max_length=128)
+    provider: str | None = Field(default=None, max_length=32)
+    sub: str | None = Field(default=None, max_length=64)
+    badge: str | None = Field(default=None, max_length=48)
+    tone: str | None = Field(default=None, max_length=24)
+    requiredPlan: str | None = Field(default=None, max_length=24)
+    thinkingLevels: list[str] | None = None
+    defaultEffort: str | None = Field(default=None, max_length=32)
+    contextWindow: int | None = Field(default=None, ge=0, le=10_000_000)
+    baseUrl: str | None = Field(default=None, max_length=256)
+    enabled: bool | None = None
+    recommended: bool | None = None
+    isDefault: bool | None = None
+    sortOrder: int | None = Field(default=None, ge=-1000, le=100_000)
+    inputRub: float | None = Field(default=None, ge=0.0, le=100_000.0)
+    cacheReadRub: float | None = Field(default=None, ge=0.0, le=100_000.0)
+    outputRub: float | None = Field(default=None, ge=0.0, le=500_000.0)
+
+
+class AdminAiModelTogglePayload(BaseModel):
+    modelId: str = Field(..., min_length=1, max_length=128)
+    enabled: bool = Field(...)
+
+
+class AdminAiModelSyncPayload(BaseModel):
+    disableMissing: bool = Field(default=False)
 
 
 def _architecture_layers() -> list[dict[str, Any]]:
@@ -1715,8 +1756,8 @@ def create_admin_router(settings: Settings) -> APIRouter:
             ta_store = getattr(request.app.state, "teacher_agent_store", None)
             if ta_store is not None:
                 vault_secret = (
-                    (os.environ.get("AI_KEY_VAULT_SECRET") or "").strip()
-                    or (os.environ.get("SESSION_SECRET") or "").strip()
+                    env_or_dotenv("AI_KEY_VAULT_SECRET")
+                    or env_or_dotenv("SESSION_SECRET")
                     or str(getattr(settings, "session_secret", "") or "").strip()
                     or str(getattr(settings, "admin_api_token", "") or "").strip()
                     or str(getattr(settings, "database_url", "") or "").strip()
@@ -1832,19 +1873,35 @@ def create_admin_router(settings: Settings) -> APIRouter:
             model_filter=model,
             http_client=http,
         )
+        live_cat = resolve_live_model_catalog(
+            ta_cfg,
+            ta_store,
+            key_vault=kv,
+            new_api_channels=channels_summary,
+            include_disabled=True,
+        )
         plan_limits = (
             ta_store.list_plan_limits()
             if (ta_store is not None and hasattr(ta_store, "list_plan_limits"))
             else list_plan_limits_config()
         )
         model_prices = (
-            ta_store.list_model_prices(extra_models=payload.get("availableModels"))
+            ta_store.list_model_prices(
+                extra_models=live_cat.all_entries,
+                plan_overrides=live_cat.required_plans,
+            )
             if (ta_store is not None and hasattr(ta_store, "list_model_prices"))
-            else list_model_prices_config(extra_models=payload.get("availableModels"))
+            else list_model_prices_config(
+                extra_models=live_cat.all_entries,
+                plan_overrides=live_cat.required_plans,
+            )
         )
         return {
             "ok": True,
             **payload,
+            "modelCatalog": live_cat.all_entries,
+            "defaultModelId": live_cat.default_model_id,
+            "providerMeta": PROVIDER_META,
             "planLimits": plan_limits,
             "modelPrices": model_prices,
             "usdRubRate": get_usd_rub_rate(),
@@ -2059,6 +2116,322 @@ def create_admin_router(settings: Settings) -> APIRouter:
             "poolSummary": kv.pool_summary(),
         }
 
+    def _resolve_admin_live_catalog(
+        request: Request,
+        *,
+        channels_summary: dict[str, Any] | None = None,
+    ):
+        ta_cfg, monitor, _ = _collect_gateway_live_state(request)
+        ta_store = getattr(request.app.state, "teacher_agent_store", None)
+        kv = _get_key_vault(request)
+        ch = channels_summary if channels_summary is not None else getattr(monitor, "_last_summary", None)
+        return resolve_live_model_catalog(
+            ta_cfg,
+            ta_store,
+            key_vault=kv,
+            new_api_channels=ch,
+            include_disabled=True,
+        )
+
+    def _admin_model_prices_snapshot(request: Request, ta_store: Any) -> list[dict[str, Any]]:
+        live_cat = _resolve_admin_live_catalog(request)
+        if ta_store is not None and hasattr(ta_store, "list_model_prices"):
+            return ta_store.list_model_prices(
+                extra_models=live_cat.all_entries,
+                plan_overrides=live_cat.required_plans,
+            )
+        return list_model_prices_config(
+            extra_models=live_cat.all_entries,
+            plan_overrides=live_cat.required_plans,
+        )
+
+    @router.get("/api/admin/ai-models")
+    async def admin_ai_models_list(request: Request) -> dict[str, Any]:
+        _require_admin(request, settings)
+        ta_cfg, monitor, _ = _collect_gateway_live_state(request)
+        http = getattr(request.app.state, "http", None)
+        channels_summary = (
+            await monitor.fetch_summary(client=http)
+            if (monitor is not None and monitor.configured)
+            else getattr(monitor, "_last_summary", None)
+        )
+        live_cat = _resolve_admin_live_catalog(request, channels_summary=channels_summary)
+        return {
+            "ok": True,
+            "items": live_cat.all_entries,
+            "defaultModelId": live_cat.default_model_id,
+            "providerMeta": PROVIDER_META,
+            "gatewayConfigured": bool(ta_cfg and ta_cfg.new_api_base_url and ta_cfg.new_api_api_key),
+        }
+
+    @router.post("/api/admin/ai-models/preview")
+    async def admin_ai_models_preview(
+        payload: AdminAiModelPreviewPayload,
+        request: Request,
+    ) -> dict[str, Any]:
+        _require_admin(request, settings)
+        inferred = infer_model_metadata(payload.modelId)
+        return {
+            "ok": True,
+            "preview": {
+                "modelId": inferred["id"],
+                "name": inferred["name"],
+                "apiModel": inferred["id"],
+                "provider": inferred["provider"],
+                "providerLabel": PROVIDER_META.get(inferred["provider"], PROVIDER_META["custom"])["label"],
+                "sub": inferred["sub"],
+                "badge": inferred["badge"],
+                "tone": inferred["tone"],
+                "requiredPlan": inferred["required_plan"],
+                "thinkingLevels": list(inferred["thinking_levels"]),
+                "defaultEffort": inferred["default_effort"],
+                "contextWindow": int(inferred["context_window"]),
+            },
+        }
+
+    @router.post("/api/admin/ai-models/toggle")
+    async def admin_ai_models_toggle(
+        payload: AdminAiModelTogglePayload,
+        request: Request,
+    ) -> dict[str, Any]:
+        auth_mode = _require_admin(request, settings)
+        ta_store = getattr(request.app.state, "teacher_agent_store", None)
+        if ta_store is None or not hasattr(ta_store, "set_model_catalog_enabled"):
+            raise HTTPException(
+                status_code=503,
+                detail={"code": "store_unavailable", "message": "Каталог моделей PostgreSQL не инициализирован."},
+            )
+        try:
+            ta_store.set_model_catalog_enabled(
+                payload.modelId,
+                payload.enabled,
+                updated_by=_plan_limits_actor(request, auth_mode),
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "invalid_model_id", "message": str(exc)},
+            ) from exc
+        live_cat = _resolve_admin_live_catalog(request)
+        return {
+            "ok": True,
+            "items": live_cat.all_entries,
+            "defaultModelId": live_cat.default_model_id,
+            "modelPrices": _admin_model_prices_snapshot(request, ta_store),
+        }
+
+    @router.post("/api/admin/ai-models/sync")
+    async def admin_ai_models_sync(
+        request: Request,
+        payload: AdminAiModelSyncPayload | None = None,
+    ) -> dict[str, Any]:
+        auth_mode = _require_admin(request, settings)
+        ta_cfg, monitor, _ = _collect_gateway_live_state(request)
+        ta_store = getattr(request.app.state, "teacher_agent_store", None)
+        if ta_store is None or not hasattr(ta_store, "upsert_model_catalog_entry"):
+            raise HTTPException(
+                status_code=503,
+                detail={"code": "store_unavailable", "message": "Каталог моделей PostgreSQL не инициализирован."},
+            )
+        http = getattr(request.app.state, "http", None)
+        channels_summary = (
+            await monitor.fetch_summary(client=http)
+            if (monitor is not None and monitor.configured)
+            else getattr(monitor, "_last_summary", None)
+        )
+        kv = _get_key_vault(request)
+        actor = _plan_limits_actor(request, auth_mode)
+
+        discovered: dict[str, str] = {}
+        if isinstance(channels_summary, dict) and isinstance(channels_summary.get("models"), dict):
+            for raw_m, m_info in channels_summary["models"].items():
+                clean_m = str(raw_m or "").strip()
+                if clean_m and (not isinstance(m_info, dict) or int(m_info.get("enabled") or 0) > 0):
+                    discovered.setdefault(clean_m.lower(), "new_api")
+        if kv is not None and hasattr(kv, "list_active_keys"):
+            for vk in kv.list_active_keys() or []:
+                if not isinstance(vk, dict):
+                    continue
+                for raw_m in vk.get("models") or []:
+                    clean_m = str(raw_m or "").strip()
+                    if clean_m and clean_m.lower() not in {"unknown", "*"}:
+                        discovered.setdefault(clean_m.lower(), "vault")
+
+        # Сохраняем канонический регистр из источников при авто-импорте в БД.
+        raw_names_by_low: dict[str, str] = {}
+        if isinstance(channels_summary, dict) and isinstance(channels_summary.get("models"), dict):
+            for raw_m in channels_summary["models"].keys():
+                c = str(raw_m or "").strip()
+                if c:
+                    raw_names_by_low.setdefault(c.lower(), c)
+        if kv is not None and hasattr(kv, "list_active_keys"):
+            for vk in kv.list_active_keys() or []:
+                if isinstance(vk, dict):
+                    for raw_m in vk.get("models") or []:
+                        c = str(raw_m or "").strip()
+                        if c and c.lower() not in {"unknown", "*"}:
+                            raw_names_by_low.setdefault(c.lower(), c)
+
+        existing_ov = ta_store.list_model_catalog_overrides()
+        builtin_low = {s.id.lower() for s in (getattr(ta_cfg, "model_specs", ()) or ())}
+        added_ids: list[str] = []
+        for low_m, src_name in discovered.items():
+            if low_m in existing_ov or low_m in builtin_low:
+                continue
+            raw_m = raw_names_by_low.get(low_m, low_m)
+            ta_store.upsert_model_catalog_entry(
+                raw_m,
+                enabled=True,
+                source=src_name,
+                updated_by=actor,
+            )
+            added_ids.append(raw_m)
+
+        disabled_ids: list[str] = []
+        if payload is not None and payload.disableMissing:
+            for low_m, ov in existing_ov.items():
+                if not ov.get("enabled", True):
+                    continue
+                if low_m in discovered or low_m in builtin_low:
+                    continue
+                if ov.get("source") in {"new_api", "vault"}:
+                    ta_store.set_model_catalog_enabled(ov["modelId"], False, updated_by=actor)
+                    disabled_ids.append(ov["modelId"])
+
+        live_cat = resolve_live_model_catalog(
+            ta_cfg,
+            ta_store,
+            key_vault=kv,
+            new_api_channels=channels_summary,
+            include_disabled=True,
+        )
+        return {
+            "ok": True,
+            "added": added_ids,
+            "disabled": disabled_ids,
+            "items": live_cat.all_entries,
+            "defaultModelId": live_cat.default_model_id,
+            "modelPrices": _admin_model_prices_snapshot(request, ta_store),
+        }
+
+    @router.post("/api/admin/ai-models")
+    async def admin_ai_models_upsert(
+        payload: AdminAiModelUpsertPayload,
+        request: Request,
+    ) -> dict[str, Any]:
+        auth_mode = _require_admin(request, settings)
+        ta_store = getattr(request.app.state, "teacher_agent_store", None)
+        if ta_store is None or not hasattr(ta_store, "upsert_model_catalog_entry"):
+            raise HTTPException(
+                status_code=503,
+                detail={"code": "store_unavailable", "message": "Каталог моделей PostgreSQL не инициализирован."},
+            )
+        actor = _plan_limits_actor(request, auth_mode)
+        clean_id = str(payload.modelId or "").strip()
+        try:
+            saved = ta_store.upsert_model_catalog_entry(
+                clean_id,
+                display_name=payload.name,
+                api_model=payload.apiModel,
+                provider=(
+                    normalize_provider_key(payload.provider, clean_id)
+                    if payload.provider is not None and str(payload.provider).strip()
+                    else None
+                ),
+                sub=payload.sub,
+                badge=payload.badge,
+                tone=payload.tone,
+                required_plan=payload.requiredPlan,
+                thinking_levels=payload.thinkingLevels,
+                default_effort=payload.defaultEffort,
+                context_window=payload.contextWindow,
+                base_url=payload.baseUrl,
+                enabled=payload.enabled,
+                recommended=payload.recommended,
+                is_default=payload.isDefault,
+                sort_order=payload.sortOrder,
+                source=None,
+                updated_by=actor,
+            )
+            if (
+                payload.inputRub is not None
+                and payload.cacheReadRub is not None
+                and payload.outputRub is not None
+                and hasattr(ta_store, "upsert_model_price")
+            ):
+                ta_store.upsert_model_price(
+                    clean_id,
+                    input_rub=payload.inputRub,
+                    cache_read_rub=payload.cacheReadRub,
+                    output_rub=payload.outputRub,
+                    updated_by=actor,
+                )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "invalid_model_payload", "message": str(exc)},
+            ) from exc
+        live_cat = _resolve_admin_live_catalog(request)
+        return {
+            "ok": True,
+            "item": next((x for x in live_cat.all_entries if x["id"].lower() == saved["modelId"].lower()), saved),
+            "items": live_cat.all_entries,
+            "defaultModelId": live_cat.default_model_id,
+            "modelPrices": _admin_model_prices_snapshot(request, ta_store),
+        }
+
+    @router.delete("/api/admin/ai-models/{model_id:path}")
+    async def admin_ai_models_delete(
+        model_id: str,
+        request: Request,
+    ) -> dict[str, Any]:
+        auth_mode = _require_admin(request, settings)
+        ta_cfg, monitor, _ = _collect_gateway_live_state(request)
+        ta_store = getattr(request.app.state, "teacher_agent_store", None)
+        if ta_store is None or not hasattr(ta_store, "delete_model_catalog_entry"):
+            raise HTTPException(
+                status_code=503,
+                detail={"code": "store_unavailable", "message": "Каталог моделей PostgreSQL не инициализирован."},
+            )
+        clean_id = str(model_id or "").strip()
+        low_id = clean_id.lower()
+        actor = _plan_limits_actor(request, auth_mode)
+
+        live_before = _resolve_admin_live_catalog(request)
+        target = next((x for x in live_before.all_entries if x["id"].lower() == low_id), None)
+        if target is None:
+            raise HTTPException(
+                status_code=404,
+                detail={"code": "model_not_found", "message": f"Модель «{clean_id}» не найдена."},
+            )
+
+        kv = _get_key_vault(request)
+        ch_models = ((getattr(monitor, "_last_summary", None) or {}).get("models") or {}) if monitor else {}
+        in_live_source = bool(target.get("builtIn")) or any(
+            str(k).strip().lower() == low_id for k in ch_models
+        )
+        if not in_live_source and kv is not None and hasattr(kv, "list_active_keys"):
+            for vk in kv.list_active_keys() or []:
+                if any(str(m).strip().lower() == low_id for m in (vk.get("models") or [])):
+                    in_live_source = True
+                    break
+
+        if in_live_source:
+            ta_store.set_model_catalog_enabled(target["id"], False, updated_by=actor)
+            mode = "disabled"
+        else:
+            ta_store.delete_model_catalog_entry(clean_id)
+            mode = "deleted"
+
+        live_cat = _resolve_admin_live_catalog(request)
+        return {
+            "ok": True,
+            "mode": mode,
+            "items": live_cat.all_entries,
+            "defaultModelId": live_cat.default_model_id,
+            "modelPrices": _admin_model_prices_snapshot(request, ta_store),
+        }
+
     def _plan_limits_actor(request: Request, auth_mode: str) -> str:
         adm_sess = current_admin_session(request, settings)
         cur = current_user(request, settings)
@@ -2077,11 +2450,7 @@ def create_admin_router(settings: Settings) -> APIRouter:
             if (ta_store is not None and hasattr(ta_store, "list_plan_limits"))
             else list_plan_limits_config()
         )
-        model_prices = (
-            ta_store.list_model_prices()
-            if (ta_store is not None and hasattr(ta_store, "list_model_prices"))
-            else list_model_prices_config()
-        )
+        model_prices = _admin_model_prices_snapshot(request, ta_store)
         return {"ok": True, "items": items, "modelPrices": model_prices, "usdRubRate": get_usd_rub_rate()}
 
     @router.post("/api/admin/plan-limits/reset")
@@ -2140,11 +2509,7 @@ def create_admin_router(settings: Settings) -> APIRouter:
     async def admin_model_prices_list(request: Request) -> dict[str, Any]:
         _require_admin(request, settings)
         ta_store = getattr(request.app.state, "teacher_agent_store", None)
-        items = (
-            ta_store.list_model_prices()
-            if (ta_store is not None and hasattr(ta_store, "list_model_prices"))
-            else list_model_prices_config()
-        )
+        items = _admin_model_prices_snapshot(request, ta_store)
         return {"ok": True, "items": items, "usdRubRate": get_usd_rub_rate()}
 
     @router.post("/api/admin/model-prices/reset")
@@ -2161,13 +2526,13 @@ def create_admin_router(settings: Settings) -> APIRouter:
             )
         target = str((payload.modelId if payload is not None else None) or "").strip().lower() or "all"
         try:
-            items = ta_store.reset_model_price(None if target == "all" else target)
+            ta_store.reset_model_price(None if target == "all" else target)
         except ValueError as exc:
             raise HTTPException(
                 status_code=400,
                 detail={"code": "invalid_model_id", "message": str(exc)},
             ) from exc
-        return {"ok": True, "items": items}
+        return {"ok": True, "items": _admin_model_prices_snapshot(request, ta_store)}
 
     @router.post("/api/admin/model-prices/{model_id:path}")
     async def admin_model_price_update(
@@ -2195,6 +2560,6 @@ def create_admin_router(settings: Settings) -> APIRouter:
                 status_code=400,
                 detail={"code": "invalid_model_id", "message": str(exc)},
             ) from exc
-        return {"ok": True, "item": item, "items": ta_store.list_model_prices()}
+        return {"ok": True, "item": item, "items": _admin_model_prices_snapshot(request, ta_store)}
 
     return router

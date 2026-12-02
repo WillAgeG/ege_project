@@ -76,14 +76,18 @@ from .ta_common import (
     SpeechRequest,
     SubscriptionCheckoutRequest,
     TaskProposalRequest,
+    _acquire_ta_inflight,
     _assert_model_subscription_allowed,
     _build_assistant_meta,
     _build_state_payload,
+    _check_ta_rate_limit,
     _components,
     _dsh_worker,
     _is_payments_configured,
     _is_subscription_demo_allowed,
+    _resolve_and_assert_turn_model,
     _resolve_context,
+    _resolve_live_catalog,
     _safe_att_list,
     _translate_store_err,
     normalize_attachment_images,
@@ -286,6 +290,7 @@ def register_dsh_billing_routes(router: APIRouter, settings: Settings) -> None:
             user_info,
             dsh_worker=_dsh_worker(request, settings),
             settings=settings,
+            request=request,
         )
 
     @router.get("/dsh-worker/status")
@@ -297,8 +302,9 @@ def register_dsh_billing_routes(router: APIRouter, settings: Settings) -> None:
 
     @router.post("/dsh-worker/run")
     async def run_dsh_worker_turn(request: Request, body: DshWorkerRunRequest) -> dict[str, Any]:
-        _components(request)
+        store, _, _, cfg = _components(request)
         owner_id, _, _ = _resolve_context(request, settings)
+        _check_ta_rate_limit(request, owner_id, bucket="dsh")
         worker = _dsh_worker(request, settings)
         st = worker.status()
         if not st.get("enabled") or not st.get("ready"):
@@ -306,20 +312,42 @@ def register_dsh_billing_routes(router: APIRouter, settings: Settings) -> None:
                 status_code=503,
                 detail="Изолированный воркер DeepSeek Harness недоступен (проверьте DSH_WORKER_ENABLED и API-ключ).",
             )
+        _resolve_and_assert_turn_model(request, store, cfg, owner_id, "deepseek-harness")
         sid = str(body.sessionId or f"dsh-{uuid.uuid4().hex[:8]}").strip()
-        res = await worker.run_session_turn(
-            owner_id=owner_id,
-            session_id=sid,
-            prompt=body.prompt,
-            files=body.files or None,
-            timeout_sec=body.timeoutSec,
-        )
+        release_slot = _acquire_ta_inflight(request, owner_id, bucket="dsh")
+        try:
+            res = await worker.run_session_turn(
+                owner_id=owner_id,
+                session_id=sid,
+                prompt=body.prompt,
+                files=body.files or None,
+                timeout_sec=body.timeoutSec,
+            )
+        finally:
+            release_slot()
+        if isinstance(res, dict) and isinstance(res.get("usage"), dict) and int(res["usage"].get("totalTokens") or 0) > 0:
+            try:
+                store.record_usage_log(
+                    owner_id=owner_id,
+                    session_id=sid,
+                    request_id=f"dsh-{sid[:12]}",
+                    agent_mode="work",
+                    provider=str(res.get("provider") or ""),
+                    model=str(res.get("model") or "deepseek-harness"),
+                    usage=res["usage"],
+                    cost_usd=float(res.get("costUsd") or 0.0),
+                    cost_rub=float(res.get("costRub") or 0.0),
+                    duration_ms=int(res.get("durationMs") or 0),
+                )
+            except Exception:
+                pass
         return res
 
     @router.post("/dsh-worker/sessions/{session_id}/compact")
     async def compact_dsh_worker_session(request: Request, session_id: str) -> dict[str, Any]:
         store, _, _, cfg = _components(request)
         owner_id, _, _ = _resolve_context(request, settings)
+        _check_ta_rate_limit(request, owner_id, bucket="compact")
         sess = store.get_work_session(session_id, owner_id=owner_id)
         if not sess:
             raise HTTPException(status_code=404, detail=f"Рабочая задача «{session_id}» не найдена.")
@@ -455,7 +483,8 @@ def register_dsh_billing_routes(router: APIRouter, settings: Settings) -> None:
                 model_prices=model_prices,
             )
         )
-        spec = cfg.resolve_model_spec(model)
+        live_cat = _resolve_live_catalog(request, store, cfg, include_disabled=False)
+        spec = live_cat.resolve_spec(model)
         ctx_win = int(getattr(spec, "context_window", 128_000) or 128_000) if spec is not None else 128_000
         clean_sid = str(sessionId or "").strip()
         is_work_mode = str(mode or "").strip().lower() == "work"
@@ -493,8 +522,6 @@ def register_dsh_billing_routes(router: APIRouter, settings: Settings) -> None:
         return base_usage
 
     def _subscription_snapshot(request: Request, store: Any, cfg: Any, owner_id: str) -> dict[str, Any]:
-        worker = _dsh_worker(request, settings)
-        dsh_ready = bool((worker.status() or {}).get("ready"))
         sub = store.get_subscription(owner_id)
         overrides = store.get_plan_limits_overrides() if hasattr(store, "get_plan_limits_overrides") else None
         model_prices = store.get_model_prices_overrides() if hasattr(store, "get_model_prices_overrides") else None
@@ -509,17 +536,25 @@ def register_dsh_billing_routes(router: APIRouter, settings: Settings) -> None:
                 model_prices=model_prices,
             )
         )
+        live_cat = _resolve_live_catalog(request, store, cfg, include_disabled=False)
         avail = decorate_available_models(
-            cfg.available_models_public(dsh_ready=dsh_ready),
+            live_cat.public_models(),
             sub["planId"],
+            plan_overrides=live_cat.required_plans,
         )
-        plans = list_paid_plans_public(sub["planId"], avail, overrides=overrides)
+        plans = list_paid_plans_public(
+            sub["planId"],
+            avail,
+            overrides=overrides,
+            plan_overrides=live_cat.required_plans,
+        )
         return {
             "subscription": {**sub, "quota": quota},
             "quota": quota,
             "plans": plans,
             "availableModels": avail,
-            "defaultModelId": cfg.default_model_id,
+            "defaultModelId": live_cat.default_model_id,
+            "modelsCatalogManaged": True,
         }
 
     @router.get("/subscription")
@@ -799,9 +834,24 @@ def register_dsh_billing_routes(router: APIRouter, settings: Settings) -> None:
 
     @router.get("/models")
     async def get_models(request: Request) -> dict[str, Any]:
-        _, _, orch, _ = _components(request)
-        _resolve_context(request, settings)
-        return await orch.list_models()
+        store, _, orch, cfg = _components(request)
+        owner_id, _, _ = _resolve_context(request, settings)
+        snap = _subscription_snapshot(request, store, cfg, owner_id)
+        try:
+            remote = await orch.list_models()
+        except Exception:
+            remote = {"configured": False, "models": []}
+        merged: dict[str, Any] = dict(remote) if isinstance(remote, dict) else {}
+        merged.update(
+            {
+                "ok": True,
+                "availableModels": snap["availableModels"],
+                "defaultModelId": snap["defaultModelId"],
+                "modelsCatalogManaged": True,
+                "plans": snap["plans"],
+            }
+        )
+        return merged
 
     def _guard_ta_ai_media(req: Request, bucket: str) -> None:
         user = current_user(req, settings)
@@ -815,11 +865,7 @@ def register_dsh_billing_routes(router: APIRouter, settings: Settings) -> None:
                     "message": "Укажите номер телефона, чтобы пользоваться ИИ-сервисами.",
                 },
             )
-        limiter = getattr(req.app.state, "limiter", None)
-        if limiter is None:
-            limiter = RateLimiter(db_getter=lambda: getattr(req.app.state, "db", None))
-            req.app.state.limiter = limiter
-        limiter.check(f"ta:{bucket}:u:{user.id}", limit=30, window_sec=60)
+        _check_ta_rate_limit(req, f"u:{user.id}", bucket=bucket, limit=30, window_sec=60)
 
     @router.post("/audio/transcriptions")
     async def transcribe_audio_route(

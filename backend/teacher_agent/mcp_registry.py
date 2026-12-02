@@ -813,6 +813,16 @@ def handle_mcp_jsonrpc(
 
     if method == "tools/list":
         mode = str(params.get("mode") or "work")
+        use_code_mode = bool(params.get("code_mode") or params.get("codeMode")) or mode in ("code", "chat_code")
+        if use_code_mode:
+            from .code_mode import list_code_mode_mcp_tools
+
+            eff_mode = "chat" if mode in ("chat", "chat_code") else "work"
+            return {
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "result": {"tools": list_code_mode_mcp_tools(agent_mode=eff_mode)},
+            }
         return {
             "jsonrpc": "2.0",
             "id": rpc_id,
@@ -864,6 +874,42 @@ def handle_mcp_jsonrpc(
     if method == "tools/call":
         tname = str(params.get("name") or "").strip()
         targs = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+        if tname in {"search_tools", "execute_code"}:
+            from .code_mode import execute_code_mode_script, search_code_mode_tools
+
+            raw_mode = str(params.get("mode") or targs.get("mode") or "work").strip().lower()
+            eff_mode = "chat" if raw_mode in {"chat", "chat_code"} else "work"
+            if tname == "search_tools":
+                res = search_code_mode_tools(
+                    query=str(targs.get("query") or ""),
+                    category=str(targs.get("category") or ""),
+                    agent_mode=eff_mode,
+                    include_resources=bool(getattr(tools, "store", None) is not None),
+                )
+            else:
+                res = execute_code_mode_script(
+                    code=str(targs.get("code") or ""),
+                    tool_caller=lambda inner_n, inner_a: tools.dispatch_tool(
+                        inner_n,
+                        inner_a,
+                        owner_id=owner_id,
+                        request_id=request_id,
+                        trace_id=trace_id,
+                    ),
+                    agent_mode=eff_mode,
+                    store=getattr(tools, "store", None),
+                    owner_id=owner_id,
+                    request_id=request_id,
+                    trace_id=trace_id,
+                )
+            return {
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "result": {
+                    "isError": not bool(res.get("ok", True)),
+                    "structuredContent": res,
+                },
+            }
         if not tname or tname not in DISPATCH_ALLOWED_TOOL_NAMES:
             return {
                 "jsonrpc": "2.0",

@@ -558,6 +558,8 @@
     a.telegram = a.telegram ? formatTelegram(a.telegram) : "";
     a.maxHandle = typeof a.maxHandle === "string" ? a.maxHandle : "";
     a.vk = typeof a.vk === "string" ? a.vk : "";
+    a.google = typeof a.google === "string" ? a.google.trim() : "";
+    a.github = typeof a.github === "string" ? a.github.trim() : "";
     return a;
   }
 
@@ -1724,6 +1726,12 @@
     if (doc.maxHandle != null) nextAcc.maxHandle = String(doc.maxHandle || "");
     else if (first && first.maxHandle != null) nextAcc.maxHandle = String(first.maxHandle || "");
     if (doc.vk != null) nextAcc.vk = String(doc.vk || "");
+    if (doc.linkedGoogle && typeof doc.linkedGoogle === "object") {
+      nextAcc.google = doc.linkedGoogle.connected ? String(doc.linkedGoogle.email || "").trim() : "";
+    }
+    if (doc.linkedGithub && typeof doc.linkedGithub === "object") {
+      nextAcc.github = doc.linkedGithub.connected ? String(doc.linkedGithub.username || "").trim() : "";
+    }
 
     st.account = sanitizeAccount(nextAcc, nextAcc.name || "", nextAcc.photo || "", isDevDemoMode());
     st.searchProfiles = list.map((item) => serverTutorToSearchProfile(item, st.account));

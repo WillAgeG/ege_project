@@ -852,7 +852,7 @@ def create_marketplace_router(settings: Settings) -> APIRouter:
         )
         return {
             "ok": True,
-            "user": serialize_user(res["userObj"]),
+            "user": serialize_user(res["userObj"], request.app.state.db),
             "account": res["account"],
             "profiles": res["profiles"],
         }

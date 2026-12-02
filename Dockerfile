@@ -40,6 +40,7 @@ COPY --chown=vektor:vektor frontend ./frontend
 COPY --chown=vektor:vektor backend ./backend
 COPY --chown=vektor:vektor databases ./databases
 COPY --chown=vektor:vektor alembic.ini ./alembic.ini
+COPY --chown=vektor:vektor preza ./preza
 
 USER vektor
 

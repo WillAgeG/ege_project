@@ -869,6 +869,11 @@
     modelMenuOpen: false,
     modelSubmenu: "",
     modelSlideDir: "",
+    modelFilterProvider: "all",
+    modelSearchQuery: "",
+    modelsLastFetchedAt: 0,
+    effortFlyoutModelId: "",
+    effortFlyoutPinned: false,
     limitsNoticeDismissed: readLimitsNoticeDismissed(),
     subModalOpen: false,
     subHighlightPlan: "pro",
@@ -917,6 +922,7 @@
     sourcePreview: null,
     pendingChatScroll: "",
     streamMsg: null,
+    activeTurns: {},
     queuedBySession: {},
     queueCollapsed: false,
     traceOpenMap: {},
@@ -954,7 +960,7 @@
     docPreviews: {},
     docLightbox: null,
     approvalBusyIds: {},
-    workTools: { subagent: true, subagentFork: true, agentTeam: true, workflow: true, skills: true, web: true, askUser: true, mcpResources: true },
+    workTools: { codeMode: true, subagent: true, subagentFork: true, agentTeam: true, workflow: true, skills: true, web: true, askUser: true, mcpResources: true },
     questionDrafts: {},
     questionBusyIds: {},
     activeCourseId: "db",
@@ -1285,6 +1291,11 @@
     state.modelMenuOpen = false;
     state.modelSubmenu = "";
     state.modelSlideDir = "";
+    state.modelFilterProvider = "all";
+    state.modelSearchQuery = "";
+    state.modelsLastFetchedAt = 0;
+    state.effortFlyoutModelId = "";
+    state.effortFlyoutPinned = false;
     state.mentionMenuOpen = false;
     state.mentionQuery = "";
     state.permMenuOpen = false;
@@ -1317,6 +1328,11 @@
     state.modelMenuOpen = false;
     state.modelSubmenu = "";
     state.modelSlideDir = "";
+    state.modelFilterProvider = "all";
+    state.modelSearchQuery = "";
+    state.modelsLastFetchedAt = 0;
+    state.effortFlyoutModelId = "";
+    state.effortFlyoutPinned = false;
     state.limitsNoticeDismissed = readLimitsNoticeDismissed();
     state.subModalOpen = false;
     state.subHighlightPlan = "pro";
@@ -1362,6 +1378,17 @@
     state.pendingChatScroll = "";
     state.queuedBySession = {};
     state.queueCollapsed = false;
+    if (state.activeTurns && typeof state.activeTurns === "object") {
+      Object.values(state.activeTurns).forEach((t) => {
+        if (t && t.abortCtrl && typeof t.abortCtrl.abort === "function") {
+          try {
+            t.abortReason = "reset";
+            t.abortCtrl.abort();
+          } catch (_e) { /* игнор */ }
+        }
+      });
+    }
+    state.activeTurns = {};
     state.streamMsg = null;
     state.traceOpenMap = {};
     state.traceDiffOpenMap = {};
@@ -1398,7 +1425,7 @@
     state.docPreviews = {};
     state.docLightbox = null;
     state.approvalBusyIds = {};
-    state.workTools = { subagent: true, subagentFork: true, agentTeam: true, workflow: true, skills: true, web: true, askUser: true, mcpResources: true };
+    state.workTools = { codeMode: true, subagent: true, subagentFork: true, agentTeam: true, workflow: true, skills: true, web: true, askUser: true, mcpResources: true };
     state.questionDrafts = {};
     state.questionBusyIds = {};
     state.activeCourseId = "db";
@@ -1532,20 +1559,7 @@
     if (Array.isArray(payload.subscriptionPlans)) {
       state.subscriptionPlans = payload.subscriptionPlans;
     }
-    const srvModels = state.data.config && Array.isArray(state.data.config.availableModels)
-      ? state.data.config.availableModels
-      : [];
-    const curSrvModel = srvModels.find((m) => m && m.id === state.selectedModel) || null;
-    if (srvModels.length && (!curSrvModel || curSrvModel.locked)) {
-      const defId = state.data.config && state.data.config.defaultModelId;
-      const unlockedDef = defId && srvModels.find((m) => m && m.id === defId && !m.locked);
-      const firstUnlocked = srvModels.find((m) => m && !m.locked);
-      const fallbackModel = unlockedDef || firstUnlocked || srvModels[0];
-      if (fallbackModel && fallbackModel.id) {
-        state.selectedModel = fallbackModel.id;
-        saveStoredModel(fallbackModel.id);
-      }
-    }
+    reconcileSelectedModel({ notifyOnFallback: false });
     const pList = state.data.workProjects;
     if (state.activeProjectId && !pList.some((p) => p.id === state.activeProjectId)) {
       state.activeProjectId = "";
@@ -1556,7 +1570,7 @@
       state.chatMessages = [];
     }
     if (!state.chatNewBlank && Array.isArray(payload.activeChatMessages)) {
-      if (!state.activeChatSessionId && payload.activeChatSessionId) {
+      if (!state.activeChatSessionId && payload.activeChatSessionId && !state.chatMessages.length && !(state.activeTurns && state.activeTurns["chat:new"])) {
         state.activeChatSessionId = payload.activeChatSessionId;
         state.chatMessages = payload.activeChatMessages.map(mapServerMsgToUi);
         if (state.chatMessages.length) state.pendingChatScroll = "bottom";
@@ -1571,7 +1585,7 @@
       state.workMessages = [];
     }
     if (!state.workNewBlank && Array.isArray(payload.activeWorkMessages)) {
-      if (!state.activeWorkSessionId && payload.activeWorkSessionId) {
+      if (!state.activeWorkSessionId && payload.activeWorkSessionId && !state.workMessages.length && !(state.activeTurns && state.activeTurns["work:new"])) {
         state.activeWorkSessionId = payload.activeWorkSessionId;
         state.workMessages = payload.activeWorkMessages.map(mapServerMsgToUi);
         if (state.workMessages.length) state.pendingChatScroll = "bottom";
@@ -1746,11 +1760,111 @@
     return `<span class="ta-pill is-ok">По расписанию</span>`;
   }
 
+  const TA_PROVIDER_META = {
+    anthropic: { label: "Claude", tone: "gold" },
+    gemini: { label: "Gemini", tone: "indigo" },
+    openai: { label: "ChatGPT", tone: "accent" },
+    deepseek: { label: "DeepSeek", tone: "sky" },
+    gigachat: { label: "GigaChat", tone: "confirm" },
+    openrouter: { label: "OpenRouter", tone: "pro" },
+    custom: { label: "Другая", tone: "slate" }
+  };
+
+  function inferModelProviderInfo(modelOrId) {
+    const rawProv = (modelOrId && typeof modelOrId === "object" ? modelOrId.provider : "") || "";
+    const pLow = String(rawProv).trim().toLowerCase();
+    const mid = String((modelOrId && typeof modelOrId === "object" ? modelOrId.id : modelOrId) || "").trim().toLowerCase();
+    let key = "";
+    if (["anthropic", "claude"].includes(pLow)) key = "anthropic";
+    else if (["gemini", "google"].includes(pLow)) key = "gemini";
+    else if (["openai", "gpt", "chatgpt"].includes(pLow)) key = "openai";
+    else if (pLow === "deepseek") key = "deepseek";
+    else if (["gigachat", "sber"].includes(pLow)) key = "gigachat";
+    else if (pLow === "openrouter") key = "openrouter";
+    else if (pLow === "custom") key = "custom";
+    else if (mid.startsWith("anthropic/") || /claude|opus|sonnet|haiku|fable|\bsol\b/.test(mid)) key = "anthropic";
+    else if (mid.startsWith("google/") || /gemini|gemma|orchestrator/.test(mid)) key = "gemini";
+    else if (mid.startsWith("openai/") || /^(gpt|o1|o3|o4|chatgpt)/.test(mid) || /\bgpt-|\bo3-|\bo4-/.test(mid)) key = "openai";
+    else if (mid.startsWith("deepseek/") || mid.includes("deepseek")) key = "deepseek";
+    else if (mid.includes("gigachat")) key = "gigachat";
+    else if (mid.includes("/")) key = "openrouter";
+    else key = "custom";
+    const meta = TA_PROVIDER_META[key] || TA_PROVIDER_META.custom;
+    return {
+      key,
+      label: (modelOrId && typeof modelOrId === "object" && modelOrId.providerLabel) || meta.label,
+      tone: meta.tone
+    };
+  }
+
+  function formatModelLabel(modelId) {
+    const clean = String(modelId || "").trim();
+    if (!clean) return "";
+    const list = getAvailableModels();
+    const found = list.find((m) => m && m.id === clean);
+    if (found && found.name) return String(found.name);
+    let slug = clean.includes("/") ? clean.split("/").pop() : clean;
+    slug = slug.replace(/:free$/i, "");
+    return slug
+      .split(/[-_]+/)
+      .filter(Boolean)
+      .map((w) => {
+        const lw = w.toLowerCase();
+        if (lw === "gpt") return "GPT";
+        if (lw === "ai" || lw === "llm") return lw.toUpperCase();
+        if (lw === "deepseek") return "DeepSeek";
+        if (lw === "gigachat") return "GigaChat";
+        return w.charAt(0).toUpperCase() + w.slice(1);
+      })
+      .join(" ") || clean;
+  }
+
   function getAvailableModels() {
-    const srv = state.data && state.data.config && Array.isArray(state.data.config.availableModels)
-      ? state.data.config.availableModels
-      : [];
+    const cfg = (state.data && state.data.config) || {};
+    const srv = Array.isArray(cfg.availableModels) ? cfg.availableModels : [];
+    if (cfg.modelsCatalogManaged === true) return srv;
     return srv.length ? srv : AI_MODELS;
+  }
+
+  function reconcileSelectedModel(opts) {
+    const prev = String(state.selectedModel || "").trim();
+    const cfg = (state.data && state.data.config) || {};
+    const srv = Array.isArray(cfg.availableModels) ? cfg.availableModels : [];
+    const list = getAvailableModels();
+    if (!list.length) {
+      state.selectedModel = "";
+      if (state.effortFlyoutModelId) state.effortFlyoutModelId = "";
+      if (state.effortFlyoutPinned) state.effortFlyoutPinned = false;
+      if (state.modelFilterProvider && state.modelFilterProvider !== "all") state.modelFilterProvider = "all";
+      return { changed: Boolean(prev), prev, next: "", emptyCatalog: true };
+    }
+    const cur = list.find((m) => m && m.id === prev) || null;
+    let nextModel = cur;
+    if (!cur || cur.locked) {
+      const defId = cfg.defaultModelId;
+      const unlockedDef = defId && list.find((m) => m && m.id === defId && !m.locked);
+      const firstUnlocked = list.find((m) => m && !m.locked);
+      nextModel = unlockedDef || firstUnlocked || list[0] || null;
+    }
+    const nextId = nextModel && nextModel.id ? String(nextModel.id) : "";
+    if (nextId && nextId !== prev) {
+      state.selectedModel = nextId;
+      if (srv.length || cfg.modelsCatalogManaged === true) saveStoredModel(nextId);
+      if (opts && opts.notifyOnFallback && prev && !cur) {
+        notify(`Модель «${formatModelLabel(prev)}» больше недоступна — выбрана ${nextModel.name || nextId}`);
+      }
+    } else if (!nextId && prev) {
+      state.selectedModel = "";
+    }
+    if (state.effortFlyoutModelId && !list.some((m) => m && m.id === state.effortFlyoutModelId && !m.locked && m.hasThinking)) {
+      state.effortFlyoutModelId = "";
+      state.effortFlyoutPinned = false;
+    }
+    if (state.modelFilterProvider && state.modelFilterProvider !== "all") {
+      const hasProv = list.some((m) => inferModelProviderInfo(m).key === state.modelFilterProvider);
+      if (!hasProv) state.modelFilterProvider = "all";
+    }
+    return { changed: nextId !== prev, prev, next: nextId, emptyCatalog: false };
   }
 
   Object.assign(TA, {
@@ -1763,7 +1877,11 @@
     SVFU_SDO_TREE,
     PROJECT_COLORS,
     AI_MODELS,
+    TA_PROVIDER_META,
+    inferModelProviderInfo,
+    formatModelLabel,
     getAvailableModels,
+    reconcileSelectedModel,
     THINKING_LEVELS,
     PERM_MODES,
     MENTION_COMMANDS,

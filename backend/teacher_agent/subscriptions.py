@@ -271,7 +271,8 @@ def list_plan_limits_config(
 def list_model_prices_config(
     price_overrides: dict[str, dict[str, Any]] | None = None,
     *,
-    extra_models: list[dict[str, Any]] | None = None,
+    extra_models: list[Any] | None = None,
+    plan_overrides: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     """Возвращает единый каталог прайса моделей (₽ за 1M токенов) с учётом переопределений админа."""
     overrides = price_overrides if isinstance(price_overrides, dict) else {}
@@ -280,13 +281,26 @@ def list_model_prices_config(
         for item in MODEL_PRICE_CATALOG
     ]
     seen = {mid for mid, _, _ in entries}
+    enabled_by_id: dict[str, bool] = {}
     if isinstance(extra_models, list):
         for raw_m in extra_models:
+            if isinstance(raw_m, str):
+                mid_raw = raw_m.strip().lower()
+                canon = normalize_model_price_id(mid_raw)
+                if not canon or canon in seen or mid_raw in _MODEL_PRICE_ALIASES:
+                    continue
+                seen.add(canon)
+                entries.append((canon, raw_m.strip(), "Custom"))
+                continue
             if not isinstance(raw_m, dict):
                 continue
             mid_raw = str(raw_m.get("id") or raw_m.get("model") or "").strip().lower()
             canon = normalize_model_price_id(mid_raw)
-            if not canon or canon in seen or mid_raw in _MODEL_PRICE_ALIASES:
+            if not canon:
+                continue
+            if "enabled" in raw_m:
+                enabled_by_id[canon] = bool(raw_m.get("enabled"))
+            if canon in seen or mid_raw in _MODEL_PRICE_ALIASES:
                 continue
             seen.add(canon)
             mname = str(raw_m.get("name") or raw_m.get("id") or canon).strip() or canon
@@ -307,7 +321,7 @@ def list_model_prices_config(
             ov.get(k) is not None for k in ("inputRub", "cacheReadRub", "outputRub")
         )
         eff_in, eff_cr, eff_out = get_model_price_rub(mid, price_overrides=overrides)
-        req_plan = required_plan_for_model(mid)
+        req_plan = required_plan_for_model(mid, plan_overrides=plan_overrides)
         out.append(
             {
                 "modelId": mid,
@@ -315,6 +329,7 @@ def list_model_prices_config(
                 "provider": mprov,
                 "requiredPlan": req_plan["id"],
                 "requiredPlanName": req_plan["name"],
+                "enabled": enabled_by_id.get(mid, True),
                 "inputRub": round(eff_in, 4),
                 "cacheReadRub": round(eff_cr, 4),
                 "outputRub": round(eff_out, 4),
@@ -405,19 +420,35 @@ def spent_rub_from_usage(
     return round(row_rub, 6), row_raw
 
 
-def required_plan_for_model(model_id: str | None) -> dict[str, Any]:
+def required_plan_for_model(
+    model_id: str | None,
+    *,
+    plan_overrides: dict[str, str] | None = None,
+) -> dict[str, Any]:
     clean = str(model_id or "").strip().lower()
     if not clean:
         return get_plan("free")
+    if isinstance(plan_overrides, dict) and clean in plan_overrides:
+        return get_plan(plan_overrides[clean])
     req_id = MODEL_REQUIRED_PLAN.get(clean)
     if req_id is None:
-        req_id = "free" if (clean.startswith("gigachat") or clean.startswith("ai-sage/gigachat")) else "start"
+        if clean.startswith("gigachat") or clean.startswith("ai-sage/gigachat"):
+            req_id = "free"
+        elif any(tok in clean for tok in ("opus", "fable", "astra", "o1-pro", "gpt-5-pro", "o3-pro")):
+            req_id = "pro"
+        else:
+            req_id = "start"
     return get_plan(req_id)
 
 
-def is_model_unlocked(model_id: str | None, active_plan_id: str | None) -> bool:
+def is_model_unlocked(
+    model_id: str | None,
+    active_plan_id: str | None,
+    *,
+    plan_overrides: dict[str, str] | None = None,
+) -> bool:
     cur = get_plan(active_plan_id)
-    req = required_plan_for_model(model_id)
+    req = required_plan_for_model(model_id, plan_overrides=plan_overrides)
     return int(cur["rank"]) >= int(req["rank"])
 
 
@@ -432,6 +463,8 @@ def _required_price_label(req_plan: dict[str, Any]) -> str:
 def decorate_available_models(
     models: list[dict[str, Any]],
     active_plan_id: str | None,
+    *,
+    plan_overrides: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     """Добавляет признак блокировки и требуемый тариф без раскрытия внутренней экономики."""
     cur = get_plan(active_plan_id)
@@ -439,7 +472,7 @@ def decorate_available_models(
     for item in models:
         if not isinstance(item, dict):
             continue
-        req = required_plan_for_model(item.get("id"))
+        req = required_plan_for_model(item.get("id"), plan_overrides=plan_overrides)
         locked = int(cur["rank"]) < int(req["rank"])
         cleaned = {k: v for k, v in item.items() if k not in {"quotaWeight", "quotaWeightLabel"}}
         out.append(
@@ -460,22 +493,58 @@ def list_paid_plans_public(
     models: list[dict[str, Any]] | None = None,
     *,
     overrides: dict[str, dict[str, Any]] | None = None,
+    plan_overrides: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Возвращает 3 платных тарифа (490 ₽ / 1 990 ₽ / 9 900 ₽) без внутренних бюджетов."""
+    """Возвращает 3 платных тарифа (490 ₽ / 1 990 ₽ / 9 900 ₽) с динамическим списком моделей."""
     cur = get_plan(active_plan_id, overrides=overrides)
+    valid_models = [m for m in (models or []) if isinstance(m, dict) and (m.get("name") or m.get("id"))]
     out: list[dict[str, Any]] = []
     for pid in PAID_PLAN_ORDER:
         plan = get_plan(pid, overrides=overrides)
         for hidden_k in _PUBLIC_PLAN_INTERNAL_KEYS:
             plan.pop(hidden_k, None)
         unlocked_names: list[str] = []
-        if models:
-            for m in models:
-                if not isinstance(m, dict):
+        pro_tier_names: list[str] = []
+        if valid_models:
+            for m in valid_models:
+                req = required_plan_for_model(m.get("id"), plan_overrides=plan_overrides)
+                m_label = str(m.get("name") or m.get("id") or "").strip()
+                if not m_label:
                     continue
-                req = required_plan_for_model(m.get("id"))
-                if int(plan["rank"]) >= int(req["rank"]) and m.get("name"):
-                    unlocked_names.append(str(m["name"]))
+                if int(plan["rank"]) >= int(req["rank"]):
+                    unlocked_names.append(m_label)
+                    if req["id"] in {"pro", "ultra"} or m.get("recommended"):
+                        pro_tier_names.append(m_label)
+            features = list(plan.get("features") or ())
+            if pid == "start":
+                cnt = len(unlocked_names)
+                if cnt > 0:
+                    preview = ", ".join(unlocked_names[:5]) + (" и др." if cnt > 5 else "")
+                    line = f"{cnt} моделей платформы: {preview}"
+                    plan["tagline"] = f"Для повседневных учебных и рабочих задач ({cnt} моделей)"
+                else:
+                    line = "Доступ к активным моделям тарифа «Старт»"
+                    plan["tagline"] = "Для повседневных учебных и рабочих задач"
+                features = [f for f in features if "моделей платформы" not in f] + [line]
+            elif pid in {"pro", "ultra"}:
+                adv = pro_tier_names[:4] if pro_tier_names else unlocked_names[:4]
+                line = (
+                    f"Все передовые модели платформы, включая {', '.join(adv)}"
+                    if adv
+                    else "Доступ ко всем активным моделям платформы"
+                )
+                replaced = False
+                new_feats: list[str] = []
+                for f in features:
+                    if "передовые модели" in f:
+                        new_feats.append(line)
+                        replaced = True
+                    else:
+                        new_feats.append(f)
+                if not replaced:
+                    new_feats.append(line)
+                features = new_feats
+            plan["features"] = features
         out.append(
             {
                 **plan,

@@ -876,10 +876,20 @@
     }
   }
 
+  function closeAutoModal() {
+    ensureAutoState();
+    if (!state.autoModalOpen) return false;
+    state.autoModalOpen = false;
+    syncAutoPolling();
+    renderApp();
+    return true;
+  }
+
   TA.describeCronRuClient = describeCronRuClient;
   TA.syncAutoPolling = syncAutoPolling;
   TA.stopAutoPolling = stopAutoPolling;
   TA.refreshAutomations = refreshAutomations;
+  TA.closeAutoModal = closeAutoModal;
   TA.renderAutoTriggerBtnHTML = renderAutoTriggerBtnHTML;
   TA.renderAutoModalHTML = renderAutoModalHTML;
   TA.renderAutoChatCtaHTML = renderAutoChatCtaHTML;

@@ -1906,3 +1906,68 @@ def test_favicon_routes_and_head_placement(tmp_path: Path) -> None:
             assert "<title>" in head_slice, f"<title> must be inside <head> on {route}"
 
 
+def test_preza_routes_and_allowlist(tmp_path: Path) -> None:
+    import re as _re
+
+    df_text = (Path(__file__).resolve().parent.parent / "Dockerfile").read_text(encoding="utf-8")
+    assert "COPY --chown=vektor:vektor preza ./preza" in df_text
+
+    app = create_app(_make_settings(tmp_path / "preza_routes"))
+    with TestClient(app) as client:
+        r_redir = client.get("/preza", follow_redirects=False)
+        assert r_redir.status_code == 302
+        assert r_redir.headers.get("location") == "/preza/"
+        assert r_redir.headers.get("cache-control") == "no-store"
+
+        r_redir_qs = client.get("/preza?print-pdf", follow_redirects=False)
+        assert r_redir_qs.status_code == 302
+        assert r_redir_qs.headers.get("location") == "/preza/?print-pdf"
+
+        r_page = client.get("/preza/")
+        assert r_page.status_code == 200
+        assert r_page.headers.get("cache-control") == "no-store"
+        html = r_page.text
+        assert 'id="slide-hero"' in html
+        assert 'id="slide-final"' in html
+        assert "styles/deck.css?v=" in html
+        assert "scripts/deck.js?v=" in html
+        assert "vendor/reveal.min.js?v=" in html
+
+        csp = r_page.headers.get("content-security-policy") or ""
+        script_src_dir = next((d.strip() for d in csp.split(";") if d.strip().startswith("script-src")), "")
+        assert "'self'" in script_src_dir and "'unsafe-inline'" not in script_src_dir
+
+        r_idx = client.get("/preza/index.html")
+        assert r_idx.status_code == 200
+
+        for asset_path, expected_ct in (
+            ("/preza/styles/deck.css", "text/css"),
+            ("/preza/scripts/deck.js", "javascript"),
+            ("/preza/vendor/reveal.min.css", "text/css"),
+            ("/preza/vendor/reveal.min.js", "javascript"),
+            ("/preza/vendor/gsap.min.js", "javascript"),
+            ("/preza/vendor/qrcode.min.js", "javascript"),
+            ("/preza/assets/vektor-logo-dark.svg", "image/svg+xml"),
+            ("/preza/assets/hero-ai-models.jpg", "image/jpeg"),
+            ("/preza/assets/logo-gigachat.png", "image/png"),
+        ):
+            r_ok = client.get(asset_path)
+            assert r_ok.status_code == 200, asset_path
+            assert expected_ct in (r_ok.headers.get("content-type") or ""), asset_path
+
+        m_css = _re.search(r'href="styles/deck\.css\?v=([0-9a-f]{10})"', html)
+        assert m_css is not None
+        r_ver = client.get(f"/preza/styles/deck.css?v={m_css.group(1)}")
+        assert r_ver.status_code == 200
+        assert r_ver.headers.get("cache-control") == "public, max-age=31536000, immutable"
+
+        for bad_path in (
+            "/preza/../.env",
+            "/preza/styles/../../backend/main.py",
+            "/preza/README.md",
+            "/preza/export_pdf.sh",
+        ):
+            assert client.get(bad_path).status_code == 404, bad_path
+
+
+

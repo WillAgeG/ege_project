@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import sys
+import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
@@ -67,6 +69,127 @@ _LOCAL_ASSET_ATTR_RE = re.compile(
     r'(<(?:script|link)\b[^>]*(?:\bsrc|\bhref)=")([^"?#]+\.(?:js|css))(")',
     re.IGNORECASE,
 )
+_DEV_BOOT_ID = hashlib.sha256(f"{os.getpid()}:{time.time_ns()}".encode("ascii")).hexdigest()[:10]
+_DEV_LIVE_RELOAD_JS = """(function () {
+  var h = location.hostname;
+  if (h !== "127.0.0.1" && h !== "localhost" && h !== "::1") return;
+  var cur = null;
+  var timer = null;
+  var busy = false;
+  var fastMs = 400;
+  var slowMs = 900;
+  function hotSwapCss(cssRev) {
+    var links = document.querySelectorAll('link[rel="stylesheet"][href]');
+    for (var i = 0; i < links.length; i += 1) {
+      var link = links[i];
+      try {
+        var u = new URL(link.getAttribute("href"), location.origin);
+        if (u.origin !== location.origin) continue;
+        u.searchParams.set("v", cssRev);
+        link.href = u.pathname + u.search;
+      } catch (e) {}
+    }
+  }
+  function schedule(ms) {
+    if (timer) clearTimeout(timer);
+    if (document.hidden) return;
+    timer = setTimeout(poll, ms);
+  }
+  function poll() {
+    if (busy || document.hidden) return;
+    busy = true;
+    fetch("/__dev__/rev", { cache: "no-store" })
+      .then(function (res) {
+        if (!res.ok) throw new Error("status " + res.status);
+        return res.json();
+      })
+      .then(function (next) {
+        busy = false;
+        if (!cur) {
+          cur = next;
+          schedule(slowMs);
+          return;
+        }
+        if (next.boot !== cur.boot || next.app !== cur.app) {
+          location.reload();
+          return;
+        }
+        if (next.css !== cur.css) {
+          cur.css = next.css;
+          hotSwapCss(next.css);
+        }
+        schedule(slowMs);
+      })
+      .catch(function () {
+        busy = false;
+        schedule(fastMs);
+      });
+  }
+  document.addEventListener("visibilitychange", function () {
+    if (!document.hidden) poll();
+    else if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  });
+  schedule(slowMs);
+})();
+"""
+
+
+def _is_dev_live_reload_enabled(settings: Settings | None) -> bool:
+    """Включает локальный live-reload только вне production, вне pytest и при VEKTOR_DEV_LIVE_RELOAD!=0."""
+    env = str(getattr(settings, "env", "development") or "development").strip().lower()
+    if env == "production":
+        return False
+    if "pytest" in sys.modules or os.environ.get("PYTEST_CURRENT_TEST"):
+        return False
+    raw = os.environ.get("VEKTOR_DEV_LIVE_RELOAD", "1").strip().lower()
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return True
+
+
+def _compute_dev_asset_revs(root_dir: Path) -> tuple[str, str]:
+    """Возвращает пару ревизий `(css_rev, app_rev)` для dev live-reload по mtime и размеру файлов."""
+    css_entries: list[str] = []
+    app_entries: list[str] = []
+    for sub in ("frontend", "ux-ui"):
+        base_dir = root_dir / sub
+        if not base_dir.is_dir():
+            continue
+        stack = [base_dir]
+        while stack:
+            cur = stack.pop()
+            try:
+                with os.scandir(cur) as it:
+                    for entry in it:
+                        name = entry.name
+                        if name.startswith(".") or name in ("__pycache__", "node_modules"):
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(Path(entry.path))
+                            continue
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                        low = name.lower()
+                        try:
+                            st = entry.stat(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        rel = os.path.relpath(entry.path, root_dir).replace(os.sep, "/")
+                        line = f"{rel}:{st.st_mtime_ns}:{st.st_size}"
+                        if low.endswith(".css"):
+                            css_entries.append(line)
+                        elif low.endswith((".js", ".html", ".svg")):
+                            app_entries.append(line)
+            except OSError:
+                continue
+    css_entries.sort()
+    app_entries.sort()
+    css_rev = hashlib.sha256("\n".join(css_entries).encode("utf-8")).hexdigest()[:12]
+    app_rev = hashlib.sha256("\n".join(app_entries).encode("utf-8")).hexdigest()[:12]
+    return css_rev, app_rev
 
 
 def _file_version_hash(file_path: Path) -> str | None:
@@ -120,6 +243,38 @@ def _apply_asset_cache_busting(html: str, root_dir: Path) -> str:
     return _LOCAL_ASSET_ATTR_RE.sub(_repl, html)
 
 
+_IMAGE_MEDIA_TYPES = {
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+    ".ico": "image/x-icon",
+    ".svg": "image/svg+xml; charset=utf-8",
+}
+
+
+def _apply_preza_cache_busting(html: str, preza_dir: Path) -> str:
+    base_dir = preza_dir.resolve()
+
+    def _repl(match: re.Match[str]) -> str:
+        prefix, url_path, suffix = match.group(1), match.group(2), match.group(3)
+        raw = str(url_path or "").strip()
+        if not raw or raw.startswith(("http://", "https://", "//", "data:", "#", "mailto:", "tel:")):
+            return match.group(0)
+        clean = raw.lstrip("/")
+        if not clean or ".." in Path(clean).parts:
+            return match.group(0)
+        candidate = (base_dir / clean).resolve()
+        if not candidate.is_relative_to(base_dir) or not candidate.is_file():
+            return match.group(0)
+        digest = _file_version_hash(candidate)
+        if not digest:
+            return match.group(0)
+        return f"{prefix}{url_path}?v={digest}{suffix}"
+
+    return _LOCAL_ASSET_ATTR_RE.sub(_repl, html)
+
+
 def render_index_html(
     root_dir: Path = ROOT_DIR,
     *,
@@ -128,6 +283,7 @@ def render_index_html(
     view: str | None = None,
     bb_site: str | None = None,
     dev_demo_mode: bool = False,
+    dev_live_reload: bool = False,
     yandex_metrika_id: str | None = None,
     yandex_metrika_webvisor: bool = False,
 ) -> str:
@@ -199,12 +355,13 @@ def render_index_html(
             raw = raw + "\n" + admin_js
 
     raw = _apply_asset_cache_busting(raw, root_dir)
+    dev_script = '\n<script src="/__dev__/live-reload.js" defer></script>' if dev_live_reload else ""
 
     for body_marker in ('<svg aria-hidden="true"', '<div class="site-boot-loader"'):
         if body_marker in raw:
             head_part, body_part = raw.split(body_marker, 1)
-            return SHELL_HEAD_OPEN + "\n" + head_part + "</head><body>\n" + body_marker + body_part + BODY_CLOSE
-    return SHELL_PREFIX + raw + BODY_CLOSE
+            return SHELL_HEAD_OPEN + "\n" + head_part + "</head><body>\n" + body_marker + body_part + dev_script + BODY_CLOSE
+    return SHELL_PREFIX + raw + dev_script + BODY_CLOSE
 
 
 def register_shell_routes(
@@ -214,6 +371,7 @@ def register_shell_routes(
 ) -> None:
     frontend_dir = root_dir / "frontend"
     ux_ui_dir = root_dir / "ux-ui"
+    preza_dir = root_dir / "preza"
 
     def _eff_settings() -> Settings:
         return settings or getattr(app.state, "settings", None) or load_settings()
@@ -222,13 +380,15 @@ def register_shell_routes(
         return False
 
     def _analytics_kwargs() -> dict[str, Any]:
-        acfg = getattr(_eff_settings(), "analytics", None)
-        if not acfg:
-            return {}
-        return {
-            "yandex_metrika_id": getattr(acfg, "yandex_metrika_id", None),
-            "yandex_metrika_webvisor": bool(getattr(acfg, "yandex_metrika_webvisor", False)),
+        eff = _eff_settings()
+        acfg = getattr(eff, "analytics", None)
+        out: dict[str, Any] = {
+            "dev_live_reload": _is_dev_live_reload_enabled(eff),
         }
+        if acfg:
+            out["yandex_metrika_id"] = getattr(acfg, "yandex_metrika_id", None)
+            out["yandex_metrika_webvisor"] = bool(getattr(acfg, "yandex_metrika_webvisor", False))
+        return out
 
     @app.get("/robots.txt", response_class=PlainTextResponse)
     async def robots_txt(request: Request) -> PlainTextResponse:
@@ -446,12 +606,70 @@ def register_shell_routes(
             headers={"Cache-Control": "public, max-age=86400"},
         )
 
+    if _is_dev_live_reload_enabled(_eff_settings()):
+
+        @app.get("/__dev__/rev")
+        async def dev_live_reload_rev() -> Response:
+            css_rev, app_rev = _compute_dev_asset_revs(root_dir)
+            payload = json.dumps({"boot": _DEV_BOOT_ID, "css": css_rev, "app": app_rev}, ensure_ascii=False)
+            return Response(
+                content=payload,
+                media_type="application/json; charset=utf-8",
+                headers={"Cache-Control": "no-store"},
+            )
+
+        @app.get("/__dev__/live-reload.js")
+        async def dev_live_reload_script() -> Response:
+            return Response(
+                content=_DEV_LIVE_RELOAD_JS,
+                media_type="application/javascript; charset=utf-8",
+                headers={"Cache-Control": "no-store"},
+            )
+
+    @app.get("/preza")
+    async def preza_redirect(request: Request) -> RedirectResponse:
+        qs = request.url.query
+        target = f"/preza/?{qs}" if qs else "/preza/"
+        return RedirectResponse(url=target, status_code=302, headers={"Cache-Control": "no-store"})
+
+    @app.get("/preza/", response_class=HTMLResponse)
+    @app.get("/preza/index.html", response_class=HTMLResponse)
+    async def preza_page() -> HTMLResponse:
+        base_dir = preza_dir.resolve()
+        index_file = (base_dir / "index.html").resolve()
+        if not index_file.is_relative_to(base_dir) or not index_file.is_file():
+            raise HTTPException(status_code=404, detail="Not found")
+        html = _apply_preza_cache_busting(index_file.read_text(encoding="utf-8"), preza_dir)
+        return HTMLResponse(content=html, headers={"Cache-Control": "no-store"})
+
     @app.get("/{asset_path:path}")
     async def static_assets(asset_path: str, request: Request) -> FileResponse:
         clean = asset_path.strip("/")
         media_type = "application/javascript; charset=utf-8"
 
-        if clean.startswith("ux-ui/"):
+        if clean.startswith("preza/"):
+            rest = clean[len("preza/"):]
+            if ".." in Path(rest).parts:
+                raise HTTPException(status_code=404, detail="Not found")
+            if rest.startswith("styles/") and rest.endswith(".css"):
+                target = (preza_dir / rest).resolve()
+                allowed_dir = (preza_dir / "styles").resolve()
+                media_type = "text/css; charset=utf-8"
+            elif rest.startswith("scripts/") and rest.endswith(".js"):
+                target = (preza_dir / rest).resolve()
+                allowed_dir = (preza_dir / "scripts").resolve()
+            elif rest.startswith("vendor/") and rest.endswith((".css", ".js")):
+                target = (preza_dir / rest).resolve()
+                allowed_dir = (preza_dir / "vendor").resolve()
+                if target.suffix.lower() == ".css":
+                    media_type = "text/css; charset=utf-8"
+            elif rest.startswith("assets/") and Path(rest).suffix.lower() in _IMAGE_MEDIA_TYPES:
+                target = (preza_dir / rest).resolve()
+                allowed_dir = (preza_dir / "assets").resolve()
+                media_type = _IMAGE_MEDIA_TYPES[target.suffix.lower()]
+            else:
+                raise HTTPException(status_code=404, detail="Not found")
+        elif clean.startswith("ux-ui/"):
             rest = clean[len("ux-ui/"):]
             if rest.startswith("styles/") and rest.endswith(".css"):
                 target = (ux_ui_dir / rest).resolve()
@@ -478,20 +696,10 @@ def register_shell_routes(
             top = clean.split("/", 1)[0]
             target = (frontend_dir / clean).resolve()
             allowed_dir = (frontend_dir / top).resolve()
-        elif clean.startswith("assets/") and clean.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".svg", ".ico")):
+        elif clean.startswith("assets/") and Path(clean).suffix.lower() in _IMAGE_MEDIA_TYPES:
             target = (frontend_dir / clean).resolve()
             allowed_dir = (frontend_dir / "assets").resolve()
-            ext = target.suffix.lower()
-            if ext in {".jpg", ".jpeg"}:
-                media_type = "image/jpeg"
-            elif ext == ".png":
-                media_type = "image/png"
-            elif ext == ".webp":
-                media_type = "image/webp"
-            elif ext == ".ico":
-                media_type = "image/x-icon"
-            else:
-                media_type = "image/svg+xml; charset=utf-8"
+            media_type = _IMAGE_MEDIA_TYPES[target.suffix.lower()]
         else:
             raise HTTPException(status_code=404, detail="Not found")
 

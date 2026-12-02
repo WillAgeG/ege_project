@@ -229,13 +229,21 @@ class DshSandboxWorker:
             self._sem_loop = loop
         return self._sem
 
-    def is_unified_ready(self, ta_cfg: TeacherAgentConfig | None = None, model_id: str | None = None) -> bool:
+    def is_unified_ready(
+        self,
+        ta_cfg: TeacherAgentConfig | None = None,
+        model_id: str | None = None,
+        *,
+        model_spec_override: Any = None,
+    ) -> bool:
         """Проверяет, готов ли DeepSeek Harness обслуживать данный запрос и модель."""
         if self._closed or not self.config.enabled:
             return False
         if not _DSH_INSTALLED and self._runner_fn is None:
             return False
-        _, _, _, _, key, _, _ = resolve_dsh_route(ta_cfg, self.config, model_id)
+        _, _, _, _, key, _, _ = resolve_dsh_route(
+            ta_cfg, self.config, model_id, model_spec_override=model_spec_override
+        )
         return bool(key)
 
     def has_persisted_session(self, owner_id: str, session_id: str) -> bool:
@@ -794,6 +802,7 @@ class DshSandboxWorker:
         perm_mode: str = "turbo",
         work_tools: dict[str, bool] | None = None,
         attachment_images: list[dict[str, Any]] | None = None,
+        extra_specs: tuple[Any, ...] | None = None,
         on_event: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         pool_key = f"{_owner_slug(owner_id)}:{session_slug}"
@@ -804,7 +813,12 @@ class DshSandboxWorker:
         mcp_url: str | None = None
         mcp_auth: str | None = None
         if self._mcp_bridge is not None and turn_ctx is not None:
-            mcp_url = self._mcp_bridge.register_channel(mcp_channel, eff_mode, owner_id=owner_id)
+            mcp_url = self._mcp_bridge.register_channel(
+                mcp_channel,
+                eff_mode,
+                owner_id=owner_id,
+                code_mode=wt.get("codeMode", True),
+            )
             mcp_auth = self._mcp_bridge.auth_header()
 
         patch_path, patch_hash = write_unified_patch(
@@ -823,6 +837,7 @@ class DshSandboxWorker:
             work_tools=wt,
             mcp_url=mcp_url,
             mcp_auth=mcp_auth,
+            extra_specs=extra_specs,
         )
         marker_file = session_root / ".dsh_session_ready"
         session_input = build_dsh_multimodal_input(prompt, attachment_images)
@@ -1094,6 +1109,7 @@ class DshSandboxWorker:
         attachment_images: list[dict[str, Any]] | None = None,
         turn_ctx: DshTurnContext | None = None,
         timeout_sec: float | None = None,
+        model_spec_override: Any = None,
         on_event: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         """Универсальный асинхронный запуск хода агента (Чат, Работа, MCP Вектора, песочница) через `dsh`."""
@@ -1111,9 +1127,9 @@ class DshSandboxWorker:
             return {"ok": False, "error": "Пустой запрос для DeepSeek Harness."}
 
         dsh_provider, api_kind, base_url, api_key_env, api_key, api_model, extra_cfg = resolve_dsh_route(
-            ta_cfg, self.config, model_id
+            ta_cfg, self.config, model_id, model_spec_override=model_spec_override
         )
-        active_spec = ta_cfg.resolve_model_spec(model_id) if ta_cfg is not None else None
+        active_spec = model_spec_override or (ta_cfg.resolve_model_spec(model_id) if ta_cfg is not None else None)
         eff_reasoning = normalize_reasoning_effort(reasoning_effort, active_spec)
         if not api_key:
             return {"ok": False, "error": f"Не задан API-ключ для модели {api_model}."}
@@ -1169,6 +1185,7 @@ class DshSandboxWorker:
                         perm_mode=eff_perm,
                         work_tools=wt,
                         attachment_images=attachment_images,
+                        extra_specs=((model_spec_override,) if model_spec_override is not None else None),
                         on_event=on_event,
                     ),
                     timeout=eff_timeout + 5.0,

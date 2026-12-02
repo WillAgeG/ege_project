@@ -1972,7 +1972,7 @@
                 <span>Оставьте заявку «Ищу преподавателя» — мы подберём специалиста под ваш бюджет, или подайте анкету репетитора.</span>
                 <div class="mkt-empty-actions">
                   <button type="button" class="btn sm" data-a="go-student-lead">Оставить заявку «Ищу преподавателя»</button>
-                  <button type="button" class="btn soft sm" data-a="go" data-v="landing">Стать репетитором</button>
+                  <a href="/tutor?auth=register" class="btn soft sm" data-a="auth-register-open" data-role="tutor">Стать репетитором</a>
                 </div>
               </div>`
             : (() => {

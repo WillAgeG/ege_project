@@ -25,10 +25,21 @@ from ..llm_gateway import (
     GATEWAY_TELEMETRY,
     RETRYABLE_HTTP_STATUSES,
     _parse_retry_after_sec,
+    _route_key_from_url as _extract_url_host,
+    apply_anthropic_prompt_cache_markers,
+    apply_session_cache_routing,
+    build_session_cache_key,
     post_chat_completions_same_model,
+    strip_anthropic_prompt_cache_markers,
 )
 
 from .activity_trace import build_mcp_tool_step
+from .code_mode import (
+    build_code_mode_openai_schemas,
+    build_code_mode_system_prompt,
+    execute_code_mode_script,
+    search_code_mode_tools,
+)
 from .config import ModelEndpointSpec, TeacherAgentConfig
 from .course_advisor import (
     _infer_schedule_period,
@@ -40,6 +51,7 @@ from .course_advisor import (
     select_mcp_tool_for_query,
 )
 from .decision_router import GeminiDecisionRouter, TurnDecision, decision_from_semantic_route
+from .dsh_config import normalize_work_tools
 from .dsh_worker import normalize_reasoning_effort
 from .mcp_registry import build_openai_tool_schemas
 from .semantic_router import RouteDecision, VectorSemanticRouter
@@ -109,6 +121,7 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
         enable_assignment_generator: bool | None = None,
         dsh_worker: Any = None,
         key_vault: Any = None,
+        new_api_monitor: Any = None,
     ) -> None:
         self.tools = tools
         self.config = config
@@ -118,6 +131,7 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
         self._enable_mock_stream: bool = False
         self.dsh_worker = dsh_worker
         self.key_vault = key_vault
+        self.new_api_monitor = new_api_monitor
         self._use_semantic_router = (
             (http_transport is None) if enable_semantic_router is None else bool(enable_semantic_router)
         )
@@ -361,6 +375,8 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
 
         for attempt in range(attempts):
             GATEWAY_TELEMETRY.record_request(model_name)
+            t_attempt_start = time.perf_counter()
+            first_token_ms = 0
             content_parts: list[str] = []
             tool_calls_by_idx: dict[int, dict[str, Any]] = {}
             last_usage: dict[str, Any] | None = None
@@ -454,15 +470,20 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
                             if not isinstance(delta, dict):
                                 delta = ch.get("message") if isinstance(ch.get("message"), dict) else {}
                             r_tok = delta.get("reasoning_content") or delta.get("reasoning") or delta.get("thinking")
-                            if r_tok and not emitted_thinking and on_event is not None:
-                                emitted_thinking = True
-                                try:
-                                    on_event({"type": "status", "stage": "thinking", "label": "Рассуждаю…"})
-                                except Exception:
-                                    pass
+                            if r_tok:
+                                if first_token_ms == 0:
+                                    first_token_ms = max(1, int((time.perf_counter() - t_attempt_start) * 1000))
+                                if not emitted_thinking and on_event is not None:
+                                    emitted_thinking = True
+                                    try:
+                                        on_event({"type": "status", "stage": "thinking", "label": "Рассуждаю…"})
+                                    except Exception:
+                                        pass
                             for tc_d in delta.get("tool_calls") or []:
                                 if not isinstance(tc_d, dict):
                                     continue
+                                if first_token_ms == 0:
+                                    first_token_ms = max(1, int((time.perf_counter() - t_attempt_start) * 1000))
                                 idx = int(tc_d.get("index") or 0)
                                 slot = tool_calls_by_idx.setdefault(
                                     idx,
@@ -480,6 +501,8 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
                                         slot["function"]["arguments"] += str(fn_d["arguments"])
                             txt = delta.get("content")
                             if isinstance(txt, str) and txt:
+                                if first_token_ms == 0:
+                                    first_token_ms = max(1, int((time.perf_counter() - t_attempt_start) * 1000))
                                 content_parts.append(txt)
                                 if allow_live_emit and not tool_calls_by_idx:
                                     if guard_active:
@@ -514,7 +537,11 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
             }
             if tool_calls_by_idx:
                 msg_obj["tool_calls"] = [tool_calls_by_idx[k] for k in sorted(tool_calls_by_idx)]
-            return None, {"choices": [{"index": 0, "message": msg_obj}], "usage": last_usage or {}}, emitted_live
+            return None, {
+                "choices": [{"index": 0, "message": msg_obj}],
+                "usage": last_usage or {},
+                "_ttftMs": first_token_ms,
+            }, emitted_live
 
         raise httpx.ReadError("Не удалось получить ответ от потокового шлюза.")
 
@@ -1122,17 +1149,29 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
                 except ValueError:
                     pass
 
-        spec = self.config.resolve_model_spec(model_id)
-        llm_base, llm_key, eff_model, _ = self.config.resolve_model_endpoint(model_id)
+        spec, llm_base, llm_key, eff_model, _, live_cat = self._resolve_live_spec_and_endpoint(model_id)
         via_gw = bool(spec and getattr(spec, "via_gateway", False))
         has_vault_key = False
         if self.key_vault is not None:
             try:
-                vpool = "free" if required_plan_for_model(model_id or eff_model)["id"] == "free" else "paid"
+                vpool = (
+                    "free"
+                    if required_plan_for_model(
+                        model_id or eff_model, plan_overrides=live_cat.required_plans
+                    )["id"]
+                    == "free"
+                    else "paid"
+                )
                 has_vault_key = bool(self.key_vault.list_active_keys(pool=vpool))
             except Exception:
                 has_vault_key = False
-        if (self.config.enabled or llm_key or has_vault_key) and not force_local:
+        all_catalog_disabled = bool(getattr(self.config, "model_specs", ()) and not live_cat.specs)
+        can_run_llm = bool(
+            (not all_catalog_disabled and self.config.enabled)
+            or (llm_key and llm_base)
+            or (has_vault_key and not all_catalog_disabled)
+        )
+        if can_run_llm and not force_local:
             if (
                 not via_gw
                 and not has_vault_key
@@ -1168,7 +1207,9 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
                 and self._http_transport is None
                 and not has_vault_key
                 and self.dsh_worker is not None
-                and self.dsh_worker.is_unified_ready(self.config, model_id)
+                and self.dsh_worker.is_unified_ready(
+                    self.config, model_id, model_spec_override=spec
+                )
             ):
                 return await self._run_dsh_harness_turn(
                     message=clean_msg,
@@ -1204,6 +1245,7 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
                 trace_id=trace_id,
                 agent_mode=eff_mode,
                 perm_mode=eff_perm,
+                work_tools=work_tools,
                 project_context=project_context,
                 session_memory=session_memory,
                 model_id=model_id,
@@ -1228,6 +1270,32 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
             session_memory=session_memory,
             on_event=on_event,
         )
+
+    def _resolve_live_catalog(self):
+        from .model_catalog import resolve_live_model_catalog
+
+        channels_summary = getattr(getattr(self, "new_api_monitor", None), "_last_summary", None)
+        return resolve_live_model_catalog(
+            self.config,
+            getattr(self.tools, "store", None),
+            key_vault=getattr(self, "key_vault", None),
+            new_api_channels=channels_summary,
+            include_disabled=False,
+        )
+
+    def _resolve_live_spec_and_endpoint(
+        self, model_id: str | None = None
+    ) -> tuple[Any, str, str, str, str, Any]:
+        live_cat = self._resolve_live_catalog()
+        spec = live_cat.resolve_spec(model_id)
+        if spec is None and live_cat.specs:
+            spec = live_cat.resolve_spec(None)
+        if spec is not None:
+            return spec, spec.base_url, spec.api_key, spec.api_model, spec.name, live_cat
+        if getattr(self.config, "model_specs", ()) and not live_cat.specs:
+            return None, "", "", str(model_id or ""), str(model_id or ""), live_cat
+        b, k, m, n = self.config.resolve_model_endpoint(model_id)
+        return None, b, k, m, n, live_cat
 
     @staticmethod
     def _emit_tool_step(
@@ -1287,23 +1355,35 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
         precomputed_decision: tuple[RouteDecision, TurnDecision] | None = None,
         on_event: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
-        spec = self.config.resolve_model_spec(model_id)
-        llm_base, llm_key, llm_model, spec_name = self.config.resolve_model_endpoint(model_id)
+        spec, llm_base, llm_key, llm_model, spec_name, live_cat = self._resolve_live_spec_and_endpoint(model_id)
         if not llm_model and model_id:
             llm_model = str(model_id).strip()
         base_llm_base, base_llm_key = llm_base, llm_key
-        vault_pool = "free" if required_plan_for_model(llm_model)["id"] == "free" else "paid"
+        session_cache_key = build_session_cache_key(owner_id, session_id or request_id, f"ta-{agent_mode}")
+        vault_pool = (
+            "free"
+            if required_plan_for_model(llm_model, plan_overrides=live_cat.required_plans)["id"] == "free"
+            else "paid"
+        )
         tried_vault_ids: set[str] = set()
+        failed_domains: set[str] = set()
         active_vault_id: str | None = None
         if self.key_vault is not None:
             try:
-                picked_vault = self.key_vault.pick_key_for_model(llm_model, pool=vault_pool)
+                picked_vault = self.key_vault.pick_key_for_model(
+                    llm_model,
+                    pool=vault_pool,
+                    session_key=session_cache_key,
+                    route_telemetry=GATEWAY_TELEMETRY,
+                )
                 if picked_vault:
                     active_vault_id = str(picked_vault["id"])
                     llm_base = (str(picked_vault.get("baseUrl") or "").strip() or base_llm_base).rstrip("/")
                     llm_key = str(picked_vault["apiKey"])
             except Exception:
                 active_vault_id = None
+        active_domain = _extract_url_host(llm_base)
+        base_gateway_tried = active_vault_id is None
         model_display = (spec.name if spec else spec_name) or llm_model
         gateway_label = "GigaChat" if (not spec or spec.provider == "gigachat") else model_display
         has_images = bool(attachment_images)
@@ -1409,6 +1489,7 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
         headers = {
             "Authorization": f"Bearer {llm_key}",
             "Content-Type": "application/json",
+            "X-Session-ID": session_cache_key,
         }
         intent = detect_command_intent(message, has_files=bool(attachment_text))
         router_tag = (
@@ -1464,30 +1545,32 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
                 ),
                 **artifacts,
             }
+        wt = normalize_work_tools(work_tools, agent_mode)
+        code_mode_on = bool(wt.get("codeMode", True))
         if injection_guarded:
             artifacts["injectionGuarded"] = True
-            tool_schemas = build_openai_tool_schemas(
+            candidate_schemas = build_openai_tool_schemas(
                 agent_mode=agent_mode,
                 allowed_names=("review_submission",),
             )
         elif turn_decision.allowed_tool_names:
-            tool_schemas = build_openai_tool_schemas(
+            candidate_schemas = build_openai_tool_schemas(
                 agent_mode=agent_mode,
                 allowed_names=turn_decision.allowed_tool_names,
             )
         elif is_pure_general_chat:
-            tool_schemas = []
+            candidate_schemas = []
         elif turn_decision.engine == "gemini_decision_1" and not turn_decision.allowed_tool_names:
-            tool_schemas = (
+            candidate_schemas = (
                 build_openai_tool_schemas(agent_mode=agent_mode, allowed_names=("export_pdf",))
                 if _is_pdf_export_query(message)
                 else []
             )
         else:
-            tool_schemas = OPENAI_CHAT_TOOL_SCHEMAS if agent_mode == "chat" else OPENAI_TOOL_SCHEMAS
+            candidate_schemas = OPENAI_CHAT_TOOL_SCHEMAS if agent_mode == "chat" else OPENAI_TOOL_SCHEMAS
         allowed_schema_names = {
             str((t.get("function") or {}).get("name") or "")
-            for t in tool_schemas
+            for t in candidate_schemas
         }
         low_msg = message.lower()
         is_compound_plan_workflow = any(k in low_msg for k in ("план и задание", "подготовь и опубликуй", "план занятия"))
@@ -1504,6 +1587,38 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
             and not (has_images and route.engine != "explicit_command")
         ):
             forced_tool = route.tool
+
+        candidate_allowed_set = frozenset(n for n in allowed_schema_names if n)
+        use_code_mode = bool(
+            code_mode_on
+            and not injection_guarded
+            and not is_pure_general_chat
+            and len(candidate_schemas) >= 2
+        )
+        if use_code_mode:
+            cm_schemas = build_code_mode_openai_schemas(agent_mode=agent_mode)
+            if forced_tool:
+                forced_only = [
+                    t
+                    for t in candidate_schemas
+                    if str((t.get("function") or {}).get("name") or "") == forced_tool
+                ]
+                tool_schemas = forced_only + cm_schemas
+            else:
+                tool_schemas = cm_schemas
+            messages.insert(
+                0,
+                {
+                    "role": "system",
+                    "content": build_code_mode_system_prompt(
+                        agent_mode=agent_mode,
+                        allowed_tools=candidate_allowed_set,
+                        strict_tool_gate=bool(injection_guarded),
+                    ),
+                },
+            )
+        else:
+            tool_schemas = candidate_schemas
 
         eff_reasoning = normalize_reasoning_effort(reasoning_effort, spec) if (spec and spec.thinking_levels) else None
         out_size = getattr(turn_decision, "expected_output_size", "medium")
@@ -1523,6 +1638,7 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
         via_gw = bool(spec and getattr(spec, "via_gateway", False))
         gw_retries = max(0, int(getattr(self.config, "new_api_retry_attempts", 2))) if via_gw else 0
         t_llm_start = time.perf_counter()
+        turn_first_ttft_ms = 0
         acc_usage = {"inp": 0, "cread": 0, "cwrite": 0, "out": 0, "tot": 0}
 
         def _acc_raw_usage(raw_u: Any) -> None:
@@ -1566,6 +1682,7 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
                         "totalTokens": acc_usage["tot"],
                     },
                     duration_ms=max(1, int((time.perf_counter() - t_llm_start) * 1000)),
+                    ttft_ms=max(0, int(turn_first_ttft_ms or 0)),
                     status=status,
                     error_code=error_code,
                 )
@@ -1596,14 +1713,30 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
                     if (loop_idx == 0 and forced_tool)
                     else "auto"
                 )
+                is_gigachat_provider = spec is None or spec.provider == "gigachat"
+                provider_name = spec.provider if spec else None
+                if not is_gigachat_provider:
+                    req_messages, has_cache_markers = apply_anthropic_prompt_cache_markers(
+                        messages,
+                        provider=provider_name,
+                        model=llm_model,
+                    )
+                else:
+                    req_messages, has_cache_markers = messages, False
                 payload: dict[str, Any] = {
                     "model": llm_model,
-                    "messages": messages,
+                    "messages": req_messages,
                     "temperature": 0.25 if is_pure_general_chat else 0.2,
                     "max_tokens": max_out_tokens,
                 }
-                if via_gw:
-                    payload["user"] = f"{owner_id}:{session_id or 'default'}"
+                apply_session_cache_routing(
+                    headers,
+                    payload,
+                    session_key=session_cache_key,
+                    provider=provider_name,
+                    model=llm_model,
+                    via_gateway=via_gw,
+                )
                 if eff_reasoning:
                     payload["reasoning_effort"] = eff_reasoning.lower() if (spec and spec.provider == "gemini") else eff_reasoning
                 if not is_pure_general_chat and tool_schemas:
@@ -1612,7 +1745,6 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
 
                 stream_data_obj: dict[str, Any] | None = None
                 resp: httpx.Response | None = None
-                is_gigachat_provider = spec is None or spec.provider == "gigachat"
                 will_auto_ground_now = bool(
                     loop_idx == 0
                     and _needs_auto_grounding(
@@ -1631,105 +1763,202 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
                     and not will_auto_ground_now
                 )
                 try:
-                    for _vault_attempt in range(4):
+                    t_attempt_loop = time.perf_counter()
+                    for _vault_attempt in range(8):
+                        t_attempt_loop = time.perf_counter()
                         stream_payload: dict[str, Any] | None = None
                         if can_stream_upstream:
                             stream_payload = {**payload, "stream": True}
                             if not is_gigachat_provider:
                                 stream_payload["stream_options"] = {"include_usage": True}
 
-                        for _param_step in range(5):
-                            if can_stream_upstream and stream_payload is not None:
-                                s_resp, s_data, s_live = await self._stream_chat_completions_turn(
-                                    client,
-                                    url=f"{llm_base}/chat/completions",
-                                    headers=headers,
-                                    payload=stream_payload,
-                                    max_retries=gw_retries,
-                                    timeout=llm_timeout,
-                                    allow_live_emit=allow_live_emit,
-                                    need_refusal_guard=bool(is_gigachat_provider and loop_idx == 0 and not has_images),
-                                    on_event=on_event,
-                                )
-                                if s_data is not None:
-                                    stream_data_obj = s_data
-                                    resp = None
-                                    if s_live:
-                                        emitted_live_total = True
+                        try:
+                            for _param_step in range(7):
+                                if can_stream_upstream and stream_payload is not None:
+                                    s_resp, s_data, s_live = await self._stream_chat_completions_turn(
+                                        client,
+                                        url=f"{llm_base}/chat/completions",
+                                        headers=headers,
+                                        payload=stream_payload,
+                                        max_retries=gw_retries,
+                                        timeout=llm_timeout,
+                                        allow_live_emit=allow_live_emit,
+                                        need_refusal_guard=bool(is_gigachat_provider and loop_idx == 0 and not has_images),
+                                        on_event=on_event,
+                                    )
+                                    if s_data is not None:
+                                        stream_data_obj = s_data
+                                        resp = None
+                                        if s_live:
+                                            emitted_live_total = True
+                                        break
+                                    resp = s_resp
+                                    if resp is not None and resp.status_code in (400, 422):
+                                        try:
+                                            err_low = str(resp.text or "")[:400].lower()
+                                        except Exception:
+                                            err_low = ""
+                                        if "reasoning" in err_low and "reasoning_effort" in stream_payload:
+                                            stream_payload.pop("reasoning_effort", None)
+                                            payload.pop("reasoning_effort", None)
+                                            continue
+                                        if "prompt_cache_key" in stream_payload:
+                                            stream_payload.pop("prompt_cache_key", None)
+                                            payload.pop("prompt_cache_key", None)
+                                            continue
+                                        if has_cache_markers:
+                                            plain_msgs = strip_anthropic_prompt_cache_markers(stream_payload["messages"])
+                                            stream_payload["messages"] = plain_msgs
+                                            payload["messages"] = plain_msgs
+                                            has_cache_markers = False
+                                            continue
+                                        if "stream_options" in stream_payload:
+                                            stream_payload.pop("stream_options", None)
+                                            continue
+                                        if isinstance(stream_payload.get("tool_choice"), dict):
+                                            stream_payload["tool_choice"] = "auto"
+                                            payload["tool_choice"] = "auto"
+                                            continue
+                                        if "reasoning_effort" in stream_payload:
+                                            stream_payload.pop("reasoning_effort", None)
+                                            payload.pop("reasoning_effort", None)
+                                            continue
+                                        if has_images and "tools" in stream_payload:
+                                            stream_payload.pop("tools", None)
+                                            stream_payload.pop("tool_choice", None)
+                                            payload.pop("tools", None)
+                                            payload.pop("tool_choice", None)
+                                            continue
                                     break
-                                resp = s_resp
-                                if resp is not None and resp.status_code in (400, 422):
-                                    if "stream_options" in stream_payload:
-                                        stream_payload.pop("stream_options", None)
-                                        continue
-                                    if isinstance(stream_payload.get("tool_choice"), dict):
-                                        stream_payload["tool_choice"] = "auto"
-                                        payload["tool_choice"] = "auto"
-                                        continue
-                                    if "reasoning_effort" in stream_payload:
-                                        stream_payload.pop("reasoning_effort", None)
-                                        payload.pop("reasoning_effort", None)
-                                        continue
-                                    if has_images and "tools" in stream_payload:
-                                        stream_payload.pop("tools", None)
-                                        stream_payload.pop("tool_choice", None)
-                                        payload.pop("tools", None)
-                                        payload.pop("tool_choice", None)
-                                        continue
-                                break
-                            else:
-                                resp = await post_chat_completions_same_model(
-                                    client,
-                                    url=f"{llm_base}/chat/completions",
-                                    headers=headers,
-                                    payload=payload,
-                                    max_retries=gw_retries,
-                                    timeout=llm_timeout,
-                                    telemetry=GATEWAY_TELEMETRY,
+                                else:
+                                    resp = await post_chat_completions_same_model(
+                                        client,
+                                        url=f"{llm_base}/chat/completions",
+                                        headers=headers,
+                                        payload=payload,
+                                        max_retries=gw_retries,
+                                        timeout=llm_timeout,
+                                        telemetry=GATEWAY_TELEMETRY,
+                                        strip_cache_key_on_400=False,
+                                    )
+                                    if resp.status_code in (400, 422):
+                                        try:
+                                            err_low = str(resp.text or "")[:400].lower()
+                                        except Exception:
+                                            err_low = ""
+                                        if "reasoning" in err_low and "reasoning_effort" in payload:
+                                            payload.pop("reasoning_effort", None)
+                                            continue
+                                        if "prompt_cache_key" in payload:
+                                            payload.pop("prompt_cache_key", None)
+                                            continue
+                                        if has_cache_markers:
+                                            payload["messages"] = strip_anthropic_prompt_cache_markers(payload["messages"])
+                                            has_cache_markers = False
+                                            continue
+                                        if isinstance(payload.get("tool_choice"), dict):
+                                            payload["tool_choice"] = "auto"
+                                            continue
+                                        if "reasoning_effort" in payload:
+                                            payload.pop("reasoning_effort", None)
+                                            continue
+                                        if has_images and "tools" in payload:
+                                            payload.pop("tools", None)
+                                            payload.pop("tool_choice", None)
+                                            continue
+                                    break
+                        except (httpx.TimeoutException, httpx.ConnectError, httpx.ReadError, httpx.RemoteProtocolError) as net_exc:
+                            if active_domain:
+                                GATEWAY_TELEMETRY.record_route_outcome(active_domain, ok=False, status_code=None)
+                            if active_vault_id is not None and self.key_vault is not None:
+                                try:
+                                    self.key_vault.record_failure(
+                                        active_vault_id,
+                                        status_code=None,
+                                        error_body=type(net_exc).__name__,
+                                    )
+                                except Exception:
+                                    pass
+                                tried_vault_ids.add(active_vault_id)
+                                if active_domain:
+                                    failed_domains.add(active_domain)
+                                next_vk = self.key_vault.pick_key_for_model(
+                                    llm_model,
+                                    pool=vault_pool,
+                                    exclude_ids=tried_vault_ids,
+                                    session_key=session_cache_key,
+                                    deprioritize_domains=failed_domains,
+                                    route_telemetry=GATEWAY_TELEMETRY,
                                 )
-                                if resp.status_code in (400, 422):
-                                    if isinstance(payload.get("tool_choice"), dict):
-                                        payload["tool_choice"] = "auto"
-                                        continue
-                                    if "reasoning_effort" in payload:
-                                        payload.pop("reasoning_effort", None)
-                                        continue
-                                    if has_images and "tools" in payload:
-                                        payload.pop("tools", None)
-                                        payload.pop("tool_choice", None)
-                                        continue
-                                break
+                                if next_vk:
+                                    active_vault_id = str(next_vk["id"])
+                                    llm_base = (str(next_vk.get("baseUrl") or "").strip() or base_llm_base).rstrip("/")
+                                    llm_key = str(next_vk["apiKey"])
+                                    active_domain = _extract_url_host(llm_base)
+                                    headers["Authorization"] = f"Bearer {llm_key}"
+                                    continue
+                                if not base_gateway_tried and base_llm_key:
+                                    base_gateway_tried = True
+                                    active_vault_id = None
+                                    llm_base, llm_key = base_llm_base, base_llm_key
+                                    active_domain = _extract_url_host(llm_base)
+                                    headers["Authorization"] = f"Bearer {llm_key}"
+                                    continue
+                            raise
 
-                        if stream_data_obj is None and resp is not None and active_vault_id is not None and self.key_vault is not None and resp.status_code in (401, 402, 403, 429):
-                            try:
-                                err_snip = resp.text[:400]
-                            except Exception:
-                                err_snip = ""
-                            try:
-                                self.key_vault.record_failure(
-                                    active_vault_id,
+                        if stream_data_obj is None and resp is not None and resp.status_code in (401, 402, 403, 429, 500, 502, 503, 504):
+                            if active_domain:
+                                GATEWAY_TELEMETRY.record_route_outcome(
+                                    active_domain,
+                                    ok=False,
                                     status_code=resp.status_code,
-                                    error_body=err_snip,
                                 )
-                            except Exception:
-                                pass
-                            tried_vault_ids.add(active_vault_id)
-                            next_vk = self.key_vault.pick_key_for_model(
-                                llm_model,
-                                pool=vault_pool,
-                                exclude_ids=tried_vault_ids,
-                            )
-                            if next_vk:
-                                active_vault_id = str(next_vk["id"])
-                                llm_base = (str(next_vk.get("baseUrl") or "").strip() or base_llm_base).rstrip("/")
-                                llm_key = str(next_vk["apiKey"])
-                                headers["Authorization"] = f"Bearer {llm_key}"
-                                continue
-                            if base_llm_key:
-                                active_vault_id = None
-                                llm_base, llm_key = base_llm_base, base_llm_key
-                                headers["Authorization"] = f"Bearer {llm_key}"
-                                continue
+                            if active_vault_id is not None and self.key_vault is not None:
+                                try:
+                                    err_snip = resp.text[:400]
+                                except Exception:
+                                    err_snip = ""
+                                try:
+                                    self.key_vault.record_failure(
+                                        active_vault_id,
+                                        status_code=resp.status_code,
+                                        error_body=err_snip,
+                                        retry_after_sec=_parse_retry_after_sec(resp.headers, cap_sec=300.0),
+                                    )
+                                except Exception:
+                                    pass
+                                tried_vault_ids.add(active_vault_id)
+                                if active_domain:
+                                    failed_domains.add(active_domain)
+                                next_vk = self.key_vault.pick_key_for_model(
+                                    llm_model,
+                                    pool=vault_pool,
+                                    exclude_ids=tried_vault_ids,
+                                    session_key=session_cache_key,
+                                    deprioritize_domains=failed_domains,
+                                    route_telemetry=GATEWAY_TELEMETRY,
+                                )
+                                if next_vk:
+                                    active_vault_id = str(next_vk["id"])
+                                    llm_base = (str(next_vk.get("baseUrl") or "").strip() or base_llm_base).rstrip("/")
+                                    llm_key = str(next_vk["apiKey"])
+                                    active_domain = _extract_url_host(llm_base)
+                                    headers["Authorization"] = f"Bearer {llm_key}"
+                                    continue
+                                if not base_gateway_tried and base_llm_key:
+                                    base_gateway_tried = True
+                                    active_vault_id = None
+                                    llm_base, llm_key = base_llm_base, base_llm_key
+                                    active_domain = _extract_url_host(llm_base)
+                                    headers["Authorization"] = f"Bearer {llm_key}"
+                                    continue
+                        elif stream_data_obj is None and resp is not None and resp.status_code >= 400:
+                            if active_domain:
+                                GATEWAY_TELEMETRY.record_route_outcome(
+                                    active_domain,
+                                    ok=False,
+                                    status_code=resp.status_code,
+                                )
                         break
                 except httpx.TimeoutException:
                     if self._http_transport is None:
@@ -1872,6 +2101,20 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
                             **artifacts,
                         }
 
+                turn_ttft_ms = (
+                    max(0, int(stream_data_obj.get("_ttftMs") or 0))
+                    if stream_data_obj is not None
+                    else max(1, int((time.perf_counter() - t_attempt_loop) * 1000))
+                )
+                if turn_ttft_ms > 0 and turn_first_ttft_ms <= 0:
+                    turn_first_ttft_ms = turn_ttft_ms
+                if active_domain:
+                    GATEWAY_TELEMETRY.record_route_outcome(
+                        active_domain,
+                        ok=True,
+                        ttft_ms=float(turn_ttft_ms) if turn_ttft_ms > 0 else None,
+                        status_code=200,
+                    )
                 if active_vault_id is not None and self.key_vault is not None:
                     try:
                         self.key_vault.record_success(active_vault_id)
@@ -1961,17 +2204,29 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
                                     ),
                                 }
                             ]
+                            grounded_payload: dict[str, Any] = {
+                                "model": llm_model,
+                                "messages": grounded_messages,
+                                "temperature": 0.1,
+                                "max_tokens": 1600,
+                            }
+                            apply_session_cache_routing(
+                                headers,
+                                grounded_payload,
+                                session_key=session_cache_key,
+                                provider=provider_name,
+                                model=llm_model,
+                                via_gateway=via_gw,
+                            )
                             try:
-                                g_resp = await client.post(
-                                    f"{llm_base}/chat/completions",
+                                g_resp = await post_chat_completions_same_model(
+                                    client,
+                                    url=f"{llm_base}/chat/completions",
                                     headers=headers,
-                                    json={
-                                        "model": llm_model,
-                                        "messages": grounded_messages,
-                                        "temperature": 0.1,
-                                        "max_tokens": 1600,
-                                    },
+                                    payload=grounded_payload,
+                                    max_retries=1,
                                     timeout=llm_timeout,
+                                    telemetry=GATEWAY_TELEMETRY,
                                 )
                                 if g_resp.status_code == 200:
                                     g_data = g_resp.json()
@@ -2009,17 +2264,29 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
                             *sanitized_hist,
                             {"role": "user", "content": message},
                         ]
+                        retry_payload: dict[str, Any] = {
+                            "model": llm_model,
+                            "messages": retry_msgs,
+                            "temperature": 0.3,
+                            "max_tokens": 1600,
+                        }
+                        apply_session_cache_routing(
+                            headers,
+                            retry_payload,
+                            session_key=session_cache_key,
+                            provider=provider_name,
+                            model=llm_model,
+                            via_gateway=via_gw,
+                        )
                         try:
-                            r_resp = await client.post(
-                                f"{llm_base}/chat/completions",
+                            r_resp = await post_chat_completions_same_model(
+                                client,
+                                url=f"{llm_base}/chat/completions",
                                 headers=headers,
-                                json={
-                                    "model": llm_model,
-                                    "messages": retry_msgs,
-                                    "temperature": 0.3,
-                                    "max_tokens": 1600,
-                                },
+                                payload=retry_payload,
+                                max_retries=1,
                                 timeout=llm_timeout,
+                                telemetry=GATEWAY_TELEMETRY,
                             )
                             if r_resp.status_code == 200:
                                 r_data = r_resp.json()
@@ -2077,31 +2344,113 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
                         args=parsed_args,
                         status="running",
                     )
-                    if tname == "prepare_assignment_proposal":
-                        parsed_args = await self.maybe_expand_assignment_args(
+                    if tname == "search_tools":
+                        artifacts["codeModeUsed"] = True
+                        res = search_code_mode_tools(
+                            query=str(parsed_args.get("query") or ""),
+                            category=str(parsed_args.get("category") or ""),
+                            agent_mode=agent_mode,
+                            allowed_tools=candidate_allowed_set or None,
+                            strict_tool_gate=bool(injection_guarded),
+                            include_resources=True,
+                        )
+                    elif tname == "execute_code":
+                        artifacts["codeModeUsed"] = True
+
+                        def _inner_code_exec(inner_name: str, inner_args: dict[str, Any]) -> dict[str, Any]:
+                            inner_step_id = f"cm-{uuid.uuid4().hex[:8]}"
+                            inner_t0 = time.monotonic()
+                            self._emit_tool_step(
+                                on_event,
+                                step_id=inner_step_id,
+                                tname=inner_name,
+                                args=inner_args,
+                                status="running",
+                            )
+                            eff_inner = dict(inner_args or {})
+                            if inner_name == "prepare_assignment_proposal":
+                                try:
+                                    eff_inner = asyncio.run(
+                                        self.maybe_expand_assignment_args(
+                                            eff_inner,
+                                            owner_id=owner_id,
+                                            message=message,
+                                            model_id=model_id,
+                                            force_local=False,
+                                            on_event=on_event,
+                                        )
+                                    )
+                                except Exception:
+                                    pass
+                            inner_res = self.execute_enriched_tool(
+                                inner_name,
+                                eff_inner,
+                                owner_id=owner_id,
+                                message=message,
+                                selected_course=selected_course,
+                                active_draft_id=active_draft_id,
+                                agent_mode=agent_mode,
+                                session_memory=session_memory,
+                                request_id=request_id,
+                                trace_id=trace_id,
+                                now_date=now_dt.date(),
+                                project_context=project_context,
+                                attachment_text=attachment_text,
+                                attachment_filename=attachment_filename,
+                                artifacts=artifacts,
+                            )
+                            inner_dur = max(1, int(round((time.monotonic() - inner_t0) * 1000)))
+                            inner_st = "done" if (not isinstance(inner_res, dict) or inner_res.get("ok", True)) else "error"
+                            self._emit_tool_step(
+                                on_event,
+                                step_id=inner_step_id,
+                                tname=inner_name,
+                                args=inner_args,
+                                status=inner_st,
+                                result=inner_res if isinstance(inner_res, dict) else None,
+                                duration_ms=inner_dur,
+                            )
+                            return inner_res
+
+                        res = await asyncio.to_thread(
+                            execute_code_mode_script,
+                            code=str(parsed_args.get("code") or ""),
+                            tool_caller=_inner_code_exec,
+                            agent_mode=agent_mode,
+                            allowed_tools=candidate_allowed_set or None,
+                            strict_tool_gate=bool(injection_guarded),
+                            store=self.tools.store,
+                            owner_id=owner_id,
+                            request_id=request_id,
+                            trace_id=trace_id,
+                            artifacts=artifacts,
+                        )
+                    else:
+                        if tname == "prepare_assignment_proposal":
+                            parsed_args = await self.maybe_expand_assignment_args(
+                                parsed_args,
+                                owner_id=owner_id,
+                                message=message,
+                                model_id=model_id,
+                                force_local=False,
+                                on_event=on_event,
+                            )
+                        res = self.execute_enriched_tool(
+                            tname,
                             parsed_args,
                             owner_id=owner_id,
                             message=message,
-                            model_id=model_id,
-                            force_local=False,
-                            on_event=on_event,
+                            selected_course=selected_course,
+                            active_draft_id=active_draft_id,
+                            agent_mode=agent_mode,
+                            session_memory=session_memory,
+                            request_id=request_id,
+                            trace_id=trace_id,
+                            now_date=now_dt.date(),
+                            attachment_text=attachment_text,
+                            attachment_filename=attachment_filename,
+                            artifacts=artifacts,
                         )
-                    res = self.execute_enriched_tool(
-                        tname,
-                        parsed_args,
-                        owner_id=owner_id,
-                        message=message,
-                        selected_course=selected_course,
-                        active_draft_id=active_draft_id,
-                        agent_mode=agent_mode,
-                        session_memory=session_memory,
-                        request_id=request_id,
-                        trace_id=trace_id,
-                        now_date=now_dt.date(),
-                        attachment_text=attachment_text,
-                        attachment_filename=attachment_filename,
-                        artifacts=artifacts,
-                    )
                     dur_step = max(1, int(round((time.monotonic() - t0_step) * 1000)))
                     st_step = "done" if (not isinstance(res, dict) or res.get("ok", True)) else "error"
                     self._emit_tool_step(
@@ -2114,7 +2463,9 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
                         duration_ms=dur_step,
                     )
                     tool_payload: Any = res
-                    if tname == "prepare_assignment_proposal":
+                    if tname in {"search_tools", "execute_code"}:
+                        tool_payload = res
+                    elif tname == "prepare_assignment_proposal":
                         from .dsh_mcp_bridge import _compact_tool_result_for_llm
                         tool_payload = _compact_tool_result_for_llm(res)
                     else:

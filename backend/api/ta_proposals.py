@@ -522,5 +522,5 @@ def register_proposal_routes(router: APIRouter, settings: Settings) -> None:
                 room="аудитория А-101",
                 owner_id=owner_id,
             )
-        return _build_state_payload(store, cfg, owner_id, scope, user_info, dsh_worker=_dsh_worker(request, settings), settings=settings)
+        return _build_state_payload(store, cfg, owner_id, scope, user_info, dsh_worker=_dsh_worker(request, settings), settings=settings, request=request)
 

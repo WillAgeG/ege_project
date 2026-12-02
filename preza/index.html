@@ -1,0 +1,1650 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Вектор · Передовые ИИ-модели и репетиторы по твоей цене</title>
+  <link rel="icon" href="assets/vektor-logo-dark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="vendor/reveal.min.css">
+  <link rel="stylesheet" href="styles/deck.css">
+</head>
+<body data-slide-theme="dark">
+  <div class="reveal">
+    <div class="slides">
+
+      <!-- =====================================================
+           SLIDE 1: ТИТУЛЬНИК КАК НА РЕАЛЬНОМ ЛЕНДИНГЕ ВЕКТОРА
+           ===================================================== -->
+      <section id="slide-hero" data-slide-theme="dark">
+        <div class="slide-surface slide-surface--hero-dark">
+
+          <header class="topbar topbar--dark">
+            <div class="brand-lockup">
+              <img class="brand-logo" src="assets/vektor-logo-dark.svg" alt="Вектор">
+              <span class="brand-name">Вектор</span>
+            </div>
+          </header>
+
+          <div class="landing-hero-grid">
+            <div class="hero-float-card is-c1" style="--float-dur: 9s; --float-delay: 0s; --fx: 1;" aria-hidden="true">
+              <div class="hero-float-drift">
+                <img class="hero-float-photo" src="assets/hero-tutor-student.jpg" alt="" loading="eager" decoding="async">
+              </div>
+            </div>
+
+            <div class="hero-float-card is-c2" style="--float-dur: 12s; --float-delay: -1.8s; --fx: -1;" aria-hidden="true">
+              <div class="hero-float-drift">
+                <img class="hero-float-photo" src="assets/hero-book-pages.jpg" alt="" loading="eager" decoding="async">
+              </div>
+            </div>
+
+            <div class="hero-float-card is-c3" style="--float-dur: 10.5s; --float-delay: -3.4s; --fx: 1;" aria-hidden="true">
+              <div class="hero-float-drift">
+                <img class="hero-float-photo" src="assets/hero-study-notes.jpg" alt="" loading="eager" decoding="async">
+              </div>
+            </div>
+
+            <div class="hero-float-card is-c4" style="--float-dur: 13s; --float-delay: -5.1s; --fx: -1;" aria-hidden="true">
+              <div class="hero-float-drift">
+                <img class="hero-float-photo" src="assets/hero-ai-models.jpg" alt="" loading="eager" decoding="async">
+              </div>
+            </div>
+
+            <div class="hero-banner-top">
+              <h1 class="hero-banner-h1">Передовые ИИ&#8209;модели и репетиторы по твоей цене</h1>
+              <p class="hero-banner-sub">В Claude Opus 5.5, Fable 5.2 и GPT-6 Astra лимитов больше, чем в ChatGPT и Claude — плюс репетиторы до 30% дешевле рынка, без VPN и с оплатой СБП</p>
+              <div class="hero-banner-ctas">
+                <a class="hero-cta-primary" href="https://vektorpro.tech/teacher-agent" target="_blank" rel="noopener noreferrer">Открыть ИИ-модели</a>
+              </div>
+            </div>
+
+            <div class="hero-banner-foot">
+              <div class="hero-banner-kpis" aria-label="Ключевые показатели платформы">
+                <div class="hero-banner-kpi">
+                  <b>Лимиты больше</b>
+                  <span>чем в подписке за 20$ ChatGPT</span>
+                </div>
+                <div class="hero-banner-kpi">
+                  <b id="hero-kpi-discount" data-countup="30">−30%</b>
+                  <span>репетиторы ниже рынка</span>
+                </div>
+                <div class="hero-banner-kpi">
+                  <b>Без VPN</b>
+                  <span>ChatGPT, Claude, Gemini, GigaChat</span>
+                </div>
+              </div>
+              <p class="hero-banner-note">Claude Opus 5.5, Claude Fable 5.2, GPT-6 Astra, DeepSeek V4 Pro и живые репетиторы в одном кабинете · оплата по СБП</p>
+            </div>
+          </div>
+
+        </div>
+
+        <aside class="notes">
+          Слайд 1: Вектор — не просто учебный чат или обёртка, а единая платформа в РФ без VPN: передовые ИИ-модели (Claude Opus 5.5, Fable 5.2, GPT-6 Astra, DeepSeek V4 Pro, GigaChat 3) с лимитами выше ChatGPT Plus + маркетплейс репетиторов до 30% дешевле рынка и с оплатой по СБП.
+        </aside>
+      </section>
+
+      <!-- =====================================================
+           SLIDE 2: ЖИВОЙ ЧАТ С ВЫБОРОМ МОДЕЛЕЙ (CLAUDE / GIGACHAT / GEMINI / CHATGPT)
+           ===================================================== -->
+      <section id="slide-chat" data-slide-theme="light">
+        <div class="slide-surface slide-surface--sc">
+
+          <header class="topbar topbar--light">
+            <div class="brand-lockup">
+              <img class="brand-logo" src="assets/vektor-logo.svg" alt="Вектор">
+              <span class="brand-name">Вектор</span>
+            </div>
+          </header>
+
+          <div class="sc-head">
+            <h2 class="sc-title">Один чат — <span class="sc-accent">все передовые ИИ&#8209;модели</span></h2>
+            <p class="sc-sub">Переключай Claude, GigaChat, Gemini и ChatGPT прямо в одном диалоге — работает в РФ без VPN.</p>
+          </div>
+
+          <div class="chat-app" id="chat-app" data-stage="typing">
+
+            <!-- Left Model Selector Sidebar -->
+            <aside class="chat-side" aria-label="Доступные модели">
+              <div class="chat-side-head">
+                <div class="chat-side-title">Модели в одном окне</div>
+                <div class="chat-side-sub">Без VPN · единый контекст</div>
+              </div>
+
+              <div class="chat-model-list" role="tablist" aria-label="Переключатель моделей">
+                <button type="button" class="chat-model is-active" data-model="gigachat">
+                  <img class="chat-model-logo" src="assets/logo-gigachat.png" alt="GigaChat">
+                  <div class="chat-model-info">
+                    <span class="chat-model-name">GigaChat</span>
+                    <span class="chat-model-sub">GigaChat 3 · РФ</span>
+                  </div>
+                  <span class="chat-model-pill is-free">0 ₽</span>
+                </button>
+
+                <button type="button" class="chat-model" data-model="claude">
+                  <img class="chat-model-logo" src="assets/logo-claude.svg" alt="Claude">
+                  <div class="chat-model-info">
+                    <span class="chat-model-name">Claude</span>
+                    <span class="chat-model-sub">Opus 5.5 · Fable 5.2</span>
+                  </div>
+                  <span class="chat-model-pill">Топ&#8209;логика</span>
+                </button>
+
+                <button type="button" class="chat-model" data-model="gemini">
+                  <img class="chat-model-logo" src="assets/logo-gemini.svg" alt="Gemini">
+                  <div class="chat-model-info">
+                    <span class="chat-model-name">Gemini</span>
+                    <span class="chat-model-sub">Gemini 3.6 Flash</span>
+                  </div>
+                  <span class="chat-model-pill">Быстрый</span>
+                </button>
+
+                <button type="button" class="chat-model" data-model="chatgpt">
+                  <img class="chat-model-logo" src="assets/logo-openai.svg" alt="ChatGPT">
+                  <div class="chat-model-info">
+                    <span class="chat-model-name">ChatGPT</span>
+                    <span class="chat-model-sub">GPT&#8209;6 Astra · Sol</span>
+                  </div>
+                  <span class="chat-model-pill">Универсал</span>
+                </button>
+              </div>
+
+              <div class="chat-side-foot">
+                <span class="chat-side-dot" aria-hidden="true"></span>
+                <span>Голос · Фото · Файлы · без VPN</span>
+              </div>
+            </aside>
+
+            <!-- Right Live Chat Workspace -->
+            <div class="chat-main">
+              <div class="chat-main-head">
+                <div class="chat-active-badge">
+                  <img class="chat-head-logo" id="chat-head-logo" src="assets/logo-gigachat.png" alt="">
+                  <span class="chat-head-name" id="chat-head-name">GigaChat · GigaChat 3</span>
+                  <span class="chat-online-pill">
+                    <span class="chat-online-dot" aria-hidden="true"></span>
+                    <span>Онлайн · без VPN</span>
+                  </span>
+                </div>
+                <span class="chat-ctx-pill">Единый контекст чата</span>
+              </div>
+
+              <div class="chat-feed">
+
+                <!-- Stage 2.0: Welcome State While Prompt Types -->
+                <div class="chat-welcome">
+                  <div class="chat-welcome-badge">
+                    <img class="chat-welcome-logo" src="assets/vektor-logo.svg" alt="" aria-hidden="true">
+                  </div>
+                  <h3 class="chat-welcome-title">Чем помочь сегодня?</h3>
+                  <div class="chat-quick-prompts">
+                    <span class="chat-qp-pill">Какие дела сегодня?</span>
+                    <span class="chat-qp-pill">Подготовить практику</span>
+                    <span class="chat-qp-pill">Проверить сдачи</span>
+                  </div>
+                </div>
+
+                <!-- Stages 2.1 & 2.2: User Prompt + GigaChat Schedule Reply + Claude Switch -->
+                <div class="chat-thread">
+                  <div class="chat-user-row">
+                    <div class="chat-msg-user">Какие дела у меня сегодня?</div>
+                  </div>
+
+                  <div class="chat-msg-ai" id="chat-reply-1">
+                    <div class="chat-ai-head">
+                      <img class="chat-ai-logo" src="assets/logo-gigachat.png" alt="">
+                      <span class="chat-ai-name">GigaChat · GigaChat 3</span>
+                      <span class="chat-ai-tag is-free">0 ₽ · РФ</span>
+                    </div>
+                    <p class="chat-ai-text">На сегодня у вас 2 пары и 1 дедлайн по расписанию:</p>
+                    <div class="chat-sched-mini">
+                      <div class="chat-sched-card">
+                        <span class="chat-sched-time">09:30</span>
+                        <span class="chat-sched-name">Базы данных · ИС&#8209;21</span>
+                        <span class="chat-sched-meta">Ауд. 312 · через 20 мин</span>
+                      </div>
+                      <div class="chat-sched-card">
+                        <span class="chat-sched-time">11:20</span>
+                        <span class="chat-sched-name">SQL JOIN · Практика</span>
+                        <span class="chat-sched-meta">Группа ПМ&#8209;22 · ауд. 204</span>
+                      </div>
+                      <div class="chat-sched-card">
+                        <span class="chat-sched-time is-cron">18:00</span>
+                        <span class="chat-sched-name">Проверка .sql сдач</span>
+                        <span class="chat-sched-meta">Дедлайн ДЗ · автосводка</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="chat-switch-block" id="chat-reply-2">
+                    <div class="chat-switch-divider">
+                      <span class="chat-switch-line" aria-hidden="true"></span>
+                      <span class="chat-switch-badge">Переключили модель на Claude (Opus 5.5) · контекст сохранён</span>
+                      <span class="chat-switch-line" aria-hidden="true"></span>
+                    </div>
+
+                    <div class="chat-user-row">
+                      <div class="chat-msg-user">Подготовь план практики к паре в 11:20 и черновик ДЗ</div>
+                    </div>
+
+                    <div class="chat-msg-ai chat-msg-ai--compact">
+                      <div class="chat-ai-head">
+                        <img class="chat-ai-logo" src="assets/logo-claude.svg" alt="">
+                        <span class="chat-ai-name">Claude · Opus 5.5</span>
+                        <span class="chat-ai-tag">Топ&#8209;логика</span>
+                      </div>
+                      <p class="chat-ai-text">Готово — собрал план практики по SQL JOIN для ПМ&#8209;22 и 3 задачи в черновик ДЗ.</p>
+                      <div class="chat-all-models-strip">
+                        <div class="chat-mini-logos" aria-hidden="true">
+                          <img src="assets/logo-gigachat.png" alt="">
+                          <img src="assets/logo-claude.svg" alt="">
+                          <img src="assets/logo-gemini.svg" alt="">
+                          <img src="assets/logo-openai.svg" alt="">
+                        </div>
+                        <span>GigaChat · Claude · Gemini · ChatGPT — без потери истории</span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+              </div>
+
+              <!-- Realistic Chat Composer -->
+              <div class="chat-composer">
+                <div class="chat-input-line" id="chat-input-line">
+                  <span id="chat-typed-text"></span><span class="chat-caret" aria-hidden="true"></span>
+                </div>
+                <div class="chat-composer-bar">
+                  <div class="chat-comp-left">
+                    <span class="chat-comp-model-pill">
+                      <img id="chat-comp-logo" src="assets/logo-gigachat.png" alt="">
+                      <span id="chat-comp-model">GigaChat · GigaChat 3</span>
+                    </span>
+                    <span class="chat-comp-tool" aria-hidden="true">
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+                    </span>
+                    <span class="chat-comp-tool" aria-hidden="true">
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/></svg>
+                    </span>
+                  </div>
+                  <button type="button" class="chat-send-btn" id="chat-send-btn" aria-label="Отправить">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <span class="clicker-step fragment" data-chat-step="sent" aria-hidden="true"></span>
+            <span class="clicker-step fragment" data-chat-step="switched" aria-hidden="true"></span>
+          </div>
+
+        </div>
+
+        <aside class="notes">
+          Слайд 2: Живой интерфейс чата Вектора. Слева пользователь выбирает любую из 4 линеек моделей — GigaChat (бесплатный 0 ₽ в РФ), Claude, Gemini или ChatGPT — и пишет обычный запрос про расписание: «Какие дела у меня сегодня?». По 1-му клику получаем сводку пар и дедлайна от GigaChat 3, по 2-му клику прямо в том же диалоге переключаем модель на Claude (Opus 5.5), человек задаёт следующий вопрос по этой же паре («Подготовь план практики к паре в 11:20 и черновик ДЗ») и Claude отвечает с сохранением контекста.
+        </aside>
+      </section>
+
+      <!-- =====================================================
+           SLIDE 3: ПРЕМИАЛЬНАЯ ТАБЛИЦА-СРАВНЕНИЕ С ПЬЕДЕСТАЛОМ
+           ===================================================== -->
+      <section id="slide-compare" data-slide-theme="light">
+        <div class="slide-surface slide-surface--s2">
+
+          <header class="topbar topbar--light">
+            <div class="brand-lockup">
+              <img class="brand-logo" src="assets/vektor-logo.svg" alt="Вектор">
+              <span class="brand-name">Вектор</span>
+            </div>
+          </header>
+
+          <div class="s2-head">
+            <div class="s2-head-copy">
+              <h2 class="s2-title">Почему у Вектора <span class="s2-accent-grad">нет аналогов</span></h2>
+              <p class="s2-sub">Честное сравнение с ChatGPT, Claude и Stepik по шести главным критериям.</p>
+            </div>
+          </div>
+
+          <div class="s2-stage" id="s2-stage">
+            <div class="tbl-deck" role="table" aria-label="Сравнение Вектора с ChatGPT, Claude и Stepik">
+
+              <!-- Left Frosted White Sheet (4 columns, zero vertical gridlines) -->
+              <div class="tbl-left">
+                <div class="tbl-row tbl-row--head" role="row">
+                  <div class="tbl-head-cell tbl-head-cell--crit" role="columnheader">
+                    <span class="tbl-head-title">Критерий</span>
+                    <span class="tbl-head-sub">Что важно каждый день</span>
+                  </div>
+
+                  <div class="tbl-head-cell" data-col="competitor" role="columnheader">
+                    <div class="tbl-col-head">
+                      <img class="tbl-provider-logo" src="assets/logo-openai.svg" alt="OpenAI">
+                      <span class="tbl-col-name">ChatGPT</span>
+                    </div>
+                    <span class="tbl-head-sub">OpenAI · от $20/мес</span>
+                  </div>
+
+                  <div class="tbl-head-cell" data-col="competitor" role="columnheader">
+                    <div class="tbl-col-head">
+                      <img class="tbl-provider-logo" src="assets/logo-claude.svg" alt="Claude">
+                      <span class="tbl-col-name">Claude</span>
+                    </div>
+                    <span class="tbl-head-sub">Anthropic · от $20/мес</span>
+                  </div>
+
+                  <div class="tbl-head-cell" data-col="competitor" role="columnheader">
+                    <div class="tbl-col-head">
+                      <img class="tbl-provider-logo tbl-provider-logo--stepik" src="assets/logo-stepik.png" alt="Stepik">
+                      <span class="tbl-col-name">Stepik</span>
+                    </div>
+                    <span class="tbl-head-sub">Онлайн&#8209;курсы · РФ</span>
+                  </div>
+                </div>
+
+                <!-- Row 1: Работает в РФ без VPN -->
+                <div class="tbl-row tbl-row--body" role="row">
+                  <div class="tbl-cell tbl-cell--crit" role="rowheader">
+                    <span class="tbl-crit-title">Работает в РФ без VPN</span>
+                    <span class="tbl-crit-sub">Оплата СБП 0% и картой МИР</span>
+                  </div>
+                  <div class="tbl-cell" data-col="competitor" role="cell">
+                    <span class="tbl-status is-block">
+                      <span class="tbl-mark is-block" aria-hidden="true">✕</span>
+                      <span class="tbl-txt">VPN и иностр. карта</span>
+                    </span>
+                  </div>
+                  <div class="tbl-cell" data-col="competitor" role="cell">
+                    <span class="tbl-status is-block">
+                      <span class="tbl-mark is-block" aria-hidden="true">✕</span>
+                      <span class="tbl-txt">Бан РФ · VPN и карта</span>
+                    </span>
+                  </div>
+                  <div class="tbl-cell" data-col="competitor" role="cell">
+                    <span class="tbl-status is-yes">
+                      <span class="tbl-mark is-yes" aria-hidden="true">✓</span>
+                      <span class="tbl-txt">РФ · карты РФ</span>
+                    </span>
+                  </div>
+                </div>
+
+                <!-- Row 2: Все передовые ИИ-модели -->
+                <div class="tbl-row tbl-row--body" role="row">
+                  <div class="tbl-cell tbl-cell--crit" role="rowheader">
+                    <span class="tbl-crit-title">Все передовые ИИ&#8209;модели</span>
+                    <span class="tbl-crit-sub">Opus, Fable, GPT&#8209;6, DeepSeek, GigaChat</span>
+                  </div>
+                  <div class="tbl-cell" data-col="competitor" role="cell">
+                    <span class="tbl-status is-no">
+                      <span class="tbl-mark is-no" aria-hidden="true">✕</span>
+                      <span class="tbl-txt">Только OpenAI</span>
+                    </span>
+                  </div>
+                  <div class="tbl-cell" data-col="competitor" role="cell">
+                    <span class="tbl-status is-no">
+                      <span class="tbl-mark is-no" aria-hidden="true">✕</span>
+                      <span class="tbl-txt">Только Anthropic</span>
+                    </span>
+                  </div>
+                  <div class="tbl-cell" data-col="competitor" role="cell">
+                    <span class="tbl-status is-no">
+                      <span class="tbl-mark is-no" aria-hidden="true">✕</span>
+                      <span class="tbl-txt">Нет передовых ИИ</span>
+                    </span>
+                  </div>
+                </div>
+
+                <!-- Row 3: Больше общения за нашу цену -->
+                <div class="tbl-row tbl-row--body" role="row">
+                  <div class="tbl-cell tbl-cell--crit" role="rowheader">
+                    <span class="tbl-crit-title">Больше общения за нашу цену</span>
+                    <span class="tbl-crit-sub">Передовые технологии и умный кэш</span>
+                  </div>
+                  <div class="tbl-cell" data-col="competitor" role="cell">
+                    <span class="tbl-status is-no">
+                      <span class="tbl-mark is-no" aria-hidden="true">✕</span>
+                      <span class="tbl-txt">Жёсткий лимит за&nbsp;$20</span>
+                    </span>
+                  </div>
+                  <div class="tbl-cell" data-col="competitor" role="cell">
+                    <span class="tbl-status is-no">
+                      <span class="tbl-mark is-no" aria-hidden="true">✕</span>
+                      <span class="tbl-txt">Жёсткий лимит за&nbsp;$20</span>
+                    </span>
+                  </div>
+                  <div class="tbl-cell" data-col="competitor" role="cell">
+                    <span class="tbl-status is-no">
+                      <span class="tbl-mark is-no" aria-hidden="true">—</span>
+                      <span class="tbl-txt">Нет ИИ&#8209;чата</span>
+                    </span>
+                  </div>
+                </div>
+
+                <!-- Row 4: Курсы + реальные люди -->
+                <div class="tbl-row tbl-row--body" role="row">
+                  <div class="tbl-cell tbl-cell--crit" role="rowheader">
+                    <span class="tbl-crit-title">Курсы + реальные люди</span>
+                    <span class="tbl-crit-sub">С живым наставником проще учиться</span>
+                  </div>
+                  <div class="tbl-cell" data-col="competitor" role="cell">
+                    <span class="tbl-status is-no">
+                      <span class="tbl-mark is-no" aria-hidden="true">✕</span>
+                      <span class="tbl-txt">Нет курсов и людей</span>
+                    </span>
+                  </div>
+                  <div class="tbl-cell" data-col="competitor" role="cell">
+                    <span class="tbl-status is-no">
+                      <span class="tbl-mark is-no" aria-hidden="true">✕</span>
+                      <span class="tbl-txt">Нет курсов и людей</span>
+                    </span>
+                  </div>
+                  <div class="tbl-cell" data-col="competitor" role="cell">
+                    <span class="tbl-status is-partial">
+                      <span class="tbl-mark is-partial" aria-hidden="true">◐</span>
+                      <span class="tbl-txt">Только записи курсов</span>
+                    </span>
+                  </div>
+                </div>
+
+                <!-- Row 5: Стабильнее ChatGPT и Claude -->
+                <div class="tbl-row tbl-row--body" role="row">
+                  <div class="tbl-cell tbl-cell--crit" role="rowheader">
+                    <span class="tbl-crit-title">Стабильнее ChatGPT и Claude</span>
+                    <span class="tbl-crit-sub">Бесшовное переключение серверов</span>
+                  </div>
+                  <div class="tbl-cell" data-col="competitor" role="cell">
+                    <span class="tbl-status is-block">
+                      <span class="tbl-mark is-block" aria-hidden="true">✕</span>
+                      <span class="tbl-txt">Падения и очереди</span>
+                    </span>
+                  </div>
+                  <div class="tbl-cell" data-col="competitor" role="cell">
+                    <span class="tbl-status is-block">
+                      <span class="tbl-mark is-block" aria-hidden="true">✕</span>
+                      <span class="tbl-txt">Падения и лимиты</span>
+                    </span>
+                  </div>
+                  <div class="tbl-cell" data-col="competitor" role="cell">
+                    <span class="tbl-status is-yes">
+                      <span class="tbl-mark is-yes" aria-hidden="true">✓</span>
+                      <span class="tbl-txt">Стабильный сайт</span>
+                    </span>
+                  </div>
+                </div>
+
+                <!-- Row 6: Поддержка, которая решает -->
+                <div class="tbl-row tbl-row--body" role="row">
+                  <div class="tbl-cell tbl-cell--crit" role="rowheader">
+                    <span class="tbl-crit-title">Поддержка, которая решает</span>
+                    <span class="tbl-crit-sub">Быстро, по делу и до результата</span>
+                  </div>
+                  <div class="tbl-cell" data-col="competitor" role="cell">
+                    <span class="tbl-status is-no">
+                      <span class="tbl-mark is-no" aria-hidden="true">✕</span>
+                      <span class="tbl-txt">Шаблонные боты</span>
+                    </span>
+                  </div>
+                  <div class="tbl-cell" data-col="competitor" role="cell">
+                    <span class="tbl-status is-no">
+                      <span class="tbl-mark is-no" aria-hidden="true">✕</span>
+                      <span class="tbl-txt">Тикеты на англ.</span>
+                    </span>
+                  </div>
+                  <div class="tbl-cell" data-col="competitor" role="cell">
+                    <span class="tbl-status is-partial">
+                      <span class="tbl-mark is-partial" aria-hidden="true">◐</span>
+                      <span class="tbl-txt">Базовые тикеты</span>
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Right Raised Cobalt Vektor Pedestal -->
+              <div class="tbl-pillar" data-col="vektor" role="rowgroup">
+                <div class="tbl-pillar-head" role="columnheader">
+                  <div class="tbl-pillar-top">
+                    <div class="tbl-pillar-brand">
+                      <span class="tbl-pillar-logo-box">
+                        <img class="tbl-pillar-logo" src="assets/vektor-logo.svg" alt="" aria-hidden="true">
+                      </span>
+                      <span class="tbl-pillar-name">Вектор</span>
+                    </div>
+                    <span class="tbl-pillar-pill">6 из 6</span>
+                  </div>
+                  <span class="tbl-pillar-sub">От 0 ₽ · всё в одном</span>
+                </div>
+
+                <div class="tbl-pillar-cell" role="cell">
+                  <span class="tbl-pillar-check" aria-hidden="true">✓</span>
+                  <span class="tbl-pillar-txt">Без VPN · СБП 0% и МИР</span>
+                </div>
+
+                <div class="tbl-pillar-cell" role="cell">
+                  <span class="tbl-pillar-check" aria-hidden="true">✓</span>
+                  <span class="tbl-pillar-txt">16 моделей в одном окне</span>
+                </div>
+
+                <div class="tbl-pillar-cell" role="cell">
+                  <span class="tbl-pillar-check" aria-hidden="true">✓</span>
+                  <span class="tbl-pillar-txt">Больше диалогов за цену</span>
+                </div>
+
+                <div class="tbl-pillar-cell" role="cell">
+                  <span class="tbl-pillar-check" aria-hidden="true">✓</span>
+                  <span class="tbl-pillar-txt">Курсы + репетиторы −30%</span>
+                </div>
+
+                <div class="tbl-pillar-cell" role="cell">
+                  <span class="tbl-pillar-check" aria-hidden="true">✓</span>
+                  <span class="tbl-pillar-txt">Auto&#8209;Failover без обрывов</span>
+                  <span class="tbl-live-dot" aria-hidden="true"></span>
+                </div>
+
+                <div class="tbl-pillar-cell" role="cell">
+                  <span class="tbl-pillar-check" aria-hidden="true">✓</span>
+                  <span class="tbl-pillar-txt">Живая команда · по делу</span>
+                </div>
+              </div>
+
+            </div>
+
+            <!-- Verdict Strip Revealed by Clicker -->
+            <div class="s2-verdict" id="s2-verdict" aria-live="polite">
+              <div class="s2-verdict-copy">
+                <span class="s2-verdict-dot" aria-hidden="true"></span>
+                <span>Всё в одном кабинете: модели, больше лимитов, живые люди, стабильность и поддержка в РФ</span>
+              </div>
+              <div class="s2-verdict-score">
+                <span class="s2-verdict-badge">Вектор · 6 из 6</span>
+              </div>
+            </div>
+
+            <span class="clicker-step fragment" data-s2-step="spotlight" aria-hidden="true"></span>
+          </div>
+
+        </div>
+
+        <aside class="notes">
+          Слайд 2: Почему у Вектора нет аналогов. Шесть критериев в одной таблице с выделенным пьедесталом Вектора: без VPN и с СБП, 16 передовых ИИ-моделей, больше общения за ту же цену благодаря кэшированию, реальные люди помимо курсов (репетиторы −30%), бесшовное переключение серверов и живая поддержка. По клику вперёд колонки конкурентов мягко приглушаются, а Вектор приподнимается.
+        </aside>
+      </section>
+
+      <!-- =====================================================
+           SLIDE 3: РАСПИСАНИЯ + 23 MCP (19 САМОПИСНЫХ, СВЕТЛЫЙ)
+           ===================================================== -->
+      <section id="slide-mcp" data-slide-theme="light">
+        <div class="slide-surface slide-surface--s3">
+
+          <header class="topbar topbar--light">
+            <div class="brand-lockup">
+              <img class="brand-logo" src="assets/vektor-logo.svg" alt="Вектор">
+              <span class="brand-name">Вектор</span>
+            </div>
+          </header>
+
+          <div class="s3-head">
+            <h2 class="s3-title">Агент с расписанием и <span class="s3-accent">23 MCP&#8209;инструментами</span></h2>
+            <p class="s3-sub">Ведёт пары и серверные задачи в PostgreSQL — а в работе подключает нужный из 23 инструментов (19 самописных).</p>
+          </div>
+
+          <div class="s3-stage" id="s3-stage" data-stage="schedule">
+
+            <!-- Stage 3.0: Schedule & PG Cron + Clean White Typographic Marquee Card -->
+            <div class="s3-intro-layer">
+              <div class="s3-sched-card">
+                <div class="s3-sched-head">
+                  <div class="s3-sched-head-left">
+                    <span class="s3-sched-title">Расписание и серверный Cron</span>
+                    <span class="s3-sched-sub">PostgreSQL · переживает перезапуски сервера</span>
+                  </div>
+                  <span class="s3-live-badge">
+                    <span class="s3-emerald-dot" aria-hidden="true"></span>
+                    <span>Активно 24/7</span>
+                  </span>
+                </div>
+
+                <div class="s3-sched-section">
+                  <div class="s3-sec-label">Сегодня · учебное расписание</div>
+                  <div class="s3-sched-item is-active">
+                    <span class="s3-time-pill">09:30–11:00</span>
+                    <div class="s3-item-copy">
+                      <b>Базы данных · ИС&#8209;21</b>
+                      <span>Ауд. 312 · <code>show_schedule_card</code></span>
+                    </div>
+                    <span class="s3-item-tag is-now">Сейчас</span>
+                  </div>
+                  <div class="s3-sched-item">
+                    <span class="s3-time-pill">11:20–12:50</span>
+                    <div class="s3-item-copy">
+                      <b>SQL JOIN · Практика</b>
+                      <span>План и ДЗ готовы · 90 мин</span>
+                    </div>
+                    <span class="s3-item-tag">Готово</span>
+                  </div>
+                </div>
+
+                <div class="s3-sched-divider" aria-hidden="true"></div>
+
+                <div class="s3-sched-section">
+                  <div class="s3-sec-label">Серверные автозадачи (Cron &amp; Jobs)</div>
+                  <div class="s3-cron-item">
+                    <code class="s3-cron-expr">30 8 * * 1-5</code>
+                    <div class="s3-item-copy">
+                      <b>Утренняя сводка пар и дедлайнов</b>
+                      <span><code>create_scheduled_task</code></span>
+                    </div>
+                    <span class="s3-cron-status">Ежедневно</span>
+                  </div>
+                  <div class="s3-cron-item">
+                    <code class="s3-cron-expr">0 18 * * 5</code>
+                    <div class="s3-item-copy">
+                      <b>Фоновая проверка новых .sql сдач</b>
+                      <span><code>start_background_job</code></span>
+                    </div>
+                    <span class="s3-cron-status">В очереди</span>
+                  </div>
+                  <div class="s3-cron-item">
+                    <code class="s3-cron-expr">За 24 ч</code>
+                    <div class="s3-item-copy">
+                      <b>Напоминание группе перед дедлайном</b>
+                      <span>Публикация только после клика · HMAC</span>
+                    </div>
+                    <span class="s3-cron-status">Под контролем</span>
+                  </div>
+                </div>
+              </div>
+
+              <div class="s3-marquee-card">
+                <div class="s3-mq-hero">
+                  <div class="s3-mq-num-row">
+                    <span class="s3-mq-num">23</span>
+                    <span class="s3-mq-unit">MCP&#8209;инструмента</span>
+                  </div>
+                  <p class="s3-mq-sub"><b>19 самописных</b> под Вектор · 4 внешних коннектора</p>
+                </div>
+
+                <div class="s3-marquee-stack" aria-hidden="true">
+                  <div class="s3-mq-row">
+                    <div class="s3-mq-track s3-mq-track--left">
+                      <div class="s3-mq-group">
+                        <span class="s3-mq-pill is-cobalt">show_schedule_card</span>
+                        <span class="s3-mq-pill">create_scheduled_task</span>
+                        <span class="s3-mq-pill">review_submission</span>
+                        <span class="s3-mq-pill">export_presentation</span>
+                      </div>
+                      <div class="s3-mq-group">
+                        <span class="s3-mq-pill is-cobalt">show_schedule_card</span>
+                        <span class="s3-mq-pill">create_scheduled_task</span>
+                        <span class="s3-mq-pill">review_submission</span>
+                        <span class="s3-mq-pill">export_presentation</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="s3-mq-row">
+                    <div class="s3-mq-track s3-mq-track--right">
+                      <div class="s3-mq-group">
+                        <span class="s3-mq-pill">prepare_publish</span>
+                        <span class="s3-mq-pill is-emerald">start_background_job</span>
+                        <span class="s3-mq-pill">export_pdf</span>
+                        <span class="s3-mq-pill">prepare_assignment_proposal</span>
+                      </div>
+                      <div class="s3-mq-group">
+                        <span class="s3-mq-pill">prepare_publish</span>
+                        <span class="s3-mq-pill is-emerald">start_background_job</span>
+                        <span class="s3-mq-pill">export_pdf</span>
+                        <span class="s3-mq-pill">prepare_assignment_proposal</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="s3-mq-row">
+                    <div class="s3-mq-track s3-mq-track--left-slow">
+                      <div class="s3-mq-group">
+                        <span class="s3-mq-pill">search_course</span>
+                        <span class="s3-mq-pill">get_schedule</span>
+                        <span class="s3-mq-pill is-cobalt">save_draft</span>
+                        <span class="s3-mq-pill">list_background_jobs</span>
+                        <span class="s3-mq-pill">prepare_announcement</span>
+                      </div>
+                      <div class="s3-mq-group">
+                        <span class="s3-mq-pill">search_course</span>
+                        <span class="s3-mq-pill">get_schedule</span>
+                        <span class="s3-mq-pill is-cobalt">save_draft</span>
+                        <span class="s3-mq-pill">list_background_jobs</span>
+                        <span class="s3-mq-pill">prepare_announcement</span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="s3-mq-foot">
+                  <span class="s3-mq-foot-chip">6 модулей</span>
+                  <span class="s3-mq-foot-chip">Единый протокол MCP</span>
+                  <span class="s3-mq-foot-chip">PostgreSQL Cron</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- Stages 3.1 & 3.2: Animated Wall of All 23 MCP Tools -->
+            <div class="s3-mcp-layer">
+              <div class="s3-ribbon">
+                <div class="s3-ribbon-left">
+                  <span class="s3-emerald-dot" aria-hidden="true"></span>
+                  <span>Расписание и PG Cron активны</span>
+                  <code class="s3-ribbon-code">30 8 * * 1-5</code>
+                  <code class="s3-ribbon-code">0 18 * * 5</code>
+                </div>
+                <div class="s3-ribbon-right">
+                  <span class="s3-muted-pill" id="s3-ext-hidden-pill">4 внешних коннектора приглушены</span>
+                  <span class="s3-count-badge" id="s3-mcp-count-badge">23 / 23 инструментов</span>
+                </div>
+              </div>
+
+              <div class="s3-mcp-grid">
+
+                <!-- Cluster 1: Расписание и время (3 custom) -->
+                <div class="mcp-cluster mcp-cluster--blue" data-origin="custom">
+                  <div class="mcp-cluster-head">
+                    <div class="mcp-cluster-title">
+                      <span class="mcp-dot"></span>
+                      <span>Расписание и время</span>
+                    </div>
+                    <div class="mcp-badges">
+                      <span class="mcp-origin-tag">Самописные</span>
+                      <span class="mcp-num-tag">3</span>
+                    </div>
+                  </div>
+                  <div class="mcp-list">
+                    <div class="mcp-chip">
+                      <code class="mcp-id">get_current_time</code>
+                      <span class="mcp-desc">Локальное время и дата</span>
+                    </div>
+                    <div class="mcp-chip">
+                      <code class="mcp-id">get_schedule</code>
+                      <span class="mcp-desc">Чтение пар в фоне</span>
+                    </div>
+                    <div class="mcp-chip">
+                      <code class="mcp-id">show_schedule_card</code>
+                      <span class="mcp-desc">Карточка календаря в чате</span>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Cluster 2: Серверный Cron и фоновые задачи (7 custom) -->
+                <div class="mcp-cluster mcp-cluster--emerald" data-origin="custom">
+                  <div class="mcp-cluster-head">
+                    <div class="mcp-cluster-title">
+                      <span class="mcp-dot"></span>
+                      <span>Серверный Cron и фон</span>
+                    </div>
+                    <div class="mcp-badges">
+                      <span class="mcp-origin-tag">Самописные</span>
+                      <span class="mcp-num-tag">7</span>
+                    </div>
+                  </div>
+                  <div class="mcp-list mcp-list--two-col">
+                    <div class="mcp-chip mcp-chip--stacked">
+                      <code class="mcp-id">create_scheduled_task</code>
+                      <span class="mcp-desc">Создать Cron в PG</span>
+                    </div>
+                    <div class="mcp-chip mcp-chip--stacked">
+                      <code class="mcp-id">list_scheduled_tasks</code>
+                      <span class="mcp-desc">Список расписаний</span>
+                    </div>
+                    <div class="mcp-chip mcp-chip--stacked">
+                      <code class="mcp-id">update_scheduled_task</code>
+                      <span class="mcp-desc">Пауза, правка и запуск</span>
+                    </div>
+                    <div class="mcp-chip mcp-chip--stacked">
+                      <code class="mcp-id">start_background_job</code>
+                      <span class="mcp-desc">Запуск фоновой задачи</span>
+                    </div>
+                    <div class="mcp-chip mcp-chip--stacked">
+                      <code class="mcp-id">list_background_jobs</code>
+                      <span class="mcp-desc">Очередь фоновых задач</span>
+                    </div>
+                    <div class="mcp-chip mcp-chip--stacked">
+                      <code class="mcp-id">get_background_job</code>
+                      <span class="mcp-desc">Статус и прогресс</span>
+                    </div>
+                    <div class="mcp-chip mcp-chip--span">
+                      <code class="mcp-id">cancel_background_job</code>
+                      <span class="mcp-desc">Отмена фоновой задачи</span>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Cluster 3: Планы, черновики и HMAC (4 custom) -->
+                <div class="mcp-cluster mcp-cluster--gold" data-origin="custom">
+                  <div class="mcp-cluster-head">
+                    <div class="mcp-cluster-title">
+                      <span class="mcp-dot"></span>
+                      <span>Планы, черновики и HMAC</span>
+                    </div>
+                    <div class="mcp-badges">
+                      <span class="mcp-origin-tag">Самописные</span>
+                      <span class="mcp-num-tag">4</span>
+                    </div>
+                  </div>
+                  <div class="mcp-list">
+                    <div class="mcp-chip">
+                      <code class="mcp-id">prepare_assignment_proposal</code>
+                      <span class="mcp-desc">План и ДЗ</span>
+                    </div>
+                    <div class="mcp-chip">
+                      <code class="mcp-id">prepare_publish</code>
+                      <span class="mcp-desc">Превью + HMAC</span>
+                    </div>
+                    <div class="mcp-chip">
+                      <code class="mcp-id">prepare_announcement</code>
+                      <span class="mcp-desc">Чат / WA / TG</span>
+                    </div>
+                    <div class="mcp-chip">
+                      <code class="mcp-id">save_draft</code>
+                      <span class="mcp-desc">Черновик в БД</span>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Cluster 4: Курсы и материалы (2 custom) -->
+                <div class="mcp-cluster mcp-cluster--indigo" data-origin="custom">
+                  <div class="mcp-cluster-head">
+                    <div class="mcp-cluster-title">
+                      <span class="mcp-dot"></span>
+                      <span>Курсы и материалы</span>
+                    </div>
+                    <div class="mcp-badges">
+                      <span class="mcp-origin-tag">Самописные</span>
+                      <span class="mcp-num-tag">2</span>
+                    </div>
+                  </div>
+                  <div class="mcp-list mcp-list--rich">
+                    <div class="mcp-chip mcp-chip--tall">
+                      <code class="mcp-id">search_course</code>
+                      <span class="mcp-desc">Поиск методичек и шкал в фоне (data&#8209;only)</span>
+                    </div>
+                    <div class="mcp-chip mcp-chip--tall">
+                      <code class="mcp-id">show_course_requirements</code>
+                      <span class="mcp-desc">Карточка требований и источников</span>
+                    </div>
+                    <div class="mcp-note">Строгое разделение data&#8209;only и UI&#8209;карточек</div>
+                  </div>
+                </div>
+
+                <!-- Cluster 5: Экспорт и Rust SQL (3 custom) -->
+                <div class="mcp-cluster mcp-cluster--cyan" data-origin="custom">
+                  <div class="mcp-cluster-head">
+                    <div class="mcp-cluster-title">
+                      <span class="mcp-dot"></span>
+                      <span>Экспорт и Rust SQL</span>
+                    </div>
+                    <div class="mcp-badges">
+                      <span class="mcp-origin-tag">Самописные</span>
+                      <span class="mcp-num-tag">3</span>
+                    </div>
+                  </div>
+                  <div class="mcp-list">
+                    <div class="mcp-chip">
+                      <code class="mcp-id">export_presentation</code>
+                      <span class="mcp-desc">Сборка .pptx</span>
+                    </div>
+                    <div class="mcp-chip">
+                      <code class="mcp-id">export_pdf</code>
+                      <span class="mcp-desc">PDF с LaTeX</span>
+                    </div>
+                    <div class="mcp-chip">
+                      <code class="mcp-id">review_submission</code>
+                      <span class="mcp-desc">SQL · Rust sqloxide</span>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Cluster 6: Внешние облака (4 external connectors) -->
+                <div class="mcp-cluster mcp-cluster--slate" data-origin="external">
+                  <div class="mcp-cluster-head">
+                    <div class="mcp-cluster-title">
+                      <span class="mcp-dot"></span>
+                      <span>Внешние облака</span>
+                    </div>
+                    <div class="mcp-badges">
+                      <span class="mcp-ext-tag">Внешние API</span>
+                      <span class="mcp-num-tag">4</span>
+                    </div>
+                  </div>
+                  <div class="mcp-list">
+                    <div class="mcp-chip">
+                      <code class="mcp-id">gdrive_list_files</code>
+                      <span class="mcp-desc">Файлы Google Drive</span>
+                    </div>
+                    <div class="mcp-chip">
+                      <code class="mcp-id">gdrive_read_file</code>
+                      <span class="mcp-desc">Docs / Sheets / Slides</span>
+                    </div>
+                    <div class="mcp-chip">
+                      <code class="mcp-id">github_list_files</code>
+                      <span class="mcp-desc">Файлы GitHub</span>
+                    </div>
+                    <div class="mcp-chip">
+                      <code class="mcp-id">github_read_file</code>
+                      <span class="mcp-desc">Код репозитория</span>
+                    </div>
+                  </div>
+                </div>
+
+              </div>
+            </div>
+
+            <span class="clicker-step fragment" data-s3-step="all" aria-hidden="true"></span>
+            <span class="clicker-step fragment" data-s3-step="custom" aria-hidden="true"></span>
+          </div>
+
+        </div>
+
+        <aside class="notes">
+          Слайд 3: Чистый белый дизайн в стиле 2-го слайда. Слева — расписание пар и серверные задачи Cron в PostgreSQL, справа — цифра 23 и бегущая лента инструментов. По 1-му клику пульта — анимация раскрытия всех 23 реальных MCP-инструментов с мягкой подсветкой активного. По 2-му клику — внешние облака отступают, остаются 19 самописных инструментов Вектора.
+        </aside>
+      </section>
+
+      <!-- =====================================================
+           SLIDE 5: РЕЖИМ «РАБОТА» — ДОКУМЕНТЫ И СУБАГЕНТЫ
+           ===================================================== -->
+      <section id="slide-work" data-slide-theme="light">
+        <div class="slide-surface slide-surface--wk">
+
+          <header class="topbar topbar--light">
+            <div class="brand-lockup">
+              <img class="brand-logo" src="assets/vektor-logo.svg" alt="Вектор">
+              <span class="brand-name">Вектор</span>
+            </div>
+          </header>
+
+          <div class="wk-head">
+            <h2 class="wk-title">Режим «Работа» — <span class="wk-accent">от идеи до готовых файлов</span></h2>
+            <p class="wk-sub">Собирает .pptx, .pdf и .docx с живым предпросмотром, читает Drive и GitHub и проверяет работы субагентами.</p>
+          </div>
+
+          <div class="wk-app" id="wk-app" data-stage="docs">
+
+            <!-- Left Workspace Sidebar -->
+            <aside class="wk-side" aria-label="Проекты и инструменты работы">
+              <div class="wk-mode-switch" role="tablist" aria-label="Режим агента">
+                <span class="wk-mode-btn">Чат</span>
+                <span class="wk-mode-btn is-active">
+                  <span class="wk-mode-dot" aria-hidden="true"></span>
+                  <span>Работа</span>
+                </span>
+              </div>
+
+              <div class="wk-side-group">
+                <span class="wk-side-label">Проекты и источники</span>
+                <div class="wk-proj-card is-active">
+                  <span class="wk-proj-icon" aria-hidden="true">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>
+                  </span>
+                  <div class="wk-proj-info">
+                    <span class="wk-proj-name">Базы данных · ИС&#8209;21</span>
+                    <span class="wk-proj-sub">5 файлов · Remote песочница</span>
+                  </div>
+                </div>
+
+                <div class="wk-source-row">
+                  <span class="wk-source-pill">
+                    <svg width="13" height="13" viewBox="0 0 24 24" aria-hidden="true">
+                      <polygon points="8,3 16,3 22,14 14,14" fill="#F4B400"/>
+                      <polygon points="2,14 8,3 12,10 6,21" fill="#0F9D58"/>
+                      <polygon points="6,21 22,14 18,21" fill="#4285F4"/>
+                    </svg>
+                    <span>Drive · 4 файла</span>
+                  </span>
+                  <span class="wk-source-pill">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="#141517" aria-hidden="true">
+                      <path d="M12 1.5a10.5 10.5 0 0 0-3.32 20.46c.53.1.72-.23.72-.51v-1.8c-2.93.64-3.55-1.24-3.55-1.24-.48-1.22-1.17-1.54-1.17-1.54-.96-.66.07-.65.07-.65 1.06.08 1.62 1.09 1.62 1.09.94 1.61 2.47 1.15 3.07.88.1-.68.37-1.15.67-1.41-2.34-.27-4.8-1.17-4.8-5.21 0-1.15.41-2.09 1.09-2.83-.11-.27-.47-1.35.1-2.81 0 0 .89-.29 2.9 1.08a10.1 10.1 0 0 1 5.28 0c2.01-1.37 2.9-1.08 2.9-1.08.57 1.46.21 2.54.1 2.81.68.74 1.09 1.68 1.09 2.83 0 4.05-2.46 4.94-4.81 5.2.38.33.72.97.72 1.96v2.9c0 .28.19.62.73.51A10.5 10.5 0 0 0 12 1.5z"/>
+                    </svg>
+                    <span>GitHub · sql&#8209;labs</span>
+                  </span>
+                </div>
+              </div>
+
+              <div class="wk-side-group">
+                <span class="wk-side-label">Инструменты работы · 8</span>
+                <div class="wk-tools-grid">
+                  <span class="wk-tool-pill is-on" data-tool="office"><span class="wk-t-dot"></span>Офис · Превью</span>
+                  <span class="wk-tool-pill" data-tool="subagents"><span class="wk-t-dot"></span>Субагенты</span>
+                  <span class="wk-tool-pill" data-tool="team"><span class="wk-t-dot"></span>Команда</span>
+                  <span class="wk-tool-pill" data-tool="pipelines"><span class="wk-t-dot"></span>Пайплайны</span>
+                  <span class="wk-tool-pill is-on" data-tool="skills"><span class="wk-t-dot"></span>Навыки SKILL</span>
+                  <span class="wk-tool-pill" data-tool="web"><span class="wk-t-dot"></span>Веб&#8209;поиск</span>
+                  <span class="wk-tool-pill" data-tool="ask"><span class="wk-t-dot"></span>Уточнения</span>
+                  <span class="wk-tool-pill" data-tool="resources"><span class="wk-t-dot"></span>MCP&#8209;ресурсы</span>
+                </div>
+              </div>
+
+              <div class="wk-side-foot">
+                <span class="wk-foot-dot" aria-hidden="true"></span>
+                <span>Фото конспектов · Голос · до 5 ГБ</span>
+              </div>
+            </aside>
+
+            <!-- Right Workspace Chat -->
+            <div class="wk-main">
+              <div class="wk-main-head">
+                <div class="wk-main-title-grp">
+                  <span class="wk-proj-live-dot" aria-hidden="true"></span>
+                  <span class="wk-main-name">Агент Вектор · Режим «Работа»</span>
+                  <span class="wk-sandbox-pill">ИС&#8209;21 · Remote</span>
+                </div>
+                <div class="wk-stage-pills">
+                  <span class="wk-stage-pill is-active" data-wk-pill="docs">1. Файлы и превью</span>
+                  <span class="wk-stage-pill" data-wk-pill="subagents">2. Субагенты</span>
+                </div>
+              </div>
+
+              <div class="wk-feed">
+                <!-- Stage 5.0 Turn 1: User asks on the right, Agent returns preview + 4 files -->
+                <div class="chat-user-row">
+                  <div class="chat-msg-user wk-msg-user">Собери презентацию и методичку к паре SQL JOIN из Google Drive</div>
+                </div>
+
+                <div class="wk-msg-ai" id="wk-reply-1">
+                  <div class="wk-ai-head">
+                    <img class="wk-ai-logo" src="assets/vektor-logo.svg" alt="">
+                    <span class="wk-ai-name">Агент Вектор</span>
+                    <span class="wk-kit-pill">LibreOffice Kit · 4 файла</span>
+                  </div>
+                  <p class="wk-ai-text">Взял программу из Drive и собрал 4 файла с живым предпросмотром:</p>
+                  <div class="wk-doc-grid">
+                    <div class="wk-slide-preview" aria-label="Живой предпросмотр презентации">
+                      <div class="wk-prev-top">
+                        <span>Вектор · Слайд 1 / 12</span>
+                        <span class="wk-prev-ext">.pptx</span>
+                      </div>
+                      <div class="wk-prev-main">
+                        <div class="wk-prev-copy">
+                          <span class="wk-prev-h">SQL JOIN на практике</span>
+                          <span class="wk-prev-sub">students ∩ grades · группа ИС&#8209;21</span>
+                          <pre class="wk-prev-sql"><code>SELECT s.name, g.score
+FROM students LEFT JOIN grades</code></pre>
+                        </div>
+                        <svg class="wk-prev-venn" width="68" height="46" viewBox="0 0 76 54" aria-hidden="true">
+                          <circle cx="26" cy="27" r="19" fill="rgba(0, 112, 255, 0.16)" stroke="#0070FF" stroke-width="1.6"/>
+                          <circle cx="50" cy="27" r="19" fill="rgba(79, 70, 229, 0.14)" stroke="#4F46E5" stroke-width="1.6"/>
+                          <text x="19" y="30" font-size="8" font-weight="700" fill="#0058CC" text-anchor="middle">S</text>
+                          <text x="57" y="30" font-size="8" font-weight="700" fill="#4338CA" text-anchor="middle">G</text>
+                        </svg>
+                      </div>
+                    </div>
+
+                    <div class="wk-files-grid">
+                      <div class="wk-file-card">
+                        <span class="wk-file-ext is-pptx">PPTX</span>
+                        <div class="wk-file-meta">
+                          <span class="wk-file-name">sql&#8209;join&#8209;lecture.pptx</span>
+                          <span class="wk-file-sub">12 слайдов · Готово</span>
+                        </div>
+                      </div>
+                      <div class="wk-file-card">
+                        <span class="wk-file-ext is-pdf">PDF</span>
+                        <div class="wk-file-meta">
+                          <span class="wk-file-name">sql&#8209;join&#8209;handout.pdf</span>
+                          <span class="wk-file-sub">4 стр. · LaTeX</span>
+                        </div>
+                      </div>
+                      <div class="wk-file-card">
+                        <span class="wk-file-ext is-docx">DOCX</span>
+                        <div class="wk-file-meta">
+                          <span class="wk-file-name">practice&#8209;brief.docx</span>
+                          <span class="wk-file-sub">План пары</span>
+                        </div>
+                      </div>
+                      <div class="wk-file-card">
+                        <span class="wk-file-ext is-xlsx">XLSX</span>
+                        <div class="wk-file-meta">
+                          <span class="wk-file-name">grades&#8209;is21.xlsx</span>
+                          <span class="wk-file-sub">Ведомость ИС&#8209;21</span>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Stage 5.1 Turn 2: Second User message on the right + 3 Subagents -->
+                <div class="wk-turn2" id="wk-turn2">
+                  <div class="chat-user-row">
+                    <div class="chat-msg-user wk-msg-user">Теперь проверь 15 .sql сдач из GitHub через субагентов</div>
+                  </div>
+
+                  <div class="wk-msg-ai wk-msg-ai--swarm" id="wk-swarm-card">
+                    <div class="wk-ai-head">
+                      <img class="wk-ai-logo" src="assets/vektor-logo.svg" alt="">
+                      <span class="wk-ai-name">Агент Вектор · 3 субагента</span>
+                      <span class="wk-swarm-status" id="wk-swarm-status">15 / 15 проверено · 4.2 с</span>
+                    </div>
+
+                    <div class="wk-workers">
+                      <div class="wk-worker-tile">
+                        <div class="wk-worker-top">
+                          <span class="wk-worker-name">Субагент 1</span>
+                          <span class="wk-worker-state">5 / 5 ✓</span>
+                        </div>
+                        <span class="wk-worker-scope">ИС&#8209;21 · работы 1–5</span>
+                        <div class="wk-bar-track"><div class="wk-bar-fill"></div></div>
+                      </div>
+                      <div class="wk-worker-tile">
+                        <div class="wk-worker-top">
+                          <span class="wk-worker-name">Субагент 2</span>
+                          <span class="wk-worker-state">5 / 5 ✓</span>
+                        </div>
+                        <span class="wk-worker-scope">ИС&#8209;21 · работы 6–10</span>
+                        <div class="wk-bar-track"><div class="wk-bar-fill"></div></div>
+                      </div>
+                      <div class="wk-worker-tile">
+                        <div class="wk-worker-top">
+                          <span class="wk-worker-name">Субагент 3</span>
+                          <span class="wk-worker-state">5 / 5 ✓</span>
+                        </div>
+                        <span class="wk-worker-scope">ИС&#8209;21 · работы 11–15</span>
+                        <div class="wk-bar-track"><div class="wk-bar-fill"></div></div>
+                      </div>
+                    </div>
+
+                    <div class="wk-swarm-foot-done">
+                      <span class="wk-res-chip is-ok">12 сдач зачтено</span>
+                      <span class="wk-res-chip is-warn">3 замечания по JOIN</span>
+                      <span class="wk-res-chip is-safe">AST&#8209;разбор локально · Rust sqloxide · 0 запусков на БД</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Bottom Work Mode Chat Composer -->
+              <div class="wk-composer">
+                <div class="wk-input-line" id="wk-input-line">
+                  <span id="wk-composer-text">Теперь проверь 15 .sql сдач из GitHub через субагентов</span>
+                </div>
+                <div class="chat-composer-bar">
+                  <div class="chat-comp-left">
+                    <span class="chat-comp-model-pill">
+                      <img src="assets/vektor-logo.svg" alt="">
+                      <span>Работа · ИС&#8209;21</span>
+                    </span>
+                    <span class="chat-comp-tool" aria-hidden="true">
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+                    </span>
+                    <span class="chat-comp-tool" aria-hidden="true">
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/></svg>
+                    </span>
+                  </div>
+                  <button type="button" class="wk-send-btn is-ready" id="wk-send-btn" aria-label="Отправить">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <span class="clicker-step fragment" data-work-step="subagents" aria-hidden="true"></span>
+          </div>
+
+        </div>
+
+        <aside class="notes">
+          Слайд 5: Режим «Работа» в привычном виде чата. Преподаватель пишет запрос справа: «Собери презентацию и методичку к паре SQL JOIN из Google Drive» — агент слева выдаёт 4 готовых файла (.pptx, .pdf, .docx, .xlsx) с живым превью через LibreOffice Kit. По 1-му клику пульта отправляется второй запрос справа («Теперь проверь 15 .sql сдач из GitHub через субагентов») — запускаются 3 субагента, за 4.2 секунды проверяют все работы локально через Rust sqloxide без запуска на рабочей БД.
+        </aside>
+      </section>
+
+      <!-- =====================================================
+           SLIDE 6: ИНЖЕНЕРНЫЕ ВЫЗОВЫ И РЕШЕНИЯ
+           ===================================================== -->
+      <section id="slide-challenges" data-slide-theme="light">
+        <div class="slide-surface slide-surface--ch">
+
+          <header class="topbar topbar--light">
+            <div class="brand-lockup">
+              <img class="brand-logo" src="assets/vektor-logo.svg" alt="Вектор">
+              <span class="brand-name">Вектор</span>
+            </div>
+          </header>
+
+          <div class="ch-head">
+            <h2 class="ch-title">Инженерные вызовы — <span class="ch-accent">и как я их решил</span></h2>
+            <p class="ch-sub">Три главные задачи в разработке Вектора: выбор 23 MCP, скорость автотестов и агентский движок.</p>
+          </div>
+
+          <div class="ch-stage" id="ch-stage" data-stage="problems">
+            <div class="ch-bento">
+
+              <!-- Card 01 (Wide Top Hero): 23 MCP Selection in 3 Iterations -->
+              <article class="ch-card ch-card--wide">
+                <div class="ch-card-head">
+                  <span class="ch-num">01</span>
+                  <h3 class="ch-card-title">Выбор из 23 MCP: какой инструмент и КОГДА?</h3>
+                  <span class="ch-file-tag">decision_router.py</span>
+                </div>
+                <div class="ch-problem ch-problem--inline">
+                  <span class="ch-pill-prob">Проблема</span>
+                  <p class="ch-text">Внедрил 23 MCP&#8209;инструмента — но как точно выбирать нужный инструмент и понимать, КОГДА его вообще вызывать?</p>
+                </div>
+                <div class="ch-sol-slot">
+                  <div class="ch-sol-placeholder">3 итерации решения раскроются по клику →</div>
+                  <div class="ch-solution ch-solution--evo">
+                    <div class="ch-evo-step is-old">
+                      <div class="ch-evo-top">
+                        <span class="ch-evo-badge">Итерация 1</span>
+                        <span class="ch-evo-tag">Отбросили</span>
+                      </div>
+                      <span class="ch-evo-title">Регулярки</span>
+                      <p class="ch-evo-text"><code>сегодня | недел | год</code> — хрупко, ломается на живой речи и синонимах.</p>
+                    </div>
+                    <span class="ch-evo-arrow" aria-hidden="true">→</span>
+                    <div class="ch-evo-step is-mid">
+                      <div class="ch-evo-top">
+                        <span class="ch-evo-badge">Итерация 2</span>
+                        <span class="ch-evo-tag">Резерв</span>
+                      </div>
+                      <span class="ch-evo-title">RAG / эмбеддинги</span>
+                      <p class="ch-evo-text">Семантический поиск путал похожие запросы и лишний раз рисовал карточки.</p>
+                    </div>
+                    <span class="ch-evo-arrow" aria-hidden="true">→</span>
+                    <div class="ch-evo-step is-win">
+                      <div class="ch-evo-top">
+                        <span class="ch-evo-badge">Итерация 3</span>
+                        <span class="ch-evo-tag">0 output tokens</span>
+                      </div>
+                      <span class="ch-evo-title">Gemini Decision 1</span>
+                      <p class="ch-evo-text">За 1 prefill&#8209;проход считает вероятности намерений и флагов UI — в LLM летят только 2–3 нужных MCP.</p>
+                    </div>
+                  </div>
+                </div>
+              </article>
+
+              <!-- Card 02 (Bottom Left): pytest-xdist Speedup -->
+              <article class="ch-card">
+                <div class="ch-card-head">
+                  <span class="ch-num">02</span>
+                  <h3 class="ch-card-title">Автотесты разрослись до 76 секунд</h3>
+                  <span class="ch-file-tag">pytest&#8209;xdist</span>
+                </div>
+                <div class="ch-problem">
+                  <span class="ch-pill-prob">Проблема</span>
+                  <p class="ch-text">Проект рос, тестов становилось больше — полный прогон занял 76 секунд и тормозил каждую правку.</p>
+                </div>
+                <div class="ch-sol-slot">
+                  <div class="ch-sol-placeholder">Ускорение раскроется по клику →</div>
+                  <div class="ch-solution">
+                    <div class="ch-sol-head">
+                      <span class="ch-pill-sol">Решение</span>
+                      <span class="ch-sol-chip">-n 4 --dist worksteal</span>
+                    </div>
+                    <div class="ch-bench">
+                      <div class="ch-bench-row">
+                        <span class="ch-bench-lbl">До · 1 поток</span>
+                        <div class="ch-bench-track"><div class="ch-bench-bar is-slow"></div></div>
+                        <span class="ch-bench-val">76 с</span>
+                      </div>
+                      <div class="ch-bench-row">
+                        <span class="ch-bench-lbl">pytest&#8209;xdist</span>
+                        <div class="ch-bench-track"><div class="ch-bench-bar is-fast"></div></div>
+                        <span class="ch-bench-val is-fast">14–15 с · ×5</span>
+                      </div>
+                    </div>
+                    <p class="ch-text">Параллельный запуск воркеров с балансировкой worksteal сократил прогон в 5 раз.</p>
+                  </div>
+                </div>
+              </article>
+
+              <!-- Card 03 (Bottom Right): Chat + Cache -> DeepSeek Harness -->
+              <article class="ch-card">
+                <div class="ch-card-head">
+                  <span class="ch-num">03</span>
+                  <h3 class="ch-card-title">Чат и кэш → DeepSeek Harness</h3>
+                  <span class="ch-file-tag">deepseek&#8209;harness&#8209;sdk</span>
+                </div>
+                <div class="ch-problem">
+                  <span class="ch-pill-prob">Проблема</span>
+                  <p class="ch-text">Сначала чат, история и кэш были самописными — тяжело тянуть песочницу, файлы и долгие шаги.</p>
+                </div>
+                <div class="ch-sol-slot">
+                  <div class="ch-sol-placeholder">Почему DeepSeek Harness крут — по клику →</div>
+                  <div class="ch-solution">
+                    <div class="ch-sol-head">
+                      <span class="ch-pill-sol">Решение</span>
+                      <span class="ch-sol-chip">Почему он крут</span>
+                    </div>
+                    <div class="ch-dsh-list">
+                      <div class="ch-dsh-row">
+                        <span class="ch-dsh-dot" aria-hidden="true"></span>
+                        <span><strong class="ch-dsh-key">Прогретый пул + кэш</strong> — мгновенный старт сессии и экономия токенов.</span>
+                      </div>
+                      <div class="ch-dsh-row">
+                        <span class="ch-dsh-dot" aria-hidden="true"></span>
+                        <span><strong class="ch-dsh-key">Песочница + превью</strong> — изоляция проекта, фото и рендер .pptx / .pdf / .docx.</span>
+                      </div>
+                      <div class="ch-dsh-row">
+                        <span class="ch-dsh-dot" aria-hidden="true"></span>
+                        <span><strong class="ch-dsh-key">Субагенты + 23 MCP</strong> — форки, команды, пайплайны и мост streamable&#8209;http.</span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </article>
+
+            </div>
+
+            <div class="ch-summary" id="ch-summary">
+              <div class="ch-sum-left">
+                <span class="ch-sum-dot" aria-hidden="true"></span>
+                <span>Итог: быстрая разработка и надёжный агентский стек в проде</span>
+              </div>
+              <div class="ch-sum-chips">
+                <span class="ch-sum-chip">Decision 1 · 0 токенов</span>
+                <span class="ch-sum-chip">pytest&#8209;xdist · 76 с → 14 с</span>
+                <span class="ch-sum-chip">DeepSeek Harness · 23 MCP</span>
+              </div>
+            </div>
+
+            <span class="clicker-step fragment" data-ch-step="solved" aria-hidden="true"></span>
+          </div>
+
+        </div>
+
+        <aside class="notes">
+          Слайд 6: Три реальные инженерные задачи Вектора. 1) Выбор из 23 MCP: прошли 3 итерации — от регулярок («сегодня|недел|год») и RAG до Gemini Decision 1 с 0 выходных токенов, который оставляет только 2–3 нужных инструмента. 2) Автотесты выросли до 76 секунд — подключили pytest-xdist (-n 4 --dist worksteal) и ускорили прогон до 14–15 секунд. 3) Самописный чат и кэш заменили на DeepSeek Harness SDK: прогретый пул, кэш, песочница с рендером документов, субагенты и 23 MCP.
+        </aside>
+      </section>
+
+      <!-- =====================================================
+           SLIDE 7: УМНЫЙ РОУТИНГ ШЛЮЗА (−5% ДЕШЕВЛЕ ОФИЦИАЛА)
+           ===================================================== -->
+      <section id="slide-routing" data-slide-theme="light">
+        <div class="slide-surface slide-surface--rt">
+
+          <header class="topbar topbar--light">
+            <div class="brand-lockup">
+              <img class="brand-logo" src="assets/vektor-logo.svg" alt="Вектор">
+              <span class="brand-name">Вектор</span>
+            </div>
+          </header>
+
+          <div class="rt-head">
+            <h2 class="rt-title">Умный роутинг — <span class="rt-accent">быстрее, стабильнее и на 5% дешевле</span></h2>
+            <p class="rt-sub">Шлюз Вектора сам выбирает узел по доступности, цене и задержке — дешевле официала с учётом VPN и иностр. карт.</p>
+          </div>
+
+          <div class="rt-shell" id="rt-shell" data-mode="uptime">
+            <!-- Top Routing Tabs -->
+            <div class="rt-tabs-bar">
+              <div class="rt-tabs" role="tablist" aria-label="Режимы маршрутизации">
+                <button type="button" class="rt-tab is-active" data-rt-tab="uptime">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/>
+                    <path d="m9 12 2 2 4-4"/>
+                  </svg>
+                  <span>Доступность</span>
+                </button>
+
+                <button type="button" class="rt-tab" data-rt-tab="cost">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M12 2H2v10l9.29 9.29c.94.94 2.48.94 3.42 0l6.58-6.58c.94-.94.94-2.48 0-3.42L12 2Z"/>
+                    <circle cx="7" cy="7" r="1.2" fill="currentColor" stroke="none"/>
+                  </svg>
+                  <span>Стоимость</span>
+                </button>
+
+                <button type="button" class="rt-tab" data-rt-tab="latency">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="m12 14 4-4"/>
+                    <path d="M3.34 19a10 10 0 1 1 17.32 0"/>
+                  </svg>
+                  <span>Задержка</span>
+                </button>
+              </div>
+
+              <span class="rt-gateway-pill">LLM Gateway · без подмены модели</span>
+            </div>
+
+            <!-- Minimalist Dotted Routing Graph Canvas -->
+            <div class="rt-canvas">
+              <svg class="rt-svg" viewBox="0 0 1184 396" aria-hidden="true">
+                <path class="rt-path rt-path--stem" d="M 292 198 L 382 198"/>
+                <path class="rt-pulse is-on" id="rt-pulse-stem" d="M 292 198 L 382 198"/>
+
+                <path class="rt-path rt-path--top is-dashed" id="rt-path-top" d="M 618 198 C 674 198, 678 124, 774 124"/>
+                <path class="rt-pulse" id="rt-pulse-top" d="M 618 198 C 674 198, 678 124, 774 124"/>
+
+                <path class="rt-path rt-path--bot is-active" id="rt-path-bot" d="M 618 198 C 674 198, 678 272, 774 272"/>
+                <path class="rt-pulse is-on" id="rt-pulse-bot" d="M 618 198 C 674 198, 678 272, 774 272"/>
+              </svg>
+
+              <!-- Left App Card -->
+              <div class="rt-app-card" aria-hidden="true">
+                <div class="rt-app-dots">
+                  <span></span><span></span><span></span>
+                </div>
+                <div class="rt-app-brand">
+                  <img src="assets/vektor-logo.svg" alt="">
+                  <span>Вектор</span>
+                </div>
+                <div class="rt-skel rt-skel--lg"></div>
+                <div class="rt-skel rt-skel--md"></div>
+                <div class="rt-skel rt-skel--box"></div>
+                <div class="rt-skel rt-skel--lg"></div>
+                <div class="rt-skel rt-skel--sm"></div>
+              </div>
+
+              <!-- Center Decision Node -->
+              <div class="rt-decision" id="rt-decision">
+                <span id="rt-decision-text">Проблемы у провайдера?</span>
+              </div>
+
+              <!-- Branch Selector Labels -->
+              <span class="rt-branch-pill rt-branch-pill--top" id="rt-label-top">основной</span>
+              <span class="rt-branch-pill rt-branch-pill--bot is-active" id="rt-label-bot">резерв</span>
+
+              <!-- Top Provider Card -->
+              <div class="rt-node rt-node--top" id="rt-node-top">
+                <div class="rt-icon-slot" aria-hidden="true">
+                  <!-- Uptime: DeepSeek icon -->
+                  <span class="rt-icon-variant" data-for="uptime">
+                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
+                      <path d="M19.5 11.2c.7-1.6.1-3.3-.8-4.1-.5 1.1-1.3 1.7-2.2 1.8-1.4-2.1-4.3-3.1-7.2-2.4-3.7.9-6 4.4-5.4 8.2.5 3.1 3.3 5.2 6.9 5.2 3.8 0 7.1-2.5 7.9-6.2.8.1 1.6-.4 1.9-1.1-.4.1-.8 0-1.1-.4Z" fill="#64748B"/>
+                      <circle cx="9.6" cy="12" r="1" fill="#FFFFFF"/>
+                    </svg>
+                  </span>
+                  <!-- Cost: Claude official SVG -->
+                  <span class="rt-icon-variant" data-for="cost">
+                    <img src="assets/logo-claude.svg" alt="">
+                  </span>
+                  <!-- Latency: Z.AI icon -->
+                  <span class="rt-icon-variant" data-for="latency">
+                    <span class="rt-z-mark">Z</span>
+                  </span>
+                </div>
+                <div class="rt-node-meta">
+                  <span class="rt-node-title" id="rt-title-top">DeepSeek V4 Pro</span>
+                  <span class="rt-node-sub" id="rt-sub-top">DeepSeek</span>
+                </div>
+                <span class="rt-node-badge" id="rt-badge-top">Сбой</span>
+              </div>
+
+              <!-- Bottom Provider Card -->
+              <div class="rt-node rt-node--bot is-active" id="rt-node-bot">
+                <div class="rt-icon-slot" aria-hidden="true">
+                  <!-- Uptime: DeepSeek Cobalt -->
+                  <span class="rt-icon-variant" data-for="uptime">
+                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
+                      <path d="M19.5 11.2c.7-1.6.1-3.3-.8-4.1-.5 1.1-1.3 1.7-2.2 1.8-1.4-2.1-4.3-3.1-7.2-2.4-3.7.9-6 4.4-5.4 8.2.5 3.1 3.3 5.2 6.9 5.2 3.8 0 7.1-2.5 7.9-6.2.8.1 1.6-.4 1.9-1.1-.4.1-.8 0-1.1-.4Z" fill="#0070FF"/>
+                      <circle cx="9.6" cy="12" r="1" fill="#FFFFFF"/>
+                    </svg>
+                  </span>
+                  <!-- Cost: Claude muted -->
+                  <span class="rt-icon-variant" data-for="cost">
+                    <img src="assets/logo-claude.svg" alt="">
+                  </span>
+                  <!-- Latency: Z.AI active -->
+                  <span class="rt-icon-variant" data-for="latency">
+                    <span class="rt-z-mark">Z</span>
+                  </span>
+                </div>
+                <div class="rt-node-meta">
+                  <span class="rt-node-title" id="rt-title-bot">DeepSeek V4 Pro</span>
+                  <span class="rt-node-sub" id="rt-sub-bot">Baidu Cloud</span>
+                </div>
+                <span class="rt-node-badge" id="rt-badge-bot">Обслуживает</span>
+              </div>
+            </div>
+
+            <!-- Bottom Summary Footer -->
+            <div class="rt-foot">
+              <div class="rt-foot-item is-active" data-rt-foot="uptime">
+                <span class="rt-foot-title">Доступность</span>
+                <span class="rt-foot-val">Auto&#8209;Failover на той же модели</span>
+              </div>
+              <div class="rt-foot-item" data-rt-foot="cost">
+                <span class="rt-foot-title">Стоимость</span>
+                <span class="rt-foot-val">На 5% дешевле официала + VPN</span>
+              </div>
+              <div class="rt-foot-item" data-rt-foot="latency">
+                <span class="rt-foot-title">Задержка</span>
+                <span class="rt-foot-val">Первый токен ×4 быстрее · 3.6 с</span>
+              </div>
+            </div>
+
+            <span class="clicker-step fragment" data-rt-step="cost" aria-hidden="true"></span>
+            <span class="clicker-step fragment" data-rt-step="latency" aria-hidden="true"></span>
+          </div>
+
+        </div>
+
+        <aside class="notes">
+          Слайд 7: Умный роутинг LLM-шлюза Вектора. Три режима работы в одном интерфейсе. 1) Доступность: если основной канал провайдера падает, шлюз бесшовно переключает запрос на резервный узел на той же модели. 2) Стоимость: выбирает выгодные каналы пула — в итоге для пользователя в РФ выходит примерно на 5% дешевле официальной цены с учётом VPN и комиссий зарубежных карт. 3) Задержка: направляет запрос на узел с минимальным временем первого токена (3.6 с вместо 15.2 с).
+        </aside>
+      </section>
+
+      <!-- =====================================================
+           SLIDE 8: ФИНАЛЬНЫЙ СЛАЙД (OLED BOOKEND + ТАРИФЫ + QR)
+           ===================================================== -->
+      <section id="slide-final" data-slide-theme="dark">
+        <div class="slide-surface slide-surface--fin">
+          <div class="fin-bg-grid" aria-hidden="true"></div>
+
+          <header class="topbar topbar--dark fin-topbar">
+            <div class="brand-lockup">
+              <img class="brand-logo" src="assets/vektor-logo-dark.svg" alt="Вектор">
+              <span class="brand-name">Вектор</span>
+            </div>
+            <div class="fin-top-pill">
+              <span class="fin-live-dot" aria-hidden="true"></span>
+              <span>Спасибо за внимание · Вопросы?</span>
+            </div>
+          </header>
+
+          <div class="fin-grid">
+            <div class="fin-copy">
+              <h2 class="fin-title">Начните с Вектором<br><span class="fin-accent">уже сегодня</span></h2>
+              <p class="fin-sub">Передовые ИИ&#8209;модели на 5% дешевле официала с учётом VPN, агент с 23 MCP, курсы и репетиторы — без зарубежных карт, оплата СБП и МИР.</p>
+
+              <div class="fin-plans" aria-label="Тарифные планы Вектора">
+                <div class="fin-plan">
+                  <div class="fin-plan-top">
+                    <span class="fin-plan-name">Бесплатный</span>
+                  </div>
+                  <span class="fin-plan-price">0 ₽</span>
+                  <span class="fin-plan-desc">GigaChat 3 навсегда</span>
+                </div>
+                <div class="fin-plan">
+                  <div class="fin-plan-top">
+                    <span class="fin-plan-name">Старт</span>
+                  </div>
+                  <span class="fin-plan-price">490 ₽</span>
+                  <span class="fin-plan-desc">11 моделей · /мес</span>
+                </div>
+                <div class="fin-plan is-featured">
+                  <div class="fin-plan-top">
+                    <span class="fin-plan-name">Про</span>
+                    <span class="fin-plan-pop">Популярный</span>
+                  </div>
+                  <span class="fin-plan-price">1 990 ₽</span>
+                  <span class="fin-plan-desc">Opus 5.5 · GPT&#8209;6 · 5×</span>
+                </div>
+                <div class="fin-plan">
+                  <div class="fin-plan-top">
+                    <span class="fin-plan-name">Максимум</span>
+                  </div>
+                  <span class="fin-plan-price">9 900 ₽</span>
+                  <span class="fin-plan-desc">25× квоты · кафедры</span>
+                </div>
+              </div>
+
+              <div class="fin-actions">
+                <a class="fin-link-pill is-primary" href="https://vektorpro.tech" target="_blank" rel="noopener">vektorpro.tech ↗</a>
+                <a class="fin-link-pill" href="https://t.me/willagex" target="_blank" rel="noopener">Telegram · @willagex</a>
+                <div class="fin-models-dock" aria-label="Доступные ИИ-модели">
+                  <span class="fin-m-dot" title="GigaChat"><img src="assets/logo-gigachat.png" alt="GigaChat"></span>
+                  <span class="fin-m-dot" title="Claude"><img src="assets/logo-claude.svg" alt="Claude"></span>
+                  <span class="fin-m-dot" title="Gemini"><img src="assets/logo-gemini.svg" alt="Gemini"></span>
+                  <span class="fin-m-dot" title="ChatGPT"><img src="assets/logo-openai.svg" alt="ChatGPT"></span>
+                </div>
+              </div>
+            </div>
+
+            <div class="fin-qr-col">
+              <div class="fin-qr-halo" id="fin-qr-halo">
+                <div class="fin-qr-card" id="fin-qr-card">
+                  <div class="fin-qr-head">
+                    <img src="assets/vektor-logo.svg" alt="">
+                    <span>Попробовать бесплатно</span>
+                  </div>
+                  <div class="fin-qr-frame">
+                    <span class="fin-corner fin-corner--tl" aria-hidden="true"></span>
+                    <span class="fin-corner fin-corner--tr" aria-hidden="true"></span>
+                    <span class="fin-corner fin-corner--bl" aria-hidden="true"></span>
+                    <span class="fin-corner fin-corner--br" aria-hidden="true"></span>
+                    <div class="fin-qr-box" id="fin-qr-box" role="img" aria-label="QR-код на vektorpro.tech"></div>
+                  </div>
+                  <div class="fin-qr-foot">
+                    <span class="fin-qr-url">vektorpro.tech</span>
+                    <span class="fin-qr-badge">0 ₽ · без карты</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <footer class="fin-foot" aria-label="Ключевые показатели Вектора">
+            <div class="fin-kpi">
+              <span class="fin-kpi-val">16 моделей</span>
+              <span class="fin-kpi-label">в одном чате без VPN</span>
+            </div>
+            <div class="fin-kpi">
+              <span class="fin-kpi-val">23 MCP · 19 своих</span>
+              <span class="fin-kpi-label">расписание, Cron и субагенты</span>
+            </div>
+            <div class="fin-kpi">
+              <span class="fin-kpi-val">−5% к официалу</span>
+              <span class="fin-kpi-label">с учётом VPN и оплатой СБП</span>
+            </div>
+          </footer>
+
+        </div>
+
+        <aside class="notes">
+          Слайд 8: Финал презентации. Начните с Вектором уже сегодня: передовые ИИ-модели на 5% дешевле официала с учётом VPN, понятные тарифы в рублях с оплатой СБП и МИР, бесплатный старт на GigaChat 3 навсегда без карты, живая поддержка @willagex и QR-код для быстрого перехода на vektorpro.tech. Спасибо за внимание, готов ответить на вопросы.
+        </aside>
+      </section>
+
+    </div>
+  </div>
+
+  <div class="deck-hud" id="deck-hud">
+    <span class="hud-counter" id="hud-counter">1 / 8</span>
+    <span class="hud-sep">·</span>
+    <button type="button" class="hud-btn" id="btn-fullscreen" title="Полноэкранный режим (F)">
+      <span>F — экран</span>
+    </button>
+  </div>
+
+  <script src="vendor/reveal.min.js"></script>
+  <script src="vendor/gsap.min.js"></script>
+  <script src="vendor/qrcode.min.js"></script>
+  <script src="scripts/deck.js"></script>
+</body>
+</html>

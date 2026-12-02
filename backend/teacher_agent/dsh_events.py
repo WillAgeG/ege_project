@@ -256,6 +256,10 @@ def _extract_dsh_error(events: list[Any], final_text: str) -> str:
 
 def _tool_status_label(tool_name: str) -> str:
     clean = str(tool_name or "").strip().lower()
+    if clean == "search_tools" or clean.endswith("search_tools"):
+        return "Ищу подходящие инструменты…"
+    if clean == "execute_code" or clean.endswith("execute_code"):
+        return "Выполняю Python-скрипт (Code Mode)…"
     if clean == "list_mcp_resources":
         return "Просматриваю ресурсы MCP…"
     if clean == "list_mcp_resource_templates":

@@ -1118,6 +1118,10 @@
       });
   }
 
+  const DOC_ZOOM_MIN = 0.5;
+  const DOC_ZOOM_MAX = 2.5;
+  const DOC_ZOOM_STEP = 0.25;
+
   function stepDocPreviewPage(key, delta) {
     if (!key || !state.docPreviews || !state.docPreviews[key]) return false;
     const entry = state.docPreviews[key];
@@ -1128,6 +1132,126 @@
     if (next === cur) return false;
     entry.page = next;
     return true;
+  }
+
+  function isDocPagePortrait(meta, unitLabel) {
+    const w = Number(meta && meta.width);
+    const h = Number(meta && meta.height);
+    if (w > 0 && h > 0) return h > w;
+    return unitLabel !== "slide";
+  }
+
+  function getActiveDocLightboxMeta() {
+    const lb = state.docLightbox;
+    if (!lb || !lb.key) return null;
+    const entry = state.docPreviews && state.docPreviews[lb.key];
+    const pages = (entry && Array.isArray(entry.pages)) ? entry.pages : [];
+    if (!pages.length) return null;
+    const activePage = Math.max(1, Math.min(pages.length, Number(entry.page) || 1));
+    const activeMeta = pages[activePage - 1];
+    if (!activeMeta) return null;
+    return {
+      lb,
+      entry,
+      pages,
+      activePage,
+      activeMeta,
+      isPortrait: isDocPagePortrait(activeMeta, lb.unitLabel)
+    };
+  }
+
+  function stepDocLightboxZoom(delta) {
+    const lb = state.docLightbox;
+    if (!lb) return false;
+    if (lb.zoomMode === "fit") {
+      const info = getActiveDocLightboxMeta();
+      const isPortrait = info ? info.isPortrait : lb.unitLabel !== "slide";
+      lb.zoomMode = "zoom";
+      lb.zoom = delta > 0 ? (isPortrait ? 1 : 1.25) : 0.75;
+      return true;
+    }
+    const cur = Number(lb.zoom) || 1;
+    const next = Math.round(Math.max(DOC_ZOOM_MIN, Math.min(DOC_ZOOM_MAX, cur + delta)) * 100) / 100;
+    if (next === cur) return false;
+    lb.zoom = next;
+    return true;
+  }
+
+  function setDocLightboxZoomMode(mode) {
+    const lb = state.docLightbox;
+    if (!lb) return false;
+    if (mode === "fit") {
+      lb.zoomMode = "fit";
+      lb.zoom = 1;
+      return true;
+    }
+    if (mode === "reset") {
+      lb.zoomMode = "zoom";
+      lb.zoom = 1;
+      return true;
+    }
+    if (mode === "toggle-fit") {
+      if (lb.zoomMode === "fit") {
+        lb.zoomMode = "zoom";
+        lb.zoom = 1;
+      } else {
+        lb.zoomMode = "fit";
+        lb.zoom = 1;
+      }
+      return true;
+    }
+    if (mode === "toggle-click") {
+      const info = getActiveDocLightboxMeta();
+      const isPortrait = info ? info.isPortrait : lb.unitLabel !== "slide";
+      if (lb.zoomMode === "fit" || (Number(lb.zoom) || 1) < 1.35) {
+        lb.zoomMode = "zoom";
+        lb.zoom = 1.5;
+      } else {
+        lb.zoomMode = isPortrait ? "zoom" : "fit";
+        lb.zoom = 1;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  function handleDocLightboxKey(e) {
+    if (!state.docLightbox || !e || e.defaultPrevented) return false;
+    if (e.key === "Escape") {
+      if (typeof e.preventDefault === "function") e.preventDefault();
+      state.docLightbox = null;
+      renderApp();
+      return true;
+    }
+    const tgt = e.target;
+    const tag = String((tgt && tgt.tagName) || "").toUpperCase();
+    if (tag === "INPUT" || tag === "TEXTAREA" || (tgt && tgt.isContentEditable)) return false;
+    if (e.key === "ArrowLeft") {
+      if (typeof e.preventDefault === "function") e.preventDefault();
+      if (stepDocPreviewPage(state.docLightbox.key, -1)) renderApp();
+      return true;
+    }
+    if (e.key === "ArrowRight") {
+      if (typeof e.preventDefault === "function") e.preventDefault();
+      if (stepDocPreviewPage(state.docLightbox.key, 1)) renderApp();
+      return true;
+    }
+    if (e.key === "+" || e.key === "=") {
+      if (typeof e.preventDefault === "function") e.preventDefault();
+      if (stepDocLightboxZoom(DOC_ZOOM_STEP)) renderApp();
+      return true;
+    }
+    if (e.key === "-" || e.key === "_") {
+      if (typeof e.preventDefault === "function") e.preventDefault();
+      if (stepDocLightboxZoom(-DOC_ZOOM_STEP)) renderApp();
+      return true;
+    }
+    if (e.key === "0") {
+      if (typeof e.preventDefault === "function") e.preventDefault();
+      if (setDocLightboxZoomMode("reset")) renderApp();
+      return true;
+    }
+    return false;
   }
 
   function renderDocPreviewStageHTML(opts) {
@@ -1146,6 +1270,8 @@
     const totalKnown = pages.length || totalHint;
     const activePage = Math.max(1, Math.min(Math.max(1, pages.length || totalKnown || 1), Number(entry.page) || 1));
     const activeMeta = pages[activePage - 1] || null;
+    const isPortrait = isDocPagePortrait(activeMeta, unitLabel);
+    const orientCls = isPortrait ? "is-page" : "is-slide";
     const title = String(o.title || o.filename || "Документ");
     const dlUrl = String(o.downloadUrl || "");
     const fname = String(o.filename || "");
@@ -1158,7 +1284,7 @@
 
     const prevChevSvg = `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg>`;
     const nextChevSvg = `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>`;
-    const expandSvg = `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>`;
+    const zoomInSvg = `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="11" y1="8" x2="11" y2="14"/><line x1="8" y1="11" x2="14" y2="11"/></svg>`;
 
     const navDisabled = entry.status !== "ready" || pages.length <= 1;
     const prevDisabled = navDisabled || activePage <= 1;
@@ -1179,10 +1305,17 @@
               return `<button type="button" class="ta-doc-thumb${isAct ? " is-active" : ""}" role="tab" aria-selected="${isAct ? "true" : "false"}" data-a="ta-doc-page-pick" data-key="${esc(key)}" data-page="${pNum}" title="${esc(`${unitWord} ${pNum}`)}"><img src="${esc(_withScopeUrl(p.url))}" alt="${esc(`${unitWord} ${pNum}`)}" loading="lazy"><span class="ta-doc-thumb-num">${pNum}</span></button>`;
             }).join("")}</div>`
           : "";
-        bodyHTML = `<button type="button" class="ta-doc-stage-viewport" data-a="ta-doc-lightbox-open" data-key="${esc(key)}" data-title="${esc(title)}" data-unit="${esc(unitLabel)}" data-dl="${esc(dlUrl)}" data-fname="${esc(fname)}" title="Открыть крупнее">
+        if (isPortrait) {
+          bodyHTML = `<div class="ta-doc-stage-viewport is-page">
+            <img class="ta-doc-stage-img" src="${esc(_withScopeUrl(activeMeta.url))}" alt="${esc(`${title} — ${unitWord} ${activePage}`)}" loading="lazy" data-a="ta-doc-lightbox-open" data-key="${esc(key)}" data-title="${esc(title)}" data-unit="${esc(unitLabel)}" data-dl="${esc(dlUrl)}" data-fname="${esc(fname)}" role="button" tabindex="0" aria-label="Увеличить страницу">
+          </div>
+          ${thumbsHTML}`;
+        } else {
+          bodyHTML = `<button type="button" class="ta-doc-stage-viewport is-slide" data-a="ta-doc-lightbox-open" data-key="${esc(key)}" data-title="${esc(title)}" data-unit="${esc(unitLabel)}" data-dl="${esc(dlUrl)}" data-fname="${esc(fname)}" aria-label="Увеличить">
             <img class="ta-doc-stage-img" src="${esc(_withScopeUrl(activeMeta.url))}" alt="${esc(`${title} — ${unitWord} ${activePage}`)}" loading="lazy">
           </button>
           ${thumbsHTML}`;
+        }
       } else {
         bodyHTML = `<div class="ta-doc-stage-viewport is-loading" aria-busy="true">
           <div class="ta-doc-skeleton">
@@ -1195,18 +1328,18 @@
     }
 
     return `<div class="ta-doc-preview-wrap">
-      <div class="ta-doc-stage${isCollapsed ? " is-collapsed" : ""}" data-doc-key="${esc(key)}">
+      <div class="ta-doc-stage ${orientCls}${isCollapsed ? " is-collapsed" : ""}" data-doc-key="${esc(key)}">
         <div class="ta-doc-stage-bar">
           <div class="ta-doc-stage-bar-left">
             <span class="ta-doc-stage-badge">${esc(badgeWord)}</span>
             <span class="ta-doc-stage-counter">${esc(counterText)}</span>
           </div>
           <div class="ta-doc-stage-bar-acts">
-            ${!isCollapsed ? `<div class="ta-doc-stage-nav">
+            ${!isCollapsed && pages.length > 1 ? `<div class="ta-doc-stage-nav">
               <button type="button" class="ta-doc-nav-btn" data-a="ta-doc-page-prev" data-key="${esc(key)}" aria-label="Предыдущая страница" title="Назад"${prevDisabled ? " disabled" : ""}>${prevChevSvg}</button>
               <button type="button" class="ta-doc-nav-btn" data-a="ta-doc-page-next" data-key="${esc(key)}" aria-label="Следующая страница" title="Вперёд"${nextDisabled ? " disabled" : ""}>${nextChevSvg}</button>
             </div>` : ""}
-            ${!isCollapsed && entry.status === "ready" && activeMeta ? `<button type="button" class="ta-doc-nav-btn" data-a="ta-doc-lightbox-open" data-key="${esc(key)}" data-title="${esc(title)}" data-unit="${esc(unitLabel)}" data-dl="${esc(dlUrl)}" data-fname="${esc(fname)}" aria-label="На весь экран" title="На весь экран">${expandSvg}</button>` : ""}
+            ${!isCollapsed && entry.status === "ready" && activeMeta ? `<button type="button" class="ta-doc-toggle-btn is-zoom" data-a="ta-doc-lightbox-open" data-key="${esc(key)}" data-title="${esc(title)}" data-unit="${esc(unitLabel)}" data-dl="${esc(dlUrl)}" data-fname="${esc(fname)}" aria-label="Увеличить документ">${zoomInSvg}<span>Увеличить</span></button>` : ""}
             <button type="button" class="ta-doc-toggle-btn" data-a="ta-doc-preview-toggle" data-key="${esc(key)}">${isCollapsed ? "Показать" : "Свернуть"}</button>
           </div>
         </div>
@@ -1216,19 +1349,24 @@
   }
 
   function renderDocLightboxHTML() {
-    const lb = state.docLightbox;
-    if (!lb || !lb.key) return "";
-    const entry = state.docPreviews && state.docPreviews[lb.key];
-    const pages = (entry && Array.isArray(entry.pages)) ? entry.pages : [];
-    if (!pages.length) return "";
-    const activePage = Math.max(1, Math.min(pages.length, Number(entry.page) || 1));
-    const activeMeta = pages[activePage - 1];
-    if (!activeMeta) return "";
+    const info = getActiveDocLightboxMeta();
+    if (!info) return "";
+    const { lb, pages, activePage, activeMeta } = info;
     const unitWord = lb.unitLabel === "slide" ? "Слайд" : "Стр.";
     const prevDisabled = activePage <= 1;
     const nextDisabled = activePage >= pages.length;
+    const zoomMode = lb.zoomMode === "fit" ? "fit" : "zoom";
+    const zoom = Math.max(DOC_ZOOM_MIN, Math.min(DOC_ZOOM_MAX, Number(lb.zoom) || 1));
+    const zoomPct = Math.round(zoom * 100);
+    const isFit = zoomMode === "fit";
+    const isZoomedIn = !isFit && zoom >= 1.35;
+    const zoomOutDisabled = !isFit && zoom <= DOC_ZOOM_MIN;
+    const zoomInDisabled = !isFit && zoom >= DOC_ZOOM_MAX;
     const prevSvg = `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg>`;
     const nextSvg = `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>`;
+    const minusSvg = `<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="5" y1="12" x2="19" y2="12"/></svg>`;
+    const plusSvg = `<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>`;
+    const fitSvg = `<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>`;
     const closeSvg = `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>`;
     return `<div class="ta-doc-lightbox-backdrop" id="ta-doc-lightbox" data-a="ta-doc-lightbox-close">
       <div class="ta-doc-lightbox" role="dialog" aria-modal="true" aria-label="${esc(lb.title || "Предпросмотр документа")}" data-a="ta-doc-lightbox-stay">
@@ -1238,14 +1376,22 @@
             <span class="ta-doc-stage-counter">${esc(`${unitWord} ${activePage} / ${pages.length}`)}</span>
           </div>
           <div class="ta-doc-lightbox-acts">
-            <button type="button" class="ta-doc-nav-btn" data-a="ta-doc-page-prev" data-key="${esc(lb.key)}" aria-label="Предыдущая страница" title="Предыдущая (←)"${prevDisabled ? " disabled" : ""}>${prevSvg}</button>
-            <button type="button" class="ta-doc-nav-btn" data-a="ta-doc-page-next" data-key="${esc(lb.key)}" aria-label="Следующая страница" title="Следующая (→)"${nextDisabled ? " disabled" : ""}>${nextSvg}</button>
+            ${pages.length > 1 ? `<div class="ta-doc-stage-nav">
+              <button type="button" class="ta-doc-nav-btn" data-a="ta-doc-page-prev" data-key="${esc(lb.key)}" aria-label="Предыдущая страница" title="Предыдущая (←)"${prevDisabled ? " disabled" : ""}>${prevSvg}</button>
+              <button type="button" class="ta-doc-nav-btn" data-a="ta-doc-page-next" data-key="${esc(lb.key)}" aria-label="Следующая страница" title="Следующая (→)"${nextDisabled ? " disabled" : ""}>${nextSvg}</button>
+            </div>` : ""}
+            <div class="ta-doc-zoom-group" role="group" aria-label="Масштаб документа">
+              <button type="button" class="ta-doc-nav-btn" data-a="ta-doc-zoom-out" aria-label="Уменьшить" title="Уменьшить (−)"${zoomOutDisabled ? " disabled" : ""}>${minusSvg}</button>
+              <button type="button" class="ta-doc-zoom-val" data-a="ta-doc-zoom-reset" aria-label="Сбросить масштаб до 100%" title="Сбросить до 100% (0)">${isFit ? "Авто" : `${zoomPct}%`}</button>
+              <button type="button" class="ta-doc-nav-btn" data-a="ta-doc-zoom-in" aria-label="Увеличить" title="Увеличить (+)"${zoomInDisabled ? " disabled" : ""}>${plusSvg}</button>
+              <button type="button" class="ta-doc-toggle-btn ta-doc-zoom-fit-btn${isFit ? " is-active" : ""}" data-a="ta-doc-zoom-fit" aria-pressed="${isFit ? "true" : "false"}" title="${isFit ? "Открыть по ширине (100%)" : "Вписать страницу целиком"}">${fitSvg}<span>${isFit ? "100%" : "Вписать"}</span></button>
+            </div>
             ${lb.downloadUrl ? `<a class="ta-file-pill is-accent" href="${esc(lb.downloadUrl)}" download="${esc(lb.filename || "document")}">Скачать</a>` : ""}
             <button type="button" class="ta-sub-close-btn" data-a="ta-doc-lightbox-close" aria-label="Закрыть предпросмотр" title="Закрыть (Esc)">${closeSvg}</button>
           </div>
         </div>
-        <div class="ta-doc-lightbox-stage">
-          <img class="ta-doc-lightbox-img" src="${esc(_withScopeUrl(activeMeta.url))}" alt="${esc(`${lb.title || "Документ"} — ${unitWord} ${activePage}`)}">
+        <div class="ta-doc-lightbox-stage ${isFit ? "is-fit" : "is-zoom"}" style="--ta-doc-zoom:${zoom}">
+          <img class="ta-doc-lightbox-img${isZoomedIn ? " is-zoomed-in" : ""}" data-a="ta-doc-zoom-toggle" src="${esc(_withScopeUrl(activeMeta.url))}" alt="${esc(`${lb.title || "Документ"} — ${unitWord} ${activePage}`)}" title="${isZoomedIn ? "Уменьшить" : "Приблизить"}">
         </div>
         ${pages.length > 1 ? `<div class="ta-doc-thumbs is-lightbox" role="tablist" aria-label="Страницы документа">${pages.map((p) => {
           const pNum = Number(p.page) || 1;
@@ -1261,18 +1407,7 @@
     if (_taDocLightboxKeyBound || typeof document === "undefined" || typeof document.addEventListener !== "function") return;
     _taDocLightboxKeyBound = true;
     document.addEventListener("keydown", (e) => {
-      if (!state.docLightbox || !e) return;
-      if (e.key === "Escape") {
-        if (typeof e.preventDefault === "function") e.preventDefault();
-        state.docLightbox = null;
-        renderApp();
-      } else if (e.key === "ArrowLeft") {
-        if (typeof e.preventDefault === "function") e.preventDefault();
-        if (stepDocPreviewPage(state.docLightbox.key, -1)) renderApp();
-      } else if (e.key === "ArrowRight") {
-        if (typeof e.preventDefault === "function") e.preventDefault();
-        if (stepDocPreviewPage(state.docLightbox.key, 1)) renderApp();
-      }
+      handleDocLightboxKey(e);
     });
   }
 
@@ -1622,6 +1757,10 @@
   TA._extractDocPreviewMeta = _extractDocPreviewMeta;
   TA.ensureDocPreviewLoaded = ensureDocPreviewLoaded;
   TA.stepDocPreviewPage = stepDocPreviewPage;
+  TA.isDocPagePortrait = isDocPagePortrait;
+  TA.stepDocLightboxZoom = stepDocLightboxZoom;
+  TA.setDocLightboxZoomMode = setDocLightboxZoomMode;
+  TA.handleDocLightboxKey = handleDocLightboxKey;
   TA.renderDocPreviewStageHTML = renderDocPreviewStageHTML;
   TA.renderDocLightboxHTML = renderDocLightboxHTML;
   TA.ensureDocLightboxKeyListeners = ensureDocLightboxKeyListeners;

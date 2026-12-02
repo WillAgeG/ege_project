@@ -176,14 +176,19 @@ def normalize_work_tools(
     raw: dict[str, Any] | None = None,
     agent_mode: str = "work",
 ) -> dict[str, bool]:
-    """Возвращает карту выборочных нативных инструментов DSH для «Работы» (в «Чате» включены только read-only MCP Resources)."""
+    """Возвращает карту выборочных инструментов (Code Mode и MCP Resources работают в «Чате» и «Работе»)."""
     eff_mode = "chat" if str(agent_mode or "").strip().lower() == "chat" else "work"
     mcp_res_on = True
+    code_mode_on = True
     if isinstance(raw, dict):
         if "mcpResources" in raw and raw["mcpResources"] is not None:
             mcp_res_on = bool(raw["mcpResources"])
         elif "mcp_resources" in raw and raw["mcp_resources"] is not None:
             mcp_res_on = bool(raw["mcp_resources"])
+        if "codeMode" in raw and raw["codeMode"] is not None:
+            code_mode_on = bool(raw["codeMode"])
+        elif "code_mode" in raw and raw["code_mode"] is not None:
+            code_mode_on = bool(raw["code_mode"])
     if eff_mode == "chat":
         return {
             "subagent": False,
@@ -194,6 +199,7 @@ def normalize_work_tools(
             "web": False,
             "askUser": False,
             "mcpResources": mcp_res_on,
+            "codeMode": code_mode_on,
         }
     cfg = {
         "subagent": True,
@@ -204,6 +210,7 @@ def normalize_work_tools(
         "web": True,
         "askUser": True,
         "mcpResources": mcp_res_on,
+        "codeMode": code_mode_on,
     }
     if isinstance(raw, dict):
         if "subagent" in raw and raw["subagent"] is not None:
@@ -508,9 +515,13 @@ def resolve_dsh_route(
     ta_cfg: TeacherAgentConfig | None,
     dsh_cfg: DshWorkerConfig,
     model_id: str | None = None,
+    *,
+    model_spec_override: ModelEndpointSpec | None = None,
 ) -> tuple[str, str, str, str, str, str, dict[str, Any]]:
     """Возвращает `(dsh_provider, api_kind, base_url, api_key_env, api_key, api_model, extra_cfg)` для модели."""
     clean = str(model_id or "").strip()
+    if model_spec_override is not None and clean != "deepseek-harness":
+        return _route_for_spec(model_spec_override)
     if clean != "deepseek-harness" and ta_cfg is not None and ta_cfg.model_specs:
         picked: ModelEndpointSpec | None = None
         if clean:
@@ -612,6 +623,7 @@ def write_unified_patch(
     work_tools: dict[str, bool] | None = None,
     mcp_url: str | None = None,
     mcp_auth: str | None = None,
+    extra_specs: tuple[ModelEndpointSpec, ...] | None = None,
 ) -> tuple[Path, str]:
     """Создаёт конфигурационный YAML-патч для единого DeepSeek Harness (провайдеры + права + MCP Вектора)."""
     eff_mode = "chat" if str(agent_mode or "").strip().lower() == "chat" else "work"
@@ -619,8 +631,9 @@ def write_unified_patch(
     wt = normalize_work_tools(work_tools, eff_mode)
     providers_map: dict[str, dict[str, Any]] = {}
 
-    if ta_cfg is not None and ta_cfg.model_specs:
-        for spec in ta_cfg.model_specs:
+    combined_specs = list(getattr(ta_cfg, "model_specs", ()) or ()) + list(extra_specs or ())
+    if combined_specs:
+        for spec in combined_specs:
             p_name, p_api, p_base, p_key_env, _, p_model, p_extra = _route_for_spec(spec)
             entry = providers_map.setdefault(
                 p_name,
@@ -663,6 +676,14 @@ def write_unified_patch(
                 m_obj["compat"] = extra_cfg["compat"]
             active_entry["models"].append(m_obj)
 
+    eff_persona = str(system_prompt or "").strip()
+    if mcp_url and mcp_auth and wt.get("codeMode", True):
+        from .code_mode import build_code_mode_system_prompt
+
+        cm_prompt = build_code_mode_system_prompt(agent_mode=eff_mode)
+        if "[Code Mode" not in eff_persona:
+            eff_persona = f"{eff_persona}\n\n{cm_prompt}" if eff_persona else cm_prompt
+
     patches: list[dict[str, Any]] = [
         {
             "id": "approval",
@@ -680,7 +701,7 @@ def write_unified_patch(
         },
         {
             "id": "system-prompt",
-            "config": {"personaPrefix": system_prompt},
+            "config": {"personaPrefix": eff_persona},
         },
     ]
 
@@ -758,7 +779,7 @@ def write_unified_patch(
                             "serverName": "vektor",
                             "url": mcp_url,
                             "headers": {"Authorization": mcp_auth},
-                            "toolCallTimeoutMs": 45000,
+                            "toolCallTimeoutMs": 60000 if wt.get("codeMode", True) else 45000,
                             "startupTimeoutMs": 12000,
                             "failOnStartupError": True,
                         },

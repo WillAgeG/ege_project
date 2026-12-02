@@ -34,6 +34,7 @@ PROVIDER_LABELS: dict[str, str] = {
     "openrouter": "OpenRouter",
     "deepseek": "DeepSeek",
     "onekey": "OneKey AI",
+    "teamorouter": "TeamoRouter",
     "groq": "Groq",
     "xai": "xAI Grok",
     "gigachat": "GigaChat",
@@ -48,6 +49,7 @@ _DEFAULT_BASE_URLS: dict[str, str] = {
     "openrouter": "https://openrouter.ai/api/v1",
     "deepseek": "https://api.deepseek.com/v1",
     "onekey": "https://api.onekey-ai.lol/v1",
+    "teamorouter": "https://api.teamorouter.com/v1",
     "groq": "https://api.groq.com/openai/v1",
     "xai": "https://api.x.ai/v1",
     "gigachat": "https://contest.ctai.dev/v1",
@@ -105,6 +107,21 @@ _QUOTA_EXHAUSTION_PHRASES: tuple[str, ...] = (
     "исчерпан",
 )
 
+_MODEL_ACCESS_DENIED_PHRASES: tuple[str, ...] = (
+    "model_not_allowed",
+    "model not allowed",
+    "not allowed to use model",
+    "not allowed for model",
+    "do not have access to",
+    "does not have access to",
+    "access to model",
+    "unsupported model",
+    "model_not_found",
+    "not subscribed to this model",
+    "plan does not include",
+    "unavailable for your plan",
+)
+
 _ENV_LINE_RE = re.compile(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$")
 _URL_RE = re.compile(r"https?://[^\s'\",;<>]+", re.IGNORECASE)
 _BEARER_RE = re.compile(r"(?:authorization\s*:\s*)?bearer\s+([A-Za-z0-9._:/~+=-]{12,})", re.IGNORECASE)
@@ -142,6 +159,8 @@ def mask_api_key(raw_key: str) -> str:
         return "****"
     if n <= 10:
         return f"{clean[:2]}...{clean[-4:]}"
+    if clean.startswith("sk-teamo-"):
+        return f"sk-teamo-...{clean[-4:]}"
     if clean.startswith("sk-ant-"):
         return f"sk-ant-...{clean[-4:]}"
     if clean.startswith("sk-or-v1-"):
@@ -150,6 +169,8 @@ def mask_api_key(raw_key: str) -> str:
         return f"sk-proj-...{clean[-4:]}"
     if clean.startswith("AIza"):
         return f"AIza...{clean[-4:]}"
+    if clean.startswith("AQ."):
+        return f"AQ....{clean[-4:]}"
     if clean.startswith("gsk_"):
         return f"gsk_...{clean[-4:]}"
     return f"{clean[:4]}...{clean[-4:]}"
@@ -226,6 +247,81 @@ def _normalize_base_url(raw_url: str | None, provider: str, pool: str) -> str:
     return url
 
 
+def _detect_key_prefix_provider(raw_key: str) -> str:
+    s = str(raw_key or "").strip()
+    if s.startswith("sk-teamo-"):
+        return "teamorouter"
+    if s.startswith(("AIza", "AQ.")):
+        return "gemini"
+    if s.startswith("sk-ant-"):
+        return "anthropic"
+    if s.startswith("sk-or-"):
+        return "openrouter"
+    if s.startswith("gsk_"):
+        return "groq"
+    if s.startswith("xai-"):
+        return "xai"
+    return ""
+
+
+def _url_domain_provider(url: str) -> str:
+    low = str(url or "").lower()
+    if not low:
+        return ""
+    if "teamorouter" in low or "teamo" in low:
+        return "teamorouter"
+    if "onekey" in low:
+        return "onekey"
+    if "contest.ctai.dev" in low or "gigachat" in low:
+        return "gigachat"
+    if "generativelanguage.googleapis.com" in low or "aiplatform.googleapis.com" in low:
+        return "gemini"
+    if "anthropic.com" in low:
+        return "anthropic"
+    if "openrouter.ai" in low:
+        return "openrouter"
+    if "api.deepseek.com" in low:
+        return "deepseek"
+    if "groq.com" in low:
+        return "groq"
+    if "x.ai" in low:
+        return "xai"
+    if "api.openai.com" in low:
+        return "openai"
+    if "new-api" in low or "new_api" in low or ":3000" in low:
+        return "new_api"
+    return ""
+
+
+def _env_name_provider(env_hint: str) -> str:
+    low = str(env_hint or "").lower()
+    if not low:
+        return ""
+    if "teamo" in low:
+        return "teamorouter"
+    if "onekey" in low:
+        return "onekey"
+    if "gemini" in low or "google_api" in low:
+        return "gemini"
+    if "anthropic" in low or "claude" in low:
+        return "anthropic"
+    if "openrouter" in low:
+        return "openrouter"
+    if "deepseek" in low:
+        return "deepseek"
+    if "groq" in low:
+        return "groq"
+    if "grok" in low or "xai" in low:
+        return "xai"
+    if "gigachat" in low:
+        return "gigachat"
+    if "new_api" in low or "new-api" in low:
+        return "new_api"
+    if "openai" in low:
+        return "openai"
+    return ""
+
+
 def _detect_provider(
     raw_key: str,
     *,
@@ -236,6 +332,8 @@ def _detect_provider(
 ) -> str:
     if provider_override:
         clean_p = provider_override.strip().lower()
+        if clean_p == "teamo":
+            clean_p = "teamorouter"
         if clean_p in PROVIDER_LABELS or clean_p == "openai_compatible":
             return clean_p
 
@@ -245,17 +343,12 @@ def _detect_provider(
     url_low = str(url_hint or "").lower()
     env_low = str(env_hint or "").lower()
 
-    if raw_key.startswith("AIza"):
-        return "gemini"
-    if raw_key.startswith("sk-ant-"):
-        return "anthropic"
-    if raw_key.startswith("sk-or-"):
-        return "openrouter"
-    if raw_key.startswith("gsk_"):
-        return "groq"
-    if raw_key.startswith("xai-"):
-        return "xai"
+    prefix_prov = _detect_key_prefix_provider(raw_key)
+    if prefix_prov:
+        return prefix_prov
 
+    if "teamorouter" in url_low or "teamo" in url_low or "teamorouter" in env_low or "teamo" in env_low:
+        return "teamorouter"
     if "onekey" in url_low or "onekey" in env_low:
         return "onekey"
     if "contest.ctai.dev" in url_low or "gigachat" in env_low or "gigachat" in url_low:
@@ -294,7 +387,7 @@ def _looks_like_api_key(token: str) -> bool:
     low = s.lower()
     if low in {"bearer", "authorization", "api_key", "apikey", "key", "token", "true", "false", "null"}:
         return False
-    if s.startswith(("AIza", "sk-", "gsk_", "xai-", "hf_", "rk_", "vk_")):
+    if s.startswith(("AIza", "AQ.", "sk-", "gsk_", "xai-", "hf_", "rk_", "vk_")):
         return True
     has_alpha = any(c.isalpha() for c in s)
     has_digit = any(c.isdigit() for c in s)
@@ -355,12 +448,25 @@ def parse_smart_key_input(
             return
         seen_hashes.add(kh)
 
-        eff_url_hint = line_url or global_base or ctx_base_url
+        prefix_prov = _detect_key_prefix_provider(clean_k)
+        explicit_url = line_url or global_base
+        ctx_url_for_item = ctx_base_url
+        ctx_prov = _url_domain_provider(ctx_url_for_item)
+        if not explicit_url and ctx_url_for_item:
+            env_prov = _env_name_provider(env_hint)
+            if prefix_prov and ctx_prov != prefix_prov:
+                # Не переносим чужой контекстный URL (например, teamorouter) на AIza/sk-ant-/sk-or-/sk-teamo- ключ
+                ctx_url_for_item = ""
+            elif env_prov and ctx_prov and ctx_prov not in {"new_api", env_prov}:
+                ctx_url_for_item = ""
+
+        eff_url_hint = explicit_url or ctx_url_for_item
+        eff_env_hint = env_hint or ("" if (prefix_prov or line_url) else ctx_env_hint)
         eff_prov = _detect_provider(
             clean_k,
             pool=eff_pool,
             url_hint=eff_url_hint,
-            env_hint=env_hint or ctx_env_hint,
+            env_hint=eff_env_hint,
             provider_override=prov_hint or global_prov,
         )
         eff_base = _normalize_base_url(eff_url_hint, eff_prov, eff_pool)
@@ -490,6 +596,7 @@ def parse_smart_key_input(
         urls_in_line = _URL_RE.findall(line)
         if urls_in_line and line.rstrip("/") == urls_in_line[0].rstrip("/"):
             ctx_base_url = urls_in_line[0].rstrip("/")
+            ctx_env_hint = ""
             continue
 
         # 5. Табличный/разделительный формат: label | key | url | models или url key
@@ -534,8 +641,14 @@ def classify_key_failure(
     body_low = str(error_body or "").lower()
     if status_code == 402:
         return True, "Закончился баланс / требуется оплата (HTTP 402)"
-    if status_code in (401, 403):
-        return True, f"Невалидный или отозванный ключ (HTTP {status_code})"
+    if status_code == 401:
+        return True, "Невалидный или отозванный ключ (HTTP 401)"
+    if status_code == 403:
+        if any(phrase in body_low for phrase in _QUOTA_EXHAUSTION_PHRASES):
+            return True, "Закончилась квота / доступ отключён (HTTP 403)"
+        if any(phrase in body_low for phrase in _MODEL_ACCESS_DENIED_PHRASES):
+            return False, "Ключ не имеет доступа к этой модели (HTTP 403)"
+        return True, "Невалидный или отозванный ключ (HTTP 403)"
     if status_code == 429:
         if any(phrase in body_low for phrase in _QUOTA_EXHAUSTION_PHRASES):
             return True, "Закончилась квота / токены (HTTP 429)"
@@ -635,11 +748,12 @@ async def probe_key_live(
             "reason": "Эндпоинт /models не поддерживается прокси; ключ сохранён активным",
         }
 
-    should_trash, reason = classify_key_failure(sc, error_body=resp.text[:500], consecutive_429=3)
+    should_trash, reason = classify_key_failure(sc, error_body=resp.text[:500], consecutive_429=1)
     return {
         "ok": False,
         "alive": not should_trash,
         "shouldTrash": should_trash,
+        "transient": sc == 429 or sc >= 500,
         "statusCode": sc,
         "discoveredModels": [],
         "reason": reason,
@@ -668,6 +782,7 @@ class AiKeyVault:
         )
         self._lock = threading.Lock()
         self._rr_cursors: dict[str, int] = {}
+        self._session_pins: dict[str, str] = {}
 
     @staticmethod
     def _parse_models(raw_json: Any) -> list[str]:
@@ -819,6 +934,8 @@ class AiKeyVault:
         for item in to_insert:
             status_val = "active"
             trash_reason = ""
+            last_error_val = ""
+            cooldown_until_val = 0.0
             trashed_at: str | None = None
             models_list = list(item["models"])
 
@@ -834,7 +951,13 @@ class AiKeyVault:
                 if pr.get("shouldTrash"):
                     status_val = "trash"
                     trash_reason = str(pr.get("reason") or "Проверка при добавлении не пройдена")
+                    last_error_val = trash_reason[:200]
                     trashed_at = _utc_iso()
+                elif not pr.get("ok"):
+                    last_error_val = str(pr.get("reason") or "")[:200]
+                    if pr.get("statusCode") == 429:
+                        status_val = "cooldown"
+                        cooldown_until_val = time.time() + 30.0
                 elif not models_list and pr.get("discoveredModels"):
                     models_list = list(pr["discoveredModels"])[:12]
 
@@ -848,8 +971,9 @@ class AiKeyVault:
                     INSERT INTO ta_ai_key_vault (
                         id, pool, label, provider, base_url, models_json,
                         key_hash, key_masked, key_encrypted,
-                        status, trash_reason, trashed_at, created_at, updated_at
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        status, trash_reason, last_error, cooldown_until,
+                        trashed_at, created_at, updated_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     ON CONFLICT (pool, key_hash) DO NOTHING
                     """,
                     (
@@ -864,6 +988,8 @@ class AiKeyVault:
                         enc_val,
                         status_val,
                         trash_reason,
+                        last_error_val,
+                        cooldown_until_val,
                         trashed_at,
                         now_iso,
                         now_iso,
@@ -972,10 +1098,14 @@ class AiKeyVault:
         *,
         pool: str = "paid",
         exclude_ids: set[str] | None = None,
+        session_key: str = "",
+        deprioritize_domains: set[str] | None = None,
+        route_telemetry: Any = None,
     ) -> dict[str, Any] | None:
         eff_pool = normalize_pool(pool)
         clean_model = str(model_id or "").strip().lower()
         blocked = exclude_ids or set()
+        deprioritized = {str(d or "").strip().lower() for d in (deprioritize_domains or set()) if str(d or "").strip()}
         now_ts = time.time()
 
         with self.store.connection() as conn:
@@ -988,59 +1118,127 @@ class AiKeyVault:
                 (eff_pool,),
             ).fetchall()
 
-        exact_matches: list[dict[str, Any]] = []
-        wildcard_matches: list[dict[str, Any]] = []
+        matched: list[dict[str, Any]] = []
         for r in rows:
             kid = str(r["id"])
             if kid in blocked:
                 continue
-            st = str(r["status"] or "active")
-            cd_until = float(r.get("cooldown_until") or 0.0)
-            if st == "cooldown" and cd_until > now_ts:
-                continue
             models_list = [m.lower() for m in self._parse_models(r.get("models_json"))]
-            if not models_list:
-                wildcard_matches.append(dict(r))
-            elif clean_model and clean_model in models_list:
-                exact_matches.append(dict(r))
-
-        candidates = exact_matches or wildcard_matches
-        if not candidates:
-            return None
-
-        rr_key = f"{eff_pool}:{clean_model or '*'}"
-        with self._lock:
-            start_idx = self._rr_cursors.get(rr_key, 0) % len(candidates)
-
-        picked_row: dict[str, Any] | None = None
-        raw_k = ""
-        chosen_idx = start_idx
-        for offset in range(len(candidates)):
-            idx = (start_idx + offset) % len(candidates)
-            row = candidates[idx]
+            if models_list and not (clean_model and clean_model in models_list):
+                continue
             try:
                 raw_k = decrypt_secret(
-                    str(row["key_encrypted"]),
+                    str(r["key_encrypted"]),
                     enc_key=self._enc_key,
                     mac_key=self._mac_key,
                 )
-                picked_row = row
-                chosen_idx = idx
-                break
             except ValueError:
                 continue
 
-        if picked_row is None:
+            row_d = dict(r)
+            base_url = str(row_d.get("base_url") or "")
+            domain = _extract_domain(base_url).lower()
+            st = str(row_d.get("status") or "active")
+            cd_until = float(row_d.get("cooldown_until") or 0.0)
+            is_cooldown = st == "cooldown" and cd_until > now_ts
+            is_slow = bool(
+                route_telemetry is not None
+                and domain
+                and hasattr(route_telemetry, "is_route_slow_demoted")
+                and route_telemetry.is_route_slow_demoted(domain)
+            )
+            p95_ms = (
+                float(route_telemetry.route_p95_ttft_ms(domain) or 0.0)
+                if (route_telemetry is not None and domain and hasattr(route_telemetry, "route_p95_ttft_ms"))
+                else 0.0
+            )
+            is_exact = bool(models_list)
+            matched.append(
+                {
+                    "row": row_d,
+                    "raw_k": raw_k,
+                    "id": kid,
+                    "domain": domain,
+                    "is_exact": is_exact,
+                    "is_cooldown": is_cooldown,
+                    "is_deprioritized": bool(domain and domain in deprioritized),
+                    "is_slow": is_slow,
+                    "p95_ms": p95_ms,
+                }
+            )
+
+        if not matched:
             return None
 
-        with self._lock:
-            self._rr_cursors[rr_key] = (chosen_idx + 1) % len(candidates)
+        # Tier 1: активный ключ на здоровом быстром домене (сначала exact, затем wildcard)
+        tier1_exact = [c for c in matched if c["is_exact"] and not c["is_cooldown"] and not c["is_deprioritized"] and not c["is_slow"]]
+        tier1_wild = [c for c in matched if not c["is_exact"] and not c["is_cooldown"] and not c["is_deprioritized"] and not c["is_slow"]]
+        # Tier 2: активный ключ на деприоритизированном по TTFT домене (Last-Route Protection для скорости)
+        tier2_exact = [c for c in matched if c["is_exact"] and not c["is_cooldown"] and not c["is_deprioritized"] and c["is_slow"]]
+        tier2_wild = [c for c in matched if not c["is_exact"] and not c["is_cooldown"] and not c["is_deprioritized"] and c["is_slow"]]
+        # Tier 3: запасной активный ключ на домене, где текущий запрос уже словил сбой
+        tier3_exact = [c for c in matched if c["is_exact"] and not c["is_cooldown"] and c["is_deprioritized"]]
+        tier3_wild = [c for c in matched if not c["is_exact"] and not c["is_cooldown"] and c["is_deprioritized"]]
+        # Tier 4: Last-Route Protection — если живых активных маршрутов больше нет, не оставляем модель без ключа
+        tier4_cd = [c for c in matched if c["is_cooldown"]]
 
+        allow_sticky = False
+        if tier1_exact:
+            bucket = tier1_exact
+            allow_sticky = True
+        elif tier1_wild:
+            bucket = tier1_wild
+            allow_sticky = True
+        elif tier2_exact:
+            bucket = tier2_exact
+        elif tier2_wild:
+            bucket = tier2_wild
+        elif tier3_exact:
+            bucket = tier3_exact
+        elif tier3_wild:
+            bucket = tier3_wild
+        else:
+            tier4_healthy_dom = [c for c in tier4_cd if not c["is_deprioritized"]]
+            bucket = tier4_healthy_dom or tier4_cd
+
+        rr_key = f"{eff_pool}:{clean_model or '*'}"
+        clean_sess = str(session_key or "").strip()
+        pin_key = f"{clean_sess}:{rr_key}" if clean_sess else ""
+
+        picked: dict[str, Any] | None = None
+        if allow_sticky and pin_key:
+            with self._lock:
+                pinned_id = self._session_pins.get(pin_key)
+            if pinned_id:
+                picked = next((c for c in bucket if c["id"] == pinned_id), None)
+
+        if picked is None:
+            eff_bucket = bucket
+            measured_domains = {c["domain"] for c in bucket if c["p95_ms"] > 0}
+            if len(measured_domains) >= 2:
+                min_p95 = min(c["p95_ms"] for c in bucket if c["p95_ms"] > 0)
+                fast_enough = [c for c in bucket if c["p95_ms"] <= 0.0 or c["p95_ms"] <= min_p95 + 350.0]
+                if fast_enough:
+                    eff_bucket = fast_enough
+
+            with self._lock:
+                chosen_idx = self._rr_cursors.get(rr_key, 0) % len(eff_bucket)
+                picked = eff_bucket[chosen_idx]
+                self._rr_cursors[rr_key] = (chosen_idx + 1) % len(eff_bucket)
+
+        if pin_key and picked is not None:
+            with self._lock:
+                if len(self._session_pins) >= 2000 and pin_key not in self._session_pins:
+                    self._session_pins.pop(next(iter(self._session_pins)), None)
+                self._session_pins[pin_key] = picked["id"]
+
+        picked_row = picked["row"]
         return {
-            "id": str(picked_row["id"]),
+            "id": picked["id"],
             "pool": eff_pool,
-            "apiKey": raw_k,
+            "apiKey": picked["raw_k"],
             "baseUrl": str(picked_row.get("base_url") or ""),
+            "domain": picked["domain"],
             "provider": str(picked_row.get("provider") or "openai_compatible"),
             "models": self._parse_models(picked_row.get("models_json")),
             "keyMasked": str(picked_row.get("key_masked") or "****"),
@@ -1144,6 +1342,28 @@ class AiKeyVault:
                 )
                 return {"found": True, "id": row["id"], "trashed": True, "reason": reason}
 
+            model_restricted = status_code == 403 and not should_trash
+            if model_restricted:
+                conn.execute(
+                    """
+                    UPDATE ta_ai_key_vault
+                    SET requests = requests + 1,
+                        error_count = error_count + 1,
+                        last_error = %s,
+                        last_used_at = %s,
+                        updated_at = %s
+                    WHERE id = %s
+                    """,
+                    (reason[:200], now_iso, now_iso, row["id"]),
+                )
+                return {
+                    "found": True,
+                    "id": row["id"],
+                    "trashed": False,
+                    "modelRestricted": True,
+                    "reason": reason,
+                }
+
             cd_sec = max(15.0, min(300.0, float(retry_after_sec or 45.0))) if status_code == 429 else 20.0
             next_status = "cooldown" if (status_code == 429 or int(row.get("consecutive_errors") or 0) + 1 >= 3) else "active"
             cd_until = now_ts + cd_sec if next_status == "cooldown" else 0.0
@@ -1173,7 +1393,7 @@ class AiKeyVault:
                     row["id"],
                 ),
             )
-            return {"found": True, "id": row["id"], "trashed": False, "reason": reason}
+            return {"found": True, "id": row["id"], "trashed": False, "modelRestricted": False, "reason": reason}
 
     async def probe_stored_key(
         self,

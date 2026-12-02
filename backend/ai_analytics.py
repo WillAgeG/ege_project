@@ -135,12 +135,20 @@ def _normalize_window(window: str | None) -> tuple[str, int | None, int]:
     return "24h", 24, 24 * 60
 
 
-def _p95(values: list[float]) -> float:
+def _percentile_nearest(values: list[float], pct: float) -> float:
     if not values:
         return 0.0
     ordered = sorted(values)
-    idx = min(len(ordered) - 1, max(0, math.ceil(0.95 * len(ordered)) - 1))
+    idx = min(len(ordered) - 1, max(0, math.ceil(pct * len(ordered)) - 1))
     return float(ordered[idx])
+
+
+def _p50(values: list[float]) -> float:
+    return _percentile_nearest(values, 0.50)
+
+
+def _p95(values: list[float]) -> float:
+    return _percentile_nearest(values, 0.95)
 
 
 def _key_suffix(raw_key: str) -> str:
@@ -904,6 +912,19 @@ def estimate_smart_key_capacity(
         totals_acc["trash"] += p_trash
     pool_summary["totals"] = totals_acc
 
+    models_total = len(by_model_list)
+    redundant_models = sum(1 for mb in by_model_list if int(mb.get("availableKeys") or 0) >= 2)
+    single_route_models = sum(1 for mb in by_model_list if int(mb.get("availableKeys") or 0) == 1)
+    zero_route_models = sum(1 for mb in by_model_list if int(mb.get("availableKeys") or 0) <= 0)
+    redundant_pct = round((redundant_models / models_total) * 100.0, 1) if models_total > 0 else 0.0
+    redundancy = {
+        "modelsTotal": models_total,
+        "redundantModels": redundant_models,
+        "singleRouteModels": single_route_models,
+        "zeroRouteModels": zero_route_models,
+        "redundantPct": redundant_pct,
+    }
+
     return {
         "totalKeys": total_keys,
         "availableKeys": available_keys,
@@ -928,6 +949,7 @@ def estimate_smart_key_capacity(
         "rateLimitPressurePct": rl_pressure_pct,
         "summaryNote": summary_note,
         "poolSummary": pool_summary,
+        "redundancy": redundancy,
         "unusedKeys": unused_keys,
         "unusedKeysCount": len(unused_keys),
         "byModel": by_model_list,
@@ -1088,7 +1110,7 @@ async def build_ai_analytics_payload(
             sql = """
                 SELECT id, owner_id, session_id, request_id, agent_mode, provider, model,
                        steps, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens,
-                       total_tokens, cost_usd, cost_rub, duration_ms, status, error_code, created_at
+                       total_tokens, cost_usd, cost_rub, duration_ms, ttft_ms, status, error_code, created_at
                 FROM ta_usage_logs
                 WHERE NOT (steps = 0 AND COALESCE(status, 'ok') = 'ok')
             """
@@ -1185,6 +1207,7 @@ async def build_ai_analytics_payload(
                 "cost_usd": cusd,
                 "cost_rub": crub,
                 "duration_ms": max(0, int(r.get("duration_ms") or 0)),
+                "ttft_ms": max(0, int(r.get("ttft_ms") or 0)),
                 "status": st,
                 "created_at": str(r.get("created_at") or dt_utc.isoformat()),
                 "_dt_utc": dt_utc,
@@ -1213,6 +1236,27 @@ async def build_ai_analytics_payload(
     durations_ms = [float(r["duration_ms"]) for r in parsed_rows if r["duration_ms"] > 0]
     avg_latency_sec = round((sum(durations_ms) / len(durations_ms)) / 1000.0, 2) if durations_ms else 0.0
     p95_latency_sec = round(_p95(durations_ms) / 1000.0, 2) if durations_ms else 0.0
+    ttft_list_ms = [float(r["ttft_ms"]) for r in parsed_rows if r["ttft_ms"] > 0]
+    gw_tel_snap = GATEWAY_TELEMETRY.snapshot()
+    if ttft_list_ms:
+        avg_ttft_sec = round((sum(ttft_list_ms) / len(ttft_list_ms)) / 1000.0, 3)
+        p50_ttft_sec = round(_p50(ttft_list_ms) / 1000.0, 3)
+        p95_ttft_sec = round(_p95(ttft_list_ms) / 1000.0, 3)
+        ttft_samples = len(ttft_list_ms)
+    elif int(gw_tel_snap.get("ttftSamples") or 0) > 0:
+        avg_ttft_sec = round(float(gw_tel_snap.get("avgTtftMs") or 0.0) / 1000.0, 3)
+        p50_ttft_sec = round(float(gw_tel_snap.get("p50TtftMs") or 0.0) / 1000.0, 3)
+        p95_ttft_sec = round(float(gw_tel_snap.get("p95TtftMs") or 0.0) / 1000.0, 3)
+        ttft_samples = int(gw_tel_snap.get("ttftSamples") or 0)
+    else:
+        avg_ttft_sec = 0.0
+        p50_ttft_sec = 0.0
+        p95_ttft_sec = 0.0
+        ttft_samples = 0
+    availability_pct = success_rate_pct if success_rate_pct is not None else gw_tel_snap.get("availabilityPct")
+    slow_ttft_threshold_sec = round(float(gw_tel_snap.get("slowTtftThresholdMs") or 5000.0) / 1000.0, 1)
+    slow_demotions_total = int(gw_tel_snap.get("slowDemotionsTotal") or 0)
+    demoted_routes_count = len(gw_tel_snap.get("demotedRoutes") or [])
     total_dur_sec = sum(durations_ms) / 1000.0
     ok_out_tokens = sum(r["output_tokens"] for r in parsed_rows if r["status"] == "ok" and r["duration_ms"] > 0)
     throughput_tps = round(ok_out_tokens / total_dur_sec, 1) if total_dur_sec > 0 and ok_out_tokens > 0 else 0.0
@@ -1363,6 +1407,7 @@ async def build_ai_analytics_payload(
                 "costRub": 0.0,
                 "latSum": 0,
                 "latCnt": 0,
+                "ttftsMs": [],
                 "okOut": 0,
                 "okDurMs": 0,
             },
@@ -1387,6 +1432,8 @@ async def build_ai_analytics_payload(
         if r["duration_ms"] > 0:
             b["latSum"] += r["duration_ms"]
             b["latCnt"] += 1
+        if r.get("ttft_ms", 0) > 0:
+            b["ttftsMs"].append(float(r["ttft_ms"]))
 
     perf_models: list[dict[str, Any]] = []
     for idx, (m_id, b) in enumerate(
@@ -1395,6 +1442,9 @@ async def build_ai_analytics_payload(
         c_cnt = b["calls"]
         sr_pct = round((b["success"] / c_cnt) * 100.0, 2) if c_cnt > 0 else 100.0
         avg_lat = round((b["latSum"] / b["latCnt"]) / 1000.0, 2) if b["latCnt"] > 0 else 0.0
+        tt_list = b["ttftsMs"]
+        m_avg_ttft = round((sum(tt_list) / len(tt_list)) / 1000.0, 3) if tt_list else 0.0
+        m_p95_ttft = round(_p95(tt_list) / 1000.0, 3) if tt_list else 0.0
         tps = round(b["okOut"] / (b["okDurMs"] / 1000.0), 1) if b["okDurMs"] > 0 and b["okOut"] > 0 else 0.0
         km = keys_by_model.get(m_id) or {}
         perf_models.append(
@@ -1407,6 +1457,8 @@ async def build_ai_analytics_payload(
                 "rateLimitedCalls": b["rateLimited"],
                 "successRatePct": sr_pct,
                 "avgLatencySec": avg_lat,
+                "avgTtftSec": m_avg_ttft,
+                "p95TtftSec": m_p95_ttft,
                 "throughputTps": tps,
                 "totalTokens": b["tokens"],
                 "costUsd": round(b["costUsd"], 4),
@@ -1641,8 +1693,18 @@ async def build_ai_analytics_payload(
         for m in (vk.get("models") or [])
         if str(m).strip()
     ]
+    catalog_models: list[str] = []
+    if ta_store is not None and hasattr(ta_store, "list_model_catalog_overrides"):
+        try:
+            catalog_models = [
+                str(entry.get("modelId") or mid).strip()
+                for mid, entry in (ta_store.list_model_catalog_overrides() or {}).items()
+                if isinstance(entry, dict) and entry.get("enabled", True)
+            ]
+        except Exception:
+            catalog_models = []
     available_models = sorted(
-        {m for m in (*all_seen_models, *config_models, *newapi_models, *vault_models) if m and m != "unknown"}
+        {m for m in (*all_seen_models, *config_models, *newapi_models, *vault_models, *catalog_models) if m and m != "unknown"}
     )
 
     newapi_remote_stats: dict[str, Any] | None = None
@@ -1681,6 +1743,15 @@ async def build_ai_analytics_payload(
             "avgTokensPerCall": avg_tok_per_call,
             "avgLatencySec": avg_latency_sec,
             "p95LatencySec": p95_latency_sec,
+            "availabilityPct": availability_pct,
+            "avgTtftSec": avg_ttft_sec,
+            "p50TtftSec": p50_ttft_sec,
+            "p95TtftSec": p95_ttft_sec,
+            "ttftSamples": ttft_samples,
+            "slowTtftThresholdSec": slow_ttft_threshold_sec,
+            "slowDemotionsTotal": slow_demotions_total,
+            "demotedRoutesCount": demoted_routes_count,
+            "redundancy": smart_keys.get("redundancy") or {},
             "throughputTps": throughput_tps,
         },
         "dailyBurn": daily_burn,
@@ -1697,7 +1768,7 @@ async def build_ai_analytics_payload(
             "baseUrl": (getattr(ta_cfg, "new_api_base_url", "") or "") if ta_cfg is not None else "",
             "retryAttempts": int(getattr(ta_cfg, "new_api_retry_attempts", 2)) if ta_cfg is not None else 2,
             "modelsCount": len(config_models),
-            "telemetry": GATEWAY_TELEMETRY.snapshot(),
+            "telemetry": gw_tel_snap,
             "newApiConfigured": bool((channels_summary or {}).get("configured")),
             "newApiOk": bool((channels_summary or {}).get("ok")),
             "newApiError": str((channels_summary or {}).get("error") or ""),

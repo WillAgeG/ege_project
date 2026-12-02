@@ -474,6 +474,7 @@ class TeacherAgentStore(
                 cost_usd DOUBLE PRECISION NOT NULL DEFAULT 0.0,
                 cost_rub DOUBLE PRECISION NOT NULL DEFAULT 0.0,
                 duration_ms INTEGER NOT NULL DEFAULT 0,
+                ttft_ms INTEGER NOT NULL DEFAULT 0,
                 status TEXT NOT NULL DEFAULT 'ok',
                 error_code TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL
@@ -583,6 +584,30 @@ class TeacherAgentStore(
                 cache_read_rub DOUBLE PRECISION NOT NULL DEFAULT 0.0,
                 output_rub DOUBLE PRECISION NOT NULL DEFAULT 0.0,
                 updated_by TEXT NOT NULL DEFAULT 'admin',
+                updated_at TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS ta_model_catalog (
+                model_id TEXT PRIMARY KEY,
+                display_name TEXT NOT NULL DEFAULT '',
+                api_model TEXT NOT NULL DEFAULT '',
+                provider TEXT NOT NULL DEFAULT '',
+                sub TEXT NOT NULL DEFAULT '',
+                badge TEXT NOT NULL DEFAULT '',
+                tone TEXT NOT NULL DEFAULT '',
+                required_plan TEXT NOT NULL DEFAULT '',
+                thinking_levels_json TEXT NOT NULL DEFAULT '',
+                default_effort TEXT NOT NULL DEFAULT '',
+                context_window INTEGER NOT NULL DEFAULT 0,
+                base_url TEXT NOT NULL DEFAULT '',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                recommended INTEGER,
+                is_default INTEGER NOT NULL DEFAULT 0,
+                sort_order INTEGER,
+                source TEXT NOT NULL DEFAULT 'admin',
+                updated_by TEXT NOT NULL DEFAULT 'admin',
+                created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             )
             """,
@@ -702,6 +727,7 @@ class TeacherAgentStore(
             self._ensure_column("ta_publish_previews", "published_result_json", "TEXT NOT NULL DEFAULT ''", conn=conn)
             self._ensure_column("ta_usage_logs", "status", "TEXT NOT NULL DEFAULT 'ok'", conn=conn)
             self._ensure_column("ta_usage_logs", "error_code", "TEXT NOT NULL DEFAULT ''", conn=conn)
+            self._ensure_column("ta_usage_logs", "ttft_ms", "INTEGER NOT NULL DEFAULT 0", conn=conn)
             for col_tbl, col_name in (
                 ("ta_phone_subscriptions", "claimed_by_user_id"),
                 ("ta_remote_connections", "expires_at"),

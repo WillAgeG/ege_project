@@ -85,6 +85,43 @@
     return out;
   }
 
+  function pickNonOverlappingXTicks(buckets, xAt, maxTicks, nThresholdForEndAnchors) {
+    const list = Array.isArray(buckets) ? buckets : [];
+    const n = list.length;
+    if (n <= 0) return [];
+    if (n === 1) return [0];
+    const nThresh = Number.isFinite(nThresholdForEndAnchors) ? nThresholdForEndAnchors : 8;
+    const estW = (lbl) => Math.max(24, String(lbl || "").length * 6.9);
+    const spanFor = (idx) => {
+      const b = list[idx];
+      const w = estW(b && b.label);
+      const x = xAt(idx);
+      const anchor = idx === 0 && n > nThresh ? "start" : (idx === n - 1 && n > nThresh ? "end" : "middle");
+      if (anchor === "start") return { left: x, right: x + w };
+      if (anchor === "end") return { left: x - w, right: x };
+      return { left: x - w / 2, right: x + w / 2 };
+    };
+    const candidates = tickIndices(n, maxTicks);
+    const firstIdx = candidates[0];
+    const lastIdx = candidates[candidates.length - 1];
+    const out = [firstIdx];
+    let prevRight = spanFor(firstIdx).right;
+    const lastSpan = spanFor(lastIdx);
+    const lastLeft = lastSpan.left;
+    for (let k = 1; k < candidates.length - 1; k += 1) {
+      const idx = candidates[k];
+      const sp = spanFor(idx);
+      if (sp.left >= prevRight + 14 && sp.right <= lastLeft - 14) {
+        out.push(idx);
+        prevRight = sp.right;
+      }
+    }
+    if (lastIdx !== firstIdx && (lastLeft >= prevRight + 6 || out.length === 1)) {
+      out.push(lastIdx);
+    }
+    return out;
+  }
+
   function quotaModeBadge(mode) {
     const map = {
       exact: ["Точный баланс", "is-good"],
@@ -168,13 +205,285 @@
     return state.aiVault;
   }
 
+  const MODEL_PROVIDER_META = {
+    anthropic: { label: "Anthropic (Claude)", short: "Claude", tone: "amber" },
+    gemini: { label: "Google Gemini", short: "Gemini", tone: "violet" },
+    openai: { label: "OpenAI (ChatGPT)", short: "ChatGPT", tone: "blue" },
+    deepseek: { label: "DeepSeek", short: "DeepSeek", tone: "emerald" },
+    gigachat: { label: "GigaChat", short: "GigaChat", tone: "emerald" },
+    custom: { label: "Другой / OpenRouter", short: "Другие", tone: "slate" }
+  };
+
+  const TONE_HEX_MAP = {
+    amber: "#D97706",
+    gold: "#D97706",
+    violet: "#7C3AED",
+    indigo: "#4F46E5",
+    pro: "#7C3AED",
+    blue: "#2563EB",
+    accent: "#2563EB",
+    sky: "#0284C7",
+    emerald: "#16A34A",
+    confirm: "#16A34A",
+    rose: "#E11D48",
+    slate: "#64748B"
+  };
+
+  const PLAN_LABELS_RU = {
+    free: "Бесплатный",
+    start: "Старт",
+    pro: "Про",
+    ultra: "Максимум"
+  };
+
+  function toneColorHex(tone) {
+    return TONE_HEX_MAP[String(tone || "").trim().toLowerCase()] || TONE_HEX_MAP.slate;
+  }
+
+  function normalizeProviderKeyClient(rawProvider, modelId) {
+    const raw = String(rawProvider || "").trim().toLowerCase();
+    const aliasMap = {
+      claude: "anthropic",
+      anthropic: "anthropic",
+      google: "gemini",
+      gemini: "gemini",
+      gemma: "gemini",
+      openai: "openai",
+      gpt: "openai",
+      chatgpt: "openai",
+      deepseek: "deepseek",
+      sber: "gigachat",
+      gigachat: "gigachat",
+      openrouter: "custom",
+      other: "custom",
+      custom: "custom"
+    };
+    if (aliasMap[raw]) return aliasMap[raw];
+    const mid = String(modelId || "").trim().toLowerCase();
+    const core = mid.includes("/") ? mid.split("/", 2)[1].trim() : mid;
+    if (mid.startsWith("anthropic/") || core.startsWith("claude") || /claude|opus|sonnet|haiku|fable/.test(mid)) return "anthropic";
+    if (mid.startsWith("google/") || core.startsWith("gemini") || core.startsWith("gemma") || /gemini|gemma|orchestrator/.test(mid)) return "gemini";
+    if (mid.startsWith("openai/") || /^(gpt|chatgpt|o1|o3|o4)/.test(core) || /\bgpt-|\bo3-|\bo4-/.test(mid)) return "openai";
+    if (mid.startsWith("deepseek/") || mid.includes("deepseek")) return "deepseek";
+    if (mid.includes("gigachat")) return "gigachat";
+    return "custom";
+  }
+
+  function prettyModelNameClient(modelId) {
+    let raw = String(modelId || "").trim();
+    if (!raw) return "";
+    if (raw.includes("/")) raw = raw.split("/").pop();
+    raw = raw.replace(/:free$/i, "");
+    const parts = raw.split(/[-_]+/).filter(Boolean);
+    const fixed = [];
+    const upperMap = { gpt: "GPT", llm: "LLM", ai: "AI", r1: "R1", v3: "V3", v4: "V4", o1: "o1", o3: "o3", o4: "o4" };
+    const titleWords = {
+      claude: "Claude", gemini: "Gemini", gemma: "Gemma", deepseek: "DeepSeek", gigachat: "GigaChat",
+      opus: "Opus", sonnet: "Sonnet", haiku: "Haiku", fable: "Fable", astra: "Astra",
+      neon: "Neon", flash: "Flash", lite: "Lite", mini: "Mini", nano: "Nano",
+      pro: "Pro", max: "Max", ultra: "Ultra", turbo: "Turbo", preview: "Preview",
+      reasoning: "Reasoning", thinking: "Thinking", harness: "Harness", orchestrator: "Orchestrator"
+    };
+    for (let i = 0; i < parts.length; i += 1) {
+      const p = parts[i];
+      const low = p.toLowerCase();
+      if (/^\d{8}$/.test(p)) continue;
+      if (upperMap[low]) { fixed.push(upperMap[low]); continue; }
+      if (titleWords[low]) { fixed.push(titleWords[low]); continue; }
+      if (/^\d+$/.test(p) && i + 1 < parts.length && /^\d{1,2}$/.test(parts[i + 1]) && Number(p) <= 20) {
+        fixed.push(`${p}.${parts[i + 1]}`);
+        i += 1;
+        continue;
+      }
+      fixed.push(p.charAt(0).toUpperCase() + p.slice(1));
+    }
+    return fixed.join(" ") || String(modelId || "").trim();
+  }
+
+  function inferModelMetaClient(modelId) {
+    const clean = String(modelId || "").trim();
+    const low = clean.toLowerCase();
+    const core = clean.includes("/") ? clean.split("/", 2)[1].trim() : clean;
+    const coreLow = core.toLowerCase();
+    const provider = normalizeProviderKeyClient("", clean);
+    const meta = MODEL_PROVIDER_META[provider] || MODEL_PROVIDER_META.custom;
+    let tone = meta.tone;
+    if (provider === "custom" && low.endsWith(":free")) tone = "emerald";
+
+    let requiredPlan = "start";
+    if (provider === "gigachat" || low.endsWith(":free")) requiredPlan = "free";
+    else if (provider === "anthropic" && (/opus|fable/.test(coreLow))) requiredPlan = "pro";
+    else if (provider === "openai" && (/astra|o1-pro|gpt-5-pro|o3-pro/.test(coreLow))) requiredPlan = "pro";
+
+    let thinkingLevels = [];
+    let defaultEffort = "";
+    let contextWindow = 128000;
+    let sub = meta.short;
+    let badge = low.endsWith(":free") ? "Бесплатно" : "";
+
+    if (provider === "anthropic") {
+      const isOpus = /opus|fable/.test(coreLow);
+      const isSonnet = coreLow.includes("sonnet");
+      const isHaiku = coreLow.includes("haiku");
+      const verMatch = coreLow.match(/(?:claude-|sonnet-|opus-|haiku-|fable-)(\d+)/) || coreLow.match(/(\d+)[.-](\d+)/);
+      const major = verMatch ? Number(verMatch[1]) : 4;
+      contextWindow = major >= 5 ? 1000000 : 200000;
+      if (isOpus) { thinkingLevels = ["Low", "Medium", "High", "XHigh", "Max"]; defaultEffort = "High"; }
+      else if (isSonnet) { thinkingLevels = ["Low", "Medium", "High", "XHigh"]; defaultEffort = "Medium"; }
+      else { thinkingLevels = ["Low", "Medium", "High"]; defaultEffort = "Low"; }
+      sub = isHaiku ? "Быстрая" : "Anthropic";
+    } else if (provider === "gemini") {
+      const isGemma = coreLow.includes("gemma");
+      const isLite = coreLow.includes("lite");
+      contextWindow = isGemma ? 128000 : 1000000;
+      if (!isGemma) {
+        thinkingLevels = ["Low", "Medium", "High"];
+        defaultEffort = (isLite || /3[.-]5-flash/.test(coreLow)) ? "Low" : "Medium";
+      }
+      sub = isGemma ? "Google Open" : "Google";
+    } else if (provider === "openai") {
+      const isReasoning = /gpt-5|gpt-6|\bo1|\bo3|\bo4/.test(coreLow);
+      const isProTier = /astra|o1-pro|gpt-5-pro|o3-pro/.test(coreLow);
+      if (isReasoning) {
+        thinkingLevels = ["Low", "Medium", "High", "XHigh"];
+        defaultEffort = (isProTier || /^(o1|o3)/.test(coreLow)) ? "High" : "Medium";
+      }
+      contextWindow = coreLow.includes("astra") ? 1000000 : ((coreLow.includes("gpt-5") || coreLow.includes("gpt-6")) ? 400000 : 128000);
+      sub = "OpenAI";
+    } else if (provider === "deepseek") {
+      thinkingLevels = ["Low", "Medium", "High"];
+      defaultEffort = "Medium";
+      sub = "DeepSeek";
+    } else if (provider === "gigachat") {
+      sub = "Сбер";
+      badge = "Бесплатно";
+    } else {
+      sub = low.endsWith(":free") ? "OpenRouter Free" : (clean.includes("/") ? "OpenRouter" : "AI");
+    }
+
+    return {
+      modelId: clean,
+      name: prettyModelNameClient(clean),
+      apiModel: clean,
+      provider,
+      providerLabel: meta.label,
+      tone,
+      requiredPlan,
+      thinkingLevels,
+      defaultEffort,
+      contextWindow,
+      sub,
+      badge
+    };
+  }
+
+  function buildKeysByModelMap(d) {
+    const byModelList = (d && d.smartKeyCapacity && Array.isArray(d.smartKeyCapacity.byModel))
+      ? d.smartKeyCapacity.byModel
+      : [];
+    const out = {};
+    byModelList.forEach((bm) => {
+      const key = String((bm && (bm.model || bm.modelId)) || "").trim().toLowerCase();
+      if (key) out[key] = bm;
+    });
+    return out;
+  }
+
+  function applyCatalogResponse(state, res) {
+    if (!state || !res || typeof res !== "object") return;
+    state.data = state.data || {};
+    state.data.aiAnalytics = state.data.aiAnalytics || {};
+    const aa = state.data.aiAnalytics;
+    if (Array.isArray(res.items)) {
+      aa.modelCatalog = res.items;
+      const seen = new Set();
+      res.items.forEach((m) => {
+        if (m && m.enabled !== false && m.id) seen.add(String(m.id));
+      });
+      if (Array.isArray(aa.performanceByModel)) {
+        aa.performanceByModel.forEach((pm) => {
+          if (pm && pm.model) seen.add(String(pm.model));
+        });
+      }
+      aa.availableModels = Array.from(seen).sort();
+    }
+    if (res.defaultModelId !== undefined) aa.defaultModelId = res.defaultModelId;
+    if (Array.isArray(res.modelPrices)) aa.modelPrices = res.modelPrices;
+  }
+
+  function emptyModelFormState() {
+    return {
+      editingId: "",
+      modelId: "",
+      name: "",
+      apiModel: "",
+      provider: "",
+      requiredPlan: "",
+      sub: "",
+      badge: "",
+      tone: "",
+      thinkingCsv: "",
+      defaultEffort: "",
+      contextWindow: "",
+      baseUrl: "",
+      recommended: false,
+      isDefault: false,
+      enabled: true
+    };
+  }
+
+  function ensureModelCatalogState(state) {
+    state.aiModelCatalog = state.aiModelCatalog || {};
+    const mc = state.aiModelCatalog;
+    if (!mc.providerFilter) mc.providerFilter = "all";
+    if (!mc.statusFilter) mc.statusFilter = "all";
+    if (mc.searchQ === undefined) mc.searchQ = "";
+    if (!mc.form || typeof mc.form !== "object") mc.form = emptyModelFormState();
+    return mc;
+  }
+
+  function renderModelFormPreviewHTML(form) {
+    const rawId = String((form && form.modelId) || "").trim();
+    if (!rawId) {
+      return `<span class="small muted">Введите ID модели (например <code>claude-opus-4-6</code>, <code>gemini-2.5-pro</code>, <code>gpt-5</code> или <code>anthropic/claude-sonnet-4.6</code>) — провайдер, размышления, окно контекста и тариф подставятся автоматически.</span>`;
+    }
+    const inf = inferModelMetaClient(rawId);
+    const provider = form.provider ? normalizeProviderKeyClient(form.provider, rawId) : inf.provider;
+    const pMeta = MODEL_PROVIDER_META[provider] || MODEL_PROVIDER_META.custom;
+    const tone = form.tone || (form.provider ? pMeta.tone : inf.tone);
+    const plan = form.requiredPlan || inf.requiredPlan;
+    const planLbl = PLAN_LABELS_RU[plan] || plan;
+    const name = String(form.name || "").trim() || inf.name;
+    const thinkingList = String(form.thinkingCsv || "").trim()
+      ? String(form.thinkingCsv).split(",").map((s) => s.trim()).filter(Boolean)
+      : inf.thinkingLevels;
+    const ctxVal = Number(form.contextWindow) > 0 ? Number(form.contextWindow) : inf.contextWindow;
+    const ctxLbl = ctxVal >= 1000000 ? `${(ctxVal / 1000000).toFixed(1).replace(/\.0$/, "")}M` : `${Math.round(ctxVal / 1000)}K`;
+    const thinkLbl = thinkingList.length ? `Размышления: ${thinkingList.join(" / ")}` : "Быстрая (без reasoning)";
+    return `<span class="adm-ai-dot" style="background:${toneColorHex(tone)};margin-right:6px;vertical-align:middle"></span><b>${esc(name)}</b> · <span class="small muted">${esc(pMeta.label)} · Тариф: <b>${esc(planLbl)}</b> · Контекст: <span class="num">${esc(ctxLbl)}</span> · ${esc(thinkLbl)}</span>`;
+  }
+
+  function pickBenchmarkModelRow(priceItems) {
+    const items = Array.isArray(priceItems) ? priceItems.filter(Boolean) : [];
+    if (!items.length) return null;
+    const enabled = items.filter((it) => it.enabled !== false);
+    const pool = enabled.length ? enabled : items;
+    return pool.find((it) => it.modelId === "claude-opus-5-5")
+      || pool.find((it) => /opus|fable|astra|sonnet|gpt-6|gpt-5|\bpro\b/i.test(`${it.modelId || ""} ${it.name || ""}`) && Number(it.outputRub) > 0)
+      || pool.find((it) => Number(it.outputRub) > 0)
+      || pool[0]
+      || null;
+  }
+
   function inferClientProvider(tok, lineCtx, pool) {
-    if (tok.startsWith("AIza")) return "Google Gemini";
+    if (tok.startsWith("sk-teamo-")) return "TeamoRouter";
+    if (tok.startsWith("AIza") || tok.startsWith("AQ.")) return "Google Gemini";
     if (tok.startsWith("sk-or-")) return "OpenRouter";
     if (tok.startsWith("sk-ant-")) return "Anthropic Claude";
     if (tok.startsWith("gsk_")) return "Groq";
     if (tok.startsWith("xai-")) return "xAI Grok";
     const ctx = String(lineCtx || "").toLowerCase();
+    if (ctx.includes("teamorouter") || ctx.includes("teamo")) return "TeamoRouter";
     if (ctx.includes("deepseek")) return "DeepSeek";
     if (ctx.includes("onekey")) return "OneKey AI";
     if (ctx.includes("new-api") || ctx.includes("newapi")) return "New-API";
@@ -330,7 +639,7 @@
         <text class="adm-ai-axis-txt" x="${padL - 8}" y="${Number(gy) + 3.5}" text-anchor="end">${esc(fmtAxisTick(val, metric, cur))}</text>`;
     }).join("");
 
-    const xTicks = tickIndices(n, n > 16 ? 8 : 10);
+    const xTicks = pickNonOverlappingXTicks(buckets, (i) => padL + (i + 0.5) * slotW, n > 16 ? 8 : 10, 8);
     const xLabelsSvg = xTicks.map((idx) => {
       const b = buckets[idx];
       if (!b) return "";
@@ -470,7 +779,7 @@
       return `<path d="${d}" fill="none" stroke="${esc(m.color)}" stroke-width="${seriesToRender.length > 5 ? 1.8 : 2.3}" stroke-linecap="round" stroke-linejoin="round"/>`;
     }).join("");
 
-    const xTicks = tickIndices(n, 8);
+    const xTicks = pickNonOverlappingXTicks(buckets, (i) => padL + (n === 1 ? plotW / 2 : (i * plotW) / denomX), 8, 6);
     const xLabelsSvg = xTicks.map((idx) => {
       const b = buckets[idx];
       if (!b) return "";
@@ -912,13 +1221,15 @@
     );
   }
 
-  function formatLimitRubHint(rubVal, enabled, opusBlended) {
+  function formatLimitRubHint(rubVal, enabled, benchBlended, benchName) {
     if (!enabled) return "Без 5ч лимита";
     const rub = parseRubInput(rubVal, 10_000_000, true);
     if (!Number.isFinite(rub) || rub <= 0) return "Без лимита (0 ₽)";
-    const rate = Number.isFinite(Number(opusBlended)) && Number(opusBlended) > 0 ? Number(opusBlended) : 684;
-    const opusTok = Math.round((rub / rate) * 1_000_000);
-    return `${formatRubVal(rub)} ₽ (≈ ${fmtQuotaCap(opusTok)} смеш. Opus 5.5)`;
+    const rate = Number(benchBlended);
+    if (!Number.isFinite(rate) || rate <= 0) return `${formatRubVal(rub)} ₽`;
+    const tok = Math.round((rub / rate) * 1_000_000);
+    const label = String(benchName || "флагман").trim();
+    return `${formatRubVal(rub)} ₽ (≈ ${fmtQuotaCap(tok)} смеш. ${label})`;
   }
 
   function safeModelDomId(modelId) {
@@ -935,11 +1246,14 @@
     const items = (state && state.data && state.data.aiAnalytics && Array.isArray(state.data.aiAnalytics.modelPrices))
       ? state.data.aiAnalytics.modelPrices
       : [];
-    return items.find((it) => it && it.modelId === modelId) || null;
+    const key = String(modelId || "").trim().toLowerCase();
+    return items.find((it) => it && String(it.modelId || "").trim().toLowerCase() === key) || null;
   }
 
   function buildMergedModelPriceRow(item, draftsMap) {
-    const d = (draftsMap && item && draftsMap[item.modelId]) || null;
+    const mid = String((item && item.modelId) || "");
+    const low = mid.trim().toLowerCase();
+    const d = (draftsMap && item && (draftsMap[mid] || draftsMap[low])) || null;
     return {
       modelId: item.modelId,
       inputRub: d && d.inputRub !== undefined ? d.inputRub : formatRubInput(item.inputRub),
@@ -976,10 +1290,14 @@
     }
     const priceItems = Array.isArray(d && d.modelPrices) ? d.modelPrices : [];
     const mpDrafts = (state && state.drafts && state.drafts.modelPrices) || {};
-    const opusRow = priceItems.find((it) => it && it.modelId === "claude-opus-5-5") || null;
-    let opusBlended = 684;
-    if (opusRow) {
-      const mergedOp = buildMergedModelPriceRow(opusRow, mpDrafts);
+    const benchRow = pickBenchmarkModelRow(priceItems);
+    let opusBlended = 0;
+    let benchName = "";
+    let benchModelId = "";
+    if (benchRow) {
+      benchModelId = String(benchRow.modelId || "");
+      benchName = String(benchRow.name || benchRow.modelId || "");
+      const mergedOp = buildMergedModelPriceRow(benchRow, mpDrafts);
       const inR = parseRubInput(mergedOp.inputRub, 100_000, false);
       const crR = parseRubInput(mergedOp.cacheReadRub, 100_000, false);
       const outR = parseRubInput(mergedOp.outputRub, 500_000, false);
@@ -988,7 +1306,7 @@
         if (b > 0) opusBlended = b;
       }
     }
-    return { proLimit5hRub, proLimit7dRub, opusBlended };
+    return { proLimit5hRub, proLimit7dRub, opusBlended, benchName, benchModelId };
   }
 
   function formatProCapacityHint(inVal, crVal, outVal, proLimit5hRub, proLimit7dRub) {
@@ -1014,15 +1332,16 @@
     const mpDrafts = ensureModelPriceDrafts(state);
     const anyCustomPrice = priceItems.some((it) => Boolean(it && it.isCustom));
     const usdRubRate = Number((d && d.usdRubRate) || 95);
-    const { proLimit5hRub, proLimit7dRub, opusBlended } = getProLimitsContext(state);
-    const opusSrv = priceItems.find((it) => it && it.modelId === "claude-opus-5-5") || null;
+    const { proLimit5hRub, proLimit7dRub, opusBlended, benchName, benchModelId } = getProLimitsContext(state);
+    const opusSrv = (benchModelId && priceItems.find((it) => it && it.modelId === benchModelId)) || pickBenchmarkModelRow(priceItems);
     const opusMerged = opusSrv ? buildMergedModelPriceRow(opusSrv, mpDrafts) : null;
     const opusInNum = opusMerged ? parseRubInput(opusMerged.inputRub, 100_000, false) : NaN;
     const opusCrNum = opusMerged ? parseRubInput(opusMerged.cacheReadRub, 100_000, false) : NaN;
     const opusOutNum = opusMerged ? parseRubInput(opusMerged.outputRub, 500_000, false) : NaN;
-    const opusInDisp = formatRubVal(Number.isFinite(opusInNum) ? opusInNum : 380);
-    const opusCrDisp = formatRubVal(Number.isFinite(opusCrNum) ? opusCrNum : 19);
-    const opusOutDisp = formatRubVal(Number.isFinite(opusOutNum) ? opusOutNum : 1900);
+    const hasBenchPrices = Number.isFinite(opusInNum) && Number.isFinite(opusCrNum) && Number.isFinite(opusOutNum) && opusSrv;
+    const formulaText = hasBenchPrices
+      ? `Ориентир: ${benchName || opusSrv.name || opusSrv.modelId} (${formatRubVal(opusInNum)} / ${formatRubVal(opusCrNum)} / ${formatRubVal(opusOutNum)} ₽ за 1M) · расход в квотах на 100% сходится с аналитикой «По пользователям».`
+      : "Эталонная платная модель не выбрана — тарифные лимиты считаются напрямую в рублях.";
 
     const headerCard = `<div class="adm-section-card adm-lim-head-card">
       <div class="row between" style="gap:12px;flex-wrap:wrap;align-items:flex-start">
@@ -1034,7 +1353,7 @@
       </div>
       <div class="adm-lim-formula">
         <div><b>Формула расхода:</b> <span class="num">расход ₽ = ((input + cacheWrite) × вход + cacheRead × кэш + output × выход) / 1M</span></div>
-        <div class="small muted" id="adm-lim-opus-formula">Эталон: Claude Opus 5.5 (${esc(opusInDisp)} / ${esc(opusCrDisp)} / ${esc(opusOutDisp)} ₽ за 1M) · расход в квотах на 100% сходится с аналитикой «По пользователям».</div>
+        <div class="small muted" id="adm-lim-opus-formula">${esc(formulaText)}</div>
       </div>
     </div>`;
 
@@ -1059,11 +1378,16 @@
               const pid = it.planId;
               const cur = buildMergedPlanLimitRow(it, draftsMap);
               const dirty = isPlanLimitDirty(it, cur);
-              const rub5Hint = formatLimitRubHint(cur.limit5hRub, cur.has5hLimit, opusBlended);
-              const rub7Hint = formatLimitRubHint(cur.limit7dRub, true, opusBlended);
+              const rub5Hint = formatLimitRubHint(cur.limit5hRub, cur.has5hLimit, opusBlended, benchName);
+              const rub7Hint = formatLimitRubHint(cur.limit7dRub, true, opusBlended, benchName);
               const def = it.defaults || {};
+              const catalogItems = Array.isArray(d && d.modelCatalog) ? d.modelCatalog : [];
+              const freeModelsList = catalogItems.filter((m) => m && m.enabled !== false && m.requiredPlan === "free");
+              const freeTitle = freeModelsList.length
+                ? freeModelsList.slice(0, 2).map((m) => m.name || m.id).join(", ")
+                : "Бесплатные модели";
               const recLine = Number(def.limit7dRub || 0) === 0
-                ? "Только GigaChat 3 · безлимит"
+                ? `${freeTitle} · безлимит`
                 : `реком.: ${formatRubVal(def.limit7dRub || 0)} ₽/7д`;
               return `<tr>
                 <td class="adm-cell-primary" data-label="Тариф">
@@ -1200,32 +1524,302 @@
       </div>
     </div>` : "";
 
+    const catalogModels = Array.isArray(d && d.modelCatalog) ? d.modelCatalog : [];
+    const activeFreeModels = catalogModels.filter((m) => m && m.enabled !== false && m.requiredPlan === "free");
+    const freeSummaryTxt = activeFreeModels.length
+      ? `Открыты бесплатные модели: <b>${esc(activeFreeModels.map((m) => m.name || m.id).join(", "))}</b> — не расходуют внутренний бюджет платных тарифов.`
+      : "Открыты бесплатные модели каталога (0 ₽/1M) — не расходуют внутренний бюджет платных тарифов.";
+    const activePaidPrices = priceItems.filter((p) => p && p.enabled !== false && Number(p.outputRub) > 0);
+    const sampleModels = (opusSrv ? [opusSrv, ...activePaidPrices.filter((p) => p.modelId !== opusSrv.modelId)] : activePaidPrices).slice(0, 3);
+    const formatPlanSample = (lim7dRub) => {
+      if (!sampleModels.length || !(lim7dRub > 0)) {
+        return `Бюджет ${formatRubVal(lim7dRub)} ₽ за 7д для активных моделей каталога.`;
+      }
+      const chunks = sampleModels.map((mp) => {
+        const merged = buildMergedModelPriceRow(mp, mpDrafts);
+        const inR = parseRubInput(merged.inputRub, 100_000, false);
+        const crR = parseRubInput(merged.cacheReadRub, 100_000, false);
+        const outR = parseRubInput(merged.outputRub, 500_000, false);
+        const b = blendedRubPer1M(inR, crR, outR);
+        if (!(b > 0)) return "";
+        return `~${fmtQuotaCap(Math.round((lim7dRub / b) * 1_000_000))} смеш. <b>${esc(mp.name || mp.modelId)}</b>`;
+      }).filter(Boolean);
+      return chunks.length ? `Например: ${chunks.join(", ")} за 7д без учёта кэша.` : `Бюджет ${formatRubVal(lim7dRub)} ₽ за 7д.`;
+    };
+
     const benchCard = `<div class="adm-section-card adm-lim-bench-card">
       <div class="row between" style="gap:8px;flex-wrap:wrap">
         <h3 class="h4" style="margin:0">Ориентиры по виртуальному бюджету тарифов (1 : 5 : 25)</h3>
-        <span class="small muted">Единая рублёвая экономика под реальные цены API и 20$-ориентир на Claude Opus 5.5</span>
+        <span class="small muted">${benchName ? `Единая рублёвая экономика под реальные цены API и ориентир «${esc(benchName)}»` : "Единая рублёвая экономика под актуальный каталог моделей"}</span>
       </div>
       <div class="adm-lim-bench-grid">
-        <div class="adm-lim-bench-item">
-          <div class="adm-lim-bench-top"><b>Бесплатный · 0 ₽</b><span class="num muted">Безлимит (0 ₽)</span></div>
-          <div class="small muted">Открыт бесплатный <b>GigaChat 3 (0 ₽/1M)</b> — не расходует внутренний бюджет платных тарифов.</div>
-        </div>
-        <div class="adm-lim-bench-item">
-          <div class="adm-lim-bench-top"><b>Старт · 490 ₽ (1×)</b><span class="num muted">80 ₽ / 5ч · 460 ₽ / 7д</span></div>
-          <div class="small muted">Например: ~673K смеш. <b>Opus 5.5</b> или ~1.35M <b>Sonnet 5.5</b> за 7д без учёта кэша.</div>
-        </div>
-        <div class="adm-lim-bench-item">
-          <div class="adm-lim-bench-top"><b>Про · 1 990 ₽ (5×)</b><span class="num muted">400 ₽ / 5ч · 2 300 ₽ / 7д</span></div>
-          <div class="small muted">Опорный тариф: ~3.36M смеш. <b>Opus 5.5</b>, ~6.73M <b>Sonnet 5.5</b>, ~1.68M <b>Fable 5.2</b> за 7д.</div>
-        </div>
-        <div class="adm-lim-bench-item">
-          <div class="adm-lim-bench-top"><b>Максимум · 9 900 ₽ (25×)</b><span class="num muted">Без 5ч · 11 500 ₽ / 7д</span></div>
-          <div class="small muted">В 5× больше «Про» и без 5-часового окна: ~16.8M смеш. <b>Opus 5.5</b> или ~33.6M <b>Sonnet 5.5</b> за 7д.</div>
-        </div>
+        ${items.map((it) => {
+          const def = it.defaults || {};
+          const l5 = Number(it.limit5hRub != null ? it.limit5hRub : def.limit5hRub) || 0;
+          const l7 = Number(it.limit7dRub != null ? it.limit7dRub : def.limit7dRub) || 0;
+          const has5 = Boolean(it.has5hLimit != null ? it.has5hLimit : def.has5hLimit) && l5 > 0;
+          const topBadge = l7 <= 0
+            ? "Безлимит (0 ₽)"
+            : `${has5 ? `${formatRubVal(l5)} ₽ / 5ч` : "Без 5ч"} · ${formatRubVal(l7)} ₽ / 7д`;
+          const descHtml = it.planId === "free" || l7 <= 0 ? freeSummaryTxt : formatPlanSample(l7);
+          return `<div class="adm-lim-bench-item">
+            <div class="adm-lim-bench-top"><b>${esc(it.name || it.planId)} · ${esc(it.priceFormatted || "0 ₽")}${it.quotaMultiplier && l7 > 0 ? ` (${esc(it.quotaMultiplier)})` : ""}</b><span class="num muted">${esc(topBadge)}</span></div>
+            <div class="small muted">${descHtml}</div>
+          </div>`;
+        }).join("")}
       </div>
     </div>`;
 
     return `${headerCard}${tableCard}${pricesCard}${benchCard}`;
+  }
+
+  function modelRowMatchesFilters(m, mc) {
+    if (!m) return false;
+    const pFilter = String((mc && mc.providerFilter) || "all").toLowerCase();
+    const sFilter = String((mc && mc.statusFilter) || "all").toLowerCase();
+    const q = String((mc && mc.searchQ) || "").trim().toLowerCase();
+    const mProv = normalizeProviderKeyClient(m.provider, m.id);
+    if (pFilter !== "all" && mProv !== pFilter) return false;
+    if (sFilter === "enabled" && m.enabled === false) return false;
+    if (sFilter === "disabled" && m.enabled !== false) return false;
+    if (q) {
+      const hay = `${m.id || ""} ${m.name || ""} ${m.apiModel || ""} ${m.provider || ""} ${m.providerLabel || ""} ${m.sub || ""}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  }
+
+  function renderModelsTableRowsHTML(items, mc, defaultModelId, keysByModel) {
+    const filtered = (Array.isArray(items) ? items : []).filter((m) => modelRowMatchesFilters(m, mc));
+    if (!filtered.length) {
+      return `<tr><td colspan="7"><div class="small muted" style="padding:12px 4px;text-align:center">По текущим фильтрам моделей нет. Попробуйте сбросить поиск или добавить новую модель выше.</div></td></tr>`;
+    }
+    return filtered.map((m) => {
+      const isEnabled = m.enabled !== false;
+      const isDef = Boolean(m.isDefault || (defaultModelId && m.id === defaultModelId));
+      const provKey = normalizeProviderKeyClient(m.provider, m.id);
+      const provMeta = MODEL_PROVIDER_META[provKey] || MODEL_PROVIDER_META.custom;
+      const tone = m.tone || provMeta.tone;
+      const thinkList = Array.isArray(m.thinkingLevels) ? m.thinkingLevels : [];
+      const ctxVal = Number(m.contextWindow) || 128000;
+      const ctxStr = ctxVal >= 1000000 ? `${(ctxVal / 1000000).toFixed(1).replace(/\.0$/, "")}M` : `${Math.round(ctxVal / 1000)}K`;
+      const idLow = String(m.id || "").trim().toLowerCase();
+      const apiLow = String(m.apiModel || "").trim().toLowerCase();
+      const kInfo = (keysByModel && ((idLow && keysByModel[idLow]) || (apiLow && keysByModel[apiLow]))) || null;
+      const keysText = kInfo
+        ? `${Number(kInfo.availableKeys || 0)}/${Number(kInfo.totalKeys || 0)} кл.`
+        : (m.baseUrl ? "Свой URL" : (m.viaGateway ? "Шлюз New-API" : "По ключам"));
+      const canDeleteModel = !m.builtIn && Number(m.channelCount || 0) === 0 && Number(m.vaultKeyCount || 0) === 0 && m.source === "admin";
+      const srcLabel = m.source === "admin" ? "Админка" : (m.source === "new_api" ? "New-API" : (m.source === "vault" ? "Ключи" : (m.source === "gateway" ? "New-API" : ".env")));
+      const curPlan = String(m.requiredPlan || "start").toLowerCase();
+      return `<tr class="${isEnabled ? "" : "is-row-muted"}">
+        <td class="adm-cell-primary" data-label="Модель">
+          <div class="adm-ai-model-cell">
+            <span class="adm-ai-dot" style="background:${toneColorHex(tone)}"></span>
+            <div>
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                <b>${esc(m.name || m.id)}</b>
+                ${isDef ? `<span class="adm-ai-badge is-good">По умолч.</span>` : ""}
+                ${m.recommended ? `<span class="adm-ai-badge is-accent">Рекомендуем</span>` : ""}
+                <span class="adm-ai-src-pill">${esc(srcLabel)}</span>
+              </div>
+              <div class="small muted"><code>${esc(m.id)}</code>${m.apiModel && m.apiModel !== m.id ? ` → <code>${esc(m.apiModel)}</code>` : ""}${m.sub ? ` · ${esc(m.sub)}` : ""}</div>
+            </div>
+          </div>
+        </td>
+        <td data-label="Провайдер"><span class="small">${esc(m.providerLabel || provMeta.short)}</span></td>
+        <td data-label="Возможности">
+          <div class="small">${thinkList.length ? `Размышления: ${esc(thinkList.join(", "))}` : "Быстрый ответ"}</div>
+          <div class="small muted num">Контекст ${esc(ctxStr)}${m.defaultEffort ? ` · ${esc(m.defaultEffort)}` : ""}</div>
+        </td>
+        <td data-label="Тариф">
+          <select class="adm-tbl-select" data-adm-change="ai-model-plan" data-id="${esc(m.id)}" aria-label="Тариф модели ${esc(m.name || m.id)}">
+            <option value="free"${curPlan === "free" ? " selected" : ""}>Бесплатный</option>
+            <option value="start"${curPlan === "start" ? " selected" : ""}>Старт</option>
+            <option value="pro"${curPlan === "pro" ? " selected" : ""}>Про</option>
+            <option value="ultra"${curPlan === "ultra" ? " selected" : ""}>Максимум</option>
+          </select>
+        </td>
+        <td data-label="Маршрут"><span class="small muted num">${esc(keysText)}</span></td>
+        <td data-label="Статус">
+          <button type="button" class="adm-ai-status-btn ${isEnabled ? "is-on" : "is-off"}" data-a="adm-ai-model-toggle" data-id="${esc(m.id)}" data-enabled="${isEnabled ? "0" : "1"}">${isEnabled ? "Вкл." : "Скрыта"}</button>
+        </td>
+        <td class="adm-col-actions" data-label="Действия">
+          <div class="adm-ai-row-actions">
+            ${(!isDef && isEnabled) ? `<button type="button" class="btn ghost sm" data-a="adm-ai-model-default" data-id="${esc(m.id)}" title="Назначить моделью по умолчанию">★ По умолч.</button>` : ""}
+            <button type="button" class="btn ghost sm" data-a="adm-ai-model-edit" data-id="${esc(m.id)}">Изм.</button>
+            <button type="button" class="btn ghost sm" data-a="adm-ai-model-delete" data-id="${esc(m.id)}">${canDeleteModel ? "Удалить" : "Скрыть"}</button>
+          </div>
+        </td>
+      </tr>`;
+    }).join("");
+  }
+
+  function renderModelsSubtab(d, state) {
+    const mc = ensureModelCatalogState(state);
+    const f = mc.form || emptyModelFormState();
+    const items = Array.isArray(d && d.modelCatalog) ? d.modelCatalog : [];
+    const defId = String((d && d.defaultModelId) || "");
+    const enabledCount = items.filter((m) => m && m.enabled !== false).length;
+    const defObj = items.find((m) => m && (m.isDefault || (defId && m.id === defId))) || null;
+    const keysByModel = buildKeysByModelMap(d);
+
+    const provCounts = {};
+    items.forEach((m) => {
+      if (!m) return;
+      const pk = normalizeProviderKeyClient(m.provider, m.id);
+      provCounts[pk] = (provCounts[pk] || 0) + 1;
+    });
+    const provKeys = Object.keys(provCounts);
+
+    const headCard = `<div class="adm-section-card adm-ai-vault-card" id="adm-ai-model-form-card">
+      <div class="row between" style="gap:12px;flex-wrap:wrap;align-items:flex-start">
+        <div class="stack" style="gap:4px;flex:1 1 440px">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <h2 class="h3" style="margin:0">${f.editingId ? `Редактирование модели: ${esc(f.editingId)}` : "Добавить модель ИИ"}</h2>
+            <span class="adm-ai-badge is-good num">Активных: ${enabledCount} / ${items.length}</span>
+            ${defObj ? `<span class="adm-ai-badge is-accent">По умолч.: ${esc(defObj.name || defObj.id)}</span>` : ""}
+          </div>
+          <div class="small muted">Поддерживаются Claude, Gemini, ChatGPT, DeepSeek, GigaChat и OpenRouter-модели со слэшем. Изменения сразу подхватываются чатом, подписками и бэкендом без рестарта.</div>
+        </div>
+        <div class="row" style="gap:8px;flex-wrap:wrap">
+          ${f.editingId ? `<button type="button" class="btn ghost sm" data-a="adm-ai-model-edit-cancel">Отменить редактирование</button>` : ""}
+          <button type="button" class="btn ghost sm" data-a="adm-ai-models-sync"${mc.busy ? " disabled" : ""}>Синхронизировать с New-API и ключами</button>
+        </div>
+      </div>
+
+      <form class="adm-ai-vault-form" data-f="adm-ai-model-save">
+        <div class="adm-ai-vault-opts">
+          <div class="field">
+            <label for="adm-ai-model-id-inp">ID модели (уникальный идентификатор) *</label>
+            <input id="adm-ai-model-id-inp" class="input" type="text" name="modelId" data-adm-input="ai-model-id-inp" value="${esc(f.modelId || "")}"${f.editingId ? " readonly" : ""} placeholder="Например claude-opus-4-6 или gemini-2.5-pro" required>
+          </div>
+          <div class="field">
+            <label for="adm-ai-model-name-inp">Название для интерфейса</label>
+            <input id="adm-ai-model-name-inp" class="input" type="text" name="name" data-adm-input="ai-model-form-name" value="${esc(f.name || "")}" placeholder="Автоматически из ID (если пусто)">
+          </div>
+          <div class="field">
+            <label for="adm-ai-model-plan-sel">Минимальный тариф</label>
+            <select id="adm-ai-model-plan-sel" class="adm-inline-select" style="width:100%" name="requiredPlan" data-adm-change="ai-model-form-plan">
+              <option value=""${!f.requiredPlan ? " selected" : ""}>Автоопределение по ID</option>
+              <option value="free"${f.requiredPlan === "free" ? " selected" : ""}>Бесплатный (free)</option>
+              <option value="start"${f.requiredPlan === "start" ? " selected" : ""}>Старт (start)</option>
+              <option value="pro"${f.requiredPlan === "pro" ? " selected" : ""}>Про (pro)</option>
+              <option value="ultra"${f.requiredPlan === "ultra" ? " selected" : ""}>Максимум (ultra)</option>
+            </select>
+          </div>
+        </div>
+
+        <div id="adm-ai-model-live-preview" class="adm-ai-preview-line">${renderModelFormPreviewHTML(f)}</div>
+
+        <details class="adm-ai-advanced-details"${f.editingId ? " open" : ""}>
+          <summary class="small" style="cursor:pointer;font-weight:600">Расширенные параметры маршрута и отображения</summary>
+          <div class="adm-ai-vault-opts" style="margin-top:10px">
+            <div class="field">
+              <label for="adm-ai-model-api-inp">API Model ID (для провайдера / New-API)</label>
+              <input id="adm-ai-model-api-inp" class="input" type="text" name="apiModel" data-adm-input="ai-model-form-api" value="${esc(f.apiModel || "")}" placeholder="По умолчанию совпадает с ID модели">
+            </div>
+            <div class="field">
+              <label for="adm-ai-model-prov-sel">Провайдер</label>
+              <select id="adm-ai-model-prov-sel" class="adm-inline-select" style="width:100%" name="provider" data-adm-change="ai-model-form-provider">
+                <option value=""${!f.provider ? " selected" : ""}>Автоопределение</option>
+                ${Object.entries(MODEL_PROVIDER_META).map(([k, info]) => `<option value="${esc(k)}"${f.provider === k ? " selected" : ""}>${esc(info.label)}</option>`).join("")}
+              </select>
+            </div>
+            <div class="field">
+              <label for="adm-ai-model-tone-sel">Цвет точки (tone)</label>
+              <select id="adm-ai-model-tone-sel" class="adm-inline-select" style="width:100%" name="tone" data-adm-change="ai-model-form-tone">
+                <option value=""${!f.tone ? " selected" : ""}>Авто (по провайдеру)</option>
+                <option value="amber"${f.tone === "amber" ? " selected" : ""}>Янтарный (Claude)</option>
+                <option value="violet"${f.tone === "violet" ? " selected" : ""}>Фиолетовый (Gemini)</option>
+                <option value="blue"${f.tone === "blue" ? " selected" : ""}>Синий (OpenAI)</option>
+                <option value="emerald"${f.tone === "emerald" ? " selected" : ""}>Изумрудный (DeepSeek / GigaChat)</option>
+                <option value="rose"${f.tone === "rose" ? " selected" : ""}>Розовый (Флагман)</option>
+                <option value="slate"${f.tone === "slate" ? " selected" : ""}>Нейтральный (Slate)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="adm-ai-model-sub-inp">Подпись (sub)</label>
+              <input id="adm-ai-model-sub-inp" class="input" type="text" name="sub" data-adm-input="ai-model-form-sub" value="${esc(f.sub || "")}" placeholder="Например Flagship или Thinking">
+            </div>
+            <div class="field">
+              <label for="adm-ai-model-badge-inp">Бейдж</label>
+              <input id="adm-ai-model-badge-inp" class="input" type="text" name="badge" data-adm-input="ai-model-form-badge" value="${esc(f.badge || "")}" placeholder="New / Бесплатно / Про">
+            </div>
+            <div class="field">
+              <label for="adm-ai-model-think-inp">Уровни размышления (через запятую)</label>
+              <input id="adm-ai-model-think-inp" class="input" type="text" name="thinkingCsv" data-adm-input="ai-model-form-thinking" value="${esc(f.thinkingCsv || "")}" placeholder="Low, Medium, High, XHigh">
+            </div>
+            <div class="field">
+              <label for="adm-ai-model-eff-inp">Уровень по умолчанию</label>
+              <input id="adm-ai-model-eff-inp" class="input" type="text" name="defaultEffort" data-adm-input="ai-model-form-effort" value="${esc(f.defaultEffort || "")}" placeholder="Medium или High">
+            </div>
+            <div class="field">
+              <label for="adm-ai-model-ctx-inp">Окно контекста (токенов)</label>
+              <input id="adm-ai-model-ctx-inp" class="input num" type="number" min="0" max="10000000" name="contextWindow" data-adm-input="ai-model-form-ctx" value="${esc(f.contextWindow || "")}" placeholder="Например 200000">
+            </div>
+            <div class="field">
+              <label for="adm-ai-model-base-inp">Base URL шлюза / API (опционально)</label>
+              <input id="adm-ai-model-base-inp" class="input" type="text" name="baseUrl" data-adm-input="ai-model-form-base" value="${esc(f.baseUrl || "")}" placeholder="Если пусто — через New-API / пул ключей">
+            </div>
+          </div>
+          <div class="row" style="gap:16px;flex-wrap:wrap;margin-top:10px">
+            <label class="adm-ai-check"><input type="checkbox" name="enabled" data-adm-change="ai-model-form-enabled"${f.enabled !== false ? " checked" : ""}><span>Показывать пользователям</span></label>
+            <label class="adm-ai-check"><input type="checkbox" name="recommended" data-adm-change="ai-model-form-rec"${f.recommended ? " checked" : ""}><span>Пометить «Рекомендуем»</span></label>
+            <label class="adm-ai-check"><input type="checkbox" name="isDefault" data-adm-change="ai-model-form-default"${f.isDefault ? " checked" : ""}><span>Модель по умолчанию</span></label>
+          </div>
+        </details>
+
+        <div class="adm-ai-vault-foot">
+          <span class="small muted">Переключение или скрытие не ломает старые чаты — если модель убрать, чат автоматически переключится на ближайшую доступную.</span>
+          <button type="submit" class="btn sm"${mc.busy ? " disabled" : ""}>${mc.busy ? "Сохранение…" : (f.editingId ? "Сохранить изменения" : "+ Добавить модель в каталог")}</button>
+        </div>
+      </form>
+    </div>`;
+
+    const visibleCount = items.filter((m) => modelRowMatchesFilters(m, mc)).length;
+    const listCard = `<div class="adm-section-card">
+      <div class="row between" style="gap:10px;flex-wrap:wrap;margin-bottom:10px">
+        <div class="adm-filter-pills" role="group" aria-label="Фильтр по провайдеру">
+          <button type="button" class="adm-filter-btn" data-a="adm-ai-models-provider" data-v="all" aria-pressed="${mc.providerFilter === "all" ? "true" : "false"}">Все <span class="num muted">(${items.length})</span></button>
+          ${provKeys.map((pk) => {
+            const pInfo = MODEL_PROVIDER_META[pk] || MODEL_PROVIDER_META.custom;
+            return `<button type="button" class="adm-filter-btn" data-a="adm-ai-models-provider" data-v="${esc(pk)}" aria-pressed="${mc.providerFilter === pk ? "true" : "false"}">${esc(pInfo.short)} <span class="num muted">(${provCounts[pk]})</span></button>`;
+          }).join("")}
+        </div>
+        <div class="row" style="gap:8px;flex-wrap:wrap">
+          <div class="adm-filter-pills" role="group" aria-label="Фильтр по статусу">
+            ${[["all", "Все"], ["enabled", "Активные"], ["disabled", "Скрытые"]].map(([sv, sl]) => `<button type="button" class="adm-filter-btn" data-a="adm-ai-models-status" data-v="${sv}" aria-pressed="${mc.statusFilter === sv ? "true" : "false"}">${sl}</button>`).join("")}
+          </div>
+          <span id="adm-ai-models-count" class="small muted num">Показано: ${visibleCount} из ${items.length}</span>
+        </div>
+      </div>
+
+      <div class="adm-toolbar" style="margin-bottom:10px">
+        <input id="adm-ai-models-search" type="search" class="adm-search-inp" data-adm-input="ai-models-search" value="${esc(mc.searchQ || "")}" placeholder="Поиск модели по ID, названию, API-идентификатору или провайдеру…" aria-label="Поиск по каталогу моделей">
+      </div>
+
+      <div class="adm-table-wrap">
+        <table class="adm-users-table">
+          <thead>
+            <tr>
+              <th>Модель</th>
+              <th>Провайдер</th>
+              <th>Возможности</th>
+              <th>Тариф</th>
+              <th>Маршрут</th>
+              <th>Статус</th>
+              <th class="adm-col-actions">Действия</th>
+            </tr>
+          </thead>
+          <tbody id="adm-ai-models-tbody">
+            ${renderModelsTableRowsHTML(items, mc, defId, keysByModel)}
+          </tbody>
+        </table>
+      </div>
+    </div>`;
+
+    return `${headCard}${listCard}`;
   }
 
   function render(opts) {
@@ -1233,6 +1827,7 @@
     const head = opts.sectionHeaderHTML("Администрирование · Оркестратор", "Аналитика ИИ и API-ключи", "admin-ai");
     const tabs = opts.subTabsHTML("admin-ai", [
       ["calls", "Аналитика вызовов"],
+      ["models", "Каталог моделей"],
       ["keys", "Пул ключей и квоты"],
       ["users", "По пользователям"],
       ["limits", "Лимиты тарифов"]
@@ -1246,9 +1841,10 @@
     const isRefreshing = Boolean(state && state.loading && state.loading.aiAnalytics);
     const wrapCls = isRefreshing ? "adm-wrap is-refreshing" : "adm-wrap";
     const availModels = (d && Array.isArray(d.availableModels)) ? d.availableModels : [];
+    const curModIsArchived = Boolean(curMod && curMod !== "all" && !availModels.includes(curMod));
     const sub = (state.subTabs && state.subTabs["admin-ai"]) || "calls";
 
-    const controlsHTML = sub === "limits" ? "" : `<div class="adm-ai-toolbar">
+    const controlsHTML = (sub === "limits" || sub === "models") ? "" : `<div class="adm-ai-toolbar">
       <div class="adm-filter-pills" role="group" aria-label="Период анализа">
         ${[["24h", "24 ч"], ["7d", "7 дн"], ["30d", "30 дн"], ["all", "Всё время"]].map(([id, lbl]) => `<button type="button" class="adm-filter-btn" data-a="adm-ai-window" data-v="${id}" aria-pressed="${curWin === id ? "true" : "false"}">${lbl}</button>`).join("")}
       </div>
@@ -1256,6 +1852,7 @@
         <select class="adm-inline-select" data-adm-change="ai-model" data-id="global" aria-label="Фильтр по модели">
           <option value="all"${curMod === "all" ? " selected" : ""}>Все модели</option>
           ${availModels.map((m) => `<option value="${esc(m)}"${curMod === m ? " selected" : ""}>${esc(m)}</option>`).join("")}
+          ${curModIsArchived ? `<option value="${esc(curMod)}" selected>${esc(curMod)} (архив)</option>` : ""}
         </select>
         <div class="adm-ai-seg" role="group" aria-label="Валюта">
           <button type="button" class="adm-ai-seg-btn" data-a="adm-ai-currency" data-v="rub" aria-pressed="${curCur === "rub" ? "true" : "false"}">₽</button>
@@ -1268,6 +1865,9 @@
       return `<div class="adm-wrap">${head}${tabs}${controlsHTML}${opts.renderLoadingOrError("aiAnalytics", "Нажмите «Обновить» для загрузки аналитики оркестратора")}</div>`;
     }
 
+    if (sub === "models") {
+      return `<div class="${wrapCls}">${head}${tabs}${renderModelsSubtab(d, state)}</div>`;
+    }
     if (sub === "keys") {
       return `<div class="${wrapCls}">${head}${tabs}${controlsHTML}${renderKeysSubtab(d, curCur, opts.fmtRub, state)}</div>`;
     }
@@ -1332,6 +1932,42 @@
       </button>
     </div>`;
 
+    // Живые SLA / TTFT / резервирование маршрутов
+    const red = s.redundancy || sk.redundancy || {};
+    const redModels = Number(red.redundantModels) || 0;
+    const redTotal = Number(red.modelsTotal) || 0;
+    const singleRouteCnt = Number(red.singleRouteModels) || 0;
+    const availPctRaw = s.availabilityPct != null ? s.availabilityPct : s.successRatePct;
+    const slaValText = availPctRaw != null ? `${Number(availPctRaw).toFixed(2)}%` : "—";
+    const slaCls = availPctRaw == null ? "is-muted" : (availPctRaw >= 99 ? "is-good" : (availPctRaw >= 95 ? "is-warn" : "is-bad"));
+    const ttftSamples = Number(s.ttftSamples) || 0;
+    const ttftVal = Number(s.p50TtftSec || s.avgTtftSec || 0);
+    const ttftValText = ttftSamples > 0 && ttftVal > 0 ? `${ttftVal.toFixed(2)}s` : "—";
+    const ttftP95Sec = Number(s.p95TtftSec || 0);
+    const slowThrSec = Number(s.slowTtftThresholdSec || 5.0);
+    const slowDemotions = Number(s.slowDemotionsTotal) || 0;
+    const demotedCnt = Number(s.demotedRoutesCount) || 0;
+    const redBadge = redTotal > 0 ? `Резерв ≥2: ${redModels}/${redTotal}` : "Без данных резерва";
+
+    const slaHTML = `<div class="adm-ai-sla-grid">
+      <div class="adm-ai-sla-card">
+        <div class="adm-ai-sla-head">
+          <span class="adm-ai-sla-eyebrow"><i class="adm-ai-dot" style="background:var(--confirm)"></i>ДОСТУПНОСТЬ · SLA</span>
+          <span class="adm-ai-kpi-tag ${redTotal > 0 && singleRouteCnt === 0 ? "is-confirm" : "is-warn"} num">${esc(redBadge)}</span>
+        </div>
+        <div class="adm-ai-sla-val num ${slaCls}">${esc(slaValText)}</div>
+        <div class="adm-ai-sla-desc small muted num">Автопереключение между провайдерами по факту трафика · кэш-попадания: ${s.cacheHitPct || 0}%${redTotal > 0 ? ` · одиночных маршрутов: ${singleRouteCnt}` : ""}.</div>
+      </div>
+      <div class="adm-ai-sla-card">
+        <div class="adm-ai-sla-head">
+          <span class="adm-ai-sla-eyebrow"><i class="adm-ai-dot" style="background:var(--accent)"></i>ПЕРВЫЙ ТОКЕН (TTFT)</span>
+          <span class="adm-ai-kpi-tag ${ttftP95Sec > slowThrSec ? "is-warn" : "is-sky"} num">${ttftSamples > 0 ? `p95 ${ttftP95Sec.toFixed(2)}s` : `порог ${slowThrSec.toFixed(1)}s`}</span>
+        </div>
+        <div class="adm-ai-sla-val num">${esc(ttftValText)}</div>
+        <div class="adm-ai-sla-desc small muted num">Живые замеры продакшен-трафика (${ttftSamples} шт., ср. ${Number(s.avgTtftSec || 0).toFixed(2)}s). Выведено медленных маршрутов: ${slowDemotions} · сейчас в деприоритете: ${demotedCnt}.</div>
+      </div>
+    </div>`;
+
     // Полоса здоровья моделей (Performance Health)
     const srText = s.successRatePct != null ? `${Number(s.successRatePct).toFixed(2)}%` : "—";
     const srCls = s.successRatePct == null ? "is-muted" : (s.successRatePct >= 97 ? "is-good" : (s.successRatePct >= 90 ? "is-warn" : "is-bad"));
@@ -1339,6 +1975,7 @@
       <div class="adm-ai-health-top">
         <b>Здоровье производительности</b>
         <span class="adm-ai-health-stat">Успешность <b class="num ${srCls}">${esc(srText)}</b></span>
+        <span class="adm-ai-health-stat">TTFT <b class="num">${esc(ttftValText)}</b>${ttftSamples > 0 ? ` (p95 ${ttftP95Sec.toFixed(2)}s)` : ""}</span>
         <span class="adm-ai-health-stat">Задержка <b class="num">${Number(s.avgLatencySec || 0).toFixed(2)}с</b> (p95 ${Number(s.p95LatencySec || 0).toFixed(2)}с)</span>
         <span class="adm-ai-health-stat">Скорость <b class="num">${Number(s.throughputTps || 0).toFixed(1)} t/s</b></span>
         <span class="adm-ai-health-stat muted">Ретраи ${Number(tel.sameModelRetries) || 0} · Склейки ${Number(tel.streamContinuations) || 0} · 429: ${s.rateLimitedCalls || 0}</span>
@@ -1469,6 +2106,7 @@
                   <th>Расход</th>
                   <th>В день</th>
                   <th>Успех</th>
+                  <th>TTFT</th>
                   <th>Задержка</th>
                   <th>Скорость</th>
                   <th>Ключи</th>
@@ -1483,6 +2121,7 @@
                   <td class="num" data-label="Расход"><b>${esc(fmtMoney(pm.costUsd, pm.costRub, curCur))}</b></td>
                   <td class="num" data-label="В день">${esc(fmtMoney(pm.avgDailyCostUsd, pm.avgDailyCostRub, curCur))}/д</td>
                   <td class="num" data-label="Успех"><span class="adm-ai-badge ${pm.successRatePct >= 97 ? "is-good" : "is-warn"}">${Number(pm.successRatePct || 0).toFixed(1)}%</span></td>
+                  <td class="num" data-label="TTFT">${Number(pm.avgTtftSec || 0) > 0 ? `${Number(pm.avgTtftSec).toFixed(2)}с` : "—"}</td>
                   <td class="num" data-label="Задержка">${Number(pm.avgLatencySec || 0).toFixed(2)}с</td>
                   <td class="num" data-label="Скорость">${Number(pm.throughputTps || 0).toFixed(1)} t/s</td>
                   <td class="num" data-label="Ключи">${pm.keysTotal > 0 ? `<span class="adm-ai-badge ${pm.lowStock ? "is-warn" : "is-good"}">${pm.keysAvailable}/${pm.keysTotal}</span>` : `<span class="small muted">—</span>`}</td>
@@ -1510,7 +2149,7 @@
       ${bottomBody}
     </div>`;
 
-    return `<div class="${wrapCls}">${head}${tabs}${controlsHTML}${kpiHTML}${healthHTML}${burnAndKeysHTML}${distCardHTML}${bottomCardHTML}</div>`;
+    return `<div class="${wrapCls}">${head}${tabs}${controlsHTML}${kpiHTML}${slaHTML}${healthHTML}${burnAndKeysHTML}${distCardHTML}${bottomCardHTML}</div>`;
   }
 
   function registerActions(ACTIONS, state, deps) {
@@ -1720,7 +2359,7 @@
         return;
       }
       try {
-        const res = await api.setModelPrice(modelId, {
+        const res = await api.setModelPrice(srv.modelId || modelId, {
           inputRub: inR,
           cacheReadRub: crR,
           outputRub: outR
@@ -1730,6 +2369,7 @@
           state.data.aiAnalytics.modelPrices = res.items;
         }
         delete mpDrafts[modelId];
+        if (srv.modelId) delete mpDrafts[srv.modelId];
         if (deps.toast) deps.toast(`Прайс «${srv.name || modelId}» сохранён (${formatRubVal(inR)} / ${formatRubVal(crR)} / ${formatRubVal(outR)} ₽)`);
         if (deps.scheduleRender) deps.scheduleRender();
       } catch (e) {
@@ -1743,18 +2383,20 @@
       const srv = getModelPriceServerRow(state, modelId);
       if (srv && !srv.isCustom) {
         delete mpDrafts[modelId];
+        if (srv.modelId) delete mpDrafts[srv.modelId];
         if (deps.scheduleRender) deps.scheduleRender();
         return;
       }
       const api = deps && typeof deps.apiAdmin === "function" ? deps.apiAdmin() : (EGE.api && EGE.api.admin);
       if (!api || typeof api.resetModelPrices !== "function") return;
       try {
-        const res = await api.resetModelPrices(modelId);
+        const res = await api.resetModelPrices((srv && srv.modelId) || modelId);
         if (res && Array.isArray(res.items)) {
           state.data.aiAnalytics = state.data.aiAnalytics || {};
           state.data.aiAnalytics.modelPrices = res.items;
         }
         delete mpDrafts[modelId];
+        if (srv && srv.modelId) delete mpDrafts[srv.modelId];
         if (deps.toast) deps.toast(`Прайс «${(srv && srv.name) || modelId}» сброшен к умолчанию`);
         if (deps.scheduleRender) deps.scheduleRender();
       } catch (e) {
@@ -1776,6 +2418,124 @@
         if (deps.scheduleRender) deps.scheduleRender();
       } catch (e) {
         if (deps.toast && deps.errText) deps.toast(deps.errText(e), { tone: "bad" });
+      }
+    };
+    ACTIONS["adm-ai-models-provider"] = (el) => {
+      const val = String((el && el.dataset && el.dataset.v) || "all").trim().toLowerCase();
+      ensureModelCatalogState(state).providerFilter = val || "all";
+      if (deps.scheduleRender) deps.scheduleRender();
+    };
+    ACTIONS["adm-ai-models-status"] = (el) => {
+      const val = String((el && el.dataset && el.dataset.v) || "all").trim().toLowerCase();
+      ensureModelCatalogState(state).statusFilter = val || "all";
+      if (deps.scheduleRender) deps.scheduleRender();
+    };
+    ACTIONS["adm-ai-model-edit"] = (el) => {
+      const modelId = String((el && el.dataset && el.dataset.id) || "").trim();
+      const d = state.data && state.data.aiAnalytics;
+      const items = (d && Array.isArray(d.modelCatalog)) ? d.modelCatalog : [];
+      const row = items.find((m) => m && m.id === modelId);
+      if (!row) return;
+      const mc = ensureModelCatalogState(state);
+      mc.form = {
+        editingId: row.id,
+        modelId: row.id,
+        name: row.name || "",
+        apiModel: row.apiModel || row.id,
+        provider: row.provider || "",
+        requiredPlan: row.requiredPlan || "",
+        sub: row.sub || "",
+        badge: row.badge || "",
+        tone: row.tone || "",
+        thinkingCsv: Array.isArray(row.thinkingLevels) ? row.thinkingLevels.join(", ") : "",
+        defaultEffort: row.defaultEffort || "",
+        contextWindow: row.contextWindow ? String(row.contextWindow) : "",
+        baseUrl: row.baseUrl || "",
+        recommended: Boolean(row.recommended),
+        isDefault: Boolean(row.isDefault),
+        enabled: row.enabled !== false
+      };
+      if (deps.scheduleRender) deps.scheduleRender();
+      const doc = root.document;
+      if (doc && typeof doc.getElementById === "function" && typeof setTimeout === "function") {
+        setTimeout(() => {
+          const card = doc.getElementById("adm-ai-model-form-card");
+          if (card && typeof card.scrollIntoView === "function") {
+            card.scrollIntoView({ behavior: "smooth", block: "start" });
+          }
+        }, 0);
+      }
+    };
+    ACTIONS["adm-ai-model-edit-cancel"] = () => {
+      const mc = ensureModelCatalogState(state);
+      mc.form = emptyModelFormState();
+      if (deps.scheduleRender) deps.scheduleRender();
+    };
+    ACTIONS["adm-ai-model-toggle"] = async (el) => {
+      const modelId = String((el && el.dataset && el.dataset.id) || "").trim();
+      if (!modelId) return;
+      const nextEnabled = String((el && el.dataset && el.dataset.enabled) || "1") !== "0";
+      const api = deps && typeof deps.apiAdmin === "function" ? deps.apiAdmin() : (EGE.api && EGE.api.admin);
+      if (!api || typeof api.aiModelToggle !== "function") return;
+      try {
+        const res = await api.aiModelToggle(modelId, nextEnabled);
+        applyCatalogResponse(state, res);
+        if (deps.toast) deps.toast(nextEnabled ? `Модель «${modelId}» включена` : `Модель «${modelId}» скрыта от пользователей`);
+        if (deps.scheduleRender) deps.scheduleRender();
+      } catch (e) {
+        if (deps.toast && deps.errText) deps.toast(deps.errText(e), { tone: "bad" });
+      }
+    };
+    ACTIONS["adm-ai-model-default"] = async (el) => {
+      const modelId = String((el && el.dataset && el.dataset.id) || "").trim();
+      if (!modelId) return;
+      const api = deps && typeof deps.apiAdmin === "function" ? deps.apiAdmin() : (EGE.api && EGE.api.admin);
+      if (!api || typeof api.aiModelUpsert !== "function") return;
+      try {
+        const res = await api.aiModelUpsert({ modelId, isDefault: true, enabled: true });
+        applyCatalogResponse(state, res);
+        if (deps.toast) deps.toast(`Модель «${modelId}» назначена по умолчанию`);
+        if (deps.scheduleRender) deps.scheduleRender();
+      } catch (e) {
+        if (deps.toast && deps.errText) deps.toast(deps.errText(e), { tone: "bad" });
+      }
+    };
+    ACTIONS["adm-ai-model-delete"] = async (el) => {
+      const modelId = String((el && el.dataset && el.dataset.id) || "").trim();
+      if (!modelId) return;
+      const api = deps && typeof deps.apiAdmin === "function" ? deps.apiAdmin() : (EGE.api && EGE.api.admin);
+      if (!api || typeof api.aiModelDelete !== "function") return;
+      try {
+        const res = await api.aiModelDelete(modelId);
+        applyCatalogResponse(state, res);
+        const mc = ensureModelCatalogState(state);
+        if (mc.form && mc.form.editingId === modelId) mc.form = emptyModelFormState();
+        if (deps.toast) {
+          deps.toast(res && res.mode === "disabled" ? `Встроенная модель «${modelId}» скрыта из каталога` : `Модель «${modelId}» удалена из каталога`);
+        }
+        if (deps.scheduleRender) deps.scheduleRender();
+      } catch (e) {
+        if (deps.toast && deps.errText) deps.toast(deps.errText(e), { tone: "bad" });
+      }
+    };
+    ACTIONS["adm-ai-models-sync"] = async () => {
+      const api = deps && typeof deps.apiAdmin === "function" ? deps.apiAdmin() : (EGE.api && EGE.api.admin);
+      if (!api || typeof api.aiModelSync !== "function") return;
+      const mc = ensureModelCatalogState(state);
+      mc.busy = true;
+      if (deps.scheduleRender) deps.scheduleRender();
+      try {
+        const res = await api.aiModelSync(false);
+        applyCatalogResponse(state, res);
+        const addedCnt = Array.isArray(res && res.added)
+          ? res.added.length
+          : (Number((res && res.added) || 0) || 0);
+        if (deps.toast) deps.toast(addedCnt ? `Синхронизация завершена: добавлено моделей — ${addedCnt}` : "Каталог уже синхронизирован с New-API и ключами");
+      } catch (e) {
+        if (deps.toast && deps.errText) deps.toast(deps.errText(e), { tone: "bad" });
+      } finally {
+        mc.busy = false;
+        if (deps.scheduleRender) deps.scheduleRender();
       }
     };
   }
@@ -1839,6 +2599,63 @@
         deps.scheduleRender();
       }
     };
+    FORMS["adm-ai-model-save"] = async (form) => {
+      const mc = ensureModelCatalogState(state);
+      const q = (n) => (form && form.querySelector ? form.querySelector(`[name='${n}']`) : null);
+      const readStr = (n, fallback) => {
+        const el = q(n);
+        return el ? String(el.value || "").trim() : String(fallback || "").trim();
+      };
+      const readBool = (n, fallback) => {
+        const el = q(n);
+        return el ? Boolean(el.checked) : Boolean(fallback);
+      };
+      const f = mc.form || emptyModelFormState();
+      const modelId = readStr("modelId", f.modelId);
+      if (!modelId) {
+        if (deps && deps.toast) deps.toast("Укажите ID модели.", { tone: "bad" });
+        return;
+      }
+      const api = deps && typeof deps.apiAdmin === "function" ? deps.apiAdmin() : (EGE.api && EGE.api.admin);
+      if (!api || typeof api.aiModelUpsert !== "function") return;
+
+      const thinkRaw = readStr("thinkingCsv", f.thinkingCsv);
+      const thinkList = thinkRaw ? thinkRaw.split(",").map((s) => s.trim()).filter(Boolean) : (f.editingId ? [] : undefined);
+      const ctxRaw = readStr("contextWindow", f.contextWindow);
+      const ctxNum = ctxRaw ? Number(ctxRaw) : undefined;
+      const payload = {
+        modelId,
+        name: readStr("name", f.name) || undefined,
+        apiModel: readStr("apiModel", f.apiModel) || undefined,
+        provider: readStr("provider", f.provider) || undefined,
+        requiredPlan: readStr("requiredPlan", f.requiredPlan) || undefined,
+        sub: f.editingId ? readStr("sub", f.sub) : (readStr("sub", f.sub) || undefined),
+        badge: f.editingId ? readStr("badge", f.badge) : (readStr("badge", f.badge) || undefined),
+        tone: readStr("tone", f.tone) || undefined,
+        defaultEffort: readStr("defaultEffort", f.defaultEffort) || undefined,
+        baseUrl: f.editingId ? readStr("baseUrl", f.baseUrl) : (readStr("baseUrl", f.baseUrl) || undefined),
+        enabled: readBool("enabled", f.enabled !== false),
+        recommended: readBool("recommended", f.recommended),
+        isDefault: readBool("isDefault", f.isDefault)
+      };
+      if (thinkList !== undefined) payload.thinkingLevels = thinkList;
+      if (ctxNum && Number.isFinite(ctxNum) && ctxNum > 0) payload.contextWindow = Math.round(ctxNum);
+
+      mc.busy = true;
+      if (deps.scheduleRender) deps.scheduleRender();
+      try {
+        const res = await api.aiModelUpsert(payload);
+        applyCatalogResponse(state, res);
+        const wasEdit = Boolean(f.editingId);
+        mc.form = emptyModelFormState();
+        if (deps.toast) deps.toast(wasEdit ? `Модель «${modelId}» обновлена` : `Модель «${modelId}» добавлена в каталог`);
+      } catch (e) {
+        if (deps && deps.toast && deps.errText) deps.toast(deps.errText(e), { tone: "bad" });
+      } finally {
+        mc.busy = false;
+        if (deps.scheduleRender) deps.scheduleRender();
+      }
+    };
   }
 
   function handleInput(el, state) {
@@ -1858,10 +2675,10 @@
       else curP.outputRub = rawVal;
       mpDrafts[modelId] = curP;
 
-      const safeId = safeModelDomId(modelId);
+      const safeId = safeModelDomId(srv.modelId || modelId);
       const doc = root.document;
       if (doc && typeof doc.getElementById === "function") {
-        const { proLimit5hRub, proLimit7dRub, opusBlended } = getProLimitsContext(state);
+        const { proLimit5hRub, proLimit7dRub, opusBlended, benchName, benchModelId } = getProLimitsContext(state);
         const capEl = doc.getElementById(`adm-mp-cap-${safeId}`);
         if (capEl) {
           capEl.textContent = formatProCapacityHint(
@@ -1878,7 +2695,7 @@
           saveBtn.classList.toggle("is-primary", dirty);
           saveBtn.classList.toggle("is-subtle", !dirty);
         }
-        if (modelId === "claude-opus-5-5") {
+        if (benchModelId && modelId === benchModelId.trim().toLowerCase()) {
           const planItems = (state && state.data && state.data.aiAnalytics && Array.isArray(state.data.aiAnalytics.planLimits))
             ? state.data.aiAnalytics.planLimits
             : [];
@@ -1887,9 +2704,9 @@
             if (!pit || !pit.planId) return;
             const curLim = buildMergedPlanLimitRow(pit, draftsMap);
             const h5 = doc.getElementById(`adm-lim-hint-rub5-${pit.planId}`);
-            if (h5) h5.textContent = formatLimitRubHint(curLim.limit5hRub, curLim.has5hLimit, opusBlended);
+            if (h5) h5.textContent = formatLimitRubHint(curLim.limit5hRub, curLim.has5hLimit, opusBlended, benchName);
             const h7 = doc.getElementById(`adm-lim-hint-rub7-${pit.planId}`);
-            if (h7) h7.textContent = formatLimitRubHint(curLim.limit7dRub, true, opusBlended);
+            if (h7) h7.textContent = formatLimitRubHint(curLim.limit7dRub, true, opusBlended, benchName);
           });
         }
       }
@@ -1909,11 +2726,11 @@
 
       const doc = root.document;
       if (doc && typeof doc.getElementById === "function") {
-        const { proLimit5hRub, proLimit7dRub, opusBlended } = getProLimitsContext(state);
+        const { proLimit5hRub, proLimit7dRub, opusBlended, benchName } = getProLimitsContext(state);
         const h5 = doc.getElementById(`adm-lim-hint-rub5-${planId}`);
-        if (h5) h5.textContent = formatLimitRubHint(cur.limit5hRub, cur.has5hLimit, opusBlended);
+        if (h5) h5.textContent = formatLimitRubHint(cur.limit5hRub, cur.has5hLimit, opusBlended, benchName);
         const h7 = doc.getElementById(`adm-lim-hint-rub7-${planId}`);
-        if (h7) h7.textContent = formatLimitRubHint(cur.limit7dRub, true, opusBlended);
+        if (h7) h7.textContent = formatLimitRubHint(cur.limit7dRub, true, opusBlended, benchName);
         const saveBtn = doc.getElementById(`adm-lim-save-${planId}`);
         if (saveBtn && saveBtn.classList) {
           const dirty = isPlanLimitDirty(srv, cur);
@@ -1943,6 +2760,44 @@
       }
       return true;
     }
+    if (kind === "ai-models-search") {
+      const mc = ensureModelCatalogState(state);
+      mc.searchQ = String(el.value || "");
+      const doc = root.document;
+      const d = state.data && state.data.aiAnalytics;
+      const items = (d && Array.isArray(d.modelCatalog)) ? d.modelCatalog : [];
+      if (doc && typeof doc.getElementById === "function") {
+        const tbody = doc.getElementById("adm-ai-models-tbody");
+        if (tbody) {
+          const defId = String((d && d.defaultModelId) || "");
+          const keysByModel = buildKeysByModelMap(d);
+          tbody.innerHTML = renderModelsTableRowsHTML(items, mc, defId, keysByModel);
+        }
+        const cntEl = doc.getElementById("adm-ai-models-count");
+        if (cntEl) {
+          const visibleCount = items.filter((m) => modelRowMatchesFilters(m, mc)).length;
+          cntEl.textContent = `Показано: ${visibleCount} из ${items.length}`;
+        }
+      }
+      return true;
+    }
+    if (kind === "ai-model-id-inp" || kind.startsWith("ai-model-form-")) {
+      const mc = ensureModelCatalogState(state);
+      const val = String(el.value || "");
+      if (kind === "ai-model-id-inp") mc.form.modelId = val;
+      else if (kind === "ai-model-form-name") mc.form.name = val;
+      else if (kind === "ai-model-form-api") mc.form.apiModel = val;
+      else if (kind === "ai-model-form-sub") mc.form.sub = val;
+      else if (kind === "ai-model-form-badge") mc.form.badge = val;
+      else if (kind === "ai-model-form-thinking") mc.form.thinkingCsv = val;
+      else if (kind === "ai-model-form-effort") mc.form.defaultEffort = val;
+      else if (kind === "ai-model-form-ctx") mc.form.contextWindow = val;
+      else if (kind === "ai-model-form-base") mc.form.baseUrl = val;
+      const doc = root.document;
+      const prevEl = doc && typeof doc.getElementById === "function" ? doc.getElementById("adm-ai-model-live-preview") : null;
+      if (prevEl) prevEl.innerHTML = renderModelFormPreviewHTML(mc.form);
+      return true;
+    }
     if (!kind.startsWith("ai-key-")) return false;
     const v = ensureVaultState(state);
     const val = String(el.value || "");
@@ -1967,6 +2822,35 @@
       ensureVaultState(state).probe = !!el.checked;
       return true;
     }
+    if (kind && kind.startsWith("ai-model-form-")) {
+      const mc = ensureModelCatalogState(state);
+      if (kind === "ai-model-form-plan") mc.form.requiredPlan = String(el.value || "");
+      else if (kind === "ai-model-form-provider") mc.form.provider = String(el.value || "");
+      else if (kind === "ai-model-form-tone") mc.form.tone = String(el.value || "");
+      else if (kind === "ai-model-form-enabled") mc.form.enabled = !!el.checked;
+      else if (kind === "ai-model-form-rec") mc.form.recommended = !!el.checked;
+      else if (kind === "ai-model-form-default") mc.form.isDefault = !!el.checked;
+      const doc = root.document;
+      const prevEl = doc && typeof doc.getElementById === "function" ? doc.getElementById("adm-ai-model-live-preview") : null;
+      if (prevEl) prevEl.innerHTML = renderModelFormPreviewHTML(mc.form);
+      return true;
+    }
+    if (kind === "ai-model-plan") {
+      const modelId = String((el.dataset && el.dataset.id) || "").trim();
+      const nextPlan = String(el.value || "").trim().toLowerCase();
+      if (!modelId || !nextPlan) return false;
+      const api = deps && typeof deps.apiAdmin === "function" ? deps.apiAdmin() : (EGE.api && EGE.api.admin);
+      if (!api || typeof api.aiModelUpsert !== "function") return false;
+      api.aiModelUpsert({ modelId, requiredPlan: nextPlan }).then((res) => {
+        applyCatalogResponse(state, res);
+        if (deps && deps.toast) deps.toast(`Тариф модели «${modelId}» обновлён (${PLAN_LABELS_RU[nextPlan] || nextPlan})`);
+        if (deps && typeof deps.scheduleRender === "function") deps.scheduleRender();
+      }).catch((e) => {
+        if (deps && deps.toast && deps.errText) deps.toast(deps.errText(e), { tone: "bad" });
+        if (deps && typeof deps.scheduleRender === "function") deps.scheduleRender();
+      });
+      return true;
+    }
     if (kind === "ai-plan-limit-has5h") {
       const planId = String(el.dataset.id || "").trim().toLowerCase();
       if (!planId) return false;
@@ -1989,6 +2873,7 @@
     handleInput,
     handleChange,
     detectClientKeysSummary,
+    pickNonOverlappingXTicks,
     fmtCompactNum,
     fmtMoney
   };

@@ -42,8 +42,30 @@
       setPlanLimit(planId, payload) { return _admReq("/api/admin/plan-limits/" + encodeURIComponent(planId), { method: "POST", body: payload || {} }); },
       resetPlanLimits(planId) { return _admReq("/api/admin/plan-limits/reset", { method: "POST", body: { planId: planId || "all" } }); },
       modelPrices() { return _admReq("/api/admin/model-prices", { method: "GET" }); },
-      setModelPrice(modelId, payload) { return _admReq("/api/admin/model-prices/" + encodeURIComponent(modelId), { method: "POST", body: payload || {} }); },
+      setModelPrice(modelId, payload) {
+        const clean = String(modelId || "").split("/").map(encodeURIComponent).join("/");
+        return _admReq("/api/admin/model-prices/" + clean, { method: "POST", body: payload || {} });
+      },
       resetModelPrices(modelId) { return _admReq("/api/admin/model-prices/reset", { method: "POST", body: { modelId: modelId || "all" } }); },
+      aiModels() { return _admReq("/api/admin/ai-models", { method: "GET" }); },
+      aiModelPreview(modelId) { return _admReq("/api/admin/ai-models/preview", { method: "POST", body: { modelId: modelId || "" } }); },
+      aiModelUpsert(payload) { return _admReq("/api/admin/ai-models", { method: "POST", body: payload || {} }); },
+      aiModelToggle(modelId, enabled) {
+        const body = (modelId && typeof modelId === "object")
+          ? { modelId: modelId.modelId || "", enabled: !!modelId.enabled }
+          : { modelId: modelId || "", enabled: !!enabled };
+        return _admReq("/api/admin/ai-models/toggle", { method: "POST", body });
+      },
+      aiModelSync(disableMissing) {
+        const flag = (disableMissing && typeof disableMissing === "object")
+          ? !!disableMissing.disableMissing
+          : !!disableMissing;
+        return _admReq("/api/admin/ai-models/sync", { method: "POST", body: { disableMissing: flag } });
+      },
+      aiModelDelete(modelId) {
+        const clean = String(modelId || "").split("/").map(encodeURIComponent).join("/");
+        return _admReq("/api/admin/ai-models/" + clean, { method: "DELETE" });
+      },
       aiKeys(params) { return _admReq("/api/admin/ai-keys" + _admQuery(params), { method: "GET" }); },
       aiKeysPreview(payload) { return _admReq("/api/admin/ai-keys/preview", { method: "POST", body: payload || {} }); },
       aiKeysAdd(payload) { return _admReq("/api/admin/ai-keys", { method: "POST", body: payload || {} }); },
@@ -381,6 +403,15 @@
     }
   }
 
+  function loadInitialAdminTabs() {
+    loadTabData("admin-overview", true);
+    const rawView = _ctx.ui && _ctx.ui.view ? String(_ctx.ui.view) : "";
+    const activeTab = rawView === "admin-tutors" ? "admin-users" : rawView;
+    if (activeTab && activeTab !== "admin-overview" && activeTab.startsWith("admin-")) {
+      loadTabData(activeTab, true);
+    }
+  }
+
   async function handleAuthSuccess(res) {
     stopBotPoll();
     state.authenticated = true;
@@ -393,7 +424,7 @@
     if (typeof _ctx.onAdminAuthenticated === "function") {
       await _ctx.onAdminAuthenticated(res);
     }
-    loadTabData("admin-overview", true);
+    loadInitialAdminTabs();
     scheduleRender(true);
   }
 
@@ -425,7 +456,7 @@
         if (typeof _ctx.onAdminAuthenticated === "function") {
           await _ctx.onAdminAuthenticated(st);
         }
-        loadTabData("admin-overview", true);
+        loadInitialAdminTabs();
       } else {
         state.authenticated = false;
         state.authMode = null;
@@ -996,7 +1027,7 @@
       if (!raw) return `<div class="adm-wrap">${head}${tabs}${tb}${renderLoadingOrError("requests", "Нет данных")}</div>`;
       const items = raw.filter((r) => {
         if (state.filters.requestStatus !== "all" && String(r.status || "").toLowerCase() !== state.filters.requestStatus) return false;
-        return matchesSearch([r.id, r.tutorName, r.tutorId, r.studentName, r.subjectName, r.dayIso]);
+        return matchesSearch([r.id, r.tutorName, r.tutorId, r.studentName, r.subjectName, r.subject, r.slotDate, r.dayIso, r.hourSlot, r.hour]);
       });
       const listHTML = items.length
         ? `<div class="adm-list">${items.map((r) => {
@@ -1008,12 +1039,12 @@
                   ${statusBadgeHTML(r.status)}
                   <span class="chip num">эскроу: ${esc(r.escrowStatus || "none")}</span>
                 </div>
-                <b class="num">${fmtRub(r.finalPrice || r.counterPrice || r.offerPrice || 0)}</b>
+                <b class="num">${fmtRub(r.finalPriceRub || r.counterPriceRub || r.offerPriceRub || r.finalPrice || r.counterPrice || r.offerPrice || 0)}</b>
               </div>
               <div class="adm-item-meta">
                 <span>ID: <code>${esc(r.id)}</code></span>
                 <span>${esc(r.subjectName || r.subject || "Предмет")}</span>
-                <span class="num">${esc(r.dayIso || "")} ${esc(r.hour || "")}</span>
+                <span class="num">${esc(r.slotDate || r.dayIso || "")} ${esc(r.hourSlot || r.hour || "")}</span>
               </div>
               <div class="adm-item-actions">
                 <select class="adm-inline-select" data-adm-change="req-status" data-id="${esc(r.id)}">
@@ -1032,7 +1063,7 @@
     if (!raw) return `<div class="adm-wrap">${head}${tabs}${tb}${renderLoadingOrError("disputes", "Нет данных")}</div>`;
     const items = raw.filter((d) => {
       if (state.filters.disputeStatus !== "all" && String(d.status || "").toLowerCase() !== state.filters.disputeStatus) return false;
-      return matchesSearch([d.id, d.bookingId, d.tutorName, d.tutorId, d.studentName, d.reason]);
+      return matchesSearch([d.id, d.bookingId, d.tutorName, d.tutorId, d.studentName, d.reason, d.comment]);
     });
     const listHTML = items.length
       ? `<div class="adm-list">${items.map((d) => `<div class="adm-item-card">
@@ -1049,6 +1080,7 @@
             <span class="num">${fmtDate(d.createdAt)}</span>
           </div>
           ${d.reason ? `<p class="small" style="margin:0">${esc(d.reason)}</p>` : ""}
+          ${(d.comment && d.comment !== d.reason) ? `<p class="small" style="margin:0">${esc(d.comment)}</p>` : ""}
           ${d.resolutionNote ? `<div class="small muted">Решение: ${esc(d.resolutionNote)}</div>` : ""}
           ${String(d.status || "").toLowerCase() === "open"
             ? `<div class="adm-item-actions">
@@ -1275,23 +1307,30 @@
       const tb = `<div class="adm-toolbar"><input type="search" class="adm-search-inp" placeholder="Поиск по репетитору, ИНН или ID чека…" value="${esc(state.filters.searchQ)}" data-adm-input="search"></div>`;
       const raw = state.data.npdReceipts && state.data.npdReceipts.receipts ? state.data.npdReceipts.receipts : null;
       if (!raw) return `<div class="adm-wrap">${head}${tabs}${tb}${renderLoadingOrError("npdReceipts", "Нет данных")}</div>`;
-      const items = raw.filter((r) => matchesSearch([r.payoutId, r.tutorId, r.tutorName, r.tutorInn, r.npdReceipt]));
+      const items = raw.filter((r) => matchesSearch([r.payoutId, r.tutorId, r.tutorName, r.tutorInn, r.receiptUuid, r.npdReceipt]));
       const listHTML = items.length
-        ? `<div class="adm-list">${items.map((r) => `<div class="adm-item-card">
+        ? `<div class="adm-list">${items.map((r) => {
+            const rcStatus = r.status || r.npdStatus || "none";
+            const rcUuid = r.receiptUuid || r.npdReceipt || "";
+            const rcUrl = r.receiptUrl || r.npdReceiptUrl || "";
+            return `<div class="adm-item-card">
             <div class="adm-item-top">
               <div class="adm-item-title">
                 <b>${esc(r.tutorName || r.tutorId)}</b>
-                ${statusBadgeHTML(r.npdStatus || "none")}
+                ${statusBadgeHTML(rcStatus)}
               </div>
               <b class="num">${fmtRub(r.amountRub || 0)}</b>
             </div>
             <div class="adm-item-meta">
               <span>Выплата <code>${esc(r.payoutId || r.id || "—")}</code></span>
               ${r.tutorInn ? `<span class="num">ИНН ${esc(r.tutorInn)}</span>` : ""}
-              ${r.npdReceipt ? `<span>Чек: <code>${esc(r.npdReceipt)}</code></span>` : ""}
+              ${rcUuid ? `<span>Чек: <code>${esc(rcUuid)}</code></span>` : ""}
+              ${r.createdAt ? `<span class="num">${fmtDate(r.createdAt)}</span>` : ""}
             </div>
-            ${r.npdReceiptUrl ? `<div class="adm-item-actions"><a class="btn ghost sm" href="${esc(r.npdReceiptUrl)}" target="_blank" rel="noopener">Открыть чек ФНС</a></div>` : ""}
-          </div>`).join("")}</div>`
+            ${r.errorMessage ? `<div class="notice">${esc(r.errorMessage)}</div>` : ""}
+            ${rcUrl ? `<div class="adm-item-actions"><a class="btn ghost sm" href="${esc(rcUrl)}" target="_blank" rel="noopener">Открыть чек ФНС</a></div>` : ""}
+          </div>`;
+          }).join("")}</div>`
         : `<div class="adm-empty"><b>Чеков НПД пока нет</b></div>`;
       return `<div class="adm-wrap">${head}${tabs}${tb}${listHTML}</div>`;
     }
@@ -1933,6 +1972,9 @@
       if (!sched && !ops) return `<div class="adm-wrap">${head}${tabs}${renderLoadingOrError("scheduler", "Нет данных")}</div>`;
       const bkp = (ops && ops.backups) || {};
       const snapList = (snaps && Array.isArray(snaps.snapshots)) ? snaps.snapshots : [];
+      const recentFiles = Array.isArray(bkp.recentFiles) ? bkp.recentFiles : [];
+      const displaySnaps = snapList.length ? snapList : recentFiles;
+      const snapsCount = snapList.length || Number(bkp.filesCount || recentFiles.length || 0);
       return `<div class="adm-wrap">${head}${tabs}
         <div class="adm-ops-grid">
           <div class="adm-ops-card">
@@ -1950,8 +1992,8 @@
             <div class="row between"><b>Резервные копии и алерты</b>${statusBadgeHTML(bkp.enabled ? "verified" : "pending")}</div>
             <div class="adm-kv-list">
               <div class="adm-kv-row"><span class="adm-kv-key">Движок</span><span class="adm-kv-val">${esc(bkp.backupEngine || "builtin")}</span></div>
-              <div class="adm-kv-row"><span class="adm-kv-key">Последний бэкап</span><span class="adm-kv-val num">${fmtDate(bkp.lastRunAt)}</span></div>
-              <div class="adm-kv-row"><span class="adm-kv-key">Снапшотов</span><span class="adm-kv-val num">${snapList.length}</span></div>
+              <div class="adm-kv-row"><span class="adm-kv-key">Последний бэкап</span><span class="adm-kv-val num">${fmtDate(bkp.lastBackupAt || bkp.lastRunAt)}</span></div>
+              <div class="adm-kv-row"><span class="adm-kv-key">Снапшотов</span><span class="adm-kv-val num">${snapsCount}</span></div>
             </div>
             <div class="adm-item-actions">
               <button type="button" class="btn confirm sm" data-a="adm-run-backup">Создать бэкап</button>
@@ -1959,12 +2001,17 @@
             </div>
           </div>
         </div>
-        ${snapList.length ? `<div class="adm-section-card">
+        ${displaySnaps.length ? `<div class="adm-section-card">
           <h2 class="h3" style="margin:0">Снапшоты БД</h2>
-          <div class="adm-list">${snapList.slice(0, 20).map((sn) => `<div class="adm-kv-row">
-            <span class="adm-kv-key"><code>${esc(sn.id || sn.filename || sn.name || "snapshot")}</code></span>
-            <span class="adm-kv-val num">${fmtDate(sn.createdAt || sn.time)} · ${esc(sn.sizeLabel || (sn.sizeBytes ? Math.round(sn.sizeBytes / 1024) + " КБ" : ""))}</span>
-          </div>`).join("")}</div>
+          <div class="adm-list">${displaySnaps.slice(0, 20).map((sn) => {
+            const bytes = Number(sn.sizeBytes || sn.totalBytes || sn.dataAddedPackedBytes || 0);
+            const sizeStr = sn.sizeLabel || (bytes > 0 ? (Math.round(bytes / 1024) + " КБ") : "");
+            const snapName = sn.shortId || sn.id || sn.file || sn.filename || sn.name || "snapshot";
+            return `<div class="adm-kv-row">
+              <span class="adm-kv-key"><code>${esc(snapName)}</code></span>
+              <span class="adm-kv-val num">${fmtDate(sn.createdAt || sn.time)}${sizeStr ? ` · ${esc(sizeStr)}` : ""}</span>
+            </div>`;
+          }).join("")}</div>
         </div>` : ""}
       </div>`;
     }
@@ -2003,7 +2050,7 @@
         <div class="adm-kv-list">
           <div class="adm-kv-row"><span class="adm-kv-key">Провайдер оплаты</span><span class="adm-kv-val">${esc(pay.provider && pay.provider !== "none" ? pay.provider : "Не подключён")}</span></div>
           <div class="adm-kv-row"><span class="adm-kv-key">Т-Касса</span><span class="adm-kv-val">${pay.tbankConfigured ? "Настроена" : "Выкл"}</span></div>
-          <div class="adm-kv-row"><span class="adm-kv-key">ЮKassa</span><span class="adm-kv-val">${pay.configured ? "Настроена" : "Выкл"}</span></div>
+          <div class="adm-kv-row"><span class="adm-kv-key">ЮKassa</span><span class="adm-kv-val">${(pay.yookassaConfigured || pay.configured) ? "Настроена" : "Выкл"}</span></div>
           <div class="adm-kv-row"><span class="adm-kv-key">Pally</span><span class="adm-kv-val">${pay.pallyConfigured ? "Настроена" : "Выкл"}</span></div>
         </div>
       </div>
@@ -2345,7 +2392,7 @@
       const val = el && el.dataset && el.dataset.v;
       if (!key) return;
       state.filters[key] = val || "all";
-      if (key === "verStatus") loadTabData("admin-users", true);
+      if (key === "verStatus" || key === "appStatus") loadTabData("admin-users", true);
       else if (key === "paymentStatus" || key === "refundStatus") loadTabData("admin-finance", true);
       else if (key === "fbKind" || key === "fbStatus") loadTabData("admin-feedback", true);
       else scheduleRender();
@@ -2945,7 +2992,7 @@
       return true;
     }
     if (EGE._adminAi && typeof EGE._adminAi.handleChange === "function") {
-      if (EGE._adminAi.handleChange(el, state, { scheduleRender })) return true;
+      if (EGE._adminAi.handleChange(el, state, { scheduleRender, apiAdmin, toast, errText, loadTabData })) return true;
     }
     const id = el.dataset.id;
     if (!id) return false;

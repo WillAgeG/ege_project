@@ -11,7 +11,9 @@
     ruPlur,
     PROJECT_COLORS,
     AI_MODELS,
+    formatModelLabel,
     getAvailableModels,
+    reconcileSelectedModel,
     saveStoredModel,
     saveLimitsNoticeDismissed,
     saveModelEfforts,
@@ -49,22 +51,43 @@
   } = TA;
 
   let _copiedResetTimer = null;
+  let _selectSessionSeq = 0;
+
+  function currentActiveStreamMsg() {
+    return typeof TA.getActiveStreamMsg === "function" ? TA.getActiveStreamMsg() : state.streamMsg;
+  }
+
+  function currentSessionBusy() {
+    return typeof TA.isSessionBusy === "function" ? TA.isSessionBusy() : Boolean(state.busy);
+  }
+
+  function syncTurnsMirrorIfNeeded() {
+    if (state.activeTurns && Object.keys(state.activeTurns).length > 0 && typeof TA.syncLegacyBusyMirror === "function") {
+      TA.syncLegacyBusyMirror();
+    }
+  }
 
   function registerAgentActions(ACTIONS) {
     TA.ensureRailResizerListeners();
     TA.ensureTaDropListeners();
     TA.ensureRailDragReorderListeners();
+    if (typeof TA.ensureModelFlyoutListeners === "function") TA.ensureModelFlyoutListeners();
     const _ctx = getCtx();
     const isAiMode = () => Boolean(TA.isAiWorkspaceMode && TA.isAiWorkspaceMode());
     ACTIONS["ta-main-mode"] = (el) => {
+      _selectSessionSeq += 1;
       switchMainMode(el.dataset.mode === "work" ? "work" : "chat");
+      syncTurnsMirrorIfNeeded();
       renderApp();
     };
     ACTIONS["ta-session-menu-toggle"] = () => {
+      if (typeof TA.clearEffortFlyoutTimers === "function") TA.clearEffortFlyoutTimers();
       state.sessionMenuOpen = !state.sessionMenuOpen;
       state.modelMenuOpen = false;
       state.modelSubmenu = "";
       state.modelSlideDir = "";
+      state.effortFlyoutModelId = "";
+      state.effortFlyoutPinned = false;
       state.mentionMenuOpen = false;
       state.permMenuOpen = false;
       renderApp();
@@ -616,6 +639,7 @@
       } catch (e) { notify(e.message); }
     };
     ACTIONS["ta-new-session"] = () => {
+      _selectSessionSeq += 1;
       const isWork = activeSessionMode() === "work";
       if (isWork) {
         state.activeWorkSessionId = "";
@@ -635,13 +659,16 @@
       }
       state.sessionMenuOpen = false;
       state.mobileRailOpen = false;
+      syncTurnsMirrorIfNeeded();
       renderApp();
     };
     ACTIONS["ta-select-session"] = async (el) => {
       const sid = el && el.dataset ? el.dataset.id : "";
       if (!sid) return;
+      const reqSeq = ++_selectSessionSeq;
       if (typeof TA.clearSessionUnread === "function") TA.clearSessionUnread(sid);
       const isWork = activeSessionMode() === "work";
+      const targetMode = isWork ? "work" : "chat";
       state.sessionMenuOpen = false;
       state.mobileRailOpen = false;
       if (isWork) {
@@ -654,9 +681,19 @@
       }
       try {
         const res = await apiCall(`/api/teacher-agent/${isWork ? "work-sessions" : "chat-sessions"}/${encodeURIComponent(sid)}`);
+        if (reqSeq !== _selectSessionSeq) return;
         if (res && res.session) {
           if (typeof TA.clearSessionUnread === "function") TA.clearSessionUnread(res.session.id);
           const mapped = Array.isArray(res.messages) ? res.messages.map(mapServerMsgToUi) : [];
+          const liveTurn = typeof TA.getTurnForSession === "function"
+            ? TA.getTurnForSession(targetMode, res.session.id)
+            : null;
+          if (liveTurn && liveTurn.userMsg) {
+            const lastM = mapped.length ? mapped[mapped.length - 1] : null;
+            if (!lastM || lastM.role !== "user" || String(lastM.content || "") !== String(liveTurn.userMsg.content || "")) {
+              mapped.push(liveTurn.userMsg);
+            }
+          }
           if (isWork) {
             state.activeWorkSessionId = res.session.id;
             state.workNewBlank = false;
@@ -673,6 +710,7 @@
             state.chatMessages = mapped;
             state.messages = state.chatMessages;
           }
+          syncTurnsMirrorIfNeeded();
           if (mapped.length) state.pendingChatScroll = "bottom";
           renderApp();
         }
@@ -729,6 +767,27 @@
       state.standOpen = false;
       renderApp();
     };
+    ACTIONS["ta-scroll-bottom"] = () => {
+      if (typeof document === "undefined" || typeof document.getElementById !== "function") return;
+      const logEl = document.getElementById("ta-chat-log");
+      if (!logEl) return;
+      const targetTop = Number(logEl.scrollHeight) || 0;
+      if (typeof logEl.scrollTo === "function") {
+        try {
+          logEl.scrollTo({ top: targetTop, behavior: "smooth" });
+        } catch (e) {
+          logEl.scrollTop = targetTop;
+        }
+      } else {
+        logEl.scrollTop = targetTop;
+      }
+      if (typeof TA.syncChatScrollUi === "function") {
+        TA.syncChatScrollUi(logEl);
+        if (typeof requestAnimationFrame === "function") {
+          requestAnimationFrame(() => TA.syncChatScrollUi(logEl));
+        }
+      }
+    };
     ACTIONS["ta-tab"] = (el) => {
       const nextTab = el.dataset.tab || "draft";
       state.mainMode = "work";
@@ -743,24 +802,33 @@
     ACTIONS["ta-model-menu-toggle"] = () => {
       const opening = !state.modelMenuOpen;
       TA.closeWorkPopovers();
+      if (typeof TA.clearEffortFlyoutTimers === "function") TA.clearEffortFlyoutTimers();
       state.modelMenuOpen = opening;
       state.modelJustOpened = opening;
       state.modelSubmenu = "";
       state.modelSlideDir = "";
+      state.effortFlyoutModelId = "";
+      state.effortFlyoutPinned = false;
       state.mentionMenuOpen = false;
       state.permMenuOpen = false;
       state.permJustOpened = false;
+      if (opening && typeof TA.refreshAvailableModels === "function") {
+        TA.refreshAvailableModels(false).catch(() => null);
+      }
       renderApp();
     };
     ACTIONS["ta-perm-menu-toggle"] = () => {
       const opening = !state.permMenuOpen;
       TA.closeWorkPopovers();
+      if (typeof TA.clearEffortFlyoutTimers === "function") TA.clearEffortFlyoutTimers();
       state.permMenuOpen = opening;
       state.permJustOpened = opening;
       state.modelMenuOpen = false;
       state.modelJustOpened = false;
       state.modelSubmenu = "";
       state.modelSlideDir = "";
+      state.effortFlyoutModelId = "";
+      state.effortFlyoutPinned = false;
       state.mentionMenuOpen = false;
       renderApp();
     };
@@ -1459,14 +1527,19 @@
     };
     ACTIONS["ta-model-pick"] = (el) => {
       const list = typeof getAvailableModels === "function" ? getAvailableModels() : AI_MODELS;
-      const mid = el.dataset.model || (list[0] && list[0].id) || "gigachat3";
+      if (!list.length) return;
+      const mid = (el && el.dataset && el.dataset.model) || (list[0] && list[0].id) || "";
       const prev = state.selectedModel;
-      const picked = list.find((m) => m.id === mid) || list[0] || AI_MODELS[0];
+      const picked = list.find((m) => m && m.id === mid) || list[0];
+      if (!picked) return;
+      if (typeof TA.clearEffortFlyoutTimers === "function") TA.clearEffortFlyoutTimers();
       if (picked && picked.locked) {
         state.modelMenuOpen = false;
         state.modelJustOpened = false;
         state.modelSubmenu = "";
         state.modelSlideDir = "";
+        state.effortFlyoutModelId = "";
+        state.effortFlyoutPinned = false;
         state.subHighlightPlan = picked.requiredPlan || (el && el.dataset && el.dataset.reqPlan) || "pro";
         state.subModalOpen = true;
         renderApp();
@@ -1477,18 +1550,34 @@
       if (picked.id === "orchestrator" && prev !== "orchestrator" && (state.thinkingEffort === "Low" || state.thinkingEffort === "Medium")) {
         state.thinkingEffort = "High";
       }
-      state.modelJustOpened = false;
       if (picked.hasThinking) {
         state.thinkingEffort = TA.getModelEffort(picked) || state.thinkingEffort;
-        state.modelMenuOpen = true;
-        state.modelSubmenu = "thinking";
-        state.modelSlideDir = "forward";
-      } else {
-        state.modelMenuOpen = false;
-        state.modelSubmenu = "";
-        state.modelSlideDir = "";
       }
+      state.modelMenuOpen = false;
+      state.modelJustOpened = false;
+      state.modelSubmenu = "";
+      state.modelSlideDir = "";
+      state.effortFlyoutModelId = "";
+      state.effortFlyoutPinned = false;
       renderApp();
+    };
+    ACTIONS["ta-model-effort-open"] = (el) => {
+      const list = typeof getAvailableModels === "function" ? getAvailableModels() : AI_MODELS;
+      const mid = String((el && el.dataset && el.dataset.model) || "").trim();
+      const picked = list.find((m) => m && m.id === mid && !m.locked && m.hasThinking);
+      if (!picked) return;
+      if (state.effortFlyoutModelId === picked.id && state.effortFlyoutPinned) {
+        if (typeof TA.closeEffortFlyout === "function") TA.closeEffortFlyout(false);
+        return;
+      }
+      state.modelMenuOpen = true;
+      state.modelJustOpened = false;
+      state.modelSubmenu = "";
+      state.modelSlideDir = "";
+      if (typeof TA.openEffortFlyout === "function") TA.openEffortFlyout(picked.id, { pinned: true });
+    };
+    ACTIONS["ta-model-effort-close"] = () => {
+      if (typeof TA.closeEffortFlyout === "function") TA.closeEffortFlyout(false);
     };
     ACTIONS["ta-dismiss-limits-notice"] = () => {
       state.limitsNoticeDismissed = true;
@@ -1581,10 +1670,13 @@
 
     ACTIONS["ta-sub-open"] = (el) => {
       const hl = (el && el.dataset && el.dataset.plan) || "";
+      if (typeof TA.clearEffortFlyoutTimers === "function") TA.clearEffortFlyoutTimers();
       state.modelMenuOpen = false;
       state.modelJustOpened = false;
       state.modelSubmenu = "";
       state.modelSlideDir = "";
+      state.effortFlyoutModelId = "";
+      state.effortFlyoutPinned = false;
       if (hl) state.subHighlightPlan = hl;
       else if (!state.subHighlightPlan) state.subHighlightPlan = "pro";
       state.subError = "";
@@ -1708,13 +1800,18 @@
         if (res && Array.isArray(res.plans)) state.subscriptionPlans = res.plans;
         if (res && Array.isArray(res.availableModels)) {
           state.data = state.data || {};
-          state.data.config = Object.assign({}, state.data.config || {}, { availableModels: res.availableModels });
+          const nextCfg = Object.assign({}, state.data.config || {}, { availableModels: res.availableModels });
+          if (res.defaultModelId !== undefined) nextCfg.defaultModelId = res.defaultModelId;
+          if (res.modelsCatalogManaged === true) nextCfg.modelsCatalogManaged = true;
+          state.data.config = nextCfg;
         }
         state.subModalOpen = false;
         if (planId === "free") {
-          state.selectedModel = "gigachat3";
-          if (typeof saveStoredModel === "function") saveStoredModel("gigachat3");
-          notify("Включён бесплатный тариф (GigaChat 3).");
+          const fb = typeof reconcileSelectedModel === "function"
+            ? reconcileSelectedModel({ notifyOnFallback: false })
+            : null;
+          const freeLbl = fb && fb.next && typeof formatModelLabel === "function" ? formatModelLabel(fb.next) : "";
+          notify(freeLbl ? `Включён бесплатный тариф (${freeLbl}).` : "Включён бесплатный тариф.");
         } else {
           const pName = (res && res.subscription && res.subscription.planName) || planId;
           const expStr = typeof formatSubExpiresDate === "function" ? formatSubExpiresDate(res && res.subscription && res.subscription.expiresAt) : "";
@@ -1742,7 +1839,15 @@
     };
     ACTIONS["ta-thinking-pick"] = (el) => {
       const list = typeof getAvailableModels === "function" ? getAvailableModels() : AI_MODELS;
-      const curModel = list.find((m) => m && m.id === state.selectedModel) || list[0] || AI_MODELS[0];
+      const targetId = String((el && el.dataset && el.dataset.model) || state.effortFlyoutModelId || state.selectedModel || "").trim();
+      const curModel = list.find((m) => m && m.id === targetId && !m.locked)
+        || list.find((m) => m && m.id === state.selectedModel && !m.locked)
+        || list[0]
+        || AI_MODELS[0];
+      if (curModel && curModel.id) {
+        state.selectedModel = curModel.id;
+        if (typeof saveStoredModel === "function") saveStoredModel(curModel.id);
+      }
       const allowed = TA.getModelThinkingLevels(curModel);
       const lvl = el.dataset.level || "Medium";
       if ((allowed.length ? allowed : THINKING_LEVELS).includes(lvl)) {
@@ -1752,36 +1857,51 @@
           if (typeof saveModelEfforts === "function") saveModelEfforts(state.modelEfforts);
         }
       }
+      if (typeof TA.clearEffortFlyoutTimers === "function") TA.clearEffortFlyoutTimers();
       state.modelMenuOpen = false;
       state.modelJustOpened = false;
       state.modelSubmenu = "";
       state.modelSlideDir = "";
+      state.effortFlyoutModelId = "";
+      state.effortFlyoutPinned = false;
       renderApp();
     };
     ACTIONS["ta-model-back"] = () => {
+      if (typeof TA.clearEffortFlyoutTimers === "function") TA.clearEffortFlyoutTimers();
       state.modelMenuOpen = true;
       state.modelJustOpened = false;
       state.modelSubmenu = "";
       state.modelSlideDir = "back";
+      state.effortFlyoutModelId = "";
+      state.effortFlyoutPinned = false;
       renderApp();
     };
     ACTIONS["ta-usage-toggle"] = () => {
+      if (typeof TA.clearEffortFlyoutTimers === "function") TA.clearEffortFlyoutTimers();
       state.modelMenuOpen = true;
       state.modelJustOpened = false;
       state.modelSubmenu = "usage";
       state.modelSlideDir = "forward";
+      state.effortFlyoutModelId = "";
+      state.effortFlyoutPinned = false;
       renderApp();
       TA.fetchUsageSnapshot();
     };
     ACTIONS["ta-dsh-compact"] = async () => {
       const isWork = state.mainMode === "work";
+      const mode = isWork ? "work" : "chat";
       const sid = isWork ? state.activeWorkSessionId : state.activeChatSessionId;
-      if (!sid || state.busy) return;
+      const busyNow = typeof TA.isSessionBusy === "function" ? TA.isSessionBusy(mode, sid) : Boolean(state.busy);
+      if (!sid || busyNow) return;
       if (typeof fetch !== "function") {
         notify("Контекст диалога сжат.");
         return;
       }
-      state.busy = true;
+      const turns = typeof TA.ensureActiveTurns === "function" ? TA.ensureActiveTurns() : (state.activeTurns = state.activeTurns || {});
+      const cKey = `${mode}:${sid}`;
+      const cTurn = { key: cKey, mode, sessionId: sid, streamMsg: null, compacting: true };
+      turns[cKey] = cTurn;
+      if (typeof TA.syncLegacyBusyMirror === "function") TA.syncLegacyBusyMirror();
       renderApp();
       try {
         const endpoint = isWork
@@ -1793,7 +1913,8 @@
       } catch (err) {
         notify((err && err.message) || "Не удалось сжать контекст диалога");
       } finally {
-        state.busy = false;
+        if (turns[cKey] === cTurn) delete turns[cKey];
+        if (typeof TA.syncLegacyBusyMirror === "function") TA.syncLegacyBusyMirror();
         renderApp();
       }
     };
@@ -1848,7 +1969,7 @@
       }
     };
     ACTIONS["ta-user-undo"] = async (el) => {
-      if (state.busy) return;
+      if (currentSessionBusy()) return;
       const idx = Number(el && el.dataset && el.dataset.msgIdx);
       const list = getActiveMessages();
       const m = Number.isInteger(idx) ? list[idx] : null;
@@ -2066,7 +2187,7 @@
       state.traceOpenMap = state.traceOpenMap || {};
       const cur = (key in state.traceOpenMap) ? Boolean(state.traceOpenMap[key]) : (key === "stream");
       state.traceOpenMap[key] = !cur;
-      if (key === "stream" && state.streamMsg) TA.patchStreamBubbleDom(false, true);
+      if (key === "stream" && currentActiveStreamMsg()) TA.patchStreamBubbleDom(false, true);
       else renderApp();
     };
     ACTIONS["ta-trace-diff-toggle"] = (el) => {
@@ -2076,7 +2197,7 @@
       const isStreamDiff = dk.startsWith("stream:");
       const cur = (dk in state.traceDiffOpenMap) ? Boolean(state.traceDiffOpenMap[dk]) : isStreamDiff;
       state.traceDiffOpenMap[dk] = !cur;
-      if (isStreamDiff && state.streamMsg) TA.patchStreamBubbleDom(false, true);
+      if (isStreamDiff && currentActiveStreamMsg()) TA.patchStreamBubbleDom(false, true);
       else renderApp();
     };
     ACTIONS["ta-stop-gen"] = () => TA.abortGenerationForStop();
@@ -2084,9 +2205,10 @@
       const aid = String((el && el.dataset && el.dataset.id) || "").trim();
       const decision = String((el && el.dataset && el.dataset.decision) || "").trim();
       if (!aid || !decision || typeof fetch !== "function") return;
+      const targetStream = currentActiveStreamMsg();
       state.approvalBusyIds = state.approvalBusyIds || {};
       state.approvalBusyIds[aid] = decision;
-      if (state.streamMsg) TA.patchStreamBubbleDom(false, true);
+      if (currentActiveStreamMsg()) TA.patchStreamBubbleDom(false, true);
       try {
         const res = await apiCall(`/api/teacher-agent/dsh-worker/approvals/${encodeURIComponent(aid)}/resolve`, {
           method: "POST",
@@ -2094,26 +2216,26 @@
         });
         delete state.approvalBusyIds[aid];
         const ap = res && res.approval ? res.approval : null;
-        if (ap && state.streamMsg && Array.isArray(state.streamMsg.approvals)) {
-          const idx = state.streamMsg.approvals.findIndex((x) => x && x.approvalId === aid);
-          if (idx >= 0) state.streamMsg.approvals[idx] = ap;
-          state.streamMsg.statusLabel = ap.status === "allowed-once" ? "Выполняю команду…" : "Команда отклонена…";
+        if (ap && targetStream && Array.isArray(targetStream.approvals)) {
+          const idx = targetStream.approvals.findIndex((x) => x && x.approvalId === aid);
+          if (idx >= 0) targetStream.approvals[idx] = ap;
+          targetStream.statusLabel = ap.status === "allowed-once" ? "Выполняю команду…" : "Команда отклонена…";
         }
-        if (state.streamMsg) TA.patchStreamBubbleDom(false, true);
+        if (currentActiveStreamMsg()) TA.patchStreamBubbleDom(false, true);
         else renderApp();
       } catch (err) {
         delete state.approvalBusyIds[aid];
         notify((err && err.message) || "Не удалось отправить подтверждение.");
-        if (state.streamMsg) TA.patchStreamBubbleDom(false, true);
+        if (currentActiveStreamMsg()) TA.patchStreamBubbleDom(false, true);
         else renderApp();
       }
     };
     ACTIONS["ta-work-tool-toggle"] = (el) => {
       const tid = String((el && el.dataset && el.dataset.tool) || "").trim();
-      if (!tid || !["subagent", "subagentFork", "agentTeam", "workflow", "skills", "web", "askUser", "mcpResources"].includes(tid)) return;
+      if (!tid || !["codeMode", "subagent", "subagentFork", "agentTeam", "workflow", "skills", "web", "askUser", "mcpResources"].includes(tid)) return;
       state.workTools = (state.workTools && typeof state.workTools === "object")
         ? state.workTools
-        : { subagent: true, subagentFork: true, agentTeam: true, workflow: true, skills: true, web: true, askUser: true, mcpResources: true };
+        : { codeMode: true, subagent: true, subagentFork: true, agentTeam: true, workflow: true, skills: true, web: true, askUser: true, mcpResources: true };
       state.workTools[tid] = state.workTools[tid] === false;
       renderApp();
     };
@@ -2137,14 +2259,15 @@
       }
       entry.selected = sel;
       state.questionDrafts[qid][itemId] = entry;
-      if (state.streamMsg) TA.patchStreamBubbleDom(false, true);
+      if (currentActiveStreamMsg()) TA.patchStreamBubbleDom(false, true);
       else renderApp();
     };
     ACTIONS["ta-question-submit"] = async (el) => {
       const qid = String((el && el.dataset && el.dataset.qid) || "").trim();
       if (!qid || typeof fetch !== "function") return;
-      const qb = state.streamMsg && Array.isArray(state.streamMsg.questions)
-        ? state.streamMsg.questions.find((x) => x && x.questionId === qid)
+      const targetStream = currentActiveStreamMsg();
+      const qb = targetStream && Array.isArray(targetStream.questions)
+        ? targetStream.questions.find((x) => x && x.questionId === qid)
         : null;
       const items = (qb && Array.isArray(qb.questions)) ? qb.questions : [];
       const draftBatch = (state.questionDrafts && state.questionDrafts[qid]) || {};
@@ -2158,7 +2281,7 @@
       });
       state.questionBusyIds = state.questionBusyIds || {};
       state.questionBusyIds[qid] = true;
-      if (state.streamMsg) TA.patchStreamBubbleDom(false, true);
+      if (currentActiveStreamMsg()) TA.patchStreamBubbleDom(false, true);
       try {
         const res = await apiCall(`/api/teacher-agent/dsh-worker/questions/${encodeURIComponent(qid)}/answer`, {
           method: "POST",
@@ -2167,26 +2290,27 @@
         delete state.questionBusyIds[qid];
         if (state.questionDrafts) delete state.questionDrafts[qid];
         const upd = res && res.question ? res.question : null;
-        if (upd && state.streamMsg && Array.isArray(state.streamMsg.questions)) {
-          const i = state.streamMsg.questions.findIndex((x) => x && x.questionId === qid);
-          if (i >= 0) state.streamMsg.questions[i] = upd;
-          state.streamMsg.statusLabel = "Продолжаю с учётом ответа…";
+        if (upd && targetStream && Array.isArray(targetStream.questions)) {
+          const i = targetStream.questions.findIndex((x) => x && x.questionId === qid);
+          if (i >= 0) targetStream.questions[i] = upd;
+          targetStream.statusLabel = "Продолжаю с учётом ответа…";
         }
-        if (state.streamMsg) TA.patchStreamBubbleDom(false, true);
+        if (currentActiveStreamMsg()) TA.patchStreamBubbleDom(false, true);
         else renderApp();
       } catch (err) {
         delete state.questionBusyIds[qid];
         notify((err && err.message) || "Не удалось отправить ответ.");
-        if (state.streamMsg) TA.patchStreamBubbleDom(false, true);
+        if (currentActiveStreamMsg()) TA.patchStreamBubbleDom(false, true);
         else renderApp();
       }
     };
     ACTIONS["ta-question-cancel"] = async (el) => {
       const qid = String((el && el.dataset && el.dataset.qid) || "").trim();
       if (!qid || typeof fetch !== "function") return;
+      const targetStream = currentActiveStreamMsg();
       state.questionBusyIds = state.questionBusyIds || {};
       state.questionBusyIds[qid] = true;
-      if (state.streamMsg) TA.patchStreamBubbleDom(false, true);
+      if (currentActiveStreamMsg()) TA.patchStreamBubbleDom(false, true);
       try {
         const res = await apiCall(`/api/teacher-agent/dsh-worker/questions/${encodeURIComponent(qid)}/answer`, {
           method: "POST",
@@ -2195,17 +2319,17 @@
         delete state.questionBusyIds[qid];
         if (state.questionDrafts) delete state.questionDrafts[qid];
         const upd = res && res.question ? res.question : null;
-        if (upd && state.streamMsg && Array.isArray(state.streamMsg.questions)) {
-          const i = state.streamMsg.questions.findIndex((x) => x && x.questionId === qid);
-          if (i >= 0) state.streamMsg.questions[i] = upd;
-          state.streamMsg.statusLabel = "Уточнение пропущено…";
+        if (upd && targetStream && Array.isArray(targetStream.questions)) {
+          const i = targetStream.questions.findIndex((x) => x && x.questionId === qid);
+          if (i >= 0) targetStream.questions[i] = upd;
+          targetStream.statusLabel = "Уточнение пропущено…";
         }
-        if (state.streamMsg) TA.patchStreamBubbleDom(false, true);
+        if (currentActiveStreamMsg()) TA.patchStreamBubbleDom(false, true);
         else renderApp();
       } catch (err) {
         delete state.questionBusyIds[qid];
         notify((err && err.message) || "Не удалось пропустить вопрос.");
-        if (state.streamMsg) TA.patchStreamBubbleDom(false, true);
+        if (currentActiveStreamMsg()) TA.patchStreamBubbleDom(false, true);
         else renderApp();
       }
     };
@@ -2292,12 +2416,20 @@
       const key = String((el && el.dataset && el.dataset.key) || "");
       const entry = key && state.docPreviews && state.docPreviews[key];
       if (!entry || !Array.isArray(entry.pages) || !entry.pages.length) return;
+      const unitLabel = String((el && el.dataset && el.dataset.unit) || "page");
+      const activePage = Math.max(1, Math.min(entry.pages.length, Number(entry.page) || 1));
+      const activeMeta = entry.pages[activePage - 1] || null;
+      const isPortrait = typeof TA.isDocPagePortrait === "function"
+        ? TA.isDocPagePortrait(activeMeta, unitLabel)
+        : unitLabel !== "slide";
       state.docLightbox = {
         key,
         title: String((el && el.dataset && el.dataset.title) || "Документ"),
-        unitLabel: String((el && el.dataset && el.dataset.unit) || "page"),
+        unitLabel,
         downloadUrl: String((el && el.dataset && el.dataset.dl) || ""),
-        filename: String((el && el.dataset && el.dataset.fname) || "document")
+        filename: String((el && el.dataset && el.dataset.fname) || "document"),
+        zoomMode: isPortrait ? "zoom" : "fit",
+        zoom: 1
       };
       renderApp();
     };
@@ -2307,6 +2439,21 @@
       renderApp();
     };
     ACTIONS["ta-doc-lightbox-stay"] = () => {};
+    ACTIONS["ta-doc-zoom-in"] = () => {
+      if (TA.stepDocLightboxZoom && TA.stepDocLightboxZoom(0.25)) renderApp();
+    };
+    ACTIONS["ta-doc-zoom-out"] = () => {
+      if (TA.stepDocLightboxZoom && TA.stepDocLightboxZoom(-0.25)) renderApp();
+    };
+    ACTIONS["ta-doc-zoom-reset"] = () => {
+      if (TA.setDocLightboxZoomMode && TA.setDocLightboxZoomMode("reset")) renderApp();
+    };
+    ACTIONS["ta-doc-zoom-fit"] = () => {
+      if (TA.setDocLightboxZoomMode && TA.setDocLightboxZoomMode("toggle-fit")) renderApp();
+    };
+    ACTIONS["ta-doc-zoom-toggle"] = () => {
+      if (TA.setDocLightboxZoomMode && TA.setDocLightboxZoomMode("toggle-click")) renderApp();
+    };
     TA.registerCourseBuilderActions(ACTIONS);
     void _ctx;
   }
@@ -2460,6 +2607,39 @@
   }
 
 
+  async function refreshAvailableModels(force) {
+    if (typeof fetch !== "function") return null;
+    const now = Date.now();
+    if (!force && state.modelsLastFetchedAt && (now - state.modelsLastFetchedAt) < 60000) {
+      return null;
+    }
+    try {
+      const res = await apiCall("/api/teacher-agent/models");
+      if (!res || !res.ok || !Array.isArray(res.availableModels)) {
+        return null;
+      }
+      state.modelsLastFetchedAt = Date.now();
+      state.data = state.data || {};
+      const nextCfg = Object.assign({}, state.data.config || {}, {
+        availableModels: res.availableModels
+      });
+      if (res.defaultModelId !== undefined) nextCfg.defaultModelId = res.defaultModelId;
+      if (res.modelsCatalogManaged === true) nextCfg.modelsCatalogManaged = true;
+      state.data.config = nextCfg;
+      if (Array.isArray(res.plans) && res.plans.length) {
+        state.subscriptionPlans = res.plans;
+      }
+      if (typeof reconcileSelectedModel === "function") {
+        reconcileSelectedModel({ notifyOnFallback: true });
+      }
+      renderApp();
+      return res;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  TA.refreshAvailableModels = refreshAvailableModels;
   TA.registerAgentActions = registerAgentActions;
   TA.registerAgentForms = registerAgentForms;
 })();

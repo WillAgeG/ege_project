@@ -598,6 +598,7 @@ class _StoreHomeworkUsageMixin:
         cost_usd: float = 0.0,
         cost_rub: float = 0.0,
         duration_ms: int = 0,
+        ttft_ms: int = 0,
         status: str = "ok",
         error_code: str = "",
     ) -> dict[str, Any]:
@@ -640,8 +641,8 @@ class _StoreHomeworkUsageMixin:
                 INSERT INTO ta_usage_logs (
                     id, owner_id, session_id, request_id, agent_mode, provider, model,
                     steps, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens,
-                    total_tokens, cost_usd, cost_rub, duration_ms, status, error_code, created_at
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    total_tokens, cost_usd, cost_rub, duration_ms, ttft_ms, status, error_code, created_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 """,
                 (
                     uid,
@@ -660,6 +661,7 @@ class _StoreHomeworkUsageMixin:
                     round(eff_usd, 6),
                     round(eff_rub, 4),
                     max(0, int(duration_ms or 0)),
+                    max(0, int(ttft_ms or 0)),
                     clean_status,
                     clean_err,
                     now_iso,
@@ -682,6 +684,7 @@ class _StoreHomeworkUsageMixin:
             "costUsd": round(eff_usd, 6),
             "costRub": round(eff_rub, 4),
             "durationMs": max(0, int(duration_ms or 0)),
+            "ttftMs": max(0, int(ttft_ms or 0)),
             "status": clean_status,
             "errorCode": clean_err,
             "createdAt": now_iso,
@@ -1765,13 +1768,15 @@ class _StoreHomeworkUsageMixin:
     def list_model_prices(
         self,
         *,
-        extra_models: list[dict[str, Any]] | None = None,
+        extra_models: list[Any] | None = None,
+        plan_overrides: dict[str, str] | None = None,
     ) -> list[dict[str, Any]]:
         from .subscriptions import list_model_prices_config
 
         return list_model_prices_config(
             self.get_model_prices_overrides(),
             extra_models=extra_models,
+            plan_overrides=plan_overrides,
         )
 
     def _sync_usage_logs_for_model(
@@ -1904,3 +1909,322 @@ class _StoreHomeworkUsageMixin:
                 def_in, def_cr, def_out = get_model_price_rub(canon)
                 self._sync_usage_logs_for_model(conn, canon, def_in, def_cr, def_out, usd_rub)
         return self.list_model_prices()
+
+    @staticmethod
+    def _row_to_catalog_entry(row: dict[str, Any]) -> dict[str, Any]:
+        raw_tl = str(row.get("thinking_levels_json") or "").strip()
+        thinking_levels: list[str] | None = None
+        if raw_tl:
+            try:
+                parsed = json.loads(raw_tl)
+                if isinstance(parsed, list):
+                    thinking_levels = [str(x).strip() for x in parsed if str(x).strip()]
+            except ValueError:
+                thinking_levels = None
+        rec_raw = row.get("recommended")
+        sort_raw = row.get("sort_order")
+        return {
+            "modelId": str(row.get("model_id") or "").strip(),
+            "displayName": str(row.get("display_name") or "").strip(),
+            "apiModel": str(row.get("api_model") or "").strip(),
+            "provider": str(row.get("provider") or "").strip().lower(),
+            "sub": str(row.get("sub") or ""),
+            "badge": str(row.get("badge") or ""),
+            "tone": str(row.get("tone") or "").strip().lower(),
+            "requiredPlan": str(row.get("required_plan") or "").strip().lower(),
+            "thinkingLevels": thinking_levels,
+            "defaultEffort": str(row.get("default_effort") or "").strip() if row.get("default_effort") is not None else "",
+            "contextWindow": max(0, int(row.get("context_window") or 0)),
+            "baseUrl": str(row.get("base_url") or "").strip(),
+            "enabled": bool(int(row.get("enabled") if row.get("enabled") is not None else 1)),
+            "recommended": bool(int(rec_raw)) if rec_raw is not None else None,
+            "isDefault": bool(int(row.get("is_default") or 0)),
+            "sortOrder": int(sort_raw) if sort_raw is not None else None,
+            "source": str(row.get("source") or "admin").strip() or "admin",
+            "updatedBy": str(row.get("updated_by") or ""),
+            "createdAt": str(row.get("created_at") or ""),
+            "updatedAt": str(row.get("updated_at") or ""),
+        }
+
+    def list_model_catalog_overrides(self) -> dict[str, dict[str, Any]]:
+        """Возвращает сохранённые в PostgreSQL настройки/добавления моделей (ключ — lowercase model_id)."""
+        with self.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT model_id, display_name, api_model, provider, sub, badge, tone,
+                       required_plan, thinking_levels_json, default_effort, context_window,
+                       base_url, enabled, recommended, is_default, sort_order, source,
+                       updated_by, created_at, updated_at
+                FROM ta_model_catalog
+                """
+            ).fetchall()
+        out: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            entry = self._row_to_catalog_entry(row)
+            key = entry["modelId"].lower()
+            if key:
+                out[key] = entry
+        return out
+
+    def upsert_model_catalog_entry(
+        self,
+        model_id: str,
+        *,
+        display_name: str | None = None,
+        api_model: str | None = None,
+        provider: str | None = None,
+        sub: str | None = None,
+        badge: str | None = None,
+        tone: str | None = None,
+        required_plan: str | None = None,
+        thinking_levels: list[str] | tuple[str, ...] | None = None,
+        default_effort: str | None = None,
+        context_window: int | None = None,
+        base_url: str | None = None,
+        enabled: bool | None = None,
+        recommended: bool | None = None,
+        is_default: bool | None = None,
+        sort_order: int | None = None,
+        source: str | None = None,
+        updated_by: str = "admin",
+    ) -> dict[str, Any]:
+        """Создаёт или обновляет запись модели в `ta_model_catalog`."""
+        from .model_catalog import VALID_TONES, normalize_provider_key
+
+        clean_id = str(model_id or "").strip()
+        if not clean_id or len(clean_id) > 128 or any(ch.isspace() for ch in clean_id):
+            raise ValueError("Укажите корректный идентификатор модели (до 128 символов, без пробелов).")
+        low_key = clean_id.lower()
+        clean_plan = str(required_plan or "").strip().lower() if required_plan is not None else None
+        if clean_plan is not None and clean_plan not in {"", "free", "start", "pro", "ultra"}:
+            raise ValueError("Допустимый тариф модели: free, start, pro, ultra.")
+        clean_tone = str(tone or "").strip().lower() if tone is not None else None
+        if clean_tone and clean_tone not in VALID_TONES:
+            raise ValueError("Недопустимый цвет метки модели.")
+        if context_window is not None:
+            ctx_val = int(context_window)
+            if ctx_val < 0 or ctx_val > 10_000_000:
+                raise ValueError("Контекстное окно должно быть от 0 до 10 000 000 токенов.")
+        else:
+            ctx_val = None
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        clean_actor = str(updated_by or "admin").strip()[:64] or "admin"
+
+        with self.transaction() as conn:
+            prev_row = conn.execute(
+                """
+                SELECT model_id, display_name, api_model, provider, sub, badge, tone,
+                       required_plan, thinking_levels_json, default_effort, context_window,
+                       base_url, enabled, recommended, is_default, sort_order, source,
+                       updated_by, created_at, updated_at
+                FROM ta_model_catalog
+                WHERE LOWER(model_id) = %s
+                """,
+                (low_key,),
+            ).fetchone()
+
+            stored_id = str(prev_row["model_id"]) if prev_row else clean_id
+            created_at = str(prev_row["created_at"]) if (prev_row and prev_row.get("created_at")) else now_iso
+
+            eff_name = (
+                str(display_name).strip()[:120]
+                if display_name is not None
+                else (str(prev_row["display_name"]) if prev_row else "")
+            )
+            eff_api = (
+                str(api_model).strip()[:128]
+                if api_model is not None
+                else (str(prev_row["api_model"]) if prev_row else "")
+            )
+            eff_prov = (
+                (normalize_provider_key(provider, stored_id) if str(provider).strip() else "")
+                if provider is not None
+                else (str(prev_row["provider"]) if prev_row else "")
+            )
+            eff_sub = (
+                str(sub).strip()[:64]
+                if sub is not None
+                else (str(prev_row["sub"]) if prev_row else "")
+            )
+            eff_badge = (
+                str(badge).strip()[:48]
+                if badge is not None
+                else (str(prev_row["badge"]) if prev_row else "")
+            )
+            eff_tone = (
+                clean_tone
+                if clean_tone is not None
+                else (str(prev_row["tone"]) if prev_row else "")
+            )
+            eff_plan = (
+                clean_plan
+                if clean_plan is not None
+                else (str(prev_row["required_plan"]) if prev_row else "")
+            )
+            if thinking_levels is not None:
+                eff_tl_json = json.dumps([str(x).strip() for x in thinking_levels if str(x).strip()], ensure_ascii=False)
+            elif prev_row:
+                eff_tl_json = str(prev_row.get("thinking_levels_json") or "")
+            else:
+                eff_tl_json = ""
+            eff_effort = (
+                str(default_effort).strip()[:32]
+                if default_effort is not None
+                else (str(prev_row["default_effort"]) if prev_row else "")
+            )
+            eff_ctx = ctx_val if ctx_val is not None else (int(prev_row["context_window"] or 0) if prev_row else 0)
+            eff_base = (
+                str(base_url).strip().rstrip("/")[:256]
+                if base_url is not None
+                else (str(prev_row["base_url"]) if prev_row else "")
+            )
+            eff_enabled = (
+                (1 if enabled else 0)
+                if enabled is not None
+                else (int(prev_row["enabled"]) if prev_row and prev_row.get("enabled") is not None else 1)
+            )
+            eff_rec = (
+                (1 if recommended else 0)
+                if recommended is not None
+                else (prev_row.get("recommended") if prev_row else None)
+            )
+            eff_def = (
+                (1 if is_default else 0)
+                if is_default is not None
+                else (int(prev_row["is_default"] or 0) if prev_row else 0)
+            )
+            if eff_enabled == 0:
+                eff_def = 0
+            eff_sort = (
+                int(sort_order)
+                if sort_order is not None
+                else (prev_row.get("sort_order") if prev_row else None)
+            )
+            eff_source = (
+                str(source).strip()[:32]
+                if source is not None
+                else (str(prev_row["source"]) if prev_row else "admin")
+            ) or "admin"
+
+            if eff_def == 1:
+                conn.execute("UPDATE ta_model_catalog SET is_default = 0 WHERE is_default != 0 AND LOWER(model_id) != %s", (low_key,))
+
+            if prev_row:
+                conn.execute(
+                    """
+                    UPDATE ta_model_catalog
+                    SET display_name = %s,
+                        api_model = %s,
+                        provider = %s,
+                        sub = %s,
+                        badge = %s,
+                        tone = %s,
+                        required_plan = %s,
+                        thinking_levels_json = %s,
+                        default_effort = %s,
+                        context_window = %s,
+                        base_url = %s,
+                        enabled = %s,
+                        recommended = %s,
+                        is_default = %s,
+                        sort_order = %s,
+                        source = %s,
+                        updated_by = %s,
+                        updated_at = %s
+                    WHERE LOWER(model_id) = %s
+                    """,
+                    (
+                        eff_name,
+                        eff_api,
+                        eff_prov,
+                        eff_sub,
+                        eff_badge,
+                        eff_tone,
+                        eff_plan,
+                        eff_tl_json,
+                        eff_effort,
+                        eff_ctx,
+                        eff_base,
+                        eff_enabled,
+                        eff_rec,
+                        eff_def,
+                        eff_sort,
+                        eff_source,
+                        clean_actor,
+                        now_iso,
+                        low_key,
+                    ),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO ta_model_catalog (
+                        model_id, display_name, api_model, provider, sub, badge, tone,
+                        required_plan, thinking_levels_json, default_effort, context_window,
+                        base_url, enabled, recommended, is_default, sort_order, source,
+                        updated_by, created_at, updated_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    (
+                        stored_id,
+                        eff_name,
+                        eff_api,
+                        eff_prov,
+                        eff_sub,
+                        eff_badge,
+                        eff_tone,
+                        eff_plan,
+                        eff_tl_json,
+                        eff_effort,
+                        eff_ctx,
+                        eff_base,
+                        eff_enabled,
+                        eff_rec,
+                        eff_def,
+                        eff_sort,
+                        eff_source,
+                        clean_actor,
+                        created_at,
+                        now_iso,
+                    ),
+                )
+            saved = conn.execute(
+                """
+                SELECT model_id, display_name, api_model, provider, sub, badge, tone,
+                       required_plan, thinking_levels_json, default_effort, context_window,
+                       base_url, enabled, recommended, is_default, sort_order, source,
+                       updated_by, created_at, updated_at
+                FROM ta_model_catalog
+                WHERE LOWER(model_id) = %s
+                """,
+                (low_key,),
+            ).fetchone()
+        return self._row_to_catalog_entry(saved)
+
+    def set_model_catalog_enabled(
+        self,
+        model_id: str,
+        enabled: bool,
+        *,
+        updated_by: str = "admin",
+    ) -> dict[str, Any]:
+        """Включает или скрывает модель в каталоге без потери её настроек."""
+        return self.upsert_model_catalog_entry(
+            model_id,
+            enabled=bool(enabled),
+            is_default=(False if not enabled else None),
+            updated_by=updated_by,
+        )
+
+    def delete_model_catalog_entry(self, model_id: str) -> bool:
+        """Удаляет пользовательскую запись модели из `ta_model_catalog`."""
+        clean_low = str(model_id or "").strip().lower()
+        if not clean_low:
+            return False
+        with self.transaction() as conn:
+            cur = conn.execute(
+                "DELETE FROM ta_model_catalog WHERE LOWER(model_id) = %s",
+                (clean_low,),
+            )
+        return bool(cur.rowcount and cur.rowcount > 0)

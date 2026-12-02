@@ -31,6 +31,7 @@ _BACKGROUND_WORK_TOOLS: dict[str, bool] = {
     "skills": True,
     "web": True,
     "askUser": False,
+    "codeMode": True,
 }
 
 

@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import base64
 import io
+import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
-from typing import Any
+import threading
+from typing import Any, Callable
 import xml.etree.ElementTree as ET
 import zipfile
 
@@ -21,6 +23,7 @@ from ..teacher_agent import (
     ChunkUploadManager,
     DEFAULT_AUTO_REVIEW_MODEL_ID,
     DshSandboxWorker,
+    LiveModelCatalog,
     TeacherAgentConfig,
     TeacherAgentOrchestrator,
     TeacherAgentStore,
@@ -35,9 +38,10 @@ from ..teacher_agent import (
     load_dsh_worker_config,
     public_quota_summary,
     required_plan_for_model,
+    resolve_live_model_catalog,
 )
 from ..teacher_agent.activity_trace import sanitize_activity_trace
-from .auth_docs import current_user
+from .auth_docs import RateLimiter, current_user
 
 
 _COURSE_IMG_NAME_RE = re.compile(r"^img-[a-f0-9]{14}\.(png|jpg|jpeg|webp|gif)$")
@@ -570,11 +574,35 @@ def _dsh_worker(request: Request, settings: Settings | None = None) -> DshSandbo
     return worker
 
 
+def _resolve_live_catalog(
+    request: Request | None,
+    store: Any,
+    cfg: TeacherAgentConfig,
+    *,
+    include_disabled: bool = False,
+) -> LiveModelCatalog:
+    """Возвращает актуальный снимок динамического каталога моделей без сетевых задержек."""
+    st = getattr(request, "app", None)
+    app_state = getattr(st, "state", None) if st is not None else None
+    kv = getattr(app_state, "ai_key_vault", None) if app_state is not None else None
+    monitor = getattr(app_state, "new_api_monitor", None) if app_state is not None else None
+    channels = getattr(monitor, "_last_summary", None) if monitor is not None else None
+    return resolve_live_model_catalog(
+        cfg,
+        store,
+        key_vault=kv,
+        new_api_channels=channels,
+        include_disabled=include_disabled,
+    )
+
+
 def _assert_model_subscription_allowed(
     store: TeacherAgentStore,
     cfg: TeacherAgentConfig,
     owner_id: str,
     model_id: str | None,
+    *,
+    plan_overrides: dict[str, str] | None = None,
 ) -> None:
     if not getattr(cfg, "enforce_subscriptions", False):
         return
@@ -582,8 +610,8 @@ def _assert_model_subscription_allowed(
     if not clean_model:
         return
     sub = store.get_subscription(owner_id)
-    if not is_model_unlocked(clean_model, sub.get("planId")):
-        req = required_plan_for_model(clean_model)
+    if not is_model_unlocked(clean_model, sub.get("planId"), plan_overrides=plan_overrides):
+        req = required_plan_for_model(clean_model, plan_overrides=plan_overrides)
         raise HTTPException(
             status_code=402,
             detail={
@@ -646,6 +674,59 @@ def _assert_model_subscription_allowed(
         )
 
 
+def _resolve_and_assert_turn_model(
+    request: Request | None,
+    store: TeacherAgentStore,
+    cfg: TeacherAgentConfig,
+    owner_id: str,
+    requested_model_id: str | None,
+    *,
+    force_local: bool = False,
+) -> tuple[str | None, str | None, Any]:
+    """Подбирает актуальную активную модель с безопасным fallback и проверяет тариф/лимит."""
+    live_cat = _resolve_live_catalog(request, store, cfg, include_disabled=False)
+    clean_req = str(requested_model_id or "").strip()
+    if clean_req == "deepseek-harness":
+        if not force_local:
+            _assert_model_subscription_allowed(
+                store,
+                cfg,
+                owner_id,
+                clean_req,
+                plan_overrides=live_cat.required_plans,
+            )
+        return clean_req, None, live_cat.resolve_spec(clean_req)
+
+    sub = store.get_subscription(owner_id)
+    spec, fallback_from, is_locked = live_cat.resolve_for_user(clean_req or None, sub.get("planId"))
+    if is_locked and spec is not None and getattr(cfg, "enforce_subscriptions", False) and not force_local:
+        _assert_model_subscription_allowed(
+            store,
+            cfg,
+            owner_id,
+            spec.id,
+            plan_overrides=live_cat.required_plans,
+        )
+    if spec is None and not live_cat.specs and not force_local and bool(live_cat.required_plans or getattr(cfg, "model_specs", ())):
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "no_active_models",
+                "message": "Сейчас все модели временно отключены администратором. Попробуйте позже.",
+            },
+        )
+    if spec is not None and not force_local:
+        _assert_model_subscription_allowed(
+            store,
+            cfg,
+            owner_id,
+            spec.id,
+            plan_overrides=live_cat.required_plans,
+        )
+    eff_id = spec.id if spec is not None else None
+    return eff_id, fallback_from, spec
+
+
 def _is_subscription_demo_allowed(settings: Settings | None) -> bool:
     del settings
     return False
@@ -674,6 +755,7 @@ def _build_state_payload(
     *,
     dsh_worker: DshSandboxWorker | None = None,
     settings: Settings | None = None,
+    request: Request | None = None,
 ) -> dict[str, Any]:
     chat_sessions = store.list_chat_sessions(owner_id=owner_id)
     work_sessions = store.list_work_sessions(owner_id=owner_id)
@@ -701,9 +783,19 @@ def _build_state_payload(
             model_prices=model_prices,
         )
     )
-    raw_models = cfg.available_models_public(dsh_ready=dsh_ready)
-    available_models = decorate_available_models(raw_models, sub["planId"])
-    plans_public = list_paid_plans_public(sub["planId"], available_models, overrides=overrides)
+    live_cat = _resolve_live_catalog(request, store, cfg, include_disabled=False)
+    raw_models = live_cat.public_models()
+    available_models = decorate_available_models(
+        raw_models,
+        sub["planId"],
+        plan_overrides=live_cat.required_plans,
+    )
+    plans_public = list_paid_plans_public(
+        sub["planId"],
+        available_models,
+        overrides=overrides,
+        plan_overrides=live_cat.required_plans,
+    )
     pay_cfg = getattr(settings, "payments", None) if settings is not None else None
     payments_configured, active_prov = _is_payments_configured(pay_cfg)
     return {
@@ -748,7 +840,8 @@ def _build_state_payload(
             "ttsVoice": cfg.tts_voice,
             "embeddingsModel": cfg.embeddings_model,
             "realtimeUrl": f"{cfg.base_url}/realtime",
-            "defaultModelId": cfg.default_model_id,
+            "defaultModelId": live_cat.default_model_id,
+            "modelsCatalogManaged": True,
             "harnessEngine": "deepseek-harness" if dsh_ready else "direct",
             "availableModels": available_models,
             "dshWorker": dsh_status,
@@ -990,6 +1083,8 @@ def _build_assistant_meta(res: dict[str, Any], orig_query: str, *, force_local: 
         "automationsChanged": bool(res.get("automationsChanged")),
         "fallbackFrom": res.get("fallbackFrom") or None,
         "modelUsed": res.get("modelUsed") or None,
+        "effectiveModel": res.get("effectiveModel") or None,
+        "modelFallbackFrom": res.get("modelFallbackFrom") or None,
         "canRetryLocal": bool(is_err and not force_local),
     }
 
@@ -1158,3 +1253,110 @@ def _render_pdf_preview_pages(file_path: Path, cache_dir: Path, max_pages: int =
 def _upload_mgr(request: Request) -> ChunkUploadManager:
     store, _, _, _ = _components(request)
     return ChunkUploadManager(store.data_dir / "course_files")
+
+
+def _ta_env_int(name: str, default: int, *, minimum: int = 1) -> int:
+    raw = str(os.environ.get(name, "") or "").strip()
+    if not raw:
+        return default
+    try:
+        return max(minimum, int(raw))
+    except ValueError:
+        return default
+
+
+class TaInflightLimiter:
+    """Потокобезопасный ограничитель числа одновременных ИИ-запросов/SSE-стримов на пользователя."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._active: dict[str, int] = {}
+
+    def acquire(self, owner_id: str, *, bucket: str = "chat", max_concurrent: int = 3) -> None:
+        key = f"{bucket}:{owner_id}"
+        cap = max(1, int(max_concurrent))
+        with self._lock:
+            cur = self._active.get(key, 0)
+            if cur >= cap:
+                raise HTTPException(
+                    status_code=429,
+                    headers={"Retry-After": "3"},
+                    detail={
+                        "code": "too_many_concurrent_requests",
+                        "message": "Слишком много одновременных запросов к ИИ. Дождитесь завершения текущего ответа.",
+                    },
+                )
+            self._active[key] = cur + 1
+
+    def release(self, owner_id: str, *, bucket: str = "chat") -> None:
+        key = f"{bucket}:{owner_id}"
+        with self._lock:
+            cur = self._active.get(key, 0)
+            if cur <= 1:
+                self._active.pop(key, None)
+            else:
+                self._active[key] = cur - 1
+
+
+def _check_ta_rate_limit(
+    request: Request,
+    owner_id: str,
+    *,
+    bucket: str = "chat",
+    limit: int | None = None,
+    window_sec: int | None = None,
+) -> None:
+    """Проверяет sliding-window rate-limit для ИИ-маршрутов конкретного пользователя."""
+    if bucket == "dsh":
+        eff_limit = limit if limit is not None else _ta_env_int("TA_DSH_RATE_LIMIT", 10)
+        eff_window = window_sec if window_sec is not None else _ta_env_int("TA_DSH_RATE_WINDOW_SEC", 60)
+    elif bucket == "compact":
+        eff_limit = limit if limit is not None else _ta_env_int("TA_COMPACT_RATE_LIMIT", 12)
+        eff_window = window_sec if window_sec is not None else _ta_env_int("TA_COMPACT_RATE_WINDOW_SEC", 60)
+    elif bucket == "chat":
+        eff_limit = limit if limit is not None else _ta_env_int("TA_CHAT_RATE_LIMIT", 30)
+        eff_window = window_sec if window_sec is not None else _ta_env_int("TA_CHAT_RATE_WINDOW_SEC", 60)
+    else:
+        eff_limit = max(1, int(limit if limit is not None else 30))
+        eff_window = max(1, int(window_sec if window_sec is not None else 60))
+
+    limiter = getattr(request.app.state, "limiter", None)
+    if limiter is None:
+        limiter = RateLimiter(db_getter=lambda: getattr(request.app.state, "db", None))
+        request.app.state.limiter = limiter
+    limiter.check(f"ta:{bucket}:{owner_id}", limit=eff_limit, window_sec=eff_window)
+
+
+def _acquire_ta_inflight(
+    request: Request,
+    owner_id: str,
+    *,
+    bucket: str = "chat",
+    max_concurrent: int | None = None,
+) -> Callable[[], None]:
+    """Занимает слот параллельного ИИ-вызова и возвращает идемпотентный коллбэк освобождения."""
+    inflight = getattr(request.app.state, "ta_inflight_limiter", None)
+    if not isinstance(inflight, TaInflightLimiter):
+        inflight = TaInflightLimiter()
+        request.app.state.ta_inflight_limiter = inflight
+
+    if max_concurrent is not None:
+        eff_max = max(1, int(max_concurrent))
+    elif bucket == "dsh":
+        eff_max = _ta_env_int("TA_MAX_CONCURRENT_DSH", 2)
+    else:
+        eff_max = _ta_env_int("TA_MAX_CONCURRENT_STREAMS", 3)
+
+    inflight.acquire(owner_id, bucket=bucket, max_concurrent=eff_max)
+    lock = threading.Lock()
+    released = False
+
+    def _release_once() -> None:
+        nonlocal released
+        with lock:
+            if released:
+                return
+            released = True
+        inflight.release(owner_id, bucket=bucket)
+
+    return _release_once

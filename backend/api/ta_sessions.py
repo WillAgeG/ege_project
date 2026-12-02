@@ -73,12 +73,15 @@ from .ta_common import (
     SpeechRequest,
     SubscriptionCheckoutRequest,
     TaskProposalRequest,
+    _acquire_ta_inflight,
     _assert_model_subscription_allowed,
     _build_assistant_meta,
     _build_state_payload,
+    _check_ta_rate_limit,
     _components,
     _dsh_worker,
     _is_subscription_demo_allowed,
+    _resolve_and_assert_turn_model,
     _resolve_context,
     _safe_att_list,
     _sanitize_public_turn_result,
@@ -211,6 +214,7 @@ def _build_sse_response(
     run_turn: Callable[[Callable[[dict[str, Any]], None]], Any],
     finalize: Callable[[dict[str, Any]], dict[str, Any]],
     on_cancel: Callable[[], None] | None = None,
+    on_finish: Callable[[], None] | None = None,
 ) -> StreamingResponse:
     async def event_stream():
         q: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
@@ -316,6 +320,11 @@ def _build_sse_response(
                     except Exception:
                         pass
                 turn_task.cancel()
+            if on_finish is not None:
+                try:
+                    on_finish()
+                except Exception:
+                    pass
 
     return StreamingResponse(
         event_stream(),
@@ -481,28 +490,37 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
     async def agent_chat(request: Request, body: ChatRequest) -> dict[str, Any]:
         store, _, orch, cfg = _components(request)
         owner_id, _, _ = _resolve_context(request, settings)
-        if not body.forceLocal:
-            _assert_model_subscription_allowed(store, cfg, owner_id, body.model)
+        _check_ta_rate_limit(request, owner_id, bucket="chat")
+        eff_chat_model, fallback_from, _ = _resolve_and_assert_turn_model(
+            request, store, cfg, owner_id, body.model, force_local=body.forceLocal
+        )
         try:
             norm_images = normalize_attachment_images(body.attachmentImages)
         except ValueError as exc:
             raise _translate_store_err(exc) from exc
         eff_mode = "chat" if str(body.mode or "").strip().lower() == "chat" else "work"
-        res = await orch.handle_message(
-            message=body.message,
-            owner_id=owner_id,
-            history=body.history,
-            active_draft_id=body.activeDraftId,
-            selected_course=body.selectedCourse,
-            attachment_text=body.attachmentText,
-            attachment_filename=body.attachmentFilename,
-            attachment_images=norm_images or None,
-            force_local=body.forceLocal,
-            agent_mode=eff_mode,
-            perm_mode=body.permMode,
-            model_id=body.model,
-            reasoning_effort=body.reasoningEffort,
-        )
+        release_slot = _acquire_ta_inflight(request, owner_id, bucket="chat")
+        try:
+            res = await orch.handle_message(
+                message=body.message,
+                owner_id=owner_id,
+                history=body.history,
+                active_draft_id=body.activeDraftId,
+                selected_course=body.selectedCourse,
+                attachment_text=body.attachmentText,
+                attachment_filename=body.attachmentFilename,
+                attachment_images=norm_images or None,
+                force_local=body.forceLocal,
+                agent_mode=eff_mode,
+                perm_mode=body.permMode,
+                model_id=eff_chat_model,
+                reasoning_effort=body.reasoningEffort,
+            )
+        finally:
+            release_slot()
+        if fallback_from and isinstance(res, dict):
+            res["effectiveModel"] = eff_chat_model or ""
+            res["modelFallbackFrom"] = fallback_from
         if body.sessionId:
             try:
                 if eff_mode == "chat":
@@ -543,8 +561,12 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
         perm_mode: str = Form(default="turbo"),
         file: UploadFile = File(...),
     ) -> dict[str, Any]:
-        _, _, orch, _ = _components(request)
+        store, _, orch, cfg = _components(request)
         owner_id, _, _ = _resolve_context(request, settings)
+        _check_ta_rate_limit(request, owner_id, bucket="chat")
+        eff_upload_model, _, _ = _resolve_and_assert_turn_model(
+            request, store, cfg, owner_id, None
+        )
         raw_bytes = await file.read(262_145)
         if len(raw_bytes) > 262_144:
             raise HTTPException(status_code=413, detail="Файл слишком большой (максимум 256 КБ).")
@@ -553,16 +575,21 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
         except UnicodeDecodeError:
             text = raw_bytes.decode("cp1251", errors="replace")
 
-        res = await orch.handle_message(
-            message=message,
-            owner_id=owner_id,
-            active_draft_id=active_draft_id.strip() or None,
-            selected_course=selected_course.strip() or None,
-            attachment_text=text,
-            attachment_filename=file.filename or "submission.sql",
-            agent_mode=mode,
-            perm_mode=perm_mode,
-        )
+        release_slot = _acquire_ta_inflight(request, owner_id, bucket="chat")
+        try:
+            res = await orch.handle_message(
+                message=message,
+                owner_id=owner_id,
+                active_draft_id=active_draft_id.strip() or None,
+                selected_course=selected_course.strip() or None,
+                attachment_text=text,
+                attachment_filename=file.filename or "submission.sql",
+                agent_mode=mode,
+                perm_mode=perm_mode,
+                model_id=eff_upload_model,
+            )
+        finally:
+            release_slot()
         return _sanitize_public_turn_result(res)
 
     @router.get("/chat-sessions")
@@ -639,6 +666,7 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
     async def compact_chat_session_route(request: Request, session_id: str) -> dict[str, Any]:
         store, _, _, cfg = _components(request)
         owner_id, _, _ = _resolve_context(request, settings)
+        _check_ta_rate_limit(request, owner_id, bucket="compact")
         sess = store.get_chat_session(session_id, owner_id=owner_id)
         if not sess:
             raise HTTPException(status_code=404, detail=f"Чат «{session_id}» не найден.")
@@ -671,32 +699,37 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
         return _sanitize_public_turn_result(res)
 
     def _prepare_chat_turn(
+        request: Request,
         store: Any,
         cfg: Any,
         owner_id: str,
         session_id: str,
         body: SessionMessageRequest,
-    ) -> tuple[dict[str, Any], list[dict[str, str]], dict[str, Any] | None, str, list[dict[str, Any]]]:
-        checked_model = str(body.model or "").strip()
-        if not body.forceLocal and checked_model:
-            _assert_model_subscription_allowed(store, cfg, owner_id, checked_model)
+    ) -> tuple[dict[str, Any], list[dict[str, str]], dict[str, Any] | None, str, list[dict[str, Any]], str | None, str | None]:
+        eff_chat_model: str | None = None
+        fallback_from: str | None = None
+        if session_id == "new":
+            eff_chat_model, fallback_from, _ = _resolve_and_assert_turn_model(
+                request, store, cfg, owner_id, body.model, force_local=body.forceLocal
+            )
         try:
             norm_images = normalize_attachment_images(body.attachmentImages, body.attachments)
             if session_id == "new":
                 sess = store.create_chat_session(
                     owner_id=owner_id,
                     title="Новый чат",
-                    model=body.model or "gigachat3",
+                    model=eff_chat_model or body.model or "gigachat3",
                     course_id=body.selectedCourse,
                 )
             else:
                 sess = store.get_chat_session(session_id, owner_id=owner_id)
                 if not sess:
                     raise LookupError(f"Чат «{session_id}» не найден.")
+                req_m = str(body.model or sess.get("model") or "").strip()
+                eff_chat_model, fallback_from, _ = _resolve_and_assert_turn_model(
+                    request, store, cfg, owner_id, req_m or None, force_local=body.forceLocal
+                )
             sid = sess["id"]
-            eff_check_model = str(body.model or sess.get("model") or "").strip()
-            if not body.forceLocal and eff_check_model and eff_check_model != checked_model:
-                _assert_model_subscription_allowed(store, cfg, owner_id, eff_check_model)
             existing = store.list_chat_messages(sid, owner_id=owner_id)
             history, session_mem = _build_session_history_and_memory(existing)
             user_text = str(body.message or "").strip() or (
@@ -716,7 +749,7 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
             )
         except (LookupError, PermissionError, ValueError) as exc:
             raise _translate_store_err(exc) from exc
-        return sess, history, session_mem, user_text, norm_images
+        return sess, history, session_mem, user_text, norm_images, eff_chat_model, fallback_from
 
     async def _run_chat_turn(
         orch: Any,
@@ -726,11 +759,13 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
         session_mem: dict[str, Any] | None,
         user_text: str,
         body: SessionMessageRequest,
+        eff_chat_model: str | None = None,
+        fallback_from: str | None = None,
         norm_images: list[dict[str, Any]] | None = None,
         on_event: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         sid = sess["id"]
-        if str(body.model or "").strip() == "deepseek-harness" and not body.forceLocal:
+        if str(eff_chat_model or body.model or "").strip() == "deepseek-harness" and not body.forceLocal:
             return {
                 "ok": True,
                 "mode": "dsh_worker",
@@ -743,8 +778,7 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
                 "toolsCalled": [],
                 "sources": [],
             }
-        eff_chat_model = str(body.model or sess.get("model") or "").strip() or None
-        return await orch.handle_message(
+        res = await orch.handle_message(
             message=user_text,
             owner_id=owner_id,
             history=history,
@@ -754,12 +788,17 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
             attachment_images=norm_images or None,
             force_local=body.forceLocal,
             agent_mode="chat",
+            work_tools=body.workTools,
             session_memory=session_mem,
             model_id=eff_chat_model,
             session_id=f"chat-{sid}",
             reasoning_effort=body.reasoningEffort,
             on_event=on_event,
         )
+        if fallback_from and isinstance(res, dict):
+            res["effectiveModel"] = eff_chat_model or ""
+            res["modelFallbackFrom"] = fallback_from
+        return res
 
     def _attach_publish_preview_version(store: Any, owner_id: str, session_id: str, res: dict[str, Any]) -> None:
         if not isinstance(res, dict) or not isinstance(res.get("publishProposal"), dict):
@@ -806,8 +845,9 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
             model_label="Локально" if body.forceLocal else str(res.get("modelDisplayLabel") or body.modelLabel),
             meta=_build_assistant_meta(res, user_text, force_local=body.forceLocal),
         )
-        if body.model and body.model != sess.get("model"):
-            store.update_chat_session(sid, owner_id=owner_id, model=body.model)
+        save_model = str(res.get("effectiveModel") or body.model or "").strip()
+        if save_model and save_model != sess.get("model"):
+            store.update_chat_session(sid, owner_id=owner_id, model=save_model)
         updated_sess = store.get_chat_session(sid, owner_id=owner_id)
         msgs = store.list_chat_messages(sid, owner_id=owner_id)
         return {**_sanitize_public_turn_result(res), "session": updated_sess, "messages": msgs}
@@ -818,21 +858,28 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
     ) -> dict[str, Any]:
         store, _, orch, cfg = _components(request)
         owner_id, _, _ = _resolve_context(request, settings)
-        sess, history, session_mem, user_text, norm_images = _prepare_chat_turn(
-            store, cfg, owner_id, session_id, body
-        )
-        collector = TurnActivityCollector()
-        res = await _run_chat_turn(
-            orch,
-            owner_id,
-            sess,
-            history,
-            session_mem,
-            user_text,
-            body,
-            norm_images=norm_images,
-            on_event=collector.record_event,
-        )
+        _check_ta_rate_limit(request, owner_id, bucket="chat")
+        release_slot = _acquire_ta_inflight(request, owner_id, bucket="chat")
+        try:
+            sess, history, session_mem, user_text, norm_images, eff_chat_model, fallback_from = _prepare_chat_turn(
+                request, store, cfg, owner_id, session_id, body
+            )
+            collector = TurnActivityCollector()
+            res = await _run_chat_turn(
+                orch,
+                owner_id,
+                sess,
+                history,
+                session_mem,
+                user_text,
+                body,
+                eff_chat_model=eff_chat_model,
+                fallback_from=fallback_from,
+                norm_images=norm_images,
+                on_event=collector.record_event,
+            )
+        finally:
+            release_slot()
         if isinstance(res, dict) and not res.get("activityTrace"):
             trace = collector.finalize(ok=bool(res.get("ok", True)))
             if trace is not None:
@@ -845,24 +892,33 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
     ) -> StreamingResponse:
         store, _, orch, cfg = _components(request)
         owner_id, _, _ = _resolve_context(request, settings)
-        sess, history, session_mem, user_text, norm_images = _prepare_chat_turn(
-            store, cfg, owner_id, session_id, body
-        )
-        return _build_sse_response(
-            sid=sess["id"],
-            run_turn=lambda push_ev: _run_chat_turn(
-                orch,
-                owner_id,
-                sess,
-                history,
-                session_mem,
-                user_text,
-                body,
-                norm_images=norm_images,
-                on_event=push_ev,
-            ),
-            finalize=lambda res: _finalize_chat_turn(store, owner_id, sess, user_text, body, res),
-        )
+        _check_ta_rate_limit(request, owner_id, bucket="chat")
+        release_slot = _acquire_ta_inflight(request, owner_id, bucket="chat")
+        try:
+            sess, history, session_mem, user_text, norm_images, eff_chat_model, fallback_from = _prepare_chat_turn(
+                request, store, cfg, owner_id, session_id, body
+            )
+            return _build_sse_response(
+                sid=sess["id"],
+                run_turn=lambda push_ev: _run_chat_turn(
+                    orch,
+                    owner_id,
+                    sess,
+                    history,
+                    session_mem,
+                    user_text,
+                    body,
+                    eff_chat_model=eff_chat_model,
+                    fallback_from=fallback_from,
+                    norm_images=norm_images,
+                    on_event=push_ev,
+                ),
+                finalize=lambda res: _finalize_chat_turn(store, owner_id, sess, user_text, body, res),
+                on_finish=release_slot,
+            )
+        except BaseException:
+            release_slot()
+            raise
 
     @router.post("/chat-sessions/{session_id}/entries")
     async def append_chat_session_entry(
@@ -1034,15 +1090,19 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
             raise _translate_store_err(exc) from exc
 
     def _prepare_work_turn(
+        request: Request,
         store: Any,
         cfg: Any,
         owner_id: str,
         session_id: str,
         body: SessionMessageRequest,
-    ) -> tuple[dict[str, Any], str, dict[str, Any] | None, list[dict[str, str]], dict[str, Any] | None, str, str, list[dict[str, Any]]]:
-        checked_model = str(body.model or "").strip()
-        if not body.forceLocal and checked_model:
-            _assert_model_subscription_allowed(store, cfg, owner_id, checked_model)
+    ) -> tuple[dict[str, Any], str, dict[str, Any] | None, list[dict[str, str]], dict[str, Any] | None, str, str | None, str | None, list[dict[str, Any]]]:
+        eff_model: str | None = None
+        fallback_from: str | None = None
+        if session_id == "new":
+            eff_model, fallback_from, _ = _resolve_and_assert_turn_model(
+                request, store, cfg, owner_id, body.model, force_local=body.forceLocal
+            )
         try:
             norm_images = normalize_attachment_images(body.attachmentImages, body.attachments)
             req_proj_ctx = (
@@ -1056,7 +1116,7 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
                     owner_id=owner_id,
                     title="Новая задача",
                     perm_mode=body.permMode or "turbo",
-                    model=body.model or "gigachat3",
+                    model=eff_model or body.model or "gigachat3",
                     course_id=eff_course,
                     active_draft_id=body.activeDraftId,
                     project_id=body.projectId,
@@ -1066,6 +1126,10 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
                 sess = store.get_work_session(session_id, owner_id=owner_id)
                 if not sess:
                     raise LookupError(f"Рабочая задача «{session_id}» не найдена.")
+                req_m = str(body.model or sess.get("model") or "").strip()
+                eff_model, fallback_from, _ = _resolve_and_assert_turn_model(
+                    request, store, cfg, owner_id, req_m or None, force_local=body.forceLocal
+                )
                 eff_pid = sess.get("projectId") or body.projectId
                 proj_ctx = (
                     store.get_work_project(eff_pid, owner_id=owner_id, include_file_contents=True)
@@ -1073,9 +1137,6 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
                     else None
                 )
             sid = sess["id"]
-            eff_check_model = str(body.model or sess.get("model") or "").strip()
-            if not body.forceLocal and eff_check_model and eff_check_model != checked_model:
-                _assert_model_subscription_allowed(store, cfg, owner_id, eff_check_model)
             eff_perm = body.permMode or sess.get("permMode") or "turbo"
             existing = store.list_work_messages(sid, owner_id=owner_id)
             history, session_mem = _build_session_history_and_memory(existing)
@@ -1096,8 +1157,7 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
             )
         except (LookupError, PermissionError, ValueError) as exc:
             raise _translate_store_err(exc) from exc
-        eff_model = str(body.model or sess.get("model") or "gigachat3").strip()
-        return sess, eff_perm, proj_ctx, history, session_mem, user_text, eff_model, norm_images
+        return sess, eff_perm, proj_ctx, history, session_mem, user_text, eff_model, fallback_from, norm_images
 
     async def _run_work_turn(
         request: Request,
@@ -1110,8 +1170,9 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
         history: list[dict[str, str]],
         session_mem: dict[str, Any] | None,
         user_text: str,
-        eff_model: str,
+        eff_model: str | None,
         body: SessionMessageRequest,
+        fallback_from: str | None = None,
         norm_images: list[dict[str, Any]] | None = None,
         on_event: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
@@ -1144,7 +1205,7 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
                     duration_ms=int(dw.get("durationMs") or 0),
                 )
             return res
-        return await orch.handle_message(
+        res = await orch.handle_message(
             message=user_text,
             owner_id=owner_id,
             history=history,
@@ -1164,6 +1225,10 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
             reasoning_effort=body.reasoningEffort,
             on_event=on_event,
         )
+        if fallback_from and isinstance(res, dict):
+            res["effectiveModel"] = eff_model or ""
+            res["modelFallbackFrom"] = fallback_from
+        return res
 
     def _finalize_work_turn(
         store: Any,
@@ -1193,12 +1258,13 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
             active_draft_id=next_draft_id,
             status=next_status,
         )
-        if body.permMode or body.model:
+        eff_save_model = str(res.get("effectiveModel") or body.model or "").strip()
+        if body.permMode or eff_save_model:
             store.update_work_session(
                 sid,
                 owner_id=owner_id,
                 perm_mode=body.permMode if body.permMode else None,
-                model=body.model if body.model else None,
+                model=eff_save_model if eff_save_model else None,
             )
         updated_sess = _attach_workspace_files(store.get_work_session(sid, owner_id=owner_id), owner_id, worker)
         msgs = store.list_work_messages(sid, owner_id=owner_id)
@@ -1210,26 +1276,32 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
     ) -> dict[str, Any]:
         store, _, orch, cfg = _components(request)
         owner_id, _, _ = _resolve_context(request, settings)
-        sess, eff_perm, proj_ctx, history, session_mem, user_text, eff_model, norm_images = _prepare_work_turn(
-            store, cfg, owner_id, session_id, body
-        )
-        collector = TurnActivityCollector()
-        res = await _run_work_turn(
-            request,
-            store,
-            orch,
-            owner_id,
-            sess,
-            eff_perm,
-            proj_ctx,
-            history,
-            session_mem,
-            user_text,
-            eff_model,
-            body,
-            norm_images=norm_images,
-            on_event=collector.record_event,
-        )
+        _check_ta_rate_limit(request, owner_id, bucket="chat")
+        release_slot = _acquire_ta_inflight(request, owner_id, bucket="chat")
+        try:
+            sess, eff_perm, proj_ctx, history, session_mem, user_text, eff_model, fallback_from, norm_images = _prepare_work_turn(
+                request, store, cfg, owner_id, session_id, body
+            )
+            collector = TurnActivityCollector()
+            res = await _run_work_turn(
+                request,
+                store,
+                orch,
+                owner_id,
+                sess,
+                eff_perm,
+                proj_ctx,
+                history,
+                session_mem,
+                user_text,
+                eff_model,
+                body,
+                fallback_from=fallback_from,
+                norm_images=norm_images,
+                on_event=collector.record_event,
+            )
+        finally:
+            release_slot()
         if isinstance(res, dict) and not res.get("activityTrace"):
             trace = collector.finalize(ok=bool(res.get("ok", True)))
             if trace is not None:
@@ -1244,34 +1316,42 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
     ) -> StreamingResponse:
         store, _, orch, cfg = _components(request)
         owner_id, _, _ = _resolve_context(request, settings)
-        sess, eff_perm, proj_ctx, history, session_mem, user_text, eff_model, norm_images = _prepare_work_turn(
-            store, cfg, owner_id, session_id, body
-        )
-        worker = _dsh_worker(request, settings)
-        return _build_sse_response(
-            sid=sess["id"],
-            run_turn=lambda push_ev: _run_work_turn(
-                request,
-                store,
-                orch,
-                owner_id,
-                sess,
-                eff_perm,
-                proj_ctx,
-                history,
-                session_mem,
-                user_text,
-                eff_model,
-                body,
-                norm_images=norm_images,
-                on_event=push_ev,
-            ),
-            finalize=lambda res: _finalize_work_turn(store, owner_id, sess, user_text, body, res, worker=worker),
-            on_cancel=lambda: (
-                worker.cancel_session_approvals(owner_id=owner_id, session_id=sess["id"]),
-                worker.cancel_session_questions(owner_id=owner_id, session_id=sess["id"]),
-            ),
-        )
+        _check_ta_rate_limit(request, owner_id, bucket="chat")
+        release_slot = _acquire_ta_inflight(request, owner_id, bucket="chat")
+        try:
+            sess, eff_perm, proj_ctx, history, session_mem, user_text, eff_model, fallback_from, norm_images = _prepare_work_turn(
+                request, store, cfg, owner_id, session_id, body
+            )
+            worker = _dsh_worker(request, settings)
+            return _build_sse_response(
+                sid=sess["id"],
+                run_turn=lambda push_ev: _run_work_turn(
+                    request,
+                    store,
+                    orch,
+                    owner_id,
+                    sess,
+                    eff_perm,
+                    proj_ctx,
+                    history,
+                    session_mem,
+                    user_text,
+                    eff_model,
+                    body,
+                    fallback_from=fallback_from,
+                    norm_images=norm_images,
+                    on_event=push_ev,
+                ),
+                finalize=lambda res: _finalize_work_turn(store, owner_id, sess, user_text, body, res, worker=worker),
+                on_cancel=lambda: (
+                    worker.cancel_session_approvals(owner_id=owner_id, session_id=sess["id"]),
+                    worker.cancel_session_questions(owner_id=owner_id, session_id=sess["id"]),
+                ),
+                on_finish=release_slot,
+            )
+        except BaseException:
+            release_slot()
+            raise
 
     @router.post("/work-sessions/{session_id}/upload")
     async def upload_work_session_message(
@@ -1289,101 +1369,111 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
     ) -> dict[str, Any]:
         store, _, orch, cfg = _components(request)
         owner_id, _, _ = _resolve_context(request, settings)
-        _assert_model_subscription_allowed(store, cfg, owner_id, model)
-        raw_bytes = await file.read(262_145)
-        if len(raw_bytes) > 262_144:
-            raise HTTPException(status_code=413, detail="Файл слишком большой (максимум 256 КБ).")
+        _check_ta_rate_limit(request, owner_id, bucket="chat")
+        release_slot = _acquire_ta_inflight(request, owner_id, bucket="chat")
         try:
-            text = raw_bytes.decode("utf-8")
-        except UnicodeDecodeError:
-            text = raw_bytes.decode("cp1251", errors="replace")
-
-        fname = file.filename or "submission.sql"
-        try:
-            clean_pid = project_id.strip() or None
-            req_proj_ctx = (
-                store.get_work_project(clean_pid, owner_id=owner_id, include_file_contents=True)
-                if clean_pid
-                else None
+            eff_model, fallback_from, _ = _resolve_and_assert_turn_model(
+                request, store, cfg, owner_id, model
             )
-            if session_id == "new":
-                eff_course = selected_course.strip() or (req_proj_ctx.get("courseId") if req_proj_ctx else None)
-                sess = store.create_work_session(
-                    owner_id=owner_id,
-                    title="Новая задача",
-                    perm_mode=perm_mode or "turbo",
-                    model=model or "gigachat3",
-                    course_id=eff_course,
-                    active_draft_id=active_draft_id.strip() or None,
-                    project_id=clean_pid,
-                )
-                proj_ctx = req_proj_ctx
-            else:
-                sess = store.get_work_session(session_id, owner_id=owner_id)
-                if not sess:
-                    raise LookupError(f"Рабочая задача «{session_id}» не найдена.")
-                eff_pid = sess.get("projectId") or clean_pid
-                proj_ctx = (
-                    store.get_work_project(eff_pid, owner_id=owner_id, include_file_contents=True)
-                    if eff_pid
+            raw_bytes = await file.read(262_145)
+            if len(raw_bytes) > 262_144:
+                raise HTTPException(status_code=413, detail="Файл слишком большой (максимум 256 КБ).")
+            try:
+                text = raw_bytes.decode("utf-8")
+            except UnicodeDecodeError:
+                text = raw_bytes.decode("cp1251", errors="replace")
+
+            fname = file.filename or "submission.sql"
+            try:
+                clean_pid = project_id.strip() or None
+                req_proj_ctx = (
+                    store.get_work_project(clean_pid, owner_id=owner_id, include_file_contents=True)
+                    if clean_pid
                     else None
                 )
-            sid = sess["id"]
-            existing = store.list_work_messages(sid, owner_id=owner_id)
-            history, session_mem = _build_session_history_and_memory(existing)
-            store.add_work_message(
-                sid,
-                owner_id=owner_id,
-                role="user",
-                content=message,
-                model_label=model_label,
-                meta={"attachments": [{"name": fname[:120], "kind": "file"}]},
-            )
-        except (LookupError, PermissionError, ValueError) as exc:
-            raise _translate_store_err(exc) from exc
+                if session_id == "new":
+                    eff_course = selected_course.strip() or (req_proj_ctx.get("courseId") if req_proj_ctx else None)
+                    sess = store.create_work_session(
+                        owner_id=owner_id,
+                        title="Новая задача",
+                        perm_mode=perm_mode or "turbo",
+                        model=model or "gigachat3",
+                        course_id=eff_course,
+                        active_draft_id=active_draft_id.strip() or None,
+                        project_id=clean_pid,
+                    )
+                    proj_ctx = req_proj_ctx
+                else:
+                    sess = store.get_work_session(session_id, owner_id=owner_id)
+                    if not sess:
+                        raise LookupError(f"Рабочая задача «{session_id}» не найдена.")
+                    eff_pid = sess.get("projectId") or clean_pid
+                    proj_ctx = (
+                        store.get_work_project(eff_pid, owner_id=owner_id, include_file_contents=True)
+                        if eff_pid
+                        else None
+                    )
+                sid = sess["id"]
+                existing = store.list_work_messages(sid, owner_id=owner_id)
+                history, session_mem = _build_session_history_and_memory(existing)
+                store.add_work_message(
+                    sid,
+                    owner_id=owner_id,
+                    role="user",
+                    content=message,
+                    model_label=model_label,
+                    meta={"attachments": [{"name": fname[:120], "kind": "file"}]},
+                )
+            except (LookupError, PermissionError, ValueError) as exc:
+                raise _translate_store_err(exc) from exc
 
-        eff_model = str(model or sess.get("model") or "gigachat3").strip()
-        if eff_model == "deepseek-harness":
-            res = await _run_work_dsh_turn(
-                _dsh_worker(request, settings),
-                owner_id=owner_id,
-                session_id=sid,
-                prompt=message,
-                attachment_text=text,
-                attachment_filename=fname,
-                project_context=proj_ctx,
-            )
-            dw = res.get("dshWorker") or {}
-            if isinstance(res.get("usage"), dict) and int(res["usage"].get("totalTokens") or 0) > 0:
-                store.record_usage_log(
+            eff_upload_model = eff_model or ""
+            if eff_upload_model == "deepseek-harness":
+                res = await _run_work_dsh_turn(
+                    _dsh_worker(request, settings),
                     owner_id=owner_id,
                     session_id=sid,
-                    request_id=f"dsh-{sid[:12]}",
-                    agent_mode="work",
-                    provider=str(dw.get("provider") or ""),
-                    model=str(dw.get("model") or "deepseek-harness"),
-                    usage=res["usage"],
-                    cost_usd=float(res.get("costUsd") or 0.0),
-                    cost_rub=float(res.get("costRub") or 0.0),
-                    duration_ms=int(dw.get("durationMs") or 0),
+                    prompt=message,
+                    attachment_text=text,
+                    attachment_filename=fname,
+                    project_context=proj_ctx,
                 )
-        else:
-            res = await orch.handle_message(
-                message=message,
-                owner_id=owner_id,
-                history=history,
-                active_draft_id=active_draft_id.strip() or sess.get("activeDraftId"),
-                selected_course=selected_course.strip() or sess.get("courseId"),
-                attachment_text=text,
-                attachment_filename=fname,
-                agent_mode="work",
-                perm_mode=perm_mode or sess.get("permMode") or "turbo",
-                project_context=proj_ctx,
-                session_memory=session_mem,
-                model_id=eff_model,
-                session_id=sid,
-                reasoning_effort=reasoning_effort.strip() or None,
-            )
+                dw = res.get("dshWorker") or {}
+                if isinstance(res.get("usage"), dict) and int(res["usage"].get("totalTokens") or 0) > 0:
+                    store.record_usage_log(
+                        owner_id=owner_id,
+                        session_id=sid,
+                        request_id=f"dsh-{sid[:12]}",
+                        agent_mode="work",
+                        provider=str(dw.get("provider") or ""),
+                        model=str(dw.get("model") or "deepseek-harness"),
+                        usage=res["usage"],
+                        cost_usd=float(res.get("costUsd") or 0.0),
+                        cost_rub=float(res.get("costRub") or 0.0),
+                        duration_ms=int(dw.get("durationMs") or 0),
+                    )
+            else:
+                res = await orch.handle_message(
+                    message=message,
+                    owner_id=owner_id,
+                    history=history,
+                    active_draft_id=active_draft_id.strip() or sess.get("activeDraftId"),
+                    selected_course=selected_course.strip() or sess.get("courseId"),
+                    attachment_text=text,
+                    attachment_filename=fname,
+                    agent_mode="work",
+                    perm_mode=perm_mode or sess.get("permMode") or "turbo",
+                    project_context=proj_ctx,
+                    session_memory=session_mem,
+                    model_id=eff_model,
+                    session_id=sid,
+                    reasoning_effort=reasoning_effort.strip() or None,
+                )
+        finally:
+            release_slot()
+        if fallback_from and isinstance(res, dict):
+            res["effectiveModel"] = eff_model or ""
+            res["modelFallbackFrom"] = fallback_from
         reply_text = str(res.get("reply") or res.get("error") or "Готово.")
         draft_obj = res.get("draft")
         next_draft_id = draft_obj["id"] if isinstance(draft_obj, dict) and draft_obj.get("id") else None
@@ -1463,6 +1553,7 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
     async def compact_work_session_route(request: Request, session_id: str) -> dict[str, Any]:
         store, _, _, cfg = _components(request)
         owner_id, _, _ = _resolve_context(request, settings)
+        _check_ta_rate_limit(request, owner_id, bucket="compact")
         sess = store.get_work_session(session_id, owner_id=owner_id)
         if not sess:
             raise HTTPException(status_code=404, detail=f"Рабочая задача «{session_id}» не найдена.")

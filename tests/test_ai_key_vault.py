@@ -12,13 +12,15 @@ from fastapi.testclient import TestClient
 import httpx
 import pytest
 
-from backend.ai_analytics import estimate_smart_key_capacity
+from backend.ai_analytics import build_ai_analytics_payload, estimate_smart_key_capacity
 from backend.ai_key_vault import (
     AiKeyVault,
     classify_key_failure,
     parse_smart_key_input,
     probe_key_live,
 )
+from backend.llm_gateway import GatewayTelemetry
+from backend.teacher_agent.seed import DEMO_OWNER_ID
 from backend.api import create_api_app
 from backend.config import AIConfig, GoogleOAuthConfig, Settings
 from backend.teacher_agent import (
@@ -28,7 +30,7 @@ from backend.teacher_agent import (
     load_teacher_agent_config,
     seed_demo_stand,
 )
-from backend.teacher_agent.config import ModelEndpointSpec
+from backend.teacher_agent.config import ModelEndpointSpec, TeacherAgentConfig
 from backend.teacher_agent.decision_router import GeminiDecisionRouter
 from tests.pg_test_utils import get_test_pg_url, track_closeable
 
@@ -539,3 +541,181 @@ def test_probe_stored_key_transient_503_preserves_trash_and_pick_skips_corrupted
     picked_second = vault.pick_key_for_model("gpt-6-astra", pool="paid")
     assert picked_first is not None and picked_first["id"] == id2
     assert picked_second is not None and picked_second["id"] == id2
+
+
+def test_parse_mixed_multi_service_keys_isolated_base_urls() -> None:
+    raw = """
+    https://api.teamorouter.com/v1
+    sk-teamo-FirstTeamoSecret1234567890
+    AIzaSyGeminiKeyShouldNotUseTeamo12345678
+    AQ.Ab8RN6GeminiOAuthStyleKey123456789012
+    sk-ant-api03-AnthropicKeyShouldUseAnthropic1234
+    sk-or-v1-OpenRouterKeyShouldUseOpenRouter1234
+    https://api.onekey-ai.lol/v1
+    sk-OneKeyGenericSecret12345678901234
+    """
+    parsed = parse_smart_key_input(raw, pool="paid", models_override="claude-sonnet-5-5")
+    by_prov: dict[str, list[dict[str, str]]] = {}
+    for item in parsed:
+        by_prov.setdefault(item["provider"], []).append(item)
+
+    assert by_prov["teamorouter"][0]["baseUrl"] == "https://api.teamorouter.com/v1"
+    assert len(by_prov["gemini"]) == 2
+    for g_item in by_prov["gemini"]:
+        assert g_item["baseUrl"] == "https://generativelanguage.googleapis.com/v1beta/openai"
+    assert by_prov["anthropic"][0]["baseUrl"] == "https://api.anthropic.com/v1"
+    assert by_prov["openrouter"][0]["baseUrl"] == "https://openrouter.ai/api/v1"
+    assert by_prov["onekey"][0]["baseUrl"] == "https://api.onekey-ai.lol/v1"
+
+
+def test_failure_isolation_and_last_route_protection(tmp_path: Path) -> None:
+    store = _make_store(tmp_path, "kv_isolation")
+    vault = AiKeyVault(store, secret="iso-secret")
+
+    raw = """
+    https://service-a.example/v1 | sk-ServiceAKeyOne12345678901111
+    https://service-a.example/v1 | sk-ServiceAKeyTwo12345678902222
+    https://service-b.example/v1 | sk-ServiceBKeyOne12345678903333
+    """
+    res = asyncio.run(vault.add_keys(raw, pool="paid", models="gpt-6-astra", probe=False))
+    assert res["added"] == 3
+
+    keys = {k["keyMasked"]: k for k in vault.list_keys(pool="paid")}
+    id_a1 = keys[next(m for m in keys if m.endswith("1111"))]["id"]
+    id_a2 = keys[next(m for m in keys if m.endswith("2222"))]["id"]
+    id_b1 = keys[next(m for m in keys if m.endswith("3333"))]["id"]
+
+    # 1. 403 model_not_allowed и 503 НЕ отправляют ключ в свалку; 403 не включает глобальный cooldown
+    r403 = vault.record_failure(id_a1, status_code=403, error_body="model_not_allowed for this tier")
+    assert r403["trashed"] is False
+    assert r403["modelRestricted"] is True
+    r503 = vault.record_failure(id_a1, status_code=503, error_body="upstream temporarily down")
+    assert r503["trashed"] is False
+
+    # 2. 402 на id_a2 отправляет в свалку ТОЛЬКО id_a2, остальные сервисы/ключи живы
+    r402 = vault.record_failure(id_a2, status_code=402, error_body="insufficient balance")
+    assert r402["trashed"] is True
+    statuses = {k["id"]: k["status"] for k in vault.list_keys(pool="paid")}
+    assert statuses[id_a2] == "trash"
+    assert statuses[id_a1] != "trash"
+    assert statuses[id_b1] == "active"
+
+    # 3. deprioritize_domains={"service-a.example"} обходит сервис A и выбирает сервис B
+    picked_failover = vault.pick_key_for_model(
+        "gpt-6-astra",
+        pool="paid",
+        exclude_ids={id_a2},
+        deprioritize_domains={"service-a.example"},
+    )
+    assert picked_failover is not None
+    assert picked_failover["id"] == id_b1
+
+    # 4. Last-Route Protection: если единственный оставшийся маршрут (id_b1) замедлен и/или в cooldown,
+    # pick_key_for_model НЕ оставляет модель без ключа!
+    vault.trash_key(id_a1, reason="manual isolate")
+    tel = GatewayTelemetry(slow_ttft_ms=1000.0, min_samples_for_demotion=2, demotion_ttl_sec=180.0)
+    tel.record_route_outcome("service-b.example", ok=True, ttft_ms=1600.0, status_code=200, now=100.0)
+    tel.record_route_outcome("service-b.example", ok=True, ttft_ms=1800.0, status_code=200, now=101.0)
+    assert tel.is_route_slow_demoted("service-b.example", now=102.0) is True
+    vault.record_failure(id_b1, status_code=429, error_body="Please retry later", retry_after_sec=60)
+    picked_last = vault.pick_key_for_model("gpt-6-astra", pool="paid", route_telemetry=tel)
+    assert picked_last is not None
+    assert picked_last["id"] == id_b1
+
+
+def test_orchestrator_failover_on_503_and_persists_ttft_ms(tmp_path: Path) -> None:
+    store = _make_store(tmp_path, "kv_orch_503")
+    vault = AiKeyVault(store, secret="orch-failover-secret")
+    asyncio.run(
+        vault.add_keys(
+            "https://svc-a.example/v1 | sk-ServiceAOnlyKey1234567890aaaa\n"
+            "https://svc-b.example/v1 | sk-ServiceBOnlyKey1234567890bbbb",
+            pool="paid",
+            models="claude-sonnet-5-5",
+            probe=False,
+        )
+    )
+
+    spec = ModelEndpointSpec(
+        id="claude-sonnet-5-5",
+        name="Claude Sonnet 5.5",
+        sub="Anthropic",
+        badge="",
+        provider="anthropic",
+        api_model="claude-sonnet-5-5",
+        base_url="https://svc-a.example/v1",
+        api_key="sk-fallback-unused",
+        tone="amber",
+        via_gateway=True,
+    )
+    cfg = TeacherAgentConfig(
+        api_key="sk-fallback-unused",
+        base_url="https://svc-a.example/v1",
+        model="claude-sonnet-5-5",
+        timeout_sec=15.0,
+        stand_now_iso="2026-12-02T08:00:00+09:00",
+        tz_name="Asia/Yakutsk",
+        database_url=store.database_url,
+        data_dir=tmp_path,
+        presentations_dir=tmp_path / "pres",
+        model_specs=(spec,),
+        default_model_id="claude-sonnet-5-5",
+        new_api_retry_attempts=0,
+        gemini_decision_enabled=False,
+    )
+    tools = TeacherAgentTools(store, cfg)
+
+    seen_hosts: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen_hosts.append(req.url.host)
+        if req.url.host == "svc-a.example":
+            return httpx.Response(503, json={"error": {"message": "service A overloaded"}})
+        sse_body = (
+            'data: {"choices":[{"delta":{"content":"Привет"}}]}\n\n'
+            'data: {"choices":[{"delta":{"content":", всё работает!"},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":8,"total_tokens":28}}\n\n'
+            "data: [DONE]\n\n"
+        )
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse_body.encode("utf-8"))
+
+    orch = TeacherAgentOrchestrator(tools, cfg, http_transport=httpx.MockTransport(handler), key_vault=vault)
+    orch._enable_mock_stream = True
+    events: list[dict[str, str]] = []
+    res = asyncio.run(
+        orch.handle_message(
+            message="Короткий тест failover",
+            owner_id=DEMO_OWNER_ID,
+            session_id="sess-failover-1",
+            agent_mode="chat",
+            model_id="claude-sonnet-5-5",
+            on_event=lambda ev: events.append(ev),
+        )
+    )
+    assert res["ok"] is True
+    assert "Привет, всё работает!" in res["reply"]
+    assert seen_hosts == ["svc-a.example", "svc-b.example"]
+
+    # Ключ сервиса A остался живым (не в свалке!), а ключ B получил successCount >= 1
+    by_dom = {k["domain"]: k for k in vault.list_keys(pool="paid")}
+    assert by_dom["svc-a.example"]["status"] != "trash"
+    assert by_dom["svc-b.example"]["successCount"] >= 1
+
+    # ttft_ms записался в PostgreSQL и виден в аналитике
+    with store.connection() as conn:
+        row = conn.execute("SELECT ttft_ms, status FROM ta_usage_logs ORDER BY created_at DESC LIMIT 1").fetchone()
+    assert row is not None and int(row["ttft_ms"]) > 0
+    assert row["status"] == "ok"
+
+    payload = asyncio.run(
+        build_ai_analytics_payload(
+            ta_store=store,
+            ta_cfg=cfg,
+            vault_keys=vault.list_keys(),
+            vault_pool_summary=vault.pool_summary(),
+            window="24h",
+        )
+    )
+    assert payload["summary"]["ttftSamples"] >= 1
+    assert payload["summary"]["avgTtftSec"] > 0
+    assert payload["summary"]["availabilityPct"] == 100.0
+    assert payload["summary"]["redundancy"]["redundantModels"] >= 1

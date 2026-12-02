@@ -709,7 +709,7 @@ body:not([data-auth="1"]):not([data-fullbleed="1"]):not([data-brandbook="1"]) .l
   display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 8px;
   padding: 9px 12px; border-radius: 12px;
   background: var(--surface-2); border: 1px solid var(--line);
-  font-size: 13px; font-weight: 500; color: var(--ink2);
+  font-size: 13px; font-weight: 500; color: var(--ink-2);
 }
 .cv-tg-bot-dot {
   width: 8px; height: 8px; border-radius: 999px; background: #229ED9; flex: none;
@@ -5095,6 +5095,17 @@ body:has(.land-page:not(#brandbook-page)) .main,
   letter-spacing: .02em;
   color: var(--muted);
 }
+.mkt-subj-empty {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px dashed var(--line-strong, var(--line));
+  background: var(--surface-2);
+}
 .chip-btn.is-orch {
   border-color: color-mix(in srgb, var(--accent) 32%, var(--line));
 }
@@ -9238,7 +9249,7 @@ body.is-comm-resizing .comm-chat-resizer {
     min-height: 40px;
     border-radius: 999px;
     padding-left: 40px !important;
-    font-size: 14px;
+    font-size: 16px;
   }
   .tc-tg-shell:not(:has(.has-active-thread)) .mc-thread-list,
   .tc-tg-shell:not(:has(.has-active-thread)) .tc-grp-list {
@@ -9560,6 +9571,7 @@ body.is-comm-resizing .comm-chat-resizer {
     gap: 14px;
     align-items: start;
     min-width: 0;
+    isolation: isolate;
   }
   .tc-gcal-shell.is-mode-week.has-inspector {
     grid-template-columns: minmax(0, 1fr) 14px min(var(--gcal-inspector-w, 340px), max(260px, calc(100% - 374px)));
@@ -10479,7 +10491,7 @@ body.is-comm-resizing .comm-chat-resizer {
   gap: 8px;
 }
 .tc-gcal-pop-close {
-  color: var(--ink2);
+  color: var(--ink-2);
   flex: none;
 }
 .tc-gcal-pop-close:hover {
@@ -11429,5 +11441,25 @@ a.tc-gcal-pop-qbtn {
     justify-content: center;
     text-align: center;
     white-space: normal;
+  }
+}
+
+@media (max-width: 899px) {
+  .mc-input,
+  .mc-search-inp,
+  .hh-search-input,
+  .mkt-subj-finder .hh-search-input,
+  .land-search-bar input,
+  .stu-notch-input,
+  .stu-notch-field.is-compact .stu-notch-input,
+  .stu-notch-select,
+  .stu-notch-textarea,
+  .stu-notch-field.is-textarea .textarea,
+  .cv-phone-field .cv-phone-inp,
+  .cv-phone-field.is-compact .cv-phone-inp,
+  .cv-phone-field.is-notched .cv-phone-inp,
+  .tc-gcal-pop-inp,
+  .tc-gcal-price-inp {
+    font-size: 16px;
   }
 }

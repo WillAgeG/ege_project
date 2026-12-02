@@ -114,6 +114,12 @@ def _otp_env(name: str, dotenv: dict[str, str], default: str = "") -> str:
     return os.environ.get(name, "").strip() or dotenv.get(name, "").strip() or default
 
 
+def env_or_dotenv(name: str, default: str = "") -> str:
+    """Читает строковую настройку из os.environ с резервом в локальный .env."""
+    dotenv = _read_local_dotenv()
+    return _otp_env(name, dotenv, default)
+
+
 def _otp_bool_env(name: str, dotenv: dict[str, str], default: bool) -> bool:
     raw = _otp_env(name, dotenv).lower()
     if not raw:
@@ -159,10 +165,11 @@ class AIConfig:
 
 
 def load_ai_config() -> AIConfig:
-    wanted = os.environ.get("AI_PROVIDER", "auto").strip().lower()
-    explicit_key = os.environ.get("AI_API_KEY", "").strip()
-    new_api_base = normalize_new_api_v1_base(os.environ.get("NEW_API_BASE_URL", ""))
-    new_api_key = (os.environ.get("NEW_API_API_KEY", "").strip() or os.environ.get("NEW_API_KEY", "").strip())
+    dotenv = _read_local_dotenv()
+    wanted = _otp_env("AI_PROVIDER", dotenv, "auto").lower()
+    explicit_key = _otp_env("AI_API_KEY", dotenv)
+    new_api_base = normalize_new_api_v1_base(_otp_env("NEW_API_BASE_URL", dotenv))
+    new_api_key = _otp_env("NEW_API_API_KEY", dotenv) or _otp_env("NEW_API_KEY", dotenv)
     provider: str | None = None
     api_key: str | None = None
 
@@ -171,7 +178,7 @@ def load_ai_config() -> AIConfig:
             provider, api_key = "newapi", new_api_key
         else:
             for p, env_name in PROVIDER_ENV_KEYS:
-                val = os.environ.get(env_name, "").strip()
+                val = _otp_env(env_name, dotenv)
                 if val:
                     provider, api_key = p, val
                     break
@@ -181,15 +188,15 @@ def load_ai_config() -> AIConfig:
     elif wanted in DEFAULT_MODELS:
         provider = wanted
         env_name = dict(PROVIDER_ENV_KEYS)[wanted]
-        api_key = explicit_key or os.environ.get(env_name, "").strip() or None
+        api_key = explicit_key or _otp_env(env_name, dotenv) or None
 
     if not provider or not api_key:
         return AIConfig(provider=None, api_key=None, model=None, model_complex=None, base_url=None)
 
     def_fast, def_complex = DEFAULT_MODELS[provider]
-    model = os.environ.get("AI_MODEL", "").strip() or def_fast
-    model_complex = os.environ.get("AI_MODEL_COMPLEX", "").strip() or def_complex
-    base_url = os.environ.get("AI_BASE_URL", "").strip().rstrip("/") or None
+    model = _otp_env("AI_MODEL", dotenv) or def_fast
+    model_complex = _otp_env("AI_MODEL_COMPLEX", dotenv) or def_complex
+    base_url = _otp_env("AI_BASE_URL", dotenv).rstrip("/") or None
     if provider == "newapi" and not base_url:
         base_url = new_api_base
     elif provider == "newapi" and base_url:
@@ -208,8 +215,9 @@ class GoogleOAuthConfig:
 
 
 def load_google_oauth_config() -> GoogleOAuthConfig:
-    cid = os.environ.get("GOOGLE_CLIENT_ID", "").strip() or None
-    csec = os.environ.get("GOOGLE_CLIENT_SECRET", "").strip() or None
+    dotenv = _read_local_dotenv()
+    cid = (os.environ.get("GOOGLE_CLIENT_ID", "") or dotenv.get("GOOGLE_CLIENT_ID", "")).strip() or None
+    csec = (os.environ.get("GOOGLE_CLIENT_SECRET", "") or dotenv.get("GOOGLE_CLIENT_SECRET", "")).strip() or None
     return GoogleOAuthConfig(client_id=cid, client_secret=csec)
 
 
@@ -224,8 +232,9 @@ class GitHubOAuthConfig:
 
 
 def load_github_oauth_config() -> GitHubOAuthConfig:
-    cid = os.environ.get("GITHUB_CLIENT_ID", "").strip() or None
-    csec = os.environ.get("GITHUB_CLIENT_SECRET", "").strip() or None
+    dotenv = _read_local_dotenv()
+    cid = (os.environ.get("GITHUB_CLIENT_ID", "") or dotenv.get("GITHUB_CLIENT_ID", "")).strip() or None
+    csec = (os.environ.get("GITHUB_CLIENT_SECRET", "") or dotenv.get("GITHUB_CLIENT_SECRET", "")).strip() or None
     return GitHubOAuthConfig(client_id=cid, client_secret=csec)
 
 
@@ -406,7 +415,7 @@ def load_monitoring_config(*, is_prod: bool = False) -> MonitoringConfig:
         json_logs=json_logs,
         log_level=log_level,
         metrics_enabled=_bool_env("METRICS_ENABLED", True),
-        metrics_token=os.environ.get("METRICS_TOKEN", "").strip(),
+        metrics_token=_otp_env("METRICS_TOKEN", _read_local_dotenv()),
     )
 
 
@@ -999,7 +1008,7 @@ def load_settings() -> Settings:
         max_users=max(0, _int_env("MAX_USERS", 0)),
         max_doc_bytes=max(1024, _int_env("MAX_DOC_BYTES", 2 * 1024 * 1024)),
         admin_require_auth=True,
-        admin_api_token=(os.environ.get("ADMIN_API_TOKEN") or os.environ.get("VEKTOR_ADMIN_TOKEN") or "").strip(),
+        admin_api_token=(_otp_env("ADMIN_API_TOKEN", dotenv) or _otp_env("VEKTOR_ADMIN_TOKEN", dotenv)),
         admin_session_ttl_sec=max(1, _int_env("ADMIN_SESSION_DAYS", 7)) * 86400,
         admin_allowed_phones=_phone_csv_env("ADMIN_ALLOWED_PHONES", dotenv),
         require_phone_verification=(

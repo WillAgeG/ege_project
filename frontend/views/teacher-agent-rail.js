@@ -388,21 +388,48 @@
     return false;
   }
 
-  function getBusySessionInfo(mode) {
-    if (!state.busy) return null;
-    if (state.streamMsg) {
-      if (state.streamMsg.mode !== mode) return null;
-      return {
-        sessionId: String(state.streamMsg.sessionId || "new"),
-        pendingTitle: String(state.streamMsg.pendingTitle || "Новый чат")
-      };
+  function getBusySessionsInfo(mode) {
+    const ids = new Set();
+    const ephemeral = [];
+    const turns = state.activeTurns && typeof state.activeTurns === "object"
+      ? Object.values(state.activeTurns).filter(Boolean)
+      : [];
+    if (turns.length > 0) {
+      turns.forEach((t) => {
+        if (!t || t.mode !== mode) return;
+        const tSid = String(t.sessionId || "new");
+        if (tSid && tSid !== "new" && !tSid.startsWith("pending-")) {
+          ids.add(tSid);
+        } else {
+          ephemeral.push({
+            sessionId: tSid || "new",
+            pendingTitle: String(t.pendingTitle || (t.streamMsg && t.streamMsg.pendingTitle) || "Новый чат")
+          });
+        }
+      });
+      return { ids, ephemeral };
     }
-    if (activeSessionMode() !== mode) return null;
+    if (!state.busy) return { ids, ephemeral };
+    if (state.streamMsg) {
+      if (state.streamMsg.mode !== mode) return { ids, ephemeral };
+      const sSid = String(state.streamMsg.sessionId || "new");
+      if (sSid && sSid !== "new") ids.add(sSid);
+      else ephemeral.push({ sessionId: "new", pendingTitle: String(state.streamMsg.pendingTitle || "Новый чат") });
+      return { ids, ephemeral };
+    }
+    if (activeSessionMode() !== mode) return { ids, ephemeral };
     const sid = (mode === "work" ? state.activeWorkSessionId : state.activeChatSessionId) || "new";
-    return {
-      sessionId: String(sid),
-      pendingTitle: "Новый чат"
-    };
+    if (sid && sid !== "new") ids.add(String(sid));
+    else ephemeral.push({ sessionId: "new", pendingTitle: "Новый чат" });
+    return { ids, ephemeral };
+  }
+
+  function getBusySessionInfo(mode) {
+    const info = getBusySessionsInfo(mode);
+    const firstId = info.ids.values().next().value;
+    if (firstId) return { sessionId: firstId, pendingTitle: "Новый чат" };
+    if (info.ephemeral.length) return info.ephemeral[0];
+    return null;
   }
 
   function renderRailStatusHTML(isThinking, isUnread) {
@@ -423,7 +450,7 @@
       : sorted;
     const pinnedItems = filtered.filter((s) => s.isPinned);
     const regularItems = filtered.filter((s) => !s.isPinned);
-    const busyInfo = getBusySessionInfo("chat");
+    const busyInfo = getBusySessionsInfo("chat");
     const unreadMap = (state.unreadSessions && typeof state.unreadSessions === "object") ? state.unreadSessions : {};
 
     const renderChatRow = (s) => {
@@ -435,7 +462,7 @@
           <button type="button" class="ta-rail-act-btn" data-a="ta-rename-chat-cancel" title="Отмена" aria-label="Отмена">×</button>
         </form>`;
       }
-      const isThinking = Boolean(busyInfo && busyInfo.sessionId === s.id);
+      const isThinking = busyInfo.ids.has(s.id);
       const isUnread = !isThinking && !isAct && Boolean(unreadMap[s.id]);
       return `<div class="ta-rail-row${isAct ? " is-active" : ""}${s.isPinned ? " is-pinned" : ""}${isThinking ? " is-thinking" : ""}${isUnread ? " is-unread" : ""}" data-drag-kind="chat" data-drag-id="${esc(s.id)}" data-pinned="${s.isPinned ? "1" : "0"}" data-thinking="${isThinking ? "1" : "0"}" data-unread="${isUnread ? "1" : "0"}">
         ${s.isPinned ? `<button type="button" class="ta-pin-dot ta-pin-dot-btn is-rail-pin" data-a="ta-pin-chat" data-id="${esc(s.id)}" data-pinned="1" title="Открепить" aria-label="Открепить">${railSvgs.pin}</button>` : ""}
@@ -451,13 +478,16 @@
       </div>`;
     };
 
-    const ephemeralThinkingHTML = (busyInfo && busyInfo.sessionId === "new" && !query)
-      ? `<div class="ta-rail-row is-active is-thinking is-ephemeral" data-thinking="1">
-          <div class="ta-rail-item">
-            <span class="ta-rail-item-title">${esc(busyInfo.pendingTitle || "Новый чат")}</span>
-            ${renderRailStatusHTML(true, false)}
-          </div>
-        </div>`
+    const ephemeralThinkingHTML = (!query && busyInfo.ephemeral.length)
+      ? busyInfo.ephemeral.map((ep) => {
+          const isActNew = !activeSessId && !state.chatNewBlank && ep.sessionId === "new";
+          return `<div class="ta-rail-row${isActNew ? " is-active" : ""} is-thinking is-ephemeral" data-thinking="1">
+            <div class="ta-rail-item">
+              <span class="ta-rail-item-title">${esc(ep.pendingTitle || "Новый чат")}</span>
+              ${renderRailStatusHTML(true, false)}
+            </div>
+          </div>`;
+        }).join("")
       : "";
 
     const listHTML = (filtered.length || ephemeralThinkingHTML)
@@ -668,7 +698,7 @@
         </form>`
       : "";
 
-    const workBusyInfo = getBusySessionInfo("work");
+    const workBusyInfo = getBusySessionsInfo("work");
     const workUnreadMap = (state.unreadSessions && typeof state.unreadSessions === "object") ? state.unreadSessions : {};
     const renderWorkChatRow = (s) => {
       const isAct = s.id === activeSessId;
@@ -680,7 +710,7 @@
         </form>`;
       }
       const isMenuOpen = state.openWorkMenuId === s.id;
-      const isThinking = Boolean(workBusyInfo && workBusyInfo.sessionId === s.id);
+      const isThinking = workBusyInfo.ids.has(s.id);
       const isUnread = !isThinking && !isAct && Boolean(workUnreadMap[s.id]);
       const ageTxt = formatRelativeAge(s.updatedAt || s.createdAt);
       const rightMetaHTML = (isThinking || isUnread)
@@ -1322,6 +1352,7 @@
   TA.resolveMovedPinned = resolveMovedPinned;
   TA.applyFlatListReorder = applyFlatListReorder;
   TA.commitRailDrop = commitRailDrop;
+  TA.getBusySessionsInfo = getBusySessionsInfo;
   TA.getBusySessionInfo = getBusySessionInfo;
   TA.renderChatsRailHTML = renderChatsRailHTML;
   TA.renderProjectsRailHTML = renderProjectsRailHTML;

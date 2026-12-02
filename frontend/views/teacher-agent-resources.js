@@ -392,8 +392,17 @@
     };
   }
 
+  function closeResModal() {
+    ensureResState();
+    if (!state.resModalOpen) return false;
+    state.resModalOpen = false;
+    renderApp();
+    return true;
+  }
+
   TA.refreshMcpResources = refreshMcpResources;
   TA.selectMcpResource = selectMcpResource;
+  TA.closeResModal = closeResModal;
   TA.renderResTriggerBtnHTML = renderResourcesBtnSafe;
   TA.renderResModalHTML = renderResModalHTML;
   TA.handleResInput = handleResInput;

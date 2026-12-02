@@ -73,6 +73,9 @@
   let _dockRenderHook = null;
   let _highlightBidTimer = null;
   let _msgSeqCounter = 0;
+  let _adminSupportHydratePromise = null;
+  let _userSupportHydratePromise = null;
+  let _chatsHydratePromise = null;
 
   function clearBidHighlight() {
     const ui = getUi();
@@ -144,6 +147,8 @@
         adminSupportThreads: [],
         adminSupportLoaded: false,
         userSupportThread: null,
+        userSupportLoaded: false,
+        userSupportLoadedUid: "",
         directThreads: {},
         unreadByThread: {},
         messagesByThread: {},
@@ -1057,24 +1062,52 @@
     }
     const ms = ensureMessengerState();
     if (!force && ms.adminSupportLoaded) return Promise.resolve(ms.adminSupportThreads || []);
-    return EGE.api.admin.supportThreads({ status: "all", limit: 200 }).then((res) => {
+    if (!force && _adminSupportHydratePromise) return _adminSupportHydratePromise;
+    const req = EGE.api.admin.supportThreads({ status: "all", limit: 200 }).then((res) => {
+      if (_adminSupportHydratePromise === req) _adminSupportHydratePromise = null;
       if (res && Array.isArray(res.threads)) {
         ms.adminSupportThreads = res.threads.map(normalizeAdminSupportThread);
         ms.adminSupportLoaded = true;
         triggerRender(true);
+      } else {
+        ms.adminSupportLoaded = true;
       }
       return ms.adminSupportThreads || [];
-    }).catch(() => ms.adminSupportThreads || []);
+    }).catch(() => {
+      if (_adminSupportHydratePromise === req) _adminSupportHydratePromise = null;
+      ms.adminSupportLoaded = true;
+      return ms.adminSupportThreads || [];
+    });
+    _adminSupportHydratePromise = req;
+    return req;
   }
 
-  function hydrateUserSupportThread() {
+  function hydrateUserSupportThread(force) {
     if (isAdminSite() || !isBackendAuthed() || !EGE.api || !EGE.api.support || typeof EGE.api.support.messages !== "function") {
       return Promise.resolve(null);
     }
     const ui = getUi();
     const ms = ensureMessengerState();
+    const st = getStore();
+    const curUid = String((st && st.user && (st.user.id || st.user.username)) || "");
+    if (ms.userSupportLoadedUid && ms.userSupportLoadedUid !== curUid) {
+      ms.userSupportLoaded = false;
+      ms.userSupportThread = null;
+      ms.userSupportLoadedUid = "";
+      if (_userSupportHydratePromise) _userSupportHydratePromise = null;
+    }
+    if (!force && ms.userSupportLoaded && ms.userSupportLoadedUid === curUid) {
+      return Promise.resolve(ms.userSupportThread || null);
+    }
+    if (!force && _userSupportHydratePromise) return _userSupportHydratePromise;
     const viewerRole = ui.role === "tutor" ? "tutor" : "student";
-    return EGE.api.support.messages({ mark_read: 0, limit: 120 }).then((res) => {
+    const req = EGE.api.support.messages({ mark_read: 0, limit: 120 }).then((res) => {
+      if (_userSupportHydratePromise === req) _userSupportHydratePromise = null;
+      const latestSt = getStore();
+      const latestUid = String((latestSt && latestSt.user && (latestSt.user.id || latestSt.user.username)) || "");
+      if (latestUid !== curUid) return null;
+      ms.userSupportLoaded = true;
+      ms.userSupportLoadedUid = curUid;
       if (!res || !res.ok) return null;
       if (res.thread && typeof res.thread === "object") {
         ms.userSupportThread = res.thread;
@@ -1086,11 +1119,18 @@
       }
       triggerRender(true);
       return res;
-    }).catch(() => null);
+    }).catch(() => {
+      if (_userSupportHydratePromise === req) _userSupportHydratePromise = null;
+      ms.userSupportLoaded = true;
+      ms.userSupportLoadedUid = curUid;
+      return null;
+    });
+    _userSupportHydratePromise = req;
+    return req;
   }
 
   function hydrateFromBackend(force) {
-    const admPromise = isAdminSite() ? hydrateAdminSupportThreads(force) : hydrateUserSupportThread();
+    const admPromise = isAdminSite() ? hydrateAdminSupportThreads(force) : hydrateUserSupportThread(force);
     if (!isBackendAuthed()) return admPromise;
     const ui = getUi();
     const ms = ensureMessengerState();
@@ -1100,14 +1140,20 @@
       ms.unreadByThread = {};
       ms.activeThreadId = "";
       ms.loadedOnce = false;
+      _chatsHydratePromise = null;
     }
     if (!force && ms.loadedOnce && ms.loadedRole === viewerRole) {
-      return Promise.resolve(ms.serverThreads);
+      return admPromise.then(() => ms.serverThreads);
     }
-    return Promise.all([
+    if (!force && _chatsHydratePromise) {
+      return _chatsHydratePromise;
+    }
+    const req = Promise.all([
       EGE.api.chats.list({ role: viewerRole, limit: 50 }).then((res) => {
         const curRole = ui.role === "tutor" ? "tutor" : "student";
         if (curRole !== viewerRole) return ms.serverThreads;
+        ms.loadedRole = viewerRole;
+        ms.loadedOnce = true;
         if (res && Array.isArray(res.threads)) {
           ms.serverThreads = res.threads;
           if (ms.unreadByThread) {
@@ -1115,8 +1161,6 @@
               if (th && th.threadId) delete ms.unreadByThread[th.threadId];
             });
           }
-          ms.loadedRole = viewerRole;
-          ms.loadedOnce = true;
           ms.error = "";
           if (viewerRole === "tutor" && !isAdminSite() && typeof _ctx.pushNotification === "function") {
             const unreadThreads = res.threads
@@ -1137,9 +1181,24 @@
           triggerRender(true);
         }
         return ms.serverThreads;
-      }).catch(() => ms.serverThreads),
+      }).catch(() => {
+        const curRole = ui.role === "tutor" ? "tutor" : "student";
+        if (curRole === viewerRole) {
+          ms.loadedRole = viewerRole;
+          ms.loadedOnce = true;
+        }
+        return ms.serverThreads;
+      }),
       admPromise
-    ]).then(([threads]) => threads);
+    ]).then(([threads]) => {
+      if (_chatsHydratePromise === req) _chatsHydratePromise = null;
+      return threads;
+    }, (err) => {
+      if (_chatsHydratePromise === req) _chatsHydratePromise = null;
+      throw err;
+    });
+    _chatsHydratePromise = req;
+    return req;
   }
 
   function markThreadRead(threadId) {
@@ -1227,6 +1286,10 @@
         return EGE.api.support.messages({ mark_read: 1, limit: 120 }).then((res) => {
           ms.loading = false;
           ms.error = "";
+          const stSup = getStore();
+          const curSupUid = String((stSup && stSup.user && (stSup.user.id || stSup.user.username)) || "");
+          ms.userSupportLoaded = true;
+          ms.userSupportLoadedUid = curSupUid;
           if (res && res.thread) {
             ms.userSupportThread = Object.assign({}, res.thread, { unreadCount: 0 });
           }

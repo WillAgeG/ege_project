@@ -282,7 +282,7 @@ body.is-ta-rail-resizing {
 }
 
 #ta-workspace .ta-workspace-body .ta-chat-log {
-  padding: 20px 24px 12px;
+  padding: 20px 24px 28px;
 }
 
 #ta-workspace .ta-workspace-body .ta-ag-composer-wrap {
@@ -2161,18 +2161,33 @@ body.is-ta-rail-resizing {
     gap: 6px;
     border-bottom: 0;
   }
+  #ta-workspace .ta-session-bar-left {
+    flex: 1 1 auto;
+    gap: 8px;
+    min-width: 0;
+  }
+  #ta-workspace .ta-session-bar-left .ta-mode-seg-inline {
+    flex: 1 1 auto;
+    max-width: 340px;
+    padding: 3px;
+    border-radius: 10px;
+  }
+  #ta-workspace .ta-session-bar-left .ta-mode-seg-inline button {
+    min-height: 26px;
+    height: 26px;
+  }
   .ta-rail-toggle-btn {
-    height: 30px;
-    border-radius: 9px;
+    height: 32px;
+    border-radius: 10px;
     border-color: var(--line);
     background: var(--surface);
   }
   #ta-workspace .ta-session-bar-right .ta-res-toggle-btn,
   #ta-workspace .ta-session-bar-right .ta-auto-toggle-btn {
-    height: 30px;
-    min-width: 30px;
-    justify-content: center;
-    border-radius: 9px;
+    display: none !important;
+  }
+  #ta-workspace .ta-session-bar-right:not(:has(#ta-stand-toggle)) {
+    display: none;
   }
   .ta-open-chat > .ta-session-bar .ta-session-trigger {
     border-color: var(--line);
@@ -2180,37 +2195,18 @@ body.is-ta-rail-resizing {
     padding: 0 10px;
   }
   #ta-workspace .ta-workspace-body .ta-chat-log {
-    padding: 8px 2px;
+    padding: 8px 2px 22px;
   }
   .ta-chat-inner {
     max-width: none;
   }
   #ta-workspace .ta-workspace-body .ta-ag-composer-wrap {
     max-width: none;
-    padding: 2px 0 0;
+    padding: 4px 0 0;
   }
   .ta-course-pill-row {
     max-width: none;
     padding: 2px 0 6px;
-  }
-  #ta-workspace .ta-ag-composer-shell {
-    padding: 3px;
-    border-radius: 20px;
-  }
-  #ta-workspace .ta-ag-composer-shell .ta-ag-composer,
-  :root[data-theme="dark"] #ta-workspace .ta-ag-composer-shell .ta-ag-composer {
-    border-radius: 17px;
-    box-shadow: none;
-  }
-  #ta-workspace .ta-ctx-bar {
-    padding: 2px 8px 4px;
-    min-height: 26px;
-    gap: 3px 6px;
-  }
-  #ta-workspace .ta-ctx-pill {
-    height: 24px;
-    padding: 0 6px;
-    font-size: 12px;
   }
 }
 
@@ -2295,13 +2291,16 @@ body.is-ta-rail-resizing {
 
 @media (max-width: 480px) {
   #ta-workspace .ta-rail-toggle-btn {
-    width: 30px;
-    min-width: 30px;
+    width: 32px;
+    min-width: 32px;
     padding: 0;
     justify-content: center;
   }
   #ta-workspace .ta-rail-toggle-label {
     display: none;
+  }
+  #ta-workspace .ta-session-bar-left .ta-mode-seg-inline {
+    max-width: none;
   }
 }
 

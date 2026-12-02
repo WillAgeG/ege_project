@@ -1193,7 +1193,7 @@
       const hwChipsHtml = renderHwFileChipsHTML(hwFiles, "ta-prev-hw-file-del", ` data-pkey="${esc(pKey)}"`, "cb-mat-file-chips cb-hw-file-chips");
       const teacherFilesHtml = renderHwFileChipsHTML(step.files, "", "", "cb-mat-file-chips cb-hw-task-files");
       const hwProgressHtml = att.uploading
-        ? `<div class="cb-mat-upload-progress cb-hw-upload-bar">
+        ? `<div class="cb-mat-upload-prog cb-hw-upload-bar">
             <div class="cb-mat-upload-meta"><span>Загрузка ${esc(att.uploadName || "файла")}…</span><b class="num">${esc(String(att.uploadPct || 0))}%</b></div>
             <div class="cb-mat-upload-track"><span style="width:${Math.max(4, Number(att.uploadPct) || 0)}%"></span></div>
             ${att.uploadStats ? `<div class="small muted">${esc(att.uploadStats)}</div>` : ""}
@@ -2968,8 +2968,8 @@
     });
     return `<div class="mkt-subj-groups">
       ${!cleanQ ? `<div class="chip-rail"><button type="button" class="chip-btn${curDirId === "all" ? " on" : ""}" data-a="ta-course-dir" data-v="all">Все направления</button></div>` : ""}
-      ${keys.map((cat) => `<div class="mkt-subj-group">
-        <div class="mkt-subj-group-title">${esc(cat)}</div>
+      ${keys.map((cat) => `<div class="mkt-subj-cat">
+        <div class="mkt-subj-cat-title">${esc(cat)}</div>
         <div class="chip-rail">${byCat.get(cat).map((d) => courseDirChipHTML(d, curDirId === d.id)).join("")}</div>
       </div>`).join("")}
     </div>`;

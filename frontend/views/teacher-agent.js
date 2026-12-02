@@ -11,7 +11,11 @@
     ruPlur,
     PROJECT_COLORS,
     AI_MODELS,
+    TA_PROVIDER_META,
+    inferModelProviderInfo,
+    formatModelLabel,
     getAvailableModels,
+    reconcileSelectedModel,
     saveStoredModel,
     saveLimitsNoticeDismissed,
     saveModelEfforts,
@@ -82,6 +86,7 @@
     renderDocPreviewStageHTML,
     renderDocLightboxHTML,
     ensureDocLightboxKeyListeners,
+    handleDocLightboxKey,
     formatElapsedDuration,
     fileAttachBadgeMeta,
     formatGeneratedFileTitle,
@@ -416,6 +421,261 @@
     return clean;
   }
 
+  const EFFORT_CHECK_SVG = `<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5 9.5 17 19 7"/></svg>`;
+
+  let _effortCloseTimer = null;
+  let _effortSwitchTimer = null;
+  let _modelFlyoutListenersBound = false;
+
+  function clearEffortFlyoutTimers() {
+    if (typeof clearTimeout !== "function") {
+      _effortCloseTimer = null;
+      _effortSwitchTimer = null;
+      return;
+    }
+    if (_effortCloseTimer) {
+      clearTimeout(_effortCloseTimer);
+      _effortCloseTimer = null;
+    }
+    if (_effortSwitchTimer) {
+      clearTimeout(_effortSwitchTimer);
+      _effortSwitchTimer = null;
+    }
+  }
+
+  function renderEffortFlyoutHTML(modelObj) {
+    if (!modelObj || modelObj.locked || !modelObj.hasThinking) return "";
+    const tLevels = getModelThinkingLevels(modelObj);
+    if (!tLevels.length) return "";
+    const curEffort = getModelEffort(modelObj);
+    return `<div class="ta-effort-flyout" id="ta-thinking-popover" data-flyout-model="${esc(modelObj.id)}" role="menu" aria-label="${esc(modelObj.name)}">
+      <div class="ta-thinking-list" role="group" aria-label="${esc(modelObj.name)}">
+        ${tLevels.map((lvl) => {
+          const isActiveLvl = curEffort === lvl;
+          return `<button type="button" class="ta-thinking-opt${isActiveLvl ? " is-active" : ""}" role="menuitemradio" aria-checked="${isActiveLvl ? "true" : "false"}" data-a="ta-thinking-pick" data-model="${esc(modelObj.id)}" data-level="${esc(lvl)}">
+            <span>${esc(lvl)}</span>
+            <span class="ta-model-opt-right">${isActiveLvl ? `<span class="ta-model-check" aria-hidden="true">${EFFORT_CHECK_SVG}</span>` : ""}</span>
+          </button>`;
+        }).join("")}
+      </div>
+    </div>`;
+  }
+
+  function positionEffortFlyout() {
+    if (typeof document === "undefined" || typeof document.getElementById !== "function") return;
+    const mp = document.getElementById("ta-model-popover");
+    const fly = document.getElementById("ta-thinking-popover");
+    if (!mp || !fly || typeof mp.querySelectorAll !== "function" || typeof mp.getBoundingClientRect !== "function") return;
+    const targetId = String(state.effortFlyoutModelId || "");
+    if (!targetId) return;
+    let rowEl = null;
+    mp.querySelectorAll(".ta-model-opt-row").forEach((el) => {
+      if (!rowEl && el && el.dataset && el.dataset.modelRow === targetId) rowEl = el;
+    });
+    if (!rowEl || typeof rowEl.getBoundingClientRect !== "function") return;
+    const listEl = typeof mp.querySelector === "function" ? mp.querySelector(".ta-model-list") : null;
+    const rowRect = rowEl.getBoundingClientRect();
+    if (listEl && typeof listEl.getBoundingClientRect === "function") {
+      const listRect = listEl.getBoundingClientRect();
+      if (listRect.height > 0 && (rowRect.bottom < listRect.top + 4 || rowRect.top > listRect.bottom - 4)) {
+        closeEffortFlyout(true);
+        return;
+      }
+    }
+    const mpRect = mp.getBoundingClientRect();
+    const flyRect = typeof fly.getBoundingClientRect === "function" ? fly.getBoundingClientRect() : { width: 196, height: 180 };
+    const flyW = Math.max(180, Math.round(flyRect.width || 196));
+    const flyH = Math.max(100, Math.round(flyRect.height || 180));
+    const vw = (typeof window !== "undefined" && window.innerWidth) ? window.innerWidth : 1024;
+    const vh = (typeof window !== "undefined" && window.innerHeight) ? window.innerHeight : 768;
+    if (fly.classList) {
+      fly.classList.remove("is-flip-left", "is-inset");
+      if (mpRect.right + 8 + flyW <= vw - 12) {
+        // по умолчанию справа от карточки моделей
+      } else if (mpRect.left - 8 - flyW >= 12) {
+        fly.classList.add("is-flip-left");
+      } else {
+        fly.classList.add("is-inset");
+      }
+    }
+    let top = Math.round(rowRect.top - mpRect.top - 6);
+    const minTop = Math.max(-12, Math.round(12 - mpRect.top));
+    const maxTop = Math.max(minTop, Math.min(Math.round(mpRect.height - flyH + 8), Math.round(vh - 12 - flyH - mpRect.top)));
+    if (top > maxTop) top = maxTop;
+    if (top < minTop) top = minTop;
+    if (fly.style) fly.style.top = `${top}px`;
+  }
+
+  function syncEffortFlyoutDom() {
+    if (typeof document === "undefined" || typeof document.getElementById !== "function") return false;
+    const mp = document.getElementById("ta-model-popover");
+    if (!mp || typeof mp.querySelectorAll !== "function" || typeof mp.insertAdjacentHTML !== "function") return false;
+    const curId = (state.modelMenuOpen && !state.modelSubmenu && state.effortFlyoutModelId) ? String(state.effortFlyoutModelId) : "";
+    mp.querySelectorAll(".ta-model-opt-row").forEach((row) => {
+      if (!row || !row.classList || !row.dataset) return;
+      row.classList.toggle("is-flyout-open", Boolean(curId && row.dataset.modelRow === curId));
+    });
+    mp.querySelectorAll(".ta-model-effort-trigger").forEach((btn) => {
+      if (!btn || !btn.dataset) return;
+      const on = Boolean(curId && btn.dataset.model === curId);
+      if (btn.classList) btn.classList.toggle("is-open", on);
+      if (typeof btn.setAttribute === "function") btn.setAttribute("aria-expanded", on ? "true" : "false");
+    });
+    const existing = document.getElementById("ta-thinking-popover");
+    if (curId) {
+      const list = typeof getAvailableModels === "function" ? getAvailableModels() : AI_MODELS;
+      const model = list.find((m) => m && m.id === curId && !m.locked && m.hasThinking);
+      if (!model) {
+        if (existing && typeof existing.remove === "function") existing.remove();
+        return true;
+      }
+      const existingModel = existing && existing.dataset ? existing.dataset.flyoutModel : "";
+      if (!existing || existingModel !== model.id) {
+        if (existing && typeof existing.remove === "function") existing.remove();
+        const html = renderEffortFlyoutHTML(model);
+        if (html) mp.insertAdjacentHTML("beforeend", html);
+      }
+      positionEffortFlyout();
+    } else if (existing && typeof existing.remove === "function") {
+      existing.remove();
+    }
+    return true;
+  }
+
+  function openEffortFlyout(modelId, opts) {
+    clearEffortFlyoutTimers();
+    const cleanId = String(modelId || "").trim();
+    if (!cleanId) return false;
+    const list = typeof getAvailableModels === "function" ? getAvailableModels() : AI_MODELS;
+    const m = list.find((x) => x && x.id === cleanId && !x.locked && x.hasThinking);
+    if (!m) return false;
+    state.effortFlyoutModelId = m.id;
+    if (opts && typeof opts.pinned === "boolean") state.effortFlyoutPinned = opts.pinned;
+    if (!syncEffortFlyoutDom()) renderApp();
+    return true;
+  }
+
+  function closeEffortFlyout(domOnly) {
+    clearEffortFlyoutTimers();
+    const had = Boolean(state.effortFlyoutModelId || state.effortFlyoutPinned);
+    state.effortFlyoutModelId = "";
+    state.effortFlyoutPinned = false;
+    if (!syncEffortFlyoutDom() && had && !domOnly) renderApp();
+    return had;
+  }
+
+  function scheduleEffortFlyoutClose(delayMs) {
+    clearEffortFlyoutTimers();
+    if (typeof setTimeout !== "function") return;
+    _effortCloseTimer = setTimeout(() => {
+      _effortCloseTimer = null;
+      if (!state.effortFlyoutPinned) closeEffortFlyout(true);
+    }, Number(delayMs) || 165);
+  }
+
+  function ensureModelFlyoutListeners() {
+    if (_modelFlyoutListenersBound || typeof document === "undefined" || typeof document.addEventListener !== "function") return;
+    _modelFlyoutListenersBound = true;
+    document.addEventListener("pointerover", (e) => {
+      if (!e || e.pointerType === "touch") return;
+      if (!state.modelMenuOpen || state.modelSubmenu) return;
+      const target = e.target;
+      if (!target || typeof target.closest !== "function") return;
+      if (target.closest("#ta-thinking-popover")) {
+        clearEffortFlyoutTimers();
+        return;
+      }
+      const trig = target.closest(".ta-model-effort-trigger");
+      if (trig) {
+        clearEffortFlyoutTimers();
+        const mid = String((trig.dataset && trig.dataset.model) || "").trim();
+        if (!mid) return;
+        if (state.effortFlyoutModelId === mid) {
+          positionEffortFlyout();
+          return;
+        }
+        if (!state.effortFlyoutModelId) {
+          openEffortFlyout(mid, { pinned: false });
+        } else if (typeof setTimeout === "function") {
+          _effortSwitchTimer = setTimeout(() => {
+            _effortSwitchTimer = null;
+            if (state.modelMenuOpen && !state.modelSubmenu) {
+              openEffortFlyout(mid, { pinned: state.effortFlyoutPinned });
+            }
+          }, 75);
+        }
+        return;
+      }
+      if (target.closest("#ta-model-popover") && state.effortFlyoutModelId && !state.effortFlyoutPinned) {
+        scheduleEffortFlyoutClose(160);
+      }
+    });
+    document.addEventListener("pointerout", (e) => {
+      if (!e || e.pointerType === "touch") return;
+      if (!state.modelMenuOpen || state.modelSubmenu || !state.effortFlyoutModelId || state.effortFlyoutPinned) return;
+      const target = e.target;
+      if (!target || typeof target.closest !== "function") return;
+      if (!target.closest("#ta-thinking-popover") && !target.closest(".ta-model-effort-trigger")) return;
+      const rel = e.relatedTarget;
+      const stillInside = Boolean(
+        rel && typeof rel.closest === "function" &&
+        (rel.closest("#ta-thinking-popover") || rel.closest(".ta-model-effort-trigger"))
+      );
+      if (!stillInside) scheduleEffortFlyoutClose(170);
+    });
+    document.addEventListener("scroll", (e) => {
+      if (!state.modelMenuOpen || !state.effortFlyoutModelId) return;
+      const t = e && e.target;
+      if (t && t.classList && typeof t.classList.contains === "function" && t.classList.contains("ta-model-list")) {
+        positionEffortFlyout();
+      }
+    }, true);
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      window.addEventListener("resize", () => {
+        if (state.modelMenuOpen && state.effortFlyoutModelId) positionEffortFlyout();
+      }, { passive: true });
+    }
+  }
+
+  let _chatScrollUiListenersBound = false;
+  function syncChatScrollUi(el) {
+    if (typeof document === "undefined" || typeof document.getElementById !== "function") return;
+    const logEl = el || document.getElementById("ta-chat-log");
+    const btn = document.getElementById("ta-scroll-down-btn");
+    if (!logEl) {
+      if (btn && btn.classList) {
+        btn.classList.remove("is-visible");
+        if (typeof btn.setAttribute === "function") btn.setAttribute("aria-hidden", "true");
+        btn.tabIndex = -1;
+      }
+      return;
+    }
+    const maxScroll = Math.max(0, (Number(logEl.scrollHeight) || 0) - (Number(logEl.clientHeight) || 0));
+    const dist = Math.max(0, maxScroll - (Number(logEl.scrollTop) || 0));
+    const hasFade = maxScroll > 4 && dist > 6;
+    const showBtn = maxScroll > 4 && dist > 56;
+    if (logEl.classList && typeof logEl.classList.toggle === "function") {
+      logEl.classList.toggle("has-bottom-fade", hasFade);
+    }
+    if (btn && btn.classList && typeof btn.classList.toggle === "function") {
+      btn.classList.toggle("is-visible", showBtn);
+      if (typeof btn.setAttribute === "function") btn.setAttribute("aria-hidden", showBtn ? "false" : "true");
+      btn.tabIndex = showBtn ? 0 : -1;
+    }
+  }
+
+  function ensureChatScrollUiListeners() {
+    if (_chatScrollUiListenersBound || typeof document === "undefined" || typeof document.addEventListener !== "function") return;
+    _chatScrollUiListenersBound = true;
+    document.addEventListener("scroll", (e) => {
+      const t = e && e.target;
+      if (t && t.id === "ta-chat-log") syncChatScrollUi(t);
+    }, { capture: true, passive: true });
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      window.addEventListener("resize", () => syncChatScrollUi(), { passive: true });
+    }
+  }
+
   function formatTokenCount(n) {
     return String(Math.max(0, Math.round(Number(n) || 0))).replace(/\B(?=(\d{3})+(?!\d))/g, " ");
   }
@@ -444,15 +704,76 @@
 
   function activeModelDisplay() {
     const list = typeof getAvailableModels === "function" ? getAvailableModels() : AI_MODELS;
-    const m = list.find((x) => x.id === state.selectedModel) || list[0];
-    if (!m) return { name: "ИИ-ассистент", sub: "" };
-    if (m.id === "gigachat3") return { name: "GigaChat 3", sub: "10B" };
-    if (m.id === "deepseek-harness") return { name: "DeepSeek Harness", sub: "Sandbox" };
+    const m = list.find((x) => x && x.id === state.selectedModel && !x.locked)
+      || list.find((x) => x && !x.locked)
+      || list[0];
+    if (!m) return { name: "Нет активных моделей", sub: "каталог пуст", unavailable: true };
+    if (m.id === "gigachat3") return { name: m.name || "GigaChat 3", sub: m.sub || "10B" };
+    if (m.id === "deepseek-harness") return { name: m.name || "DeepSeek Harness", sub: m.sub || "Sandbox" };
     if (m.id === "orchestrator") {
-      return { name: "Orchestrator", sub: `Gemini 4 Neon ${getModelEffort(m) || state.thinkingEffort}` };
+      return { name: m.name || "Orchestrator", sub: `Gemini 4 Neon ${getModelEffort(m) || state.thinkingEffort}` };
     }
     if (m.hasThinking) return { name: m.name, sub: getModelEffort(m) || state.thinkingEffort };
-    return { name: m.name, sub: m.sub || "" };
+    if (m.sub) return { name: m.name, sub: m.sub };
+    const provInfo = typeof inferModelProviderInfo === "function" ? inferModelProviderInfo(m) : null;
+    return { name: m.name, sub: (provInfo && provInfo.key !== "custom" ? provInfo.label : "") };
+  }
+
+  function renderModelListItemsHTML(modelsList, activeModelObj, st) {
+    const list = Array.isArray(modelsList) ? modelsList.filter(Boolean) : [];
+    const targetState = st || state;
+    if (!list.length) {
+      return `<div class="ta-model-empty"><b>Нет активных моделей</b><span>Администратор временно отключил все модели. Попробуйте позже.</span></div>`;
+    }
+    const chevRightSvg = `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>`;
+    const checkSvg = `<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 13l4 4L19 7"/></svg>`;
+    const lockSvg = `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 1 1 8 0v4"/></svg>`;
+    return list.map((m) => {
+      const pInfo = typeof inferModelProviderInfo === "function" ? inferModelProviderInfo(m) : { key: "custom", label: "", tone: "slate" };
+      const isLocked = Boolean(m.locked);
+      const isSel = !isLocked && activeModelObj && activeModelObj.id === m.id;
+      const modelEffort = m.hasThinking ? (getModelEffort(m) || targetState.thinkingEffort) : "";
+      const subTxt = m.id === "gemini4-neon"
+        ? modelEffort
+        : (m.id === "orchestrator" ? `Gemini 4 Neon ${modelEffort}` : (m.sub || (pInfo.key !== "custom" ? pInfo.label : "")));
+      const dotCls = m.tone ? `is-${m.tone}` : (pInfo.tone ? `is-${pInfo.tone}` : `is-${m.id}`);
+      const isRecommended = Boolean(m.recommended || m.badge === "Рекомендуем");
+      const extraBadge = isRecommended
+        ? "Рекомендуем"
+        : ((m.badge && m.badge !== "По умолчанию") ? m.badge : "");
+      const badgeCls = extraBadge === "Бесплатно" ? " is-free" : (isRecommended ? " is-rec" : "");
+      const badgeHTML = extraBadge
+        ? `<span class="ta-model-badge${badgeCls}">${esc(extraBadge)}</span>`
+        : "";
+      if (!isLocked && m.hasThinking) {
+        const isFlyoutOpen = targetState.effortFlyoutModelId === m.id;
+        const leftRightSlot = `${badgeHTML}${isSel ? `<span class="ta-model-check" aria-hidden="true">${checkSvg}</span>` : ""}`;
+        return `<div class="ta-model-opt-row${isSel ? " is-active" : ""}${isRecommended ? " is-recommended" : ""}${isFlyoutOpen ? " is-flyout-open" : ""}" data-model-row="${esc(m.id)}">
+          <button type="button" class="ta-model-opt ta-model-opt-pick${isSel ? " is-active" : ""}${isRecommended ? " is-recommended" : ""}" data-a="ta-model-pick" data-model="${esc(m.id)}">
+            <span class="ta-model-opt-main">
+              <span class="ta-model-dot ${esc(dotCls)}" aria-hidden="true"></span>
+              <b>${esc(m.name)}</b>
+              ${subTxt ? `<span class="ta-model-opt-sub">${esc(subTxt)}</span>` : ""}
+            </span>
+            ${leftRightSlot ? `<span class="ta-model-opt-right">${leftRightSlot}</span>` : ""}
+          </button>
+          <button type="button" class="ta-model-effort-trigger${isFlyoutOpen ? " is-open" : ""}" data-a="ta-model-effort-open" data-model="${esc(m.id)}" aria-haspopup="menu" aria-expanded="${isFlyoutOpen ? "true" : "false"}" aria-label="Уровень рассуждения для ${esc(m.name)}" title="Выбрать уровень рассуждения">
+            <span class="ta-model-chev" aria-hidden="true">${chevRightSvg}</span>
+          </button>
+        </div>`;
+      }
+      const rightSlot = isLocked
+        ? `${isRecommended ? badgeHTML : ""}<span class="ta-model-lock-pill">${lockSvg}<span>${esc(m.requiredPlanLabel || "Подписка")}</span></span>`
+        : `${badgeHTML}${isSel ? `<span class="ta-model-check" aria-hidden="true">${checkSvg}</span>` : ""}`;
+      return `<button type="button" class="ta-model-opt${isSel ? " is-active" : ""}${isRecommended ? " is-recommended" : ""}${isLocked ? " is-locked" : ""}" data-a="ta-model-pick" data-model="${esc(m.id)}"${isLocked ? ` data-locked="1" data-req-plan="${esc(m.requiredPlan || "start")}"` : ""}>
+        <span class="ta-model-opt-main">
+          <span class="ta-model-dot ${esc(dotCls)}" aria-hidden="true"></span>
+          <b>${esc(m.name)}</b>
+          ${subTxt ? `<span class="ta-model-opt-sub">${esc(subTxt)}</span>` : ""}
+        </span>
+        <span class="ta-model-opt-right">${rightSlot}</span>
+      </button>`;
+    }).join("");
   }
 
   function filteredMentions(q) {
@@ -639,6 +960,7 @@
     ensureTaDropListeners();
     ensureRailDragReorderListeners();
     ensureDocLightboxKeyListeners();
+    ensureChatScrollUiListeners();
     ensureRelativeTimeTicker();
     syncUserSession();
     const standalone = !!(opts && opts.inside === false);
@@ -708,15 +1030,7 @@
     const historySvg = `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>`;
 
     const isBlankNew = isWorkMode ? Boolean(state.workNewBlank) : Boolean(state.chatNewBlank);
-    const activeStreamMsg = (
-      state.streamMsg &&
-      state.streamMsg.mode === (isWorkMode ? "work" : "chat") &&
-      (activeSessId
-        ? (!state.streamMsg.sessionId || state.streamMsg.sessionId === activeSessId)
-        : (!isBlankNew || !state.streamMsg.sessionId || state.streamMsg.sessionId === "new"))
-    )
-      ? state.streamMsg
-      : null;
+    const activeStreamMsg = getActiveStreamMsg(isWorkMode ? "work" : "chat", activeSessId);
     const streamMsgHTML = activeStreamMsg
       ? `<div class="ta-msg is-assistant is-streaming" id="ta-stream-msg">
           <div class="ta-msg-head">
@@ -1182,10 +1496,10 @@
     const activeSub = (state.subscription && typeof state.subscription === "object") ? state.subscription : null;
     const activePlanId = String((activeSub && activeSub.planId) || "free").toLowerCase();
     const activePlanName = String((activeSub && activeSub.planName) || "Бесплатный");
-    const activeModelObj = modelsList.find((m) => m.id === state.selectedModel && !m.locked)
+    const activeModelObj = modelsList.find((m) => m && m.id === state.selectedModel && !m.locked)
       || modelsList.find((m) => m && !m.locked)
       || modelsList[0]
-      || AI_MODELS[0];
+      || { id: "", name: "Нет активных моделей", tone: "slate", hasThinking: false, thinkingLevels: [], contextWindow: 128000, unavailable: true };
     const slideCls = state.modelSlideDir === "forward" ? " is-slide-fwd" : (state.modelSlideDir === "back" ? " is-slide-back" : "");
     const limitsNoticePopoverHTML = (!state.limitsNoticeDismissed && (activePlanId === "free" || activePlanId === "start"))
       ? `<div class="ta-limits-notice" id="ta-limits-popover-notice" role="status">
@@ -1198,25 +1512,7 @@
         </div>`
       : "";
     let popoverBodyHTML = "";
-    if (state.modelMenuOpen && state.modelSubmenu === "thinking" && activeModelObj.hasThinking) {
-      const tLevels = getModelThinkingLevels(activeModelObj);
-      const curEffort = getModelEffort(activeModelObj);
-      popoverBodyHTML = `<div class="ta-pop-view${slideCls}" id="ta-thinking-popover" role="group" aria-label="Усилие">
-        <div class="ta-subpop-head">
-          <button type="button" class="ta-subpop-back" data-a="ta-model-back">${chevLeftSvg}<span>Усилие</span></button>
-          <span class="ta-subpop-ctx">${esc(activeModelObj.name)}</span>
-        </div>
-        <div class="ta-thinking-list" role="group" aria-label="Уровень рассуждения">
-          ${tLevels.map((lvl) => {
-            const isActiveLvl = curEffort === lvl;
-            return `<button type="button" class="ta-thinking-opt${isActiveLvl ? " is-active" : ""}" data-a="ta-thinking-pick" data-level="${esc(lvl)}">
-              <span>${esc(lvl)}</span>
-              <span class="ta-model-opt-right">${isActiveLvl ? checkSvg : ""}</span>
-            </button>`;
-          }).join("")}
-        </div>
-      </div>`;
-    } else if (state.modelMenuOpen && state.modelSubmenu === "usage") {
+    if (state.modelMenuOpen && state.modelSubmenu === "usage") {
       const qData = (state.usage && state.usage.quota) || (activeSub && activeSub.quota) || null;
       const pct7d = qData && qData.remaining7dPct != null ? Number(qData.remaining7dPct) : 100;
       const pct5h = qData && qData.remaining5hPct != null ? Number(qData.remaining5hPct) : 100;
@@ -1268,37 +1564,30 @@
         ${(qData && qData.exceeded) ? `<div class="ta-usage-upgrade-row"><button type="button" class="ta-usage-upgrade-btn" data-a="ta-sub-open">Повысить тариф</button></div>` : ""}
       </div>`;
     } else if (state.modelMenuOpen) {
+      const provOrder = ["anthropic", "gemini", "openai", "deepseek", "gigachat", "openrouter", "custom"];
+      const provCounts = {};
+      const provLabels = {};
+      modelsList.forEach((m) => {
+        if (!m) return;
+        const pInfo = typeof inferModelProviderInfo === "function" ? inferModelProviderInfo(m) : { key: "custom", label: "Другая" };
+        provCounts[pInfo.key] = (provCounts[pInfo.key] || 0) + 1;
+        if (!provLabels[pInfo.key]) provLabels[pInfo.key] = pInfo.label;
+      });
+      const provKeys = provOrder.filter((k) => provCounts[k] > 0).concat(
+        Object.keys(provCounts).filter((k) => !provOrder.includes(k))
+      );
+      const dynamicPaidProviders = provKeys
+        .filter((pk) => pk !== "gigachat")
+        .map((pk) => provLabels[pk] || (TA_PROVIDER_META && TA_PROVIDER_META[pk] && TA_PROVIDER_META[pk].label) || pk)
+        .slice(0, 4);
+      const dynamicSubMeta = dynamicPaidProviders.length
+        ? dynamicPaidProviders.join(", ")
+        : "Все модели платформы";
       popoverBodyHTML = `<div class="ta-pop-view${slideCls}" id="ta-model-list-view">
         <div class="ta-model-sec-title">Модель</div>
         ${limitsNoticePopoverHTML}
-        <div class="ta-model-list">
-          ${modelsList.map((m) => {
-            const isLocked = Boolean(m.locked);
-            const isSel = !isLocked && activeModelObj.id === m.id;
-            const subTxt = m.id === "gemini4-neon"
-              ? state.thinkingEffort
-              : (m.id === "orchestrator" ? `Gemini 4 Neon ${state.thinkingEffort}` : m.sub);
-            const dotCls = m.tone ? `is-${m.tone}` : `is-${m.id}`;
-            const isRecommended = m.id === "claude-opus-5-5" || m.badge === "Рекомендуем";
-            const extraBadge = isRecommended
-              ? "Рекомендуем"
-              : ((m.badge && m.badge !== "По умолчанию") ? m.badge : "");
-            const badgeCls = extraBadge === "Бесплатно" ? " is-free" : (isRecommended ? " is-rec" : "");
-            const badgeHTML = extraBadge
-              ? `<span class="ta-model-badge${badgeCls}">${esc(extraBadge)}</span>`
-              : "";
-            const rightSlot = isLocked
-              ? `${isRecommended ? badgeHTML : ""}<span class="ta-model-lock-pill">${lockSvg}<span>${esc(m.requiredPlanLabel || "Подписка")}</span></span>`
-              : `${badgeHTML}${isSel ? `<span class="ta-model-check" aria-hidden="true">${checkSvg}</span>` : ""}${m.hasThinking ? `<span class="ta-model-chev" aria-hidden="true">${chevRightSvg}</span>` : ""}`;
-            return `<button type="button" class="ta-model-opt${isSel ? " is-active" : ""}${isRecommended ? " is-recommended" : ""}${isLocked ? " is-locked" : ""}" data-a="ta-model-pick" data-model="${esc(m.id)}"${isLocked ? ` data-locked="1" data-req-plan="${esc(m.requiredPlan || "start")}"` : ""}>
-              <span class="ta-model-opt-main">
-                <span class="ta-model-dot ${esc(dotCls)}" aria-hidden="true"></span>
-                <b>${esc(m.name)}</b>
-                ${subTxt ? `<span class="ta-model-opt-sub">${esc(subTxt)}</span>` : ""}
-              </span>
-              <span class="ta-model-opt-right">${rightSlot}</span>
-            </button>`;
-          }).join("")}
+        <div class="ta-model-list" id="ta-model-list-items">
+          ${renderModelListItemsHTML(modelsList, activeModelObj, state)}
         </div>
         <div class="ta-model-sep"></div>
         <div class="ta-model-footer">
@@ -1308,7 +1597,7 @@
             const isPaidSub = activePlanId !== "free";
             const subTitle = isPaidSub ? `Подписка · ${esc(activePlanName)}` : "Купить подписку";
             const subMeta = !isPaidSub
-              ? "Claude, DeepSeek, GPT и Gemini"
+              ? esc(dynamicSubMeta)
               : (subExpiring
                   ? `Остался 1 день · до ${esc(subDateStr)}`
                   : (subDateStr ? `Активна до ${esc(subDateStr)}` : "Активна"));
@@ -1338,18 +1627,27 @@
       </div>`;
     }
 
+    const flyoutModelObj = (state.modelMenuOpen && !state.modelSubmenu && state.effortFlyoutModelId)
+      ? modelsList.find((m) => m && m.id === state.effortFlyoutModelId && !m.locked && m.hasThinking)
+      : null;
+    const effortFlyoutHTML = flyoutModelObj ? renderEffortFlyoutHTML(flyoutModelObj) : "";
+    if (effortFlyoutHTML && typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => positionEffortFlyout());
+    }
+
     const modelEnterCls = state.modelJustOpened ? " is-pop-enter" : "";
     state.modelJustOpened = false;
     const modelPopoverHTML = state.modelMenuOpen
-      ? `<div class="ta-model-popover${modelEnterCls}" id="ta-model-popover" role="dialog" aria-label="Выбор модели">${popoverBodyHTML}</div>`
+      ? `<div class="ta-model-popover${modelEnterCls}" id="ta-model-popover" role="dialog" aria-label="Выбор модели">${popoverBodyHTML}${effortFlyoutHTML}</div>`
       : "";
 
     const permEnterCls = state.permJustOpened ? " is-pop-enter" : "";
     state.permJustOpened = false;
     const wt = (state.workTools && typeof state.workTools === "object")
       ? state.workTools
-      : { subagent: true, subagentFork: true, agentTeam: true, workflow: true, skills: true, web: true, askUser: true };
+      : { codeMode: true, subagent: true, subagentFork: true, agentTeam: true, workflow: true, skills: true, web: true, askUser: true, mcpResources: true };
     const workToolRows = [
+      { id: "codeMode", name: "Code Mode (Python)", desc: isAiMode ? "Цепочки инструментов и фильтрация в Rust-песочнице Python" : "Скриптовый вызов и фильтрация инструментов в Rust-песочнице Python" },
       { id: "subagent", name: "Субагенты", desc: isAiMode ? "Параллельная обработка нескольких задач" : "Параллельная проверка пачки работ" },
       { id: "subagentFork", name: "Форк субагента", desc: "Ответвление с копией истории чата" },
       { id: "agentTeam", name: "Команда агентов", desc: "Общая доска задач для команды" },
@@ -1560,11 +1858,12 @@
         </div>`
       : "";
 
+    const curSessBusy = isSessionBusy(isWorkMode ? "work" : "chat", activeSessId);
     const hasComposerContent = Boolean(String(state.chatInput || "").trim() || state.pendingFiles.length || state.pendingFile);
     const sendBtnAria = state.listening
       ? "Остановить и отправить"
-      : (state.busy ? "Добавить в очередь" : "Отправить");
-    const stopBtnHTML = state.busy
+      : (curSessBusy ? "Добавить в очередь" : "Отправить");
+    const stopBtnHTML = curSessBusy
       ? `<button type="button" id="ta-stop-btn" class="ta-ag-stop-btn" data-a="ta-stop-gen" aria-label="Остановить ответ" title="Остановить ответ"><span class="ta-ag-stop-sq" aria-hidden="true"></span></button>`
       : "";
     const queueTrayHTML = renderQueueTrayHTML(activeQueueKey());
@@ -1580,16 +1879,16 @@
           ${modelPopoverHTML}
           <div class="ta-ag-bar-left">
             <label class="ta-ag-icon-btn" title="Прикрепить фото или любой файл" aria-label="Прикрепить фото или любой файл">${plusSvg}<input type="file" id="ta-sql-file" multiple hidden></label>
-            <button type="button" class="ta-ag-model-btn${state.modelMenuOpen ? " is-open" : ""}" data-a="ta-model-menu-toggle" aria-expanded="${state.modelMenuOpen}">
+            <button type="button" class="ta-ag-model-btn${state.modelMenuOpen ? " is-open" : ""}${modelDisp.unavailable ? " is-unavailable" : ""}" data-a="ta-model-menu-toggle" aria-expanded="${state.modelMenuOpen}">
               <b>${esc(modelDisp.name)}</b>
-              <span class="ta-ag-model-sub">${esc(modelDisp.sub)}</span>
+              ${modelDisp.sub ? `<span class="ta-ag-model-sub">${esc(modelDisp.sub)}</span>` : ""}
               ${chevDownSvg}
             </button>
           </div>
           <div class="ta-ag-bar-right">
             ${state.mainMode === "work" ? `<span class="ta-ag-perm-anchor">${permPopoverHTML}<button type="button" class="ta-ag-mode-btn${state.permMode === "turbo" ? " is-turbo" : ""}${state.permMenuOpen ? " is-open" : ""}" data-a="ta-perm-menu-toggle" aria-expanded="${state.permMenuOpen}" title="Уровень автономности агента">${shieldSvg}<span>${esc(activePerm.name)}</span>${chevDownSvg}</button></span>` : ""}
             <button type="button" id="ta-voice-btn" class="ta-ag-icon-btn${state.listening ? " is-listening" : ""}${state.voiceBusy ? " is-busy" : ""}" data-a="ta-voice-toggle" aria-label="${micAriaLabel}" title="${micTitle}">${micBtnInner}</button>
-            <button type="submit" id="ta-send-btn" class="ta-ag-send-btn${state.listening ? " is-voice-send" : ""}${state.busy ? " is-queue-send" : ""}${state.busy && !hasComposerContent ? " is-empty" : ""}" aria-label="${sendBtnAria}" title="${sendBtnAria}"${state.busy && !hasComposerContent ? " disabled" : ""}>${arrowRightSvg}${sendTipHTML}</button>
+            <button type="submit" id="ta-send-btn" class="ta-ag-send-btn${state.listening ? " is-voice-send" : ""}${curSessBusy ? " is-queue-send" : ""}${curSessBusy && !hasComposerContent ? " is-empty" : ""}" aria-label="${sendBtnAria}" title="${sendBtnAria}"${curSessBusy && !hasComposerContent ? " disabled" : ""}>${arrowRightSvg}${sendTipHTML}</button>
             ${stopBtnHTML}
           </div>
         </div>
@@ -1604,7 +1903,9 @@
         </div>
       </form>`;
 
+    const scrollDownSvg = `<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14"/><path d="m6 13 6 6 6-6"/></svg>`;
     const composerBlockHTML = `<div class="ta-ag-composer-wrap">
+      <button type="button" class="ta-scroll-down-btn" id="ta-scroll-down-btn" data-a="ta-scroll-bottom" aria-label="Прокрутить вниз" title="Вниз" aria-hidden="true" tabindex="-1">${scrollDownSvg}</button>
       ${limitsBannerHTML}
       ${mentionPopoverHTML}
       ${queueTrayHTML}
@@ -1649,6 +1950,8 @@
 
     const railW = clampRailWidth(state.railWidth || TA.RAIL_WIDTH_DEFAULT || 272, 0);
 
+    const fallbackStartNames = modelsList.filter((m) => m && m.requiredPlan === "start").slice(0, 4).map((m) => m.name).filter(Boolean);
+    const fallbackFlagshipNames = modelsList.filter((m) => m && (m.requiredPlan === "pro" || m.requiredPlan === "ultra")).slice(0, 3).map((m) => m.name).filter(Boolean);
     const fallbackPlans = [
       {
         id: "start",
@@ -1659,11 +1962,13 @@
         badge: "1× лимиты",
         popular: false,
         has5hLimit: true,
-        tagline: "Для повседневных учебных и рабочих задач с 11 моделями",
+        tagline: "Для повседневных учебных и рабочих задач",
         features: [
           "Работает в РФ напрямую из браузера",
           "Оплата по СБП (0%) и картой РФ (МИР)",
-          "11 моделей платформы: Opus 5.5, Sonnet 5.5, Sol, DeepSeek V4 Pro, Gemini 3 Flash и быстрые"
+          fallbackStartNames.length
+            ? `Базовые модели каталога: ${fallbackStartNames.join(", ")} и другие`
+            : "Доступ ко всем базовым моделям каталога платформы"
         ]
       },
       {
@@ -1679,7 +1984,9 @@
         features: [
           "Работает в РФ напрямую из браузера",
           "Оплата по СБП (0%) и картой РФ (МИР)",
-          "Все передовые модели платформы, включая Claude Fable 5.2 и GPT-6 Astra",
+          fallbackFlagshipNames.length
+            ? `Все передовые модели каталога, включая ${fallbackFlagshipNames.join(" и ")}`
+            : "Все передовые и флагманские модели каталога платформы",
           "Расширенные квоты (в 5× выше «Старта») за счёт умного кэширования контекста"
         ]
       },
@@ -1696,7 +2003,9 @@
         features: [
           "Работает в РФ напрямую из браузера",
           "Оплата по СБП (0%) и картой РФ (МИР)",
-          "Все передовые модели платформы, включая Claude Fable 5.2 и GPT-6 Astra",
+          fallbackFlagshipNames.length
+            ? `Все передовые модели каталога, включая ${fallbackFlagshipNames.join(" и ")}`
+            : "Все передовые и флагманские модели каталога платформы",
           "Максимальные квоты (в 5× выше «Про») за счёт умного кэширования контекста",
           "Нет 5-часовых лимитов — только большой недельный запас"
         ]
@@ -1877,7 +2186,7 @@
         <section class="ta-open-chat" aria-label="Чат с ИИ-агентом">
           ${sessionBarHTML}
           ${(!isAiMode && state.selectedCourse) ? `<div class="ta-course-pill-row"><span class="ta-pill is-accent">Курс: ${esc(state.selectedCourse)}</span></div>` : ""}
-          <div class="ta-chat-log" id="ta-chat-log" data-chat-key="${esc(`${state.mainMode}:${activeSessId || "new"}`)}" data-msg-count="${activeMsgs.length}" data-busy="${state.busy ? "1" : "0"}"><div class="ta-chat-inner">${chatHTML}</div></div>
+          <div class="ta-chat-log" id="ta-chat-log" data-chat-key="${esc(`${state.mainMode}:${activeSessId || "new"}`)}" data-msg-count="${activeMsgs.length}" data-busy="${curSessBusy ? "1" : "0"}"><div class="ta-chat-inner">${chatHTML}</div></div>
           ${composerBlockHTML}
         </section>
       </div>
@@ -2056,10 +2365,19 @@
   let _streamPaintRaf = 0;
   let _streamPendingStick = false;
   let _streamTimerId = 0;
-  let _activeChatAbort = null;
-  let _activeAbortReason = "";
-  let _pendingForceQueueItem = null;
+  let _turnSeq = 0;
   let _queueSeq = 0;
+
+  function ensureActiveTurns() {
+    if (!state.activeTurns || typeof state.activeTurns !== "object") {
+      state.activeTurns = {};
+    }
+    return state.activeTurns;
+  }
+
+  function activeTurnEntries() {
+    return Object.values(ensureActiveTurns()).filter(Boolean);
+  }
 
   function activeQueueKey(modeOverride, sidOverride) {
     const mode = modeOverride || activeSessionMode();
@@ -2067,6 +2385,94 @@
       ? sidOverride
       : (mode === "work" ? state.activeWorkSessionId : state.activeChatSessionId);
     return `${mode}:${sid || "new"}`;
+  }
+
+  function getTurnForSession(modeOverride, sidOverride) {
+    const mode = modeOverride || activeSessionMode();
+    const isW = mode === "work";
+    const activeSid = sidOverride !== undefined
+      ? sidOverride
+      : (isW ? state.activeWorkSessionId : state.activeChatSessionId);
+    const isBlankNew = sidOverride === undefined && (isW ? Boolean(state.workNewBlank) : Boolean(state.chatNewBlank));
+    if (!activeSid && isBlankNew) return null;
+    const key = activeQueueKey(mode, activeSid);
+    return ensureActiveTurns()[key] || null;
+  }
+
+  function isSessionBusy(modeOverride, sidOverride) {
+    const mode = modeOverride || activeSessionMode();
+    const isW = mode === "work";
+    const activeSid = sidOverride !== undefined
+      ? sidOverride
+      : (isW ? state.activeWorkSessionId : state.activeChatSessionId);
+    const isBlankNew = sidOverride === undefined && (isW ? Boolean(state.workNewBlank) : Boolean(state.chatNewBlank));
+    if (!(!activeSid && isBlankNew)) {
+      const key = activeQueueKey(mode, activeSid);
+      if (ensureActiveTurns()[key]) return true;
+    }
+    const entries = activeTurnEntries();
+    if (entries.length === 0) {
+      if (state.streamMsg) {
+        return state.streamMsg.mode === mode
+          && (activeSid
+            ? (!state.streamMsg.sessionId || state.streamMsg.sessionId === activeSid)
+            : (!isBlankNew && (!state.streamMsg.sessionId || state.streamMsg.sessionId === "new")));
+      }
+      return Boolean(state.busy);
+    }
+    if (state.streamMsg && !entries.some((t) => t && t.streamMsg === state.streamMsg)) {
+      return state.streamMsg.mode === mode
+        && (activeSid
+          ? (!state.streamMsg.sessionId || state.streamMsg.sessionId === activeSid)
+          : (!isBlankNew && (!state.streamMsg.sessionId || state.streamMsg.sessionId === "new")));
+    }
+    return false;
+  }
+
+  function getActiveStreamMsg(modeOverride, sidOverride) {
+    const mode = modeOverride || activeSessionMode();
+    const isW = mode === "work";
+    const activeSid = sidOverride !== undefined
+      ? sidOverride
+      : (isW ? state.activeWorkSessionId : state.activeChatSessionId);
+    const isBlankNew = sidOverride === undefined && (isW ? Boolean(state.workNewBlank) : Boolean(state.chatNewBlank));
+    const turns = ensureActiveTurns();
+    if (activeSid) {
+      const turn = turns[`${mode}:${activeSid}`];
+      if (turn && turn.streamMsg) return turn.streamMsg;
+    } else if (!isBlankNew) {
+      const turn = turns[`${mode}:new`];
+      if (turn && turn.streamMsg) return turn.streamMsg;
+    }
+    const entries = activeTurnEntries();
+    if (state.streamMsg && !entries.some((t) => t && t.streamMsg === state.streamMsg)) {
+      if (
+        state.streamMsg.mode === mode &&
+        (activeSid
+          ? (!state.streamMsg.sessionId || state.streamMsg.sessionId === activeSid)
+          : (!isBlankNew || !state.streamMsg.sessionId || state.streamMsg.sessionId === "new"))
+      ) {
+        return state.streamMsg;
+      }
+    }
+    return null;
+  }
+
+  function syncLegacyBusyMirror() {
+    state.busy = activeTurnEntries().length > 0;
+    state.streamMsg = getActiveStreamMsg();
+  }
+
+  function isViewingTurn(turnObj) {
+    if (!turnObj) return false;
+    const isW = turnObj.mode === "work";
+    if (activeSessionMode() !== turnObj.mode) return false;
+    const curSid = isW ? state.activeWorkSessionId : state.activeChatSessionId;
+    const curBlank = isW ? Boolean(state.workNewBlank) : Boolean(state.chatNewBlank);
+    if (turnObj.sessionId && turnObj.sessionId !== "new") {
+      return curSid === turnObj.sessionId;
+    }
+    return !curSid && !curBlank;
   }
 
   function getSessionQueue(queueKey, create) {
@@ -2117,31 +2523,34 @@
     renderApp();
   }
 
-  function dispatchQueuedItem(item) {
+  function dispatchQueuedItem(item, targetMode, targetSid) {
     if (!item) return;
     const nextExtra = Object.assign({}, (item.extra && typeof item.extra === "object") ? item.extra : {}, {
       fromQueue: true,
       attachments: Array.isArray(item.attachments) ? item.attachments.slice() : []
     });
+    if (targetMode) nextExtra._targetMode = targetMode;
+    if (targetSid !== undefined) nextExtra._targetSessionId = targetSid;
     sendChat(item.text || "", nextExtra);
   }
 
   function drainSessionQueueIfReady(mode, sid, opts) {
     const o = opts || {};
+    const effMode = mode || activeSessionMode();
+    const effSid = sid !== undefined ? (sid || "") : "";
     if (o.forcedItem) {
-      const dispatch = () => dispatchQueuedItem(o.forcedItem);
+      const dispatch = () => dispatchQueuedItem(o.forcedItem, effMode, effSid);
       if (typeof queueMicrotask === "function") queueMicrotask(dispatch);
       else setTimeout(dispatch, 0);
       return true;
     }
-    if (!o.allowAutoDrain || state.busy) return false;
-    const qKey = activeQueueKey(mode, sid);
-    if (activeQueueKey() !== qKey) return false;
+    if (!o.allowAutoDrain || isSessionBusy(effMode, effSid)) return false;
+    const qKey = activeQueueKey(effMode, effSid || "new");
     const qArr = getSessionQueue(qKey, false);
     if (!qArr.length) return false;
     const nextItem = qArr.shift();
     renderApp();
-    const dispatchNext = () => dispatchQueuedItem(nextItem);
+    const dispatchNext = () => dispatchQueuedItem(nextItem, effMode, effSid);
     if (typeof setTimeout === "function") setTimeout(dispatchNext, 0);
     else if (typeof queueMicrotask === "function") queueMicrotask(dispatchNext);
     else dispatchNext();
@@ -2155,7 +2564,11 @@
     const sendNowSvg = `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg>`;
     const editSvg = `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>`;
     const trashSvg = `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 11v6M14 11v6"/></svg>`;
-    const subTxt = state.busy ? "Отправится после ответа агента" : "На паузе — нажмите → чтобы отправить";
+    const parts = String(queueKey || "chat:new").split(":");
+    const qMode = parts[0] === "work" ? "work" : "chat";
+    const qSidRaw = parts.slice(1).join(":");
+    const qBusy = isSessionBusy(qMode, qSidRaw === "new" ? "" : qSidRaw);
+    const subTxt = qBusy ? "Отправится после ответа агента" : "На паузе — нажмите → чтобы отправить";
     const listHTML = state.queueCollapsed
       ? ""
       : `<div class="ta-queue-list">${q.map((item) => {
@@ -2187,6 +2600,9 @@
       ${listHTML}
     </div>`;
   }
+  function hasAnyStreamingTurn() {
+    return activeTurnEntries().some((t) => Boolean(t && t.streamMsg)) || Boolean(state.streamMsg);
+  }
   function stopStreamTimer() {
     if (_streamTimerId && typeof clearInterval === "function") {
       clearInterval(_streamTimerId);
@@ -2194,22 +2610,24 @@
     _streamTimerId = 0;
   }
   function startStreamTimer() {
-    stopStreamTimer();
+    if (_streamTimerId) return;
     if (typeof setInterval !== "function") return;
     _streamTimerId = setInterval(() => {
-      if (!state.streamMsg) {
+      if (!hasAnyStreamingTurn()) {
         stopStreamTimer();
         return;
       }
       if (typeof document === "undefined" || typeof document.getElementById !== "function") return;
+      const curStream = getActiveStreamMsg();
+      if (!curStream) return;
       const el = document.getElementById("ta-stream-elapsed");
       if (el) {
-        el.textContent = formatElapsedDuration(Date.now() - (Number(state.streamMsg.startedAt) || Date.now()));
+        el.textContent = formatElapsedDuration(Date.now() - (Number(curStream.startedAt) || Date.now()));
       }
     }, 1000);
   }
   function cancelPendingStreamPaint() {
-    stopStreamTimer();
+    if (!hasAnyStreamingTurn()) stopStreamTimer();
     if (_streamPaintRaf && typeof cancelAnimationFrame === "function") {
       cancelAnimationFrame(_streamPaintRaf);
     }
@@ -2222,15 +2640,17 @@
     _streamPendingStick = false;
     if (typeof document === "undefined" || typeof document.getElementById !== "function") return;
     const bodyEl = document.getElementById("ta-stream-msg-body");
-    if (!bodyEl || !state.streamMsg) return;
+    const curStream = getActiveStreamMsg();
+    if (!bodyEl || !curStream) return;
     const logEl = document.getElementById("ta-chat-log");
     const wasNearBottom = logEl
       ? ((Number(logEl.scrollHeight) || 0) - (Number(logEl.clientHeight) || 0) - (Number(logEl.scrollTop) || 0)) <= 96
       : false;
-    bodyEl.innerHTML = renderStreamBubbleInnerHTML(state.streamMsg);
+    bodyEl.innerHTML = renderStreamBubbleInnerHTML(curStream);
     if (logEl && (stick || wasNearBottom)) {
       logEl.scrollTop = Number(logEl.scrollHeight) || 0;
     }
+    if (logEl) syncChatScrollUi(logEl);
   }
   function patchStreamBubbleDom(shouldStickBottom, immediate) {
     if (shouldStickBottom) _streamPendingStick = true;
@@ -2346,17 +2766,65 @@
     if (readyWaiters.length) {
       await Promise.all(readyWaiters.map((p) => p.catch(() => null)));
     }
-    if (state.busy && !fromQueue) {
+    const hasExplicitTarget = Boolean(extra && extra._targetMode);
+    const turnMode = (extra && extra._targetMode)
+      ? (extra._targetMode === "work" ? "work" : "chat")
+      : activeSessionMode();
+    const isWork = turnMode === "work";
+    const explicitSid = (extra && extra._targetSessionId !== undefined && extra._targetSessionId !== null)
+      ? String(extra._targetSessionId).trim()
+      : "";
+    const curModeSid = isWork ? state.activeWorkSessionId : state.activeChatSessionId;
+    const sid = hasExplicitTarget
+      ? (explicitSid || "new")
+      : (curModeSid || "new");
+
+    if (isSessionBusy(turnMode, sid === "new" ? "" : sid) && !fromQueue) {
       enqueueChatMessage(clean, pendingList, extra);
+      return;
+    }
+    const useForceLocal = Boolean((extra && extra.forceLocal) || state.forceLocal);
+    const cfgNow = (state.data && state.data.config) || {};
+    const modelsAvailNow = typeof getAvailableModels === "function" ? getAvailableModels() : AI_MODELS;
+    if (cfgNow.modelsCatalogManaged === true && !modelsAvailNow.length && !useForceLocal) {
+      notify("Сейчас нет активных моделей. Попробуйте позже.");
+      renderApp();
       return;
     }
     const shown = clean || (pendingList[0].kind === "image"
       ? `Фото: ${pendingList.map((a) => a.name).join(", ")}`
       : `Проверь работу ${pendingList[0].name}`);
-    const isWork = activeSessionMode() === "work";
-    const targetMessages = isWork ? state.workMessages : state.chatMessages;
-    state.messages = targetMessages;
-    const useForceLocal = Boolean((extra && extra.forceLocal) || state.forceLocal);
+    const viewingTurnTarget = (
+      activeSessionMode() === turnMode &&
+      (sid === "new" ? !curModeSid : curModeSid === sid)
+    );
+    const turnUserMsg = !(extra && extra.skipUserBubble)
+      ? {
+          role: "user",
+          content: shown,
+          createdAt: new Date().toISOString(),
+          attachments: pendingList.map((a) => ({ name: a.name, kind: a.kind, dataUrl: a.dataUrl || "" }))
+        }
+      : null;
+    if (viewingTurnTarget) {
+      const targetMessages = isWork ? state.workMessages : state.chatMessages;
+      state.messages = targetMessages;
+      if (sid === "new") {
+        if (isWork) state.workNewBlank = false;
+        else state.chatNewBlank = false;
+      }
+      if (turnUserMsg) targetMessages.push(turnUserMsg);
+      state.pendingChatScroll = "bottom";
+      if (!fromQueue) {
+        state.pendingFiles = [];
+        state.pendingFile = null;
+        state.chatInput = "";
+        state.activeMentionHint = "";
+        state.dismissedMentionHint = "";
+        if (isWork) state.workDraftInput = "";
+        else state.chatDraftInput = "";
+      }
+    }
     const md = activeModelDisplay();
     const modelLabel = `${md.name}${md.sub ? " · " + md.sub : ""}`;
     const textFile = pendingList.find((a) => a.kind !== "image")
@@ -2379,30 +2847,15 @@
     state.modelMenuOpen = false;
     state.modelSubmenu = "";
     state.modelSlideDir = "";
+    state.effortFlyoutModelId = "";
+    state.effortFlyoutPinned = false;
+    clearEffortFlyoutTimers();
     state.mentionMenuOpen = false;
     state.mentionQuery = "";
     state.mentionIdx = 0;
     state.permMenuOpen = false;
     state.sessionMenuOpen = false;
     closeWorkPopovers();
-    if (!(extra && extra.skipUserBubble)) {
-      targetMessages.push({
-        role: "user",
-        content: shown,
-        createdAt: new Date().toISOString(),
-        attachments: pendingList.map((a) => ({ name: a.name, kind: a.kind, dataUrl: a.dataUrl || "" }))
-      });
-    }
-    state.pendingChatScroll = "bottom";
-    if (!fromQueue) {
-      state.pendingFiles = [];
-      state.pendingFile = null;
-      state.chatInput = "";
-      state.activeMentionHint = "";
-      state.dismissedMentionHint = "";
-      if (isWork) state.workDraftInput = "";
-      else state.chatDraftInput = "";
-    }
 
     const detCmd = detectAutoCommand(clean, pendingList.length > 0);
     const isLiveHttp = typeof fetch === "function";
@@ -2418,8 +2871,10 @@
         scheduleCard: schedOut.scheduleCard,
         createdAt: new Date().toISOString()
       };
-      targetMessages.push(aMsg);
-      renderApp();
+      if (viewingTurnTarget) {
+        (isWork ? state.workMessages : state.chatMessages).push(aMsg);
+        renderApp();
+      }
       persistLocalSessionEntry(isWork, shown, aMsg, modelLabel, pendingList);
       return;
     }
@@ -2437,12 +2892,24 @@
           courseProposal: searchOut.courseProposal || null,
           createdAt: new Date().toISOString()
         };
-        targetMessages.push(aMsg);
-        renderApp();
+        if (viewingTurnTarget) {
+          (isWork ? state.workMessages : state.chatMessages).push(aMsg);
+          renderApp();
+        }
         persistLocalSessionEntry(isWork, shown, aMsg, modelLabel, pendingList);
         return;
       }
-      state.busy = true;
+      const turnsMap = ensureActiveTurns();
+      const sTurnKey = `${turnMode}:${sid}`;
+      if (sid === "new" && turnsMap[sTurnKey]) {
+        const prevT = turnsMap[sTurnKey];
+        const orphanKey = `${turnMode}:pending-${prevT.turnId}`;
+        prevT.key = orphanKey;
+        turnsMap[orphanKey] = prevT;
+      }
+      const sTurn = { turnId: ++_turnSeq, key: sTurnKey, mode: turnMode, sessionId: sid, streamMsg: null, abortCtrl: null, abortReason: "", pendingForceQueueItem: null, pendingTitle: shown.slice(0, 60) || "Новый чат", userMsg: turnUserMsg, startedAt: Date.now() };
+      turnsMap[sTurnKey] = sTurn;
+      syncLegacyBusyMirror();
       renderApp();
       let searchErr = false;
       try {
@@ -2473,18 +2940,20 @@
               const fb = buildSearchReply(clean);
               return { role: "assistant", content: fb.content, modelLabel, triggeredCommand: "@поиск", triggeredAuto: !!detCmd.auto, searchCard: fb.searchCard || null, courseProposal: fb.courseProposal || null, createdAt: new Date().toISOString() };
             })();
-        targetMessages.push(aMsg);
+        if (isViewingTurn(sTurn)) (isWork ? state.workMessages : state.chatMessages).push(aMsg);
+        else if (sid !== "new") markSessionUnread(sid);
         await persistLocalSessionEntry(isWork, shown, aMsg, modelLabel, pendingList);
       } catch (err) {
         searchErr = true;
         const fb = buildSearchReply(clean);
         const aMsg = { role: "assistant", content: fb.content, modelLabel, triggeredCommand: "@поиск", triggeredAuto: !!detCmd.auto, searchCard: fb.searchCard || null, courseProposal: fb.courseProposal || null, createdAt: new Date().toISOString() };
-        targetMessages.push(aMsg);
+        if (isViewingTurn(sTurn)) (isWork ? state.workMessages : state.chatMessages).push(aMsg);
         persistLocalSessionEntry(isWork, shown, aMsg, modelLabel, pendingList);
       } finally {
-        state.busy = false;
+        if (ensureActiveTurns()[sTurn.key] === sTurn) delete ensureActiveTurns()[sTurn.key];
+        syncLegacyBusyMirror();
         renderApp();
-        drainSessionQueueIfReady(isWork ? "work" : "chat", isWork ? state.activeWorkSessionId : state.activeChatSessionId, {
+        drainSessionQueueIfReady(turnMode, sid === "new" ? "" : sid, {
           allowAutoDrain: !searchErr
         });
       }
@@ -2504,11 +2973,23 @@
           courseProposal: locTask.proposal,
           createdAt: new Date().toISOString()
         };
-        targetMessages.push(aMsg);
-        renderApp();
+        if (viewingTurnTarget) {
+          (isWork ? state.workMessages : state.chatMessages).push(aMsg);
+          renderApp();
+        }
         return;
       }
-      state.busy = true;
+      const turnsMap = ensureActiveTurns();
+      const tTurnKey = `${turnMode}:${sid}`;
+      if (sid === "new" && turnsMap[tTurnKey]) {
+        const prevT = turnsMap[tTurnKey];
+        const orphanKey = `${turnMode}:pending-${prevT.turnId}`;
+        prevT.key = orphanKey;
+        turnsMap[orphanKey] = prevT;
+      }
+      const tTurn = { turnId: ++_turnSeq, key: tTurnKey, mode: turnMode, sessionId: sid, streamMsg: null, abortCtrl: null, abortReason: "", pendingForceQueueItem: null, pendingTitle: shown.slice(0, 60) || "Новый чат", userMsg: turnUserMsg, startedAt: Date.now() };
+      turnsMap[tTurnKey] = tTurn;
+      syncLegacyBusyMirror();
       renderApp();
       let taskErr = false;
       try {
@@ -2531,26 +3012,27 @@
               const fb = buildTaskProposalLocal(clean);
               return { role: "assistant", content: fb.content, modelLabel, triggeredCommand: "@задание", triggeredAuto: !!detCmd.auto, requirementsCard: fb.requirements || [], courseProposal: fb.proposal, createdAt: new Date().toISOString() };
             })();
-        targetMessages.push(aMsg);
+        if (isViewingTurn(tTurn)) (isWork ? state.workMessages : state.chatMessages).push(aMsg);
+        else if (sid !== "new") markSessionUnread(sid);
         await persistLocalSessionEntry(isWork, shown, aMsg, modelLabel, pendingList);
       } catch (err) {
         taskErr = true;
         const fb = buildTaskProposalLocal(clean);
         const aMsg = { role: "assistant", content: fb.content, modelLabel, triggeredCommand: "@задание", triggeredAuto: !!detCmd.auto, requirementsCard: fb.requirements || [], courseProposal: fb.proposal, createdAt: new Date().toISOString() };
-        targetMessages.push(aMsg);
+        if (isViewingTurn(tTurn)) (isWork ? state.workMessages : state.chatMessages).push(aMsg);
         persistLocalSessionEntry(isWork, shown, aMsg, modelLabel, pendingList);
       } finally {
-        state.busy = false;
-        state.pendingChatScroll = "bottom";
+        if (ensureActiveTurns()[tTurn.key] === tTurn) delete ensureActiveTurns()[tTurn.key];
+        syncLegacyBusyMirror();
+        if (isViewingTurn(tTurn)) state.pendingChatScroll = "bottom";
         renderApp();
-        drainSessionQueueIfReady(isWork ? "work" : "chat", isWork ? state.activeWorkSessionId : state.activeChatSessionId, {
+        drainSessionQueueIfReady(turnMode, sid === "new" ? "" : sid, {
           allowAutoDrain: !taskErr
         });
       }
       return;
     }
 
-    const sid = (isWork ? state.activeWorkSessionId : state.activeChatSessionId) || "new";
     if (sid !== "new") clearSessionUnread(sid);
     let resolvedSid = sid;
     const safeAttMeta = pendingList.map((a) => ({ name: a.name, kind: a.kind }));
@@ -2564,53 +3046,81 @@
       typeof ReadableStream !== "undefined"
     );
 
-    state.busy = true;
+    const turnStream = canStreamTurn
+      ? {
+          mode: turnMode,
+          sessionId: sid,
+          pendingTitle: String(shown || "").trim().slice(0, 60) || "Новый чат",
+          modelLabel: useForceLocal ? "Локально" : modelLabel,
+          statusLabel: "Думаю…",
+          startedAt: Date.now(),
+          steps: [],
+          checklist: [],
+          approvals: [],
+          questions: [],
+          content: ""
+        }
+      : null;
     if (canStreamTurn) {
       state.traceOpenMap = state.traceOpenMap || {};
       state.traceOpenMap.stream = true;
-      state.streamMsg = {
-        mode: isWork ? "work" : "chat",
-        sessionId: sid,
-        pendingTitle: String(shown || "").trim().slice(0, 60) || "Новый чат",
-        modelLabel: useForceLocal ? "Локально" : modelLabel,
-        statusLabel: "Думаю…",
-        startedAt: Date.now(),
-        steps: [],
-        checklist: [],
-        approvals: [],
-        questions: [],
-        content: ""
-      };
-      startStreamTimer();
-    } else {
-      state.streamMsg = null;
     }
-    state.pendingChatScroll = "bottom";
-    renderApp();
     const abortCtrl = typeof AbortController !== "undefined" ? new AbortController() : null;
-    _activeChatAbort = abortCtrl;
-    _activeAbortReason = "";
+    const turnsMap = ensureActiveTurns();
+    const initialTurnKey = `${turnMode}:${sid}`;
+    if (sid === "new" && turnsMap[initialTurnKey]) {
+      const prevNewTurn = turnsMap[initialTurnKey];
+      const orphanKey = `${turnMode}:pending-${prevNewTurn.turnId}`;
+      prevNewTurn.key = orphanKey;
+      turnsMap[orphanKey] = prevNewTurn;
+    }
+    const turn = {
+      turnId: ++_turnSeq,
+      key: initialTurnKey,
+      mode: turnMode,
+      sessionId: sid,
+      streamMsg: turnStream,
+      abortCtrl,
+      abortReason: "",
+      pendingForceQueueItem: null,
+      pendingTitle: String(shown || "").trim().slice(0, 60) || "Новый чат",
+      userMsg: turnUserMsg,
+      startedAt: Date.now()
+    };
+    turnsMap[initialTurnKey] = turn;
+    syncLegacyBusyMirror();
+    if (canStreamTurn) startStreamTimer();
+    if (viewingTurnTarget) state.pendingChatScroll = "bottom";
+    renderApp();
+
     let turnAborted = false;
     let turnHadError = false;
     try {
       let res;
       const syncStreamSessId = (ev) => {
-        if (ev && ev.sessionId && sid === "new") {
-          resolvedSid = String(ev.sessionId);
-          migrateSessionQueue(isWork ? "work" : "chat", ev.sessionId);
-          if (state.streamMsg) state.streamMsg.sessionId = ev.sessionId;
-          const stubTitle = (state.streamMsg && state.streamMsg.pendingTitle) || "Новый чат";
-          const curViewingNew = (activeSessionMode() === (isWork ? "work" : "chat")) && !(isWork ? state.activeWorkSessionId : state.activeChatSessionId);
+        if (ev && ev.sessionId && turn.sessionId === "new") {
+          const nextSid = String(ev.sessionId);
+          const wasViewingNew = isViewingTurn(turn);
+          resolvedSid = nextSid;
+          migrateSessionQueue(turnMode, nextSid);
+          const mapNow = ensureActiveTurns();
+          if (mapNow[turn.key] === turn) delete mapNow[turn.key];
+          turn.key = `${turnMode}:${nextSid}`;
+          turn.sessionId = nextSid;
+          mapNow[turn.key] = turn;
+          if (turnStream) turnStream.sessionId = nextSid;
+          syncLegacyBusyMirror();
+          const stubTitle = (turnStream && turnStream.pendingTitle) || turn.pendingTitle || "Новый чат";
           let insertedStub = false;
           if (isWork) {
-            if (curViewingNew) {
-              state.activeWorkSessionId = ev.sessionId;
+            if (wasViewingNew) {
+              state.activeWorkSessionId = nextSid;
               state.workNewBlank = false;
             }
             const ws = Array.isArray(state.data.workSessions) ? state.data.workSessions : (state.data.workSessions = []);
-            if (!ws.some((x) => x && x.id === ev.sessionId)) {
+            if (!ws.some((x) => x && x.id === nextSid)) {
               ws.unshift({
-                id: ev.sessionId,
+                id: nextSid,
                 title: stubTitle,
                 messageCount: 1,
                 lastMessagePreview: "",
@@ -2620,14 +3130,14 @@
               insertedStub = true;
             }
           } else {
-            if (curViewingNew) {
-              state.activeChatSessionId = ev.sessionId;
+            if (wasViewingNew) {
+              state.activeChatSessionId = nextSid;
               state.chatNewBlank = false;
             }
             const cs = Array.isArray(state.data.chatSessions) ? state.data.chatSessions : (state.data.chatSessions = []);
-            if (!cs.some((x) => x && x.id === ev.sessionId)) {
+            if (!cs.some((x) => x && x.id === nextSid)) {
               cs.unshift({
-                id: ev.sessionId,
+                id: nextSid,
                 title: stubTitle,
                 messageCount: 1,
                 lastMessagePreview: "",
@@ -2640,94 +3150,94 @@
         }
       };
       const onStreamStatus = (ev) => {
-        if (!state.streamMsg) return;
-        if (ev && ev.label) state.streamMsg.statusLabel = String(ev.label);
+        if (!turnStream) return;
+        if (ev && ev.label) turnStream.statusLabel = String(ev.label);
         syncStreamSessId(ev);
-        patchStreamBubbleDom(false, true);
+        if (isViewingTurn(turn)) patchStreamBubbleDom(false, true);
       };
       const onStreamStep = (ev) => {
-        if (!state.streamMsg) return;
+        if (!turnStream) return;
         syncStreamSessId(ev);
         const st = ev && ev.step && typeof ev.step === "object" ? ev.step : null;
         if (!st) return;
-        const steps = Array.isArray(state.streamMsg.steps) ? state.streamMsg.steps : (state.streamMsg.steps = []);
+        const steps = Array.isArray(turnStream.steps) ? turnStream.steps : (turnStream.steps = []);
         const stId = String(st.id || `s-${steps.length + 1}`);
         const idx = steps.findIndex((x) => x && x.id === stId);
         if (idx >= 0) steps[idx] = st;
         else if (steps.length < 24) steps.push(st);
         if (st.label && st.status === "running") {
-          state.streamMsg.statusLabel = String(st.label);
+          turnStream.statusLabel = String(st.label);
         }
         if (Array.isArray(st.diff) && st.diff.length) {
           state.traceDiffOpenMap = state.traceDiffOpenMap || {};
           const dk = `stream:${stId}`;
           if (!(dk in state.traceDiffOpenMap)) state.traceDiffOpenMap[dk] = true;
         }
-        patchStreamBubbleDom(false, true);
+        if (isViewingTurn(turn)) patchStreamBubbleDom(false, true);
       };
       const onStreamChecklist = (ev) => {
-        if (!state.streamMsg) return;
+        if (!turnStream) return;
         syncStreamSessId(ev);
         if (ev && Array.isArray(ev.items)) {
-          state.streamMsg.checklist = ev.items.slice(0, 12);
-          patchStreamBubbleDom(false, true);
+          turnStream.checklist = ev.items.slice(0, 12);
+          if (isViewingTurn(turn)) patchStreamBubbleDom(false, true);
         }
       };
       const onStreamApprovalRequest = (ev) => {
-        if (!state.streamMsg) return;
+        if (!turnStream) return;
         syncStreamSessId(ev);
         const ap = ev && ev.approval && typeof ev.approval === "object" ? ev.approval : null;
         if (!ap || !ap.approvalId) return;
-        const list = Array.isArray(state.streamMsg.approvals) ? state.streamMsg.approvals : (state.streamMsg.approvals = []);
+        const list = Array.isArray(turnStream.approvals) ? turnStream.approvals : (turnStream.approvals = []);
         const idx = list.findIndex((x) => x && x.approvalId === ap.approvalId);
         if (idx >= 0) list[idx] = ap;
         else list.push(ap);
-        state.streamMsg.statusLabel = "Жду подтверждения команды…";
-        patchStreamBubbleDom(false, true);
+        turnStream.statusLabel = "Жду подтверждения команды…";
+        if (isViewingTurn(turn)) patchStreamBubbleDom(false, true);
       };
       const onStreamApprovalResolved = (ev) => {
-        if (!state.streamMsg) return;
+        if (!turnStream) return;
         syncStreamSessId(ev);
         const ap = ev && ev.approval && typeof ev.approval === "object" ? ev.approval : null;
         if (!ap || !ap.approvalId) return;
         if (state.approvalBusyIds) delete state.approvalBusyIds[ap.approvalId];
-        const list = Array.isArray(state.streamMsg.approvals) ? state.streamMsg.approvals : (state.streamMsg.approvals = []);
+        const list = Array.isArray(turnStream.approvals) ? turnStream.approvals : (turnStream.approvals = []);
         const idx = list.findIndex((x) => x && x.approvalId === ap.approvalId);
         if (idx >= 0) list[idx] = ap;
         else list.push(ap);
-        patchStreamBubbleDom(false, true);
+        if (isViewingTurn(turn)) patchStreamBubbleDom(false, true);
       };
       const onStreamUserQuestion = (ev) => {
-        if (!state.streamMsg) return;
+        if (!turnStream) return;
         syncStreamSessId(ev);
         const qb = ev && ev.question && typeof ev.question === "object" ? ev.question : null;
         if (!qb || !qb.questionId) return;
-        const list = Array.isArray(state.streamMsg.questions) ? state.streamMsg.questions : (state.streamMsg.questions = []);
+        const list = Array.isArray(turnStream.questions) ? turnStream.questions : (turnStream.questions = []);
         const idx = list.findIndex((x) => x && x.questionId === qb.questionId);
         if (idx >= 0) list[idx] = qb;
         else list.push(qb);
-        state.streamMsg.statusLabel = "Жду ответа преподавателя…";
-        patchStreamBubbleDom(false, true);
+        turnStream.statusLabel = "Жду ответа преподавателя…";
+        if (isViewingTurn(turn)) patchStreamBubbleDom(false, true);
       };
       const onStreamUserQuestionResolved = (ev) => {
-        if (!state.streamMsg) return;
+        if (!turnStream) return;
         syncStreamSessId(ev);
         const qb = ev && ev.question && typeof ev.question === "object" ? ev.question : null;
         if (!qb || !qb.questionId) return;
         if (state.questionBusyIds) delete state.questionBusyIds[qb.questionId];
         if (state.questionDrafts) delete state.questionDrafts[qb.questionId];
-        const list = Array.isArray(state.streamMsg.questions) ? state.streamMsg.questions : (state.streamMsg.questions = []);
+        const list = Array.isArray(turnStream.questions) ? turnStream.questions : (turnStream.questions = []);
         const idx = list.findIndex((x) => x && x.questionId === qb.questionId);
         if (idx >= 0) list[idx] = qb;
         else list.push(qb);
-        patchStreamBubbleDom(false, true);
+        if (isViewingTurn(turn)) patchStreamBubbleDom(false, true);
       };
       const onStreamDelta = (ev) => {
-        if (!state.streamMsg) return;
+        if (!turnStream) return;
         const piece = ev && ev.text != null ? String(ev.text) : "";
         if (!piece) return;
-        state.streamMsg.content = String(state.streamMsg.content || "") + piece;
-        patchStreamBubbleDom(false, false);
+        turnStream.content = String(turnStream.content || "") + piece;
+        if (isViewingTurn(turn)) patchStreamBubbleDom(false, false);
       };
       if (isWork) {
         if (textFile && textFile.rawFile && !attachmentImages.length && typeof FormData !== "undefined") {
@@ -2754,7 +3264,7 @@
             modelLabel,
             reasoningEffort: wireEffort || null,
             permMode: state.permMode,
-            workTools: state.workTools || { subagent: true, subagentFork: true, agentTeam: true, workflow: true, skills: true, web: true, askUser: true },
+            workTools: state.workTools || { codeMode: true, subagent: true, subagentFork: true, agentTeam: true, workflow: true, skills: true, web: true, askUser: true, mcpResources: true },
             projectId: state.activeProjectId || null,
             activeDraftId: state.activeDraftId || null,
             selectedCourse: (extra && extra.selectedCourse) || state.selectedCourse || null,
@@ -2798,6 +3308,7 @@
           model: state.selectedModel,
           modelLabel,
           reasoningEffort: wireEffort || null,
+          workTools: state.workTools || { codeMode: true, mcpResources: true },
           selectedCourse: (extra && extra.selectedCourse) || state.selectedCourse || null,
           attachmentText: textFile ? (textFile.text || "") : null,
           attachmentFilename: textFile ? textFile.name : null,
@@ -2820,8 +3331,19 @@
         }
       }
 
-      cancelPendingStreamPaint();
-      state.streamMsg = null;
+      if (ensureActiveTurns()[turn.key] === turn) delete ensureActiveTurns()[turn.key];
+      syncLegacyBusyMirror();
+      if (res && res.modelFallbackFrom && res.effectiveModel) {
+        const effId = String(res.effectiveModel).trim();
+        const fromId = String(res.modelFallbackFrom).trim();
+        if (effId && effId !== state.selectedModel) {
+          state.selectedModel = effId;
+          if (typeof saveStoredModel === "function") saveStoredModel(effId);
+        }
+        const fromLbl = typeof formatModelLabel === "function" ? formatModelLabel(fromId) : fromId;
+        const effLbl = typeof formatModelLabel === "function" ? formatModelLabel(effId) : effId;
+        notify(`Модель «${fromLbl}» недоступна — ответ получен от ${effLbl}`);
+      }
       const logElBeforeDone = (typeof document !== "undefined" && typeof document.getElementById === "function")
         ? document.getElementById("ta-chat-log")
         : null;
@@ -2832,32 +3354,33 @@
       const finishedSid = (res && res.session && res.session.id)
         ? String(res.session.id)
         : (resolvedSid && resolvedSid !== "new" ? String(resolvedSid) : "");
-      const curModeIsWork = activeSessionMode() === "work";
+      if (res && res.session && res.session.id) {
+        migrateSessionQueue(turnMode, res.session.id);
+        if (isWork) {
+          state.data.workSessions = [res.session].concat((state.data.workSessions || []).filter((s) => s.id !== res.session.id));
+        } else {
+          state.data.chatSessions = [res.session].concat((state.data.chatSessions || []).filter((s) => s.id !== res.session.id));
+        }
+      }
+      const curModeIsSame = activeSessionMode() === turnMode;
       const curActiveSid = isWork ? state.activeWorkSessionId : state.activeChatSessionId;
       const curIsBlank = isWork ? Boolean(state.workNewBlank) : Boolean(state.chatNewBlank);
       const stillViewingThisSession = (
-        curModeIsWork === isWork &&
+        curModeIsSame &&
         (
           (finishedSid && curActiveSid && curActiveSid === finishedSid) ||
-          (sid === "new" && !curActiveSid && (curIsBlank || resolvedSid === "new"))
+          (sid === "new" && !curActiveSid && !curIsBlank && (turn.sessionId === "new" || (finishedSid && resolvedSid === finishedSid)))
         )
       );
 
-      if (res && res.session && res.session.id) {
-        migrateSessionQueue(isWork ? "work" : "chat", res.session.id);
+      if (res && res.session && res.session.id && stillViewingThisSession) {
         if (isWork) {
-          if (stillViewingThisSession) {
-            state.activeWorkSessionId = res.session.id;
-            state.workNewBlank = false;
-            state.activeWorkWorkspaceFiles = Array.isArray(res.session.workspaceFiles) ? res.session.workspaceFiles : [];
-          }
-          state.data.workSessions = [res.session].concat((state.data.workSessions || []).filter((s) => s.id !== res.session.id));
+          state.activeWorkSessionId = res.session.id;
+          state.workNewBlank = false;
+          state.activeWorkWorkspaceFiles = Array.isArray(res.session.workspaceFiles) ? res.session.workspaceFiles : [];
         } else {
-          if (stillViewingThisSession) {
-            state.activeChatSessionId = res.session.id;
-            state.chatNewBlank = false;
-          }
-          state.data.chatSessions = [res.session].concat((state.data.chatSessions || []).filter((s) => s.id !== res.session.id));
+          state.activeChatSessionId = res.session.id;
+          state.chatNewBlank = false;
         }
       }
       if (stillViewingThisSession) {
@@ -2872,10 +3395,11 @@
             state.messages = state.chatMessages;
           }
         } else {
+          const liveTarget = isWork ? state.workMessages : state.chatMessages;
           const replyText = String((res && (res.reply || res.error)) || "Готово.");
           const isTimeout = /таймаут|timeout|GigaChat|ошибка запроса/i.test(replyText) && (!res || res.ok === false || /Повторите запрос/i.test(replyText));
           const hasDraft = Boolean(res && (res.draft || res.preview));
-          targetMessages.push({
+          liveTarget.push({
             role: "assistant",
             content: replyText,
             modelLabel: useForceLocal ? "Локально" : modelLabel,
@@ -2922,11 +3446,12 @@
       if (res && (res.automationsChanged || (Array.isArray(res.messages) && res.messages.some((mm) => mm && mm.meta && mm.meta.automationsChanged)))) {
         if (typeof TA.refreshAutomations === "function") TA.refreshAutomations(true);
       }
-      state.busy = false;
-      state.pendingChatScroll = (stillViewingThisSession && wasNearBottomDone) ? "bottom" : "";
+      if (stillViewingThisSession && wasNearBottomDone) {
+        state.pendingChatScroll = "bottom";
+      }
       renderApp();
       await refreshState();
-      if (state.voiceAutoSpeak) {
+      if (stillViewingThisSession && state.voiceAutoSpeak) {
         const refreshedList = getActiveMessages();
         const lastMsg = refreshedList.length ? refreshedList[refreshedList.length - 1] : null;
         if (lastMsg && lastMsg.role === "assistant" && lastMsg.content) {
@@ -2935,26 +3460,24 @@
         }
       }
     } catch (err) {
-      const aborted = Boolean((err && err.name === "AbortError") || _activeAbortReason === "stop" || _activeAbortReason === "send-now");
+      const aborted = Boolean((err && err.name === "AbortError") || turn.abortReason === "stop" || turn.abortReason === "send-now" || turn.abortReason === "reset");
+      const viewingErr = isViewingTurn(turn);
       if (aborted) {
         turnAborted = true;
-        const partial = state.streamMsg && String(state.streamMsg.content || "").trim();
-        if (_activeAbortReason === "stop" && partial) {
-          targetMessages.push({
+        const partial = turnStream && String(turnStream.content || "").trim();
+        if (turn.abortReason === "stop" && partial && viewingErr) {
+          (isWork ? state.workMessages : state.chatMessages).push({
             role: "assistant",
             content: partial + "\n\n_(Ответ остановлен)_",
             modelLabel: useForceLocal ? "Локально" : modelLabel,
             createdAt: new Date().toISOString()
           });
         }
-        cancelPendingStreamPaint();
-        state.streamMsg = null;
       } else {
         turnHadError = true;
-        cancelPendingStreamPaint();
-        state.streamMsg = null;
         const isSubRequired = Boolean(err && err.status === 402 && err.detail && typeof err.detail === "object" && err.detail.code === "subscription_required");
         const isQuotaExceeded = Boolean(err && err.status === 429 && err.detail && typeof err.detail === "object" && err.detail.code === "quota_exceeded");
+        const isNoActiveModels = Boolean(err && err.status === 503 && err.detail && typeof err.detail === "object" && err.detail.code === "no_active_models");
         if (isSubRequired) {
           state.subHighlightPlan = err.detail.requiredPlan || "pro";
           state.subModalOpen = true;
@@ -2967,35 +3490,45 @@
             }
           }
           notify(err.message || "Лимит тарифа исчерпан.");
+        } else if (isNoActiveModels) {
+          notify(err.message || "Сейчас нет активных моделей.");
+          if (typeof TA.refreshAvailableModels === "function") {
+            TA.refreshAvailableModels(true).catch(() => null);
+          }
         }
-        targetMessages.push({
-          role: "assistant",
-          content: (err && (err.status === 402 || isQuotaExceeded))
-            ? (err.message || (isQuotaExceeded ? "Лимит тарифа исчерпан." : "Эта модель доступна по подписке."))
-            : ("Ошибка запроса: " + err.message),
-          modelLabel,
-          origQuery: shown,
-          canRetryLocal: !useForceLocal && !isQuotaExceeded,
-          createdAt: new Date().toISOString()
-        });
-        state.pendingChatScroll = "bottom";
+        if (viewingErr) {
+          (isWork ? state.workMessages : state.chatMessages).push({
+            role: "assistant",
+            content: (err && (err.status === 402 || isQuotaExceeded || isNoActiveModels))
+              ? (err.message || (isQuotaExceeded ? "Лимит тарифа исчерпан." : (isNoActiveModels ? "Сейчас нет активных моделей." : "Эта модель доступна по подписке.")))
+              : ("Ошибка запроса: " + err.message),
+            modelLabel,
+            origQuery: shown,
+            canRetryLocal: !useForceLocal && !isQuotaExceeded,
+            createdAt: new Date().toISOString()
+          });
+          state.pendingChatScroll = "bottom";
+        }
       }
     } finally {
-      _activeChatAbort = null;
-      const abortReason = _activeAbortReason;
-      _activeAbortReason = "";
-      const forcedItem = _pendingForceQueueItem;
-      _pendingForceQueueItem = null;
+      if (ensureActiveTurns()[turn.key] === turn) {
+        delete ensureActiveTurns()[turn.key];
+      }
+      const abortReason = turn.abortReason;
+      const forcedItem = turn.pendingForceQueueItem;
+      turn.pendingForceQueueItem = null;
+      syncLegacyBusyMirror();
       cancelPendingStreamPaint();
-      state.streamMsg = null;
-      state.busy = false;
       renderApp();
-      const curMode = isWork ? "work" : "chat";
-      const curSid = isWork ? state.activeWorkSessionId : state.activeChatSessionId;
-      drainSessionQueueIfReady(curMode, curSid, {
-        forcedItem,
-        allowAutoDrain: !turnAborted && !turnHadError && abortReason !== "stop"
-      });
+      const targetDrainSid = (resolvedSid && resolvedSid !== "new")
+        ? resolvedSid
+        : (turn.sessionId && turn.sessionId !== "new" ? turn.sessionId : "");
+      if (abortReason !== "reset") {
+        drainSessionQueueIfReady(turnMode, targetDrainSid, {
+          forcedItem,
+          allowAutoDrain: !turnAborted && !turnHadError && abortReason !== "stop"
+        });
+      }
     }
   }
 
@@ -3010,10 +3543,13 @@
 
   function closeComposerPopovers(preserveFocus) {
     if (!state.modelMenuOpen && !state.permMenuOpen) return false;
+    clearEffortFlyoutTimers();
     state.modelMenuOpen = false;
     state.modelSubmenu = "";
     state.modelSlideDir = "";
     state.modelJustOpened = false;
+    state.effortFlyoutModelId = "";
+    state.effortFlyoutPinned = false;
     state.permMenuOpen = false;
     state.permJustOpened = false;
     if (preserveFocus && typeof document !== "undefined" && typeof document.getElementById === "function") {
@@ -3123,17 +3659,27 @@
     if (state.modelMenuOpen) {
       const keepModel = inside("#ta-model-popover")
         || inside('[data-a="ta-model-menu-toggle"]')
-        || ["ta-model-menu-toggle", "ta-model-pick", "ta-thinking-pick", "ta-model-back", "ta-usage-toggle", "ta-check-usage", "ta-dismiss-limits-notice", "ta-dsh-compact"].includes(act);
+        || ["ta-model-menu-toggle", "ta-model-pick", "ta-model-effort-open", "ta-model-effort-close", "ta-thinking-pick", "ta-model-back", "ta-usage-toggle", "ta-check-usage", "ta-dismiss-limits-notice", "ta-dsh-compact"].includes(act);
       if (!keepModel) {
         if (isInputClick && !state.permMenuOpen && !state.mentionMenuOpen) {
           const res = closeComposerPopovers(true);
           if (res === "dom") onlyComposerClosedByDom = true;
           else if (res) changed = true;
         } else {
+          clearEffortFlyoutTimers();
           state.modelMenuOpen = false;
           state.modelSubmenu = "";
           state.modelSlideDir = "";
+          state.effortFlyoutModelId = "";
+          state.effortFlyoutPinned = false;
           changed = true;
+        }
+      } else if (state.effortFlyoutModelId) {
+        const keepFlyout = inside("#ta-thinking-popover")
+          || inside(".ta-model-effort-trigger")
+          || ["ta-model-effort-open", "ta-model-effort-close", "ta-thinking-pick"].includes(act);
+        if (!keepFlyout) {
+          closeEffortFlyout(true);
         }
       }
     }
@@ -3239,7 +3785,7 @@
       state.sessionMenuOpen = false;
       const popClosed = closeComposerPopovers(true);
       if (state.voiceInterim) syncVoiceMirrorDom();
-      if (state.busy && typeof document !== "undefined" && typeof document.getElementById === "function") {
+      if (isSessionBusy() && typeof document !== "undefined" && typeof document.getElementById === "function") {
         const sb = document.getElementById("ta-send-btn");
         if (sb) {
           const hasC = Boolean(String(val || "").trim() || state.pendingFiles.length || state.pendingFile);
@@ -3563,24 +4109,25 @@
 
   function onKeyDown(e) {
     if (!e) return false;
-    if (state.docLightbox) {
-      if (e.key === "Escape") {
-        if (typeof e.preventDefault === "function") e.preventDefault();
-        state.docLightbox = null;
+    if (state.resModalOpen && e.key === "Escape") {
+      if (typeof e.preventDefault === "function") e.preventDefault();
+      if (typeof TA.closeResModal === "function") TA.closeResModal();
+      else {
+        state.resModalOpen = false;
         renderApp();
-        return true;
       }
-      if (e.key === "ArrowLeft" && stepDocPreviewPage(state.docLightbox.key, -1)) {
-        if (typeof e.preventDefault === "function") e.preventDefault();
-        renderApp();
-        return true;
-      }
-      if (e.key === "ArrowRight" && stepDocPreviewPage(state.docLightbox.key, 1)) {
-        if (typeof e.preventDefault === "function") e.preventDefault();
-        renderApp();
-        return true;
-      }
+      return true;
     }
+    if (state.autoModalOpen && e.key === "Escape") {
+      if (typeof e.preventDefault === "function") e.preventDefault();
+      if (typeof TA.closeAutoModal === "function") TA.closeAutoModal();
+      else {
+        state.autoModalOpen = false;
+        renderApp();
+      }
+      return true;
+    }
+    if (state.docLightbox && handleDocLightboxKey(e)) return true;
     if (state.sourcePreview && e.key === "Escape") {
       if (typeof e.preventDefault === "function") e.preventDefault();
       state.sourcePreview = null;
@@ -3644,9 +4191,12 @@
       return false;
     }
     if (e.key === "Escape" && (state.modelMenuOpen || state.permMenuOpen || state.ctxEnvMenuOpen || state.ctxProjMenuOpen || state.ctxFilesMenuOpen || state.openProjMenuId || state.openWorkMenuId || state.projCourseMenuOpen)) {
+      clearEffortFlyoutTimers();
       state.modelMenuOpen = false;
       state.modelSubmenu = "";
       state.modelSlideDir = "";
+      state.effortFlyoutModelId = "";
+      state.effortFlyoutPinned = false;
       state.permMenuOpen = false;
       state.ctxEnvMenuOpen = false;
       state.ctxProjMenuOpen = false;
@@ -3671,9 +4221,10 @@
 
 
   function abortGenerationForStop() {
-      _activeAbortReason = "stop";
-      if (state.streamMsg && Array.isArray(state.streamMsg.approvals)) {
-        state.streamMsg.approvals.forEach((ap) => {
+      const turn = getTurnForSession();
+      const curStream = (turn && turn.streamMsg) || getActiveStreamMsg();
+      if (curStream && Array.isArray(curStream.approvals)) {
+        curStream.approvals.forEach((ap) => {
           if (ap && ap.status === "pending" && ap.approvalId && typeof fetch === "function") {
             apiCall(`/api/teacher-agent/dsh-worker/approvals/${encodeURIComponent(ap.approvalId)}/resolve`, {
               method: "POST",
@@ -3682,8 +4233,8 @@
           }
         });
       }
-      if (state.streamMsg && Array.isArray(state.streamMsg.questions)) {
-        state.streamMsg.questions.forEach((qb) => {
+      if (curStream && Array.isArray(curStream.questions)) {
+        curStream.questions.forEach((qb) => {
           if (qb && qb.status === "pending" && qb.questionId && typeof fetch === "function") {
             apiCall(`/api/teacher-agent/dsh-worker/questions/${encodeURIComponent(qb.questionId)}/answer`, {
               method: "POST",
@@ -3692,38 +4243,56 @@
           }
         });
       }
-      if (_activeChatAbort && typeof _activeChatAbort.abort === "function") {
-        _activeChatAbort.abort();
-      } else {
-        cancelPendingStreamPaint();
+      if (turn) {
+        turn.abortReason = "stop";
+        if (turn.abortCtrl && typeof turn.abortCtrl.abort === "function") {
+          turn.abortCtrl.abort();
+        } else {
+          if (ensureActiveTurns()[turn.key] === turn) delete ensureActiveTurns()[turn.key];
+          syncLegacyBusyMirror();
+          cancelPendingStreamPaint();
+          renderApp();
+        }
+        return;
+      }
+      if (state.busy || state.streamMsg) {
         state.streamMsg = null;
         state.busy = false;
+        cancelPendingStreamPaint();
         renderApp();
       }
   }
 
   function sendQueuedItemNow(qid) {
     if (!qid) return;
-    const qArr = getSessionQueue(activeQueueKey(), false);
+    const mode = activeSessionMode();
+    const sid = (mode === "work" ? state.activeWorkSessionId : state.activeChatSessionId) || "";
+    const qArr = getSessionQueue(activeQueueKey(mode, sid), false);
     const idx = qArr.findIndex((it) => it && it.id === qid);
     if (idx < 0) return;
     const item = qArr.splice(idx, 1)[0];
-    if (state.busy) {
-      _pendingForceQueueItem = item;
-      _activeAbortReason = "send-now";
-      if (_activeChatAbort && typeof _activeChatAbort.abort === "function") {
-        _activeChatAbort.abort();
+    const turn = getTurnForSession(mode, sid);
+    if (turn) {
+      turn.pendingForceQueueItem = item;
+      turn.abortReason = "send-now";
+      if (turn.abortCtrl && typeof turn.abortCtrl.abort === "function") {
+        turn.abortCtrl.abort();
       } else {
-        state.busy = false;
-        state.streamMsg = null;
-        _pendingForceQueueItem = null;
-        _activeAbortReason = "";
+        if (ensureActiveTurns()[turn.key] === turn) delete ensureActiveTurns()[turn.key];
+        turn.pendingForceQueueItem = null;
+        turn.abortReason = "";
+        syncLegacyBusyMirror();
         renderApp();
-        dispatchQueuedItem(item);
+        dispatchQueuedItem(item, mode, sid);
       }
-    } else {
-      dispatchQueuedItem(item);
+      return;
     }
+    if (isSessionBusy(mode, sid)) {
+      state.busy = false;
+      state.streamMsg = null;
+      renderApp();
+    }
+    dispatchQueuedItem(item, mode, sid);
   }
 
   function registerActions(ACTIONS) {
@@ -3748,10 +4317,20 @@
   TA.activeModelDisplay = activeModelDisplay;
   TA.getModelThinkingLevels = getModelThinkingLevels;
   TA.getModelEffort = getModelEffort;
+  TA.openEffortFlyout = openEffortFlyout;
+  TA.closeEffortFlyout = closeEffortFlyout;
+  TA.clearEffortFlyoutTimers = clearEffortFlyoutTimers;
+  TA.positionEffortFlyout = positionEffortFlyout;
+  TA.ensureModelFlyoutListeners = ensureModelFlyoutListeners;
   TA.fetchUsageSnapshot = fetchUsageSnapshot;
   TA.detectActiveMentionHint = detectActiveMentionHint;
   TA.applyMentionToken = applyMentionToken;
   TA.activeQueueKey = activeQueueKey;
+  TA.ensureActiveTurns = ensureActiveTurns;
+  TA.getTurnForSession = getTurnForSession;
+  TA.isSessionBusy = isSessionBusy;
+  TA.getActiveStreamMsg = getActiveStreamMsg;
+  TA.syncLegacyBusyMirror = syncLegacyBusyMirror;
   TA.getSessionQueue = getSessionQueue;
   TA.dispatchQueuedItem = dispatchQueuedItem;
   TA.cancelPendingStreamPaint = cancelPendingStreamPaint;
@@ -3764,9 +4343,17 @@
   TA.onFilesChange = onFilesChange;
   TA.onProjectFilesChange = onProjectFilesChange;
   TA.onInput = onInput;
-
-  TA.onInput = onInput;
+  TA.renderModelListItemsHTML = renderModelListItemsHTML;
+  TA.syncChatScrollUi = syncChatScrollUi;
   TA.commitRailDrop = commitRailDrop;
+
+  function syncChatLayoutAfterRender(el) {
+    if (typeof syncChatInputHeight === "function") syncChatInputHeight(el);
+    syncChatScrollUi();
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => syncChatScrollUi());
+    }
+  }
 
   EGE.views = EGE.views || {};
   EGE.views.teacherAgent = {
@@ -3782,7 +4369,7 @@
     renderCalendarWidgetHTML,
     formatScheduleCardText,
     formatAssistantMsgExportText,
-    syncChatInputHeight,
+    syncChatInputHeight: syncChatLayoutAfterRender,
     onInput,
     onKeyDown,
     onFileChange,

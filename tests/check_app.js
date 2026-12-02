@@ -3966,6 +3966,8 @@
     await flushMicrotasks(2);
     const swappedTabHtml = env5.elements.get("tabbar").innerHTML;
     assert(
+      env5.elements.get("tabbar").dataset.tabPage === "1" &&
+      env5.elements.get("tabbar").dataset.tabAnim === "fwd" &&
       !env5.elements.get("modal-root").innerHTML.includes("mobile-more") &&
       (swappedTabHtml.match(/class="tab-btn/g) || []).length === 5 &&
       swappedTabHtml.includes('data-a="mobile-more-back"') &&
@@ -3985,13 +3987,17 @@
     clickAction(env5, { a: "go", v: "tutor-courses", fromNav: true });
     await flushMicrotasks(3);
     assert(
+      env5.elements.get("tabbar").dataset.tabPage === "1" &&
+      !env5.elements.get("tabbar").dataset.tabAnim &&
       env5.elements.get("tabbar").innerHTML.includes('data-v="tutor-courses" aria-current="page"') &&
       env5.elements.get("tabbar").innerHTML.includes('data-a="mobile-more-back"'),
-      "expected navigating to Курсы from Page 1 to keep #tabbar on Page 1 with Курсы active"
+      "expected navigating to Курсы from Page 1 to keep #tabbar on Page 1 with Курсы active and no replay animation"
     );
     clickAction(env5, { a: "mobile-more-back" });
     await flushMicrotasks(2);
     assert(
+      env5.elements.get("tabbar").dataset.tabPage === "0" &&
+      env5.elements.get("tabbar").dataset.tabAnim === "back" &&
       env5.elements.get("tabbar").innerHTML.includes('data-a="mobile-more-toggle" aria-current="page"') &&
       env5.elements.get("tabbar").innerHTML.includes("Заявки"),
       "expected Назад to return #tabbar to Page 0 with Ещё highlighted active for Курсы"
@@ -4039,6 +4045,29 @@
       env5.elements.get("tabbar").innerHTML.includes('data-v="tutor-comm" aria-current="page"'),
       "expected tutor Общение nav tab to open folder rail + chat workspace without 3-line drawer and mark sidebar + mobile tabbar active"
     );
+    const taApiForGroups = globalThis.EGE.views && globalThis.EGE.views.teacherAgent;
+    const savedGetGroups = taApiForGroups && taApiForGroups.getGroupsCatalog;
+    if (taApiForGroups && typeof savedGetGroups === "function") {
+      try {
+        taApiForGroups.getGroupsCatalog = () => [];
+        clickAction(env5, { a: "tc-comm-mode", v: "groups" });
+        await flushMicrotasks(2);
+        const tutorCommEmptyGrpHtml = env5.elements.get("main").innerHTML;
+        assert(
+          tutorCommEmptyGrpHtml.includes('id="tc-comm-groups"') &&
+          !tutorCommEmptyGrpHtml.includes("has-active-thread") &&
+          tutorCommEmptyGrpHtml.includes('class="comm-chat-sidebar tc-grp-sidebar"') &&
+          tutorCommEmptyGrpHtml.includes('id="tc-grp-search"') &&
+          tutorCommEmptyGrpHtml.includes('placeholder="Поиск чатов"') &&
+          tutorCommEmptyGrpHtml.includes("Учебных групп пока нет"),
+          "expected empty Группы tab to keep .comm-chat-sidebar and Поиск чатов search bar visible on mobile"
+        );
+      } finally {
+        taApiForGroups.getGroupsCatalog = savedGetGroups;
+        clickAction(env5, { a: "tc-comm-mode", v: "students" });
+        await flushMicrotasks(2);
+      }
+    }
     clickAction(env5, { a: "mc-open-thread", mcMode: "page", threadId: "booking:req-srv-2", bookingId: "req-srv-2" });
     await flushMicrotasks(4);
     const tutorUnpaidChatHtml = env5.elements.get("main").innerHTML;
@@ -5449,14 +5478,20 @@
     const baseCss = readFileText("ux-ui/styles/base.css");
     const mktCss = readFileText("frontend/styles/marketplace.css");
     const taCss = readFileText("frontend/styles/teacher-agent.css");
+    const taRailCss = readFileText("frontend/styles/teacher-agent-rail.css");
     assert(
       baseCss.includes("--r-pill: 999px;") &&
       baseCss.includes("grid-auto-flow: column") &&
       !baseCss.includes("repeat(5, minmax(0, 1fr))") &&
       baseCss.includes("body.is-kb-open .tabbar") &&
+      !baseCss.includes('.tabbar[data-tab-page="1"] .tab-btn { animation:') &&
+      baseCss.includes('.tabbar[data-tab-anim="fwd"] .tab-btn') &&
+      baseCss.includes('.tabbar[data-tab-anim="back"] .tab-btn') &&
       mktCss.includes("body.is-kb-open .shell:has(#comm-chat-workspace, #tc-comm-groups, #tc-tg-shell) > .tabbar") &&
       taCss.includes("body.is-kb-open .shell:has(#ta-workspace) > .tabbar") &&
-      taCss.includes("#ta-workspace .ta-ag-composer") &&
+      !taCss.includes("#ta-workspace .ta-ag-composer {") &&
+      taRailCss.includes("#ta-workspace .ta-session-bar-right .ta-res-toggle-btn") &&
+      taRailCss.includes("display: none !important;") &&
       /\.btn-msg\s*\{[^}]*border-radius:\s*999px;/.test(baseCss) &&
       !mktCss.includes(".tc-bar-col.is-active .tc-bar-track::after") &&
       /\.tc-bar-col\.is-active\s*\{[^}]*border-color:\s*var\(--accent\)/.test(mktCss) &&
@@ -7402,9 +7437,17 @@
       globalThis.EGE.tutors.LIST.length === 0 &&
       noDemoMktHtml.includes('id="mkt-prod-empty"') &&
       noDemoMktHtml.includes("Анкет преподавателей пока нет") &&
+      noDemoMktHtml.includes('href="/tutor?auth=register" class="btn soft sm" data-a="auth-register-open" data-role="tutor">Стать репетитором</a>') &&
+      !noDemoMktHtml.includes('data-v="landing">Стать репетитором<') &&
       !noDemoMktHtml.includes("Анна Соколова") &&
       !noDemoMktHtml.includes("2 480"),
-      "expected demoMode=false empty /api/tutors showcase to render #mkt-prod-empty without demo tutors or 2 480 counter"
+      "expected demoMode=false empty /api/tutors showcase to render #mkt-prod-empty with tutor registration CTA without demo tutors or 2 480 counter"
+    );
+    clickAction(envNoDemoEmpty, { a: "auth-register-open", role: "tutor" });
+    await flushMicrotasks(2);
+    assert(
+      globalThis.location.href === "/tutor?auth=register",
+      `expected clicking Стать репетитором from student showcase to redirect to /tutor?auth=register, got ${globalThis.location.href}`
     );
     clickAction(envNoDemoEmpty, { a: "go", v: "landing" });
     await flushMicrotasks(4);
@@ -9967,7 +10010,7 @@
       taModelPopHtml.includes("Orchestrator") &&
       taModelPopHtml.includes("Квота") &&
       !taModelPopHtml.includes('id="ta-thinking-popover"') &&
-      !taModelPopHtml.includes("Усилие") &&
+      !taModelPopHtml.includes("ta-effort-flyout") &&
       !taModelPopHtml.includes("Extra High") &&
       taModelPopHtml.indexOf("GigaChat 3") < taModelPopHtml.indexOf("Gemini 4 Neon"),
       "expected single-card model popover anchored inside .ta-ag-bar with is-pop-enter, GigaChat 3 first, Gemini 4 Neon, Orchestrator, Квота, and NO Усилие for GigaChat 3"
@@ -9998,26 +10041,60 @@
       !envTeacherAgent.elements.get("main").innerHTML.includes('id="ta-usage-popover"'),
       "expected back button to return to model list"
     );
+    assert(
+      taModelPopHtml.includes('class="ta-model-opt-row"') &&
+      taModelPopHtml.includes('data-a="ta-model-effort-open" data-model="gemini4-neon"') &&
+      !taModelPopHtml.includes('data-a="ta-model-effort-open" data-model="gigachat3"') &&
+      !taModelPopHtml.includes("Усилие"),
+      "expected split model row with independent reasoning trigger only on thinking models and zero Усилие"
+    );
     clickAction(envTeacherAgent, { a: "ta-model-pick", model: "gemini4-neon" });
+    await flushMicrotasks(1);
+    const taDirectPickHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      !taDirectPickHtml.includes('id="ta-model-popover"') &&
+      taDirectPickHtml.includes("Gemini 4 Neon"),
+      "expected clicking left part of split row to pick Gemini 4 Neon immediately and close popover"
+    );
+    clickAction(envTeacherAgent, { a: "ta-model-menu-toggle" });
+    await flushMicrotasks(1);
+    clickAction(envTeacherAgent, { a: "ta-model-effort-open", model: "gemini4-neon" });
     await flushMicrotasks(1);
     const taGeminiPopHtml = envTeacherAgent.elements.get("main").innerHTML;
     assert(
+      taGeminiPopHtml.includes('id="ta-model-list-view"') &&
       taGeminiPopHtml.includes('id="ta-thinking-popover"') &&
-      taGeminiPopHtml.includes("Усилие") &&
+      taGeminiPopHtml.includes("ta-effort-flyout") &&
+      !taGeminiPopHtml.includes("ta-effort-flyout-head") &&
+      !taGeminiPopHtml.includes("Рассуждение") &&
       taGeminiPopHtml.includes("Extra High") &&
-      taGeminiPopHtml.includes('data-a="ta-model-back"') &&
-      !taGeminiPopHtml.includes("Thinking effort") &&
-      !taGeminiPopHtml.includes('id="ta-model-list-view"'),
-      "expected selecting Gemini 4 Neon to slide into Усилие view"
+      !taGeminiPopHtml.includes("Усилие") &&
+      !taGeminiPopHtml.includes("Thinking effort"),
+      "expected clicking chevron trigger to open clean headerless level flyout alongside model list"
     );
-    clickAction(envTeacherAgent, { a: "ta-thinking-pick", level: "High" });
+    clickAction(envTeacherAgent, { a: "ta-thinking-pick", model: "gemini4-neon", level: "High" });
     await flushMicrotasks(1);
     const taPickedHtml = envTeacherAgent.elements.get("main").innerHTML;
     assert(
       !taPickedHtml.includes('id="ta-model-popover"') &&
       taPickedHtml.includes("Gemini 4 Neon") &&
       taPickedHtml.includes("High"),
-      "expected model picker to update active model to Gemini 4 Neon · High and close popover"
+      "expected picking reasoning level to update active model to Gemini 4 Neon · High and close popover"
+    );
+    clickAction(envTeacherAgent, { a: "ta-model-menu-toggle" });
+    clickAction(envTeacherAgent, { a: "ta-model-pick", model: "gigachat3" });
+    await flushMicrotasks(1);
+    clickAction(envTeacherAgent, { a: "ta-model-menu-toggle" });
+    clickAction(envTeacherAgent, { a: "ta-model-effort-open", model: "orchestrator" });
+    await flushMicrotasks(1);
+    clickAction(envTeacherAgent, { a: "ta-thinking-pick", model: "orchestrator", level: "Extra High" });
+    await flushMicrotasks(1);
+    const taCrossPickHtml = envTeacherAgent.elements.get("main").innerHTML;
+    assert(
+      !taCrossPickHtml.includes('id="ta-model-popover"') &&
+      taCrossPickHtml.includes("Orchestrator") &&
+      taCrossPickHtml.includes("Extra High"),
+      "expected picking reasoning level on another model in flyout to switch both active model and effort"
     );
     clickAction(envTeacherAgent, { a: "ta-model-menu-toggle" });
     clickAction(envTeacherAgent, { a: "ta-model-pick", model: "gigachat3" });
@@ -10497,6 +10574,65 @@
             genFilesHtml.includes('/api/teacher-agent/files/file-vid1/download'),
             "expected assistant message with generatedFiles to render .ta-gen-files cards for docx/xlsx and inline video player for mp4"
           );
+          const taCore = globalThis.EGE._ta;
+          const prevDocPreviews = stChat.docPreviews;
+          const prevDocLightbox = stChat.docLightbox;
+          stChat.docPreviews = {
+            "pdf:pdf-demo1": {
+              status: "ready",
+              page: 1,
+              collapsed: false,
+              pages: [{ page: 1, url: "/api/teacher-agent/pdfs/pdf-demo1/preview/page-1.png", width: 1323, height: 1871 }]
+            }
+          };
+          stChat.docLightbox = null;
+          const stageHtml = taCore.renderDocPreviewStageHTML({
+            key: "pdf:pdf-demo1",
+            manifestUrl: "/api/teacher-agent/pdfs/pdf-demo1/preview",
+            title: "Сводка",
+            unitLabel: "page",
+            totalHint: 1,
+            downloadUrl: "/api/teacher-agent/pdfs/pdf-demo1/download",
+            filename: "summary.pdf"
+          });
+          assert(
+            stageHtml.includes('class="ta-doc-stage-viewport is-page"') &&
+            stageHtml.includes('data-a="ta-doc-lightbox-open"') &&
+            stageHtml.includes("<span>Увеличить</span>") &&
+            !stageHtml.includes('data-a="ta-doc-page-prev"') &&
+            !stageHtml.includes('data-a="ta-doc-page-next"'),
+            "expected single-page portrait preview to use .is-page viewport, Увеличить button, and omit disabled nav arrows"
+          );
+          clickAction(envTeacherAgent, { a: "ta-doc-lightbox-open", key: "pdf:pdf-demo1", title: "Сводка", unit: "page", dl: "/api/teacher-agent/pdfs/pdf-demo1/download", fname: "summary.pdf" });
+          assert(
+            stChat.docLightbox && stChat.docLightbox.zoomMode === "zoom" && stChat.docLightbox.zoom === 1,
+            "expected opening portrait lightbox to default to 100% zoom mode"
+          );
+          const lbHtml1 = taCore.renderDocLightboxHTML();
+          assert(
+            lbHtml1.includes('data-a="ta-doc-zoom-out"') &&
+            lbHtml1.includes('data-a="ta-doc-zoom-reset"') &&
+            lbHtml1.includes(">100%</button>") &&
+            lbHtml1.includes('data-a="ta-doc-zoom-in"') &&
+            lbHtml1.includes('data-a="ta-doc-zoom-fit"') &&
+            lbHtml1.includes('data-a="ta-doc-zoom-toggle"'),
+            "expected lightbox to render zoom controls (-, 100%, +, fit, image toggle)"
+          );
+          clickAction(envTeacherAgent, { a: "ta-doc-zoom-in" });
+          assert(stChat.docLightbox.zoom === 1.25 && taCore.renderDocLightboxHTML().includes(">125%</button>"), "expected ta-doc-zoom-in to step zoom to 125%");
+          clickAction(envTeacherAgent, { a: "ta-doc-zoom-out" });
+          assert(stChat.docLightbox.zoom === 1 && taCore.renderDocLightboxHTML().includes(">100%</button>"), "expected ta-doc-zoom-out to step zoom back to 100%");
+          clickAction(envTeacherAgent, { a: "ta-doc-zoom-fit" });
+          const lbFitHtml = taCore.renderDocLightboxHTML();
+          assert(stChat.docLightbox.zoomMode === "fit" && lbFitHtml.includes("ta-doc-lightbox-stage is-fit") && lbFitHtml.includes(">Авто</button>"), "expected ta-doc-zoom-fit to switch to fit mode");
+          clickAction(envTeacherAgent, { a: "ta-doc-zoom-toggle" });
+          const lbToggleHtml = taCore.renderDocLightboxHTML();
+          assert(stChat.docLightbox.zoom === 1.5 && lbToggleHtml.includes(">150%</button>") && lbToggleHtml.includes("is-zoomed-in"), "expected ta-doc-zoom-toggle to zoom in to 150%");
+          taApi.onKeyDown({ key: "Escape", preventDefault() {} });
+          assert(stChat.docLightbox === null, "expected Escape in onKeyDown to close docLightbox");
+          stChat.docPreviews = prevDocPreviews;
+          stChat.docLightbox = prevDocLightbox;
+
           stChat.chatMessages = prevChatMsgs;
           stChat.messages = prevChatMsgs;
           envTeacherAgent.elements.get("main").innerHTML = taApi.viewTeacherAgent();
@@ -11069,10 +11205,21 @@
       taPermPopHtml.includes("Default") &&
       taPermPopHtml.includes("Auto") &&
       taPermPopHtml.includes("Turbo") &&
+      taPermPopHtml.includes('data-tool="codeMode"') &&
+      taPermPopHtml.includes("Code Mode (Python)") &&
       taPermPopHtml.includes('data-tool="workflow"') &&
       taPermPopHtml.includes("Пайплайны"),
-      "expected permissions popover with Разрешения title, modes, and workflow toggle"
+      "expected permissions popover with Разрешения title, modes, codeMode, and workflow toggles"
     );
+    clickAction(envTeacherAgent, { a: "ta-work-tool-toggle", tool: "codeMode" });
+    await flushMicrotasks(1);
+    assert(
+      envTeacherAgent.elements.get("main").innerHTML.includes('data-tool="codeMode"') &&
+      envTeacherAgent.elements.get("main").innerHTML.includes('aria-checked="false"'),
+      "expected ta-work-tool-toggle to toggle codeMode off"
+    );
+    clickAction(envTeacherAgent, { a: "ta-work-tool-toggle", tool: "codeMode" });
+    await flushMicrotasks(1);
     clickAction(envTeacherAgent, { a: "ta-work-tool-toggle", tool: "workflow" });
     await flushMicrotasks(1);
     assert(
@@ -15186,6 +15333,8 @@
         admCssText.includes("body[data-admin=\"1\"][data-auth=\"1\"] .main") &&
         admCssText.includes(":root[data-theme=\"dark\"] .adm-auth-shell") &&
         admCssText.includes(".adm-inline-select") &&
+        admCssText.includes(".adm-users-table td select.adm-tbl-select") &&
+        admCssText.includes(".adm-users-table td[colspan]:last-child") &&
         admCssText.includes("background-image: url(\"data:image/svg+xml") &&
         admCssText.includes(".adm-subtabs") &&
         admCssText.includes("flex-wrap: nowrap") &&
@@ -15596,9 +15745,12 @@
       assert(
         taCssTxt.includes("mask-image:") &&
         taCssTxt.includes(".ta-model-badge.is-rec") &&
+        taCssTxt.includes(".ta-model-opt-row") &&
+        taCssTxt.includes(".ta-model-effort-trigger") &&
+        taCssTxt.includes(".ta-effort-flyout") &&
         taSubCssTxt.includes(".ta-model-usage-ico") &&
         taSubCssTxt.includes(".ta-model-sub-act"),
-        "expected model list fade mask, recommended badge, and unified subscription/quota footer styles"
+        "expected model list fade mask, recommended badge, split reasoning flyout, and unified subscription/quota footer styles"
       );
 
       let subStateMode = "ultra";
@@ -15660,12 +15812,16 @@
         opusBtnMatch &&
         opusBtnMatch[0].includes("ta-model-badge is-rec") &&
         opusBtnMatch[0].includes("Рекомендуем") &&
+        ultraPopHtml.includes('data-a="ta-model-effort-open" data-model="claude-opus-5-5"') &&
+        !ultraPopHtml.includes("ta-model-filter-row") &&
+        !ultraPopHtml.includes('id="ta-model-search"') &&
+        !ultraPopHtml.includes("Усилие") &&
         ultraPopHtml.includes("Подписка · Максимум") &&
         ultraPopHtml.includes("Активна до 30.01.2027") &&
         ultraPopHtml.includes('class="ta-model-sub-act"') &&
         ultraPopHtml.includes('class="ta-model-usage-ico"') &&
         !ultraPopHtml.includes('class="ta-model-buy-price"'),
-        "expected ultra model popover to badge Claude Opus 5.5 as Рекомендуем and render unified subscription/quota footer without boxed pill"
+        "expected ultra model popover to badge Claude Opus 5.5 as Рекомендуем, show reasoning trigger without filter/search or Усилие, and render unified subscription/quota footer"
       );
 
       const freePopHtml = await runModelPopoverScenario("free");
@@ -15674,11 +15830,1195 @@
         freeOpusMatch &&
         freeOpusMatch[0].includes("ta-model-badge is-rec") &&
         freeOpusMatch[0].includes("Рекомендуем") &&
+        !freePopHtml.includes('data-a="ta-model-effort-open"') &&
+        !freePopHtml.includes("Усилие") &&
         freePopHtml.includes('class="ta-model-buy-price"') &&
         freePopHtml.includes("от 490 ₽"),
-        "expected free plan model popover to still show Рекомендуем on Claude Opus 5.5 and price pill on Buy Subscription"
+        "expected free plan model popover to still show Рекомендуем on locked Claude Opus 5.5 without reasoning trigger and price pill on Buy Subscription"
       );
       void subStateMode;
+    }
+
+    // БЛОК 45: Защита от бесконечного цикла GET /api/support/messages + ререндеров в «Общении» и стабильный переход на «ИИ»
+    {
+      let supportMsgCalls = 0;
+      let chatsCalls = 0;
+      const envCommLoop = installGlobals({
+        host: { backend: true },
+        hash: "#tutor-comm",
+        fetch: async (url) => {
+          const j = (obj) => ({ ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => obj });
+          if (url === "/api/me") {
+            return j({
+              user: { id: 811, username: "tutor_comm_loop_u", displayName: "Алексей П.", role: "tutor", roles: ["tutor"] },
+              ai: { enabled: true, provider: "mock" },
+              providers: { local: true }
+            });
+          }
+          if (url === "/api/docs") return j({ ok: true, docs: { profile: { name: "Алексей П.", exists: true } } });
+          if (String(url).startsWith("/api/support/messages")) {
+            supportMsgCalls += 1;
+            return j({
+              ok: true,
+              thread: { threadId: "support:vektor", code: "SUP-0004", unreadCount: 0 },
+              messages: [{ id: 1, senderRole: "user", body: "Тест", createdAt: "2026-12-02T08:00:00Z" }]
+            });
+          }
+          if (String(url).startsWith("/api/chats")) {
+            chatsCalls += 1;
+            return j({ ok: true, threads: [] });
+          }
+          if (url === "/api/teacher-agent/state") {
+            return j({
+              ok: true,
+              subscription: { planId: "free", planName: "Бесплатный", status: "free", priceRub: 0 },
+              config: { defaultModelId: "gigachat3", availableModels: [] },
+              chatSessions: [],
+              workSessions: [],
+              workProjects: []
+            });
+          }
+          return j({ ok: true, bookings: [], leads: [], profiles: [], threads: [], notifications: [] });
+        }
+      });
+      loadScripts(dataScripts);
+      vmRun(readFileText("frontend/app.js"), "frontend/app.js");
+      await flushMicrotasks(16);
+      clickAction(envCommLoop, { a: "tc-comm-mode", v: "all" });
+      await flushMicrotasks(16);
+      assert(
+        supportMsgCalls === 1 && chatsCalls === 1,
+        `expected exactly 1 /api/support/messages call and 1 /api/chats call without infinite re-render storm (got support=${supportMsgCalls}, chats=${chatsCalls})`
+      );
+      clickAction(envCommLoop, { a: "go", v: "teacher-agent", fromNav: true });
+      await flushMicrotasks(12);
+      assert(
+        envCommLoop.elements.get("main").innerHTML.includes('id="ta-workspace"'),
+        "expected clicking ИИ after Общение to mount #ta-workspace cleanly"
+      );
+    }
+
+    // БЛОК 46. Независимые параллельные потоки генерации в разных чатах (per-session activeTurns)
+    {
+      let resolveTurn1 = null;
+      let resolveTurn2 = null;
+      const sessionsDb = {
+        "c-1": { id: "c-1", title: "Первый чат", messageCount: 2, updatedAt: "2026-12-02T08:00:00Z" },
+        "c-2": { id: "c-2", title: "Второй чат", messageCount: 2, updatedAt: "2026-12-02T08:01:00Z" }
+      };
+      const msgsDb = {
+        "c-1": [{ id: "m1", role: "user", content: "Старый 1" }, { id: "m2", role: "assistant", content: "Ответ 1" }],
+        "c-2": [{ id: "m3", role: "user", content: "Старый 2" }, { id: "m4", role: "assistant", content: "Ответ 2" }]
+      };
+      const envMulti = installGlobals({
+        host: { backend: true },
+        hash: "#teacher-agent",
+        fetch: async (url, opts) => {
+          const j = (obj) => ({ ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => obj });
+          const u = String(url || "");
+          if (u === "/api/me") {
+            return j({
+              user: { id: 812, username: "tutor_multi_chat", displayName: "Алексей П.", role: "tutor", roles: ["tutor"] },
+              ai: { enabled: true, provider: "mock" },
+              providers: { local: true }
+            });
+          }
+          if (u === "/api/teacher-agent/state") {
+            return j({
+              ok: true,
+              subscription: { planId: "pro", planName: "Про", status: "active", priceRub: 1990 },
+              config: { defaultModelId: "gigachat3", availableModels: [{ id: "gigachat3", name: "GigaChat 3", unlocked: true }] },
+              chatSessions: [sessionsDb["c-1"], sessionsDb["c-2"]],
+              activeChatSessionId: "c-1",
+              activeChatMessages: msgsDb["c-1"],
+              workSessions: [],
+              workProjects: []
+            });
+          }
+          if (u === "/api/teacher-agent/chat-sessions/c-1" && (!opts || opts.method !== "POST")) {
+            return j({ ok: true, session: sessionsDb["c-1"], messages: msgsDb["c-1"] });
+          }
+          if (u === "/api/teacher-agent/chat-sessions/c-2" && (!opts || opts.method !== "POST")) {
+            return j({ ok: true, session: sessionsDb["c-2"], messages: msgsDb["c-2"] });
+          }
+          if (u === "/api/teacher-agent/chat-sessions/c-1/messages" && opts && opts.method === "POST") {
+            return await new Promise((resolve) => {
+              resolveTurn1 = (replyText) => {
+                msgsDb["c-1"].push({ id: "u-c1", role: "user", content: "Вопрос в c-1" });
+                msgsDb["c-1"].push({ id: "a-c1", role: "assistant", content: replyText });
+                resolve(j({ ok: true, reply: replyText, session: sessionsDb["c-1"], messages: msgsDb["c-1"] }));
+              };
+            });
+          }
+          if (u === "/api/teacher-agent/chat-sessions/c-2/messages" && opts && opts.method === "POST") {
+            return await new Promise((resolve) => {
+              resolveTurn2 = (replyText) => {
+                msgsDb["c-2"].push({ id: "u-c2", role: "user", content: "Вопрос в c-2" });
+                msgsDb["c-2"].push({ id: "a-c2", role: "assistant", content: replyText });
+                resolve(j({ ok: true, reply: replyText, session: sessionsDb["c-2"], messages: msgsDb["c-2"] }));
+              };
+            });
+          }
+          return j({ ok: true, bookings: [], leads: [], profiles: [], threads: [], notifications: [] });
+        }
+      });
+      loadScripts(dataScripts);
+      vmRun(readFileText("frontend/app.js"), "frontend/app.js");
+      await flushMicrotasks(20);
+      const stM = globalThis.EGE._ta.state;
+      assert(stM.activeChatSessionId === "c-1", "expected c-1 initially selected");
+
+      // 1. Запускаем ответ в c-1 (без ReadableStream используется POST /messages)
+      globalThis.EGE._ta.sendChat("Вопрос в c-1");
+      await flushMicrotasks(4);
+      assert(
+        typeof resolveTurn1 === "function" &&
+        stM.activeTurns &&
+        stM.activeTurns["chat:c-1"] &&
+        envMulti.elements.get("main").innerHTML.includes('id="ta-stop-btn"'),
+        "expected c-1 turn active with Stop button while viewing c-1"
+      );
+
+      // 2. Переключаемся в c-2 пока c-1 генерирует — c-2 свободен!
+      clickAction(envMulti, { a: "ta-select-session", id: "c-2" });
+      await flushMicrotasks(8);
+      const htmlInC2 = envMulti.elements.get("main").innerHTML;
+      assert(
+        stM.activeChatSessionId === "c-2" &&
+        !htmlInC2.includes('id="ta-stop-btn"') &&
+        !htmlInC2.includes("is-queue-send") &&
+        htmlInC2.includes('aria-label="Отправить"') &&
+        htmlInC2.includes('data-drag-id="c-1"') &&
+        htmlInC2.includes('class="ta-rail-dots-loader"'),
+        "expected switching to c-2 to hide Stop button, keep Send ready, and keep thinking dots on c-1 only"
+      );
+
+      // 3. В c-2 сразу отправляется параллельный запрос (а не попадает в очередь из-за c-1)
+      globalThis.EGE._ta.sendChat("Вопрос в c-2");
+      await flushMicrotasks(4);
+      assert(
+        typeof resolveTurn2 === "function" &&
+        stM.activeTurns["chat:c-1"] &&
+        stM.activeTurns["chat:c-2"] &&
+        (!stM.queuedBySession || !(stM.queuedBySession["chat:c-2"] || []).length),
+        "expected c-2 to send concurrently rather than queuing behind c-1"
+      );
+
+      // 4. Повторная отправка в c-2 во время собственного ответа c-2 уже ставится в очередь c-2
+      globalThis.EGE._ta.sendChat("Очередь внутри c-2");
+      await flushMicrotasks(4);
+      assert(
+        stM.queuedBySession &&
+        Array.isArray(stM.queuedBySession["chat:c-2"]) &&
+        stM.queuedBySession["chat:c-2"].length === 1,
+        "expected second message inside same busy chat c-2 to queue"
+      );
+
+      // 5. Кнопка + Новый чат открывает чистый свободный композер без Stop
+      clickAction(envMulti, { a: "ta-new-session" });
+      await flushMicrotasks(4);
+      const htmlNewBlank = envMulti.elements.get("main").innerHTML;
+      assert(
+        stM.chatNewBlank === true &&
+        !htmlNewBlank.includes('id="ta-stop-btn"') &&
+        !htmlNewBlank.includes("is-queue-send"),
+        "expected + Новый чат to remain clean and not inherit busy state from c-1 or c-2"
+      );
+
+      // Возвращаемся в c-2; c-1 завершается в фоне -> ставится unread dot на c-1, а c-2 не затирается!
+      clickAction(envMulti, { a: "ta-select-session", id: "c-2" });
+      await flushMicrotasks(8);
+      resolveTurn1("Финал для c-1");
+      await flushMicrotasks(12);
+      assert(
+        stM.activeChatSessionId === "c-2" &&
+        !stM.activeTurns["chat:c-1"] &&
+        Boolean(stM.activeTurns["chat:c-2"]) &&
+        Boolean(stM.unreadSessions && stM.unreadSessions["c-1"]) &&
+        !stM.chatMessages.some((m) => String(m.content || "").includes("Финал для c-1")),
+        "expected finishing background c-1 while viewing c-2 to mark c-1 unread without overwriting c-2"
+      );
+
+      // Очистим очередь c-2 перед финализацией c-2, чтобы не зависнуть на незамоканном 3-м запросе, и завершим c-2
+      stM.queuedBySession["chat:c-2"] = [];
+      resolveTurn2("Финал для c-2");
+      await flushMicrotasks(12);
+      assert(
+        !stM.activeTurns["chat:c-2"] &&
+        stM.busy === false &&
+        stM.chatMessages.some((m) => String(m.content || "").includes("Финал для c-2")),
+        "expected finishing c-2 while viewing c-2 to render reply and clear busy state"
+      );
+    }
+
+    // БЛОК 47: Динамический каталог моделей (провайдеры Claude/Gemini/ChatGPT/DeepSeek, поиск, авто-фолбэк, 0 моделей и админ-панель)
+    {
+      const dynamicCatalog10 = [
+        { id: "gigachat3", name: "GigaChat 3", sub: "10B", provider: "gigachat", badge: "Бесплатно", tone: "confirm", hasThinking: false, thinkingLevels: [], locked: false },
+        { id: "claude-opus-4-6", name: "Claude Opus 4.6", sub: "Flagship", provider: "anthropic", badge: "Рекомендуем", recommended: true, tone: "rose", hasThinking: true, thinkingLevels: ["Low", "Medium", "High", "Extra High"], locked: false },
+        { id: "claude-sonnet-4-6", name: "Claude Sonnet 4.6", sub: "Claude", provider: "anthropic", badge: "", tone: "gold", hasThinking: true, thinkingLevels: ["Low", "Medium", "High"], locked: false },
+        { id: "gemini-2.5-pro", name: "Gemini 2.5 Pro", sub: "Gemini", provider: "gemini", badge: "New", tone: "indigo", hasThinking: true, thinkingLevels: ["Low", "Medium", "High"], locked: false },
+        { id: "gemini-2.5-flash", name: "Gemini 2.5 Flash", sub: "Gemini", provider: "gemini", badge: "", tone: "sky", hasThinking: false, thinkingLevels: [], locked: false },
+        { id: "gpt-5", name: "GPT-5", sub: "OpenAI", provider: "openai", badge: "", tone: "accent", hasThinking: true, thinkingLevels: ["Low", "Medium", "High"], locked: false },
+        { id: "gpt-5-mini", name: "GPT-5 Mini", sub: "OpenAI", provider: "openai", badge: "", tone: "accent", hasThinking: false, thinkingLevels: [], locked: false },
+        { id: "o3-pro", name: "o3 Pro", sub: "OpenAI", provider: "openai", badge: "", tone: "pro", hasThinking: true, thinkingLevels: ["Low", "Medium", "High"], locked: false },
+        { id: "deepseek-r1", name: "DeepSeek R1", sub: "DeepSeek", provider: "deepseek", badge: "", tone: "sky", hasThinking: true, thinkingLevels: ["Low", "Medium", "High"], locked: false },
+        { id: "deepseek-chat", name: "DeepSeek V3", sub: "DeepSeek", provider: "deepseek", badge: "", tone: "sky", hasThinking: false, thinkingLevels: [], locked: false }
+      ];
+      let liveModelsMode = "full10";
+      const envDyn = installGlobals({
+        host: { backend: true },
+        hash: "#teacher-agent",
+        fetch: async (url) => {
+          const j = (obj) => ({ ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => obj });
+          const u = String(url || "");
+          if (u === "/api/me") {
+            return j({
+              user: { id: 901, username: "dyn_ui_tutor", displayName: "Динамик", role: "tutor", roles: ["tutor"] },
+              ai: { enabled: true, provider: "mock" },
+              providers: { local: true }
+            });
+          }
+          if (u === "/api/teacher-agent/state") {
+            return j({
+              ok: true,
+              subscription: { planId: "pro", planName: "Про", status: "active", priceRub: 1990 },
+              config: {
+                defaultModelId: "gigachat3",
+                modelsCatalogManaged: true,
+                availableModels: dynamicCatalog10
+              },
+              chatSessions: [{ id: "cd-1", title: "Тест моделей", messageCount: 0, updatedAt: "2026-12-02T10:00:00Z" }],
+              activeChatSessionId: "cd-1",
+              activeChatMessages: [],
+              workSessions: [],
+              workProjects: []
+            });
+          }
+          if (u === "/api/teacher-agent/models") {
+            if (liveModelsMode === "removed_opus") {
+              return j({
+                ok: true,
+                defaultModelId: "gemini-2.5-pro",
+                modelsCatalogManaged: true,
+                availableModels: dynamicCatalog10.filter((m) => m.id !== "claude-opus-4-6")
+              });
+            }
+            if (liveModelsMode === "empty") {
+              return j({
+                ok: true,
+                defaultModelId: "",
+                modelsCatalogManaged: true,
+                availableModels: []
+              });
+            }
+            return j({
+              ok: true,
+              defaultModelId: "gigachat3",
+              modelsCatalogManaged: true,
+              availableModels: dynamicCatalog10
+            });
+          }
+          return j({ ok: true, bookings: [], leads: [], profiles: [], threads: [], notifications: [] });
+        }
+      });
+      loadScripts(dataScripts);
+      vmRun(readFileText("frontend/app.js"), "frontend/app.js");
+      await flushMicrotasks(20);
+      const stDyn = globalThis.EGE._ta.state;
+
+      // Открываем поповер с 10 моделями -> все 10 моделей видны напрямую, без фильтров и строки поиска
+      clickAction(envDyn, { a: "ta-model-menu-toggle" });
+      await flushMicrotasks(8);
+      const pop10Html = envDyn.elements.get("main").innerHTML;
+      assert(
+        !pop10Html.includes("ta-model-filter-row") &&
+        !pop10Html.includes('id="ta-model-search"') &&
+        !pop10Html.includes("Найти модель") &&
+        pop10Html.includes("Claude Opus 4.6") &&
+        pop10Html.includes("Gemini 2.5 Pro") &&
+        pop10Html.includes("GPT-5") &&
+        pop10Html.includes("o3 Pro"),
+        "expected dynamic model popover with 10+ models to show full list directly without provider filter pills or search input"
+      );
+
+      // Выбираем claude-opus-4-6, затем удаляем её на сервере и заново открываем поповер -> авто-фолбэк на gemini-2.5-pro
+      clickAction(envDyn, { a: "ta-model-pick", model: "claude-opus-4-6" });
+      await flushMicrotasks(4);
+      assert(stDyn.selectedModel === "claude-opus-4-6", "expected claude-opus-4-6 to become selectedModel");
+      liveModelsMode = "removed_opus";
+      stDyn.modelsLastFetchedAt = 0;
+      clickAction(envDyn, { a: "ta-model-menu-toggle" });
+      await flushMicrotasks(12);
+      assert(
+        stDyn.selectedModel === "gemini-2.5-pro",
+        `expected removed selected model to auto-fallback to defaultModelId gemini-2.5-pro, got ${stDyn.selectedModel}`
+      );
+
+      // Когда админ отключает ВСЕ модели -> UI показывает заглушку без падения
+      liveModelsMode = "empty";
+      stDyn.modelMenuOpen = false;
+      stDyn.modelsLastFetchedAt = 0;
+      clickAction(envDyn, { a: "ta-model-menu-toggle" });
+      await flushMicrotasks(12);
+      const emptyCatalogHtml = envDyn.elements.get("main").innerHTML;
+      assert(
+        stDyn.selectedModel === "" &&
+        emptyCatalogHtml.includes("Нет активных моделей") &&
+        emptyCatalogHtml.includes('class="ta-model-empty"'),
+        "expected empty managed catalog to render safe empty placeholder with no crash"
+      );
+
+      // Проверяем админ-панель: подвкладка «Каталог моделей» + «Лимиты тарифов» без claude-opus-5-5
+      let upsertCalls = [];
+      let toggleCalls = [];
+      let syncCalls = [];
+      let pricePostUrls = [];
+      const admModelCatalog = [
+        {
+          id: "gigachat3",
+          name: "GigaChat 3",
+          apiModel: "ai-sage/GigaChat3-10B-A1.8B",
+          provider: "gigachat",
+          providerLabel: "GigaChat",
+          tone: "emerald",
+          requiredPlan: "free",
+          thinkingLevels: [],
+          contextWindow: 128000,
+          enabled: true,
+          recommended: false,
+          isDefault: false,
+          builtIn: true,
+          source: "env"
+        },
+        {
+          id: "claude-opus-4-6",
+          name: "Claude Opus 4.6",
+          apiModel: "claude-opus-4-6",
+          provider: "anthropic",
+          providerLabel: "Anthropic (Claude)",
+          tone: "rose",
+          requiredPlan: "pro",
+          thinkingLevels: ["Low", "Medium", "High", "XHigh", "Max"],
+          defaultEffort: "High",
+          contextWindow: 200000,
+          enabled: true,
+          recommended: true,
+          isDefault: true,
+          builtIn: false,
+          source: "admin",
+          channelCount: 0,
+          vaultKeyCount: 0
+        },
+        {
+          id: "anthropic/claude-sonnet-4.6",
+          name: "Claude Sonnet 4.6",
+          apiModel: "anthropic/claude-sonnet-4.6",
+          provider: "anthropic",
+          providerLabel: "Anthropic (Claude)",
+          tone: "amber",
+          requiredPlan: "start",
+          thinkingLevels: ["Low", "Medium", "High", "XHigh"],
+          defaultEffort: "Medium",
+          contextWindow: 200000,
+          enabled: true,
+          recommended: false,
+          isDefault: false,
+          builtIn: false,
+          source: "admin",
+          channelCount: 0,
+          vaultKeyCount: 0
+        }
+      ];
+      const envAdmDyn = installGlobals({
+        host: { backend: true, site: "admin" },
+        fetch: async (url, opts) => {
+          const j = (obj) => ({ ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => obj });
+          const u = String(url || "");
+          if (u === "/api/me") {
+            return j({
+              user: { id: 1, username: "adm", displayName: "Алексей Админ", role: "admin", authProvider: "telegram" },
+              ai: { enabled: true, provider: "mock" },
+              providers: { local: true }
+            });
+          }
+          if (u === "/api/docs") {
+            return j({ docs: {} });
+          }
+          if (u === "/api/admin/auth/status") {
+            return j({ ok: true, authenticated: true, authMode: "admin_session", phone: "+79990001122", user: { id: 1, username: "adm", displayName: "Алексей Админ", role: "admin" } });
+          }
+          if (u === "/api/admin/overview") {
+            return j({ ok: true, kpi: {}, finance: {}, system: {} });
+          }
+          if (u.startsWith("/api/admin/ai-analytics")) {
+            return j({
+              ok: true,
+              window: "24h",
+              modelFilter: "all",
+              usdRubRate: 95,
+              summary: { totalCalls: 0, successCalls: 0, errorCalls: 0, rateLimitedCalls: 0, successRatePct: 100, totalCostUsd: 0, totalCostRub: 0, totalTokens: 0, inputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0, cacheHitPct: 0, avgRpm: 0, peakRpm: 0, avgTpm: 0, avgTokensPerCall: 0 },
+              dailyBurn: { avgDailyCostUsd: 0, avgDailyCostRub: 0, ewmaDailyCostUsd: 0, ewmaDailyCostRub: 0, projectedMonthlyUsd: 0, projectedMonthlyRub: 0, todayCostUsd: 0, todayCostRub: 0, cacheSavedUsd: 0, cacheSavedRub: 0, spanDays: 1, byDay: [] },
+              smartKeyCapacity: {
+                totalKeys: 3,
+                availableKeys: 2,
+                availabilityPct: 66.7,
+                effectiveAvailableKeys: 2,
+                effectiveAvailabilityPct: 66.7,
+                byModel: [{ model: "claude-opus-4-6", availableKeys: 2, totalKeys: 3 }],
+                slots: [],
+                unusedKeys: []
+              },
+              gateway: { enabled: true, newApiOk: true, telemetry: {} },
+              performanceByModel: [],
+              timeSeries: { buckets: [], models: [] },
+              userAnalytics: [],
+              availableModels: ["gigachat3", "claude-opus-4-6", "anthropic/claude-sonnet-4.6"],
+              defaultModelId: "claude-opus-4-6",
+              modelCatalog: admModelCatalog,
+              planLimits: [
+                { planId: "free", name: "Бесплатный", priceFormatted: "0 ₽", quotaMultiplier: "1×", has5hLimit: false, limit5hRub: 0, limit7dRub: 0, isCustom: false, defaults: { limit5hRub: 0, limit7dRub: 0 } },
+                { planId: "start", name: "Старт", priceFormatted: "490 ₽", quotaMultiplier: "1×", has5hLimit: true, limit5hRub: 80, limit7dRub: 460, isCustom: false, defaults: { limit5hRub: 80, limit7dRub: 460 } },
+                { planId: "pro", name: "Про", priceFormatted: "1 990 ₽", quotaMultiplier: "5×", has5hLimit: true, limit5hRub: 400, limit7dRub: 2300, isCustom: false, defaults: { limit5hRub: 400, limit7dRub: 2300 } }
+              ],
+              modelPrices: [
+                { modelId: "gigachat3", name: "GigaChat 3", provider: "GigaChat", requiredPlan: "free", requiredPlanName: "Бесплатный", inputRub: 0, cacheReadRub: 0, outputRub: 0, defaultInputRub: 0, defaultCacheReadRub: 0, defaultOutputRub: 0, isCustom: false },
+                { modelId: "claude-opus-4-6", name: "Claude Opus 4.6", provider: "Anthropic", requiredPlan: "pro", requiredPlanName: "Про", inputRub: 380, cacheReadRub: 19, outputRub: 1900, defaultInputRub: 380, defaultCacheReadRub: 19, defaultOutputRub: 1900, isCustom: false },
+                { modelId: "anthropic/claude-sonnet-4.6", name: "Claude Sonnet 4.6", provider: "Anthropic", requiredPlan: "start", requiredPlanName: "Старт", inputRub: 280, cacheReadRub: 28, outputRub: 1400, defaultInputRub: 280, defaultCacheReadRub: 28, defaultOutputRub: 1400, isCustom: false }
+              ]
+            });
+          }
+          if (u === "/api/admin/ai-models/toggle" && opts && opts.method === "POST") {
+            const payload = JSON.parse(opts.body || "{}");
+            toggleCalls.push(payload);
+            return j({ ok: true, items: admModelCatalog, defaultModelId: "claude-opus-4-6" });
+          }
+          if (u === "/api/admin/ai-models/sync" && opts && opts.method === "POST") {
+            const payload = JSON.parse(opts.body || "{}");
+            syncCalls.push(payload);
+            return j({ ok: true, added: [], items: admModelCatalog, defaultModelId: "claude-opus-4-6" });
+          }
+          if (u === "/api/admin/ai-models" && opts && opts.method === "POST") {
+            const payload = JSON.parse(opts.body || "{}");
+            upsertCalls.push(payload);
+            return j({ ok: true, items: admModelCatalog, defaultModelId: "claude-opus-4-6" });
+          }
+          if (u.startsWith("/api/admin/model-prices/") && opts && opts.method === "POST") {
+            pricePostUrls.push(u);
+            return j({
+              ok: true,
+              items: [
+                { modelId: "gigachat3", name: "GigaChat 3", provider: "GigaChat", requiredPlan: "free", requiredPlanName: "Бесплатный", inputRub: 0, cacheReadRub: 0, outputRub: 0, defaultInputRub: 0, defaultCacheReadRub: 0, defaultOutputRub: 0, isCustom: false },
+                { modelId: "claude-opus-4-6", name: "Claude Opus 4.6", provider: "Anthropic", requiredPlan: "pro", requiredPlanName: "Про", inputRub: 380, cacheReadRub: 19, outputRub: 1900, defaultInputRub: 380, defaultCacheReadRub: 19, defaultOutputRub: 1900, isCustom: false },
+                { modelId: "anthropic/claude-sonnet-4.6", name: "Claude Sonnet 4.6", provider: "Anthropic", requiredPlan: "start", requiredPlanName: "Старт", inputRub: 280, cacheReadRub: 28, outputRub: 1400, defaultInputRub: 280, defaultCacheReadRub: 28, defaultOutputRub: 1400, isCustom: true }
+              ]
+            });
+          }
+          return j({ ok: true, items: [], users: [], requests: [], verifications: [], applications: [], payouts: [], payments: [], refunds: [], threads: [] });
+        }
+      });
+      loadScripts(dataScripts);
+      vmRun(readFileText("frontend/views/admin-ai.js"), "frontend/views/admin-ai.js");
+      vmRun(readFileText("frontend/views/admin.js"), "frontend/views/admin.js");
+      vmRun(readFileText("frontend/app.js"), "frontend/app.js");
+      await flushMicrotasks(20);
+      clickAction(envAdmDyn, { a: "go", v: "admin-ai" });
+      await flushMicrotasks(12);
+      clickAction(envAdmDyn, { a: "adm-subtab", tab: "admin-ai", v: "models" });
+      await flushMicrotasks(8);
+      const admModelsHtml = envAdmDyn.elements.get("main").innerHTML;
+      const toneSelStart = admModelsHtml.indexOf('id="adm-ai-model-tone-sel"');
+      const toneSelHtml = toneSelStart >= 0 ? admModelsHtml.slice(toneSelStart, admModelsHtml.indexOf("</select>", toneSelStart)) : "";
+      assert(
+        admModelsHtml.includes("Каталог моделей") &&
+        admModelsHtml.includes("Добавить модель ИИ") &&
+        admModelsHtml.includes("Claude Opus 4.6") &&
+        admModelsHtml.includes("2/3 кл.") &&
+        toneSelHtml.includes('value="amber"') &&
+        !toneSelHtml.includes('value="gold"') &&
+        !toneSelHtml.includes('value="indigo"') &&
+        admModelsHtml.includes('data-a="adm-ai-model-delete" data-id="claude-opus-4-6">Удалить</button>') &&
+        admModelsHtml.includes('data-a="adm-ai-model-delete" data-id="gigachat3">Скрыть</button>'),
+        "expected Admin AI Models subtab to render dynamic catalog table, key counts (2/3 кл.), valid backend tone options, Удалить/Скрыть buttons"
+      );
+
+      // Проверяем кнопки toggle и sync в каталоге моделей
+      clickAction(envAdmDyn, { a: "adm-ai-model-toggle", id: "claude-opus-4-6", enabled: "0" });
+      await flushMicrotasks(6);
+      assert(
+        toggleCalls.length === 1 &&
+        toggleCalls[0].modelId === "claude-opus-4-6" &&
+        toggleCalls[0].enabled === false,
+        "expected adm-ai-model-toggle to send flat { modelId, enabled } payload: got " + JSON.stringify(toggleCalls)
+      );
+      clickAction(envAdmDyn, { a: "adm-ai-models-sync" });
+      await flushMicrotasks(6);
+      assert(
+        syncCalls.length === 1 && syncCalls[0].disableMissing === false,
+        "expected adm-ai-models-sync to send disableMissing: false: got " + JSON.stringify(syncCalls)
+      );
+      globalThis.EGE.views.admin.handleChange({ value: "start", dataset: { admChange: "ai-model-plan", id: "claude-opus-4-6" } });
+      await flushMicrotasks(6);
+      assert(
+        upsertCalls.some((c) => c.modelId === "claude-opus-4-6" && c.requiredPlan === "start") &&
+        envAdmDyn.elements.get("toast").textContent.includes("Тариф модели"),
+        "expected inline ai-model-plan select change to update model and show toast"
+      );
+
+      // Проверяем живой поиск в каталоге админки (не стирает фокус, обновляет #adm-ai-models-tbody)
+      const admTbody = { innerHTML: "" };
+      envAdmDyn.elements.set("adm-ai-models-tbody", admTbody);
+      globalThis.EGE.views.admin.handleInput({ value: "opus 4.6", dataset: { admInput: "ai-models-search" } });
+      assert(
+        admTbody.innerHTML.includes("Claude Opus 4.6") &&
+        !admTbody.innerHTML.includes("gigachat3"),
+        "expected Admin Models live search to filter #adm-ai-models-tbody in place"
+      );
+
+      // Проверяем сохранение прайса модели со слэшем (не экранирует '/' в %2F и не ломается на регистре)
+      clickAction(envAdmDyn, { a: "adm-subtab", tab: "admin-ai", v: "limits" });
+      await flushMicrotasks(6);
+      clickAction(envAdmDyn, { a: "adm-ai-model-price-save", id: "Anthropic/Claude-Sonnet-4.6" });
+      await flushMicrotasks(6);
+      assert(
+        pricePostUrls.includes("/api/admin/model-prices/anthropic/claude-sonnet-4.6"),
+        "expected model price save for slashed/mixed-case modelId to hit unescaped path: got " + JSON.stringify(pricePostUrls)
+      );
+      const admLimitsDynHtml = envAdmDyn.elements.get("main").innerHTML;
+      assert(
+        admLimitsDynHtml.includes("Ориентир: Claude Opus 4.6") &&
+        !admLimitsDynHtml.includes("Claude Opus 5.5") &&
+        !admLimitsDynHtml.includes("Opus 5.5"),
+        "expected Admin Limits subtab to adapt benchmark formula cleanly when claude-opus-5-5 is absent"
+      );
+    }
+
+    // БЛОК 47b: Админ-панель — перезагрузка глубоких хэшей, корректный маппинг заявок/споров/НПД/бэкапов/ЮKassa и фильтр заявок
+    {
+      const fetchedAdmUrls = [];
+      const envAdmDeep = installGlobals({
+        host: { backend: true, site: "admin" },
+        hash: "#admin-ai",
+        fetch: async (url) => {
+          const j = (obj) => ({ ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => obj });
+          const u = String(url || "");
+          fetchedAdmUrls.push(u);
+          if (u === "/api/me") {
+            return j({
+              user: { id: 1, username: "adm", displayName: "Алексей Админ", role: "admin", authProvider: "telegram" },
+              ai: { enabled: true, provider: "mock" },
+              providers: { local: true }
+            });
+          }
+          if (u === "/api/docs") return j({ docs: {} });
+          if (u === "/api/admin/auth/status") {
+            return j({ ok: true, authenticated: true, authMode: "admin_session", phone: "+79990001122", user: { id: 1, username: "adm", displayName: "Алексей Админ", role: "admin" } });
+          }
+          if (u === "/api/admin/overview") return j({ ok: true, kpi: {}, finance: {}, system: {} });
+          if (u.startsWith("/api/admin/ai-analytics")) {
+            return j({
+              ok: true,
+              window: "24h",
+              modelFilter: "all",
+              usdRubRate: 95,
+              summary: { totalCalls: 1, successCalls: 1, errorCalls: 0, rateLimitedCalls: 0, successRatePct: 100, totalCostUsd: 0.01, totalCostRub: 1, totalTokens: 100, inputTokens: 80, outputTokens: 20 },
+              dailyBurn: { avgDailyCostUsd: 0.01, avgDailyCostRub: 1, ewmaDailyCostUsd: 0.01, ewmaDailyCostRub: 1, projectedMonthlyUsd: 0.3, projectedMonthlyRub: 30, todayCostUsd: 0.01, todayCostRub: 1, cacheSavedUsd: 0, cacheSavedRub: 0, spanDays: 1 },
+              smartKeyCapacity: { totalKeys: 1, availableKeys: 1, availabilityPct: 100, effectiveAvailableKeys: 1, effectiveAvailabilityPct: 100, byModel: [], slots: [], unusedKeys: [] },
+              gateway: { enabled: true, newApiOk: true, telemetry: {} },
+              performanceByModel: [],
+              timeSeries: { buckets: [], models: [] },
+              userAnalytics: [],
+              availableModels: [],
+              modelCatalog: [],
+              planLimits: [],
+              modelPrices: []
+            });
+          }
+          if (u.startsWith("/api/admin/disputes")) {
+            return j({ ok: true, disputes: [{ id: "dsp-1", bookingId: "req-1", studentName: "Олег", tutorId: "t1", tutorName: "Иван Петров", reason: "first_lesson_guarantee", comment: "Преподаватель опоздал", amountRub: 2400, status: "open", createdAt: "2026-12-02T10:00:00Z" }] });
+          }
+          if (u.startsWith("/api/admin/requests")) {
+            return j({ ok: true, requests: [{ id: "req-1", studentName: "Олег", tutorId: "t1", tutorName: "Иван Петров", subject: "Математика", slotDate: "2026-12-08", hourSlot: "17:00", finalPriceRub: 2400, status: "accepted", escrowStatus: "held" }] });
+          }
+          if (u.startsWith("/api/admin/npd-receipts")) {
+            return j({ ok: true, receipts: [{ id: "1", payoutId: "pay-1", tutorId: "t1", tutorName: "Иван Петров", tutorInn: "770011223344", status: "registered", receiptUuid: "rcpt-42", receiptUrl: "https://lknpd.nalog.ru/rcpt-42", amountRub: 1800, errorMessage: "", createdAt: "2026-12-02T12:00:00Z" }] });
+          }
+          if (u === "/api/admin/ops") {
+            return j({
+              ok: true,
+              payments: { provider: "yookassa", yookassaConfigured: true, tbankConfigured: false, pallyConfigured: false },
+              monitoring: { total5xx: 0, alertsSent: 0, sentryEnabled: false },
+              security: { rateLimiterStore: "postgres", otpStore: "postgres" },
+              otpDelivery: { telegramGatewayConfigured: false },
+              backups: {
+                enabled: true,
+                backupEngine: "rustic",
+                lastBackupAt: "2026-12-03T01:00:00Z",
+                filesCount: 2,
+                recentFiles: [{ file: "bkp-1.tar.zst", sizeBytes: 4096, createdAt: "2026-12-03T01:00:00Z" }]
+              }
+            });
+          }
+          if (u === "/api/admin/scheduler") {
+            return j({ ok: true, enabled: true, running: true, ticksTotal: 5, intervalSec: 60 });
+          }
+          if (u === "/api/admin/backups/snapshots") {
+            return j({ ok: true, snapshots: [] });
+          }
+          return j({ ok: true, items: [], users: [], verifications: [], applications: [], payouts: [], payments: [], refunds: [], threads: [] });
+        }
+      });
+      loadScripts(dataScripts);
+      vmRun(readFileText("frontend/views/admin-ai.js"), "frontend/views/admin-ai.js");
+      vmRun(readFileText("frontend/views/admin.js"), "frontend/views/admin.js");
+      vmRun(readFileText("frontend/app.js"), "frontend/app.js");
+      await flushMicrotasks(20);
+      assert(
+        fetchedAdmUrls.some((u) => u.startsWith("/api/admin/ai-analytics")) &&
+        envAdmDeep.elements.get("main").innerHTML.includes("Аналитика ИИ и API-ключи"),
+        "expected reloading /admin#admin-ai to automatically fetch /api/admin/ai-analytics without clicking Обновить"
+      );
+
+      clickAction(envAdmDeep, { a: "go", v: "admin-disputes" });
+      await flushMicrotasks(8);
+      assert(
+        envAdmDeep.elements.get("main").innerHTML.includes("Преподаватель опоздал"),
+        "expected admin disputes card to render d.comment"
+      );
+      clickAction(envAdmDeep, { a: "adm-subtab", tab: "admin-disputes", v: "requests" });
+      await flushMicrotasks(8);
+      const admReqHtml = envAdmDeep.elements.get("main").innerHTML;
+      assert(
+        admReqHtml.includes("2026-12-08 17:00") && /2[\s\u00a0\u202f]?400/.test(admReqHtml),
+        "expected admin requests journal to render slotDate, hourSlot, and finalPriceRub"
+      );
+
+      clickAction(envAdmDeep, { a: "go", v: "admin-finance" });
+      await flushMicrotasks(6);
+      clickAction(envAdmDeep, { a: "adm-subtab", tab: "admin-finance", v: "npd" });
+      await flushMicrotasks(8);
+      const admNpdHtml = envAdmDeep.elements.get("main").innerHTML;
+      assert(
+        admNpdHtml.includes("registered") &&
+        admNpdHtml.includes("rcpt-42") &&
+        admNpdHtml.includes("https://lknpd.nalog.ru/rcpt-42"),
+        "expected admin npd subtab to render backend status, receiptUuid, and receiptUrl fields"
+      );
+
+      clickAction(envAdmDeep, { a: "go", v: "admin-system" });
+      await flushMicrotasks(8);
+      assert(
+        envAdmDeep.elements.get("main").innerHTML.includes("ЮKassa") &&
+        envAdmDeep.elements.get("main").innerHTML.includes("Настроена"),
+        "expected admin system ops card to recognize yookassaConfigured=true"
+      );
+      clickAction(envAdmDeep, { a: "adm-subtab", tab: "admin-system", v: "scheduler" });
+      await flushMicrotasks(8);
+      const admSchedHtml = envAdmDeep.elements.get("main").innerHTML;
+      assert(
+        admSchedHtml.includes("2026-12-03 01:00") && admSchedHtml.includes("bkp-1.tar.zst"),
+        "expected admin scheduler subtab to render lastBackupAt and recentFiles fallback"
+      );
+
+      clickAction(envAdmDeep, { a: "go", v: "admin-users" });
+      await flushMicrotasks(8);
+      clickAction(envAdmDeep, { a: "adm-subtab", tab: "admin-users", v: "applications" });
+      await flushMicrotasks(8);
+      clickAction(envAdmDeep, { a: "adm-filter", key: "appStatus", v: "approved" });
+      await flushMicrotasks(8);
+      assert(
+        fetchedAdmUrls.some((u) => u.includes("/api/admin/tutor-applications") && u.includes("status=approved")),
+        "expected changing appStatus filter to re-fetch /api/admin/tutor-applications?status=approved"
+      );
+    }
+
+    // БЛОК 48: Плавное затухание нижнего края ленты чата и кнопка прокрутки вниз (#ta-scroll-down-btn)
+    {
+      const taCssText = readFileText("frontend/styles/teacher-agent.css");
+      assert(
+        taCssText.includes(".ta-chat-log.has-bottom-fade") &&
+        taCssText.includes("mask-image:") &&
+        taCssText.includes(".ta-scroll-down-btn") &&
+        taCssText.includes(".ta-scroll-down-btn.is-visible") &&
+        taCssText.includes(".ta-scroll-down-btn.is-tap-pulse") &&
+        taCssText.includes("margin-inline: auto;") &&
+        !taCssText.includes("translate(-50%") &&
+        taCssText.includes(':root[data-theme="dark"] .ta-scroll-down-btn'),
+        "expected teacher-agent.css to define smooth bottom fade mask and centered circular scroll-down button without horizontal jump"
+      );
+      const envScrollUi = installGlobals({
+        host: { backend: true },
+        hash: "#teacher-agent",
+        fetch: async (url) => {
+          const j = (obj) => ({ ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => obj });
+          if (url === "/api/me") {
+            return j({
+              user: { id: 902, username: "scroll_tutor", displayName: "Скролл", role: "tutor", roles: ["tutor"] },
+              ai: { enabled: true, provider: "mock" },
+              providers: { local: true }
+            });
+          }
+          if (url === "/api/teacher-agent/state") {
+            return j({
+              ok: true,
+              config: { defaultModelId: "gigachat3", availableModels: [{ id: "gigachat3", name: "GigaChat 3", locked: false }] },
+              chatSessions: [],
+              workSessions: [],
+              workProjects: []
+            });
+          }
+          return j({ ok: true, bookings: [], leads: [], profiles: [], threads: [], notifications: [] });
+        }
+      });
+      loadScripts(dataScripts);
+      vmRun(readFileText("frontend/app.js"), "frontend/app.js");
+      await flushMicrotasks(12);
+      const wsHtml = envScrollUi.elements.get("main").innerHTML;
+      assert(
+        wsHtml.includes('id="ta-scroll-down-btn"') &&
+        wsHtml.includes('data-a="ta-scroll-bottom"'),
+        "expected composer wrap to render #ta-scroll-down-btn with ta-scroll-bottom action"
+      );
+
+      const mkClassList = () => {
+        const set = new Set();
+        return {
+          add: (c) => set.add(c),
+          remove: (c) => set.delete(c),
+          contains: (c) => set.has(c),
+          toggle: (c, force) => {
+            if (force === true) { set.add(c); return true; }
+            if (force === false) { set.delete(c); return false; }
+            if (set.has(c)) { set.delete(c); return false; }
+            set.add(c);
+            return true;
+          }
+        };
+      };
+      const mockLog = { scrollHeight: 1200, clientHeight: 400, scrollTop: 200, classList: mkClassList() };
+      const mockBtn = { attrs: {}, tabIndex: -1, classList: mkClassList(), setAttribute(k, v) { this.attrs[k] = String(v); } };
+      envScrollUi.elements.set("ta-chat-log", mockLog);
+      envScrollUi.elements.set("ta-scroll-down-btn", mockBtn);
+
+      globalThis.EGE._ta.syncChatScrollUi(mockLog);
+      assert(
+        mockLog.classList.contains("has-bottom-fade") &&
+        mockBtn.classList.contains("is-visible") &&
+        mockBtn.attrs["aria-hidden"] === "false" &&
+        mockBtn.tabIndex === 0,
+        "expected syncChatScrollUi to enable bottom fade and show scroll-down button when scrolled up"
+      );
+
+      clickAction(envScrollUi, { a: "ta-scroll-bottom" });
+      await flushMicrotasks(2);
+      assert(
+        mockLog.scrollTop === 1200 &&
+        !mockLog.classList.contains("has-bottom-fade") &&
+        !mockBtn.classList.contains("is-visible") &&
+        mockBtn.attrs["aria-hidden"] === "true" &&
+        mockBtn.tabIndex === -1,
+        "expected clicking ta-scroll-bottom to scroll to bottom and clear fade/button"
+      );
+    }
+
+    // БЛОК 49: Привязка Google и GitHub в профилях преподавателя и ученика (OAuth next, fallback и Enter/Escape)
+    {
+      const tutorOAuthEnv = installGlobals({
+        host: { backend: true, demoMode: false, site: "tutor" },
+        pathname: "/tutor",
+        fetch: async (url) => {
+          const j = (obj) => ({ ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => obj });
+          if (url === "/api/me") {
+            return j({
+              user: {
+                id: 701,
+                username: "tut_oauth",
+                displayName: "Елена Орлова",
+                authProvider: "phone",
+                role: "tutor",
+                roles: ["tutor"],
+                linkedProviders: {
+                  local: { connected: false },
+                  phone: { connected: true },
+                  google: { connected: false, email: "" },
+                  github: { connected: false, email: "", username: "" },
+                  telegram: { connected: false, username: "", botLinked: false }
+                }
+              },
+              providers: { local: true, phone: true, google: true, github: true, telegram: true }
+            });
+          }
+          if (url === "/api/docs") {
+            return j({ docs: { profile: { name: "Елена Орлова", role: "tutor", workspaceMode: "tutor", contactVerified: true, phone: "+79142100571" } } });
+          }
+          if (url.startsWith("/api/tutor/summary")) return j({ ok: true, profiles: [] });
+          if (url.startsWith("/api/tutor/profiles")) return j({ ok: true, profiles: [] });
+          if (url.startsWith("/api/bookings")) return j({ ok: true, bookings: [] });
+          if (url.startsWith("/api/leads")) return j({ ok: true, leads: [] });
+          if (url.startsWith("/api/tutors")) return j({ ok: true, tutors: [] });
+          if (url.startsWith("/api/market/state")) return j({ ok: true, wallet: { balanceRub: 0 }, bookings: [], notifications: [] });
+          if (url.startsWith("/api/chats")) return j({ ok: true, chats: [], unreadTotal: 0 });
+          if (url === "/api/telegram/status") return j({ ok: true, linked: false, binding: null });
+          return j({ ok: true });
+        }
+      });
+      loadScripts(dataScripts);
+      vmRun(readFileText("frontend/app.js"), "frontend/app.js");
+      await flushMicrotasks(12);
+      clickAction(tutorOAuthEnv, { a: "go", v: "tutor-profile" });
+      await flushMicrotasks(4);
+      const oauthProfHtml = tutorOAuthEnv.elements.get("main").innerHTML;
+      assert(
+        oauthProfHtml.includes('href="/api/auth/google/start?mode=link&role=tutor&next=%2Ftutor%23tutor-profile"') &&
+        oauthProfHtml.includes('href="/api/auth/github/start?mode=link&scope=repo&role=tutor&next=%2Ftutor%23tutor-profile"'),
+        "expected tutor profile OAuth links to return to #tutor-profile"
+      );
+
+      let tutorAccountPutCount = 0;
+      const docPatched = [];
+      const tutorManualEnv = installGlobals({
+        host: { backend: true, demoMode: false, site: "tutor" },
+        pathname: "/tutor",
+        fetch: async (url, init) => {
+          const j = (obj) => ({ ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => obj });
+          if (url === "/api/me") {
+            return j({
+              user: {
+                id: 702,
+                username: "tut_local",
+                displayName: "Елена Орлова",
+                authProvider: "phone",
+                role: "tutor",
+                roles: ["tutor"],
+                linkedProviders: {
+                  local: { connected: false },
+                  phone: { connected: true },
+                  google: { connected: false, email: "" },
+                  github: { connected: false, email: "", username: "" },
+                  telegram: { connected: false, username: "", botLinked: false }
+                }
+              },
+              providers: { local: false, phone: true, google: false, github: false, telegram: true }
+            });
+          }
+          if (url === "/api/docs") {
+            return j({
+              docs: {
+                profile: {
+                  name: "Елена Орлова",
+                  role: "tutor",
+                  workspaceMode: "tutor",
+                  contactVerified: true,
+                  phone: "+79142100572",
+                  linkedGoogle: { connected: true, email: "from.doc@gmail.com" }
+                }
+              }
+            });
+          }
+          if (url.startsWith("/api/docs/profile")) {
+            docPatched.push(JSON.parse((init && init.body) || "{}"));
+            return j({ ok: true });
+          }
+          if (url === "/api/tutor/account") {
+            tutorAccountPutCount += 1;
+            return j({ ok: true, account: { name: "Елена Орлова" }, profiles: [] });
+          }
+          if (url.startsWith("/api/tutor/summary")) return j({ ok: true, profiles: [] });
+          if (url.startsWith("/api/tutor/profiles")) return j({ ok: true, profiles: [] });
+          if (url.startsWith("/api/bookings")) return j({ ok: true, bookings: [] });
+          if (url.startsWith("/api/leads")) return j({ ok: true, leads: [] });
+          if (url.startsWith("/api/tutors")) return j({ ok: true, tutors: [] });
+          if (url.startsWith("/api/market/state")) return j({ ok: true, wallet: { balanceRub: 0 }, bookings: [], notifications: [] });
+          if (url.startsWith("/api/chats")) return j({ ok: true, chats: [], unreadTotal: 0 });
+          if (url === "/api/telegram/status") return j({ ok: true, linked: false, binding: null });
+          return j({ ok: true });
+        }
+      });
+      loadScripts(dataScripts);
+      vmRun(readFileText("frontend/app.js"), "frontend/app.js");
+      await flushMicrotasks(12);
+      clickAction(tutorManualEnv, { a: "go", v: "tutor-profile" });
+      await flushMicrotasks(4);
+      const hydratedTutorHtml = tutorManualEnv.elements.get("main").innerHTML;
+      assert(
+        hydratedTutorHtml.includes("from.doc@gmail.com") &&
+        hydratedTutorHtml.includes('data-a="tc-messenger-unlink" data-ch="google"'),
+        "expected tutor profile to render manual linkedGoogle hydrated from docs.profile"
+      );
+
+      clickAction(tutorManualEnv, { a: "tc-messenger-unlink", ch: "google" });
+      await flushMicrotasks(3);
+      assert(
+        !tutorManualEnv.elements.get("main").innerHTML.includes("from.doc@gmail.com") &&
+        tutorAccountPutCount === 0,
+        "expected unlinking manual Google to clear badge without calling /api/tutor/account"
+      );
+
+      clickAction(tutorManualEnv, { a: "tc-messenger-open", ch: "google" });
+      await flushMicrotasks(2);
+      const inlineGoogleHtml = tutorManualEnv.elements.get("main").innerHTML;
+      assert(
+        inlineGoogleHtml.includes('id="tc-hh-google"') &&
+        inlineGoogleHtml.includes("Google OAuth не настроен на этом сервере"),
+        "expected tutor inline Google form to show local server OAuth hint"
+      );
+
+      tutorManualEnv.emitDoc("input", { target: { id: "tc-hh-google", value: "new.tutor@gmail.com", dataset: { tc: "google" } } });
+      tutorManualEnv.emitDoc("keydown", { target: { id: "tc-hh-google" }, key: "Enter", preventDefault() {} });
+      await flushMicrotasks(3);
+      const relinkedTutorHtml = tutorManualEnv.elements.get("main").innerHTML;
+      assert(
+        relinkedTutorHtml.includes("new.tutor@gmail.com") &&
+        relinkedTutorHtml.includes("Привязан ✓") &&
+        tutorAccountPutCount === 0,
+        "expected Enter in #tc-hh-google to link manual Google email cleanly"
+      );
+
+      clickAction(tutorManualEnv, { a: "go", v: "profile" });
+      await flushMicrotasks(3);
+      clickAction(tutorManualEnv, { a: "pf-link-github" });
+      await flushMicrotasks(2);
+      assert(
+        tutorManualEnv.elements.get("main").innerHTML.includes('id="pf-link-github-inp"') &&
+        tutorManualEnv.elements.get("main").innerHTML.includes("GitHub OAuth не настроен на этом сервере"),
+        "expected student profile GitHub inline box to show OAuth hint"
+      );
+      tutorManualEnv.emitDoc("input", { target: { id: "pf-link-github-inp", value: "https://github.com/octocat-tutor", dataset: { d: "pf.linkGithub" } } });
+      tutorManualEnv.emitDoc("keydown", { target: { id: "pf-link-github-inp" }, key: "Enter", preventDefault() {} });
+      await flushMicrotasks(3);
+      const stuGithubHtml = tutorManualEnv.elements.get("main").innerHTML;
+      assert(
+        stuGithubHtml.includes("@octocat-tutor") &&
+        stuGithubHtml.includes("Привязан ✓") &&
+        EGE._tutorCab.tState().account.github === "octocat-tutor",
+        "expected Enter in #pf-link-github-inp to link GitHub and mirror to tutor account"
+      );
+    }
+
+    // БЛОК 50: UX/UI-регрессии (z-index оверлеев, ось X графиков ИИ, dark mode превью, voice-mirror + iOS 16px, Escape/Enter, токены и классы)
+    {
+      const baseCss = readFileText("ux-ui/styles/base.css");
+      const mktCssFront = readFileText("frontend/styles/marketplace.css");
+      const mktCssUx = readFileText("ux-ui/styles/marketplace.css");
+      const taCss = readFileText("frontend/styles/teacher-agent.css");
+      const taCardsCss = readFileText("frontend/styles/teacher-agent-cards.css");
+      const admCss = readFileText("frontend/styles/admin.css");
+      const cbJs = readFileText("frontend/views/course-builder.js");
+
+      assert(
+        /\.toast\s*\{[^}]*z-index:\s*1400\b/.test(baseCss) &&
+        /\.modal-back\s*\{[^}]*z-index:\s*200\b/.test(baseCss) &&
+        baseCss.includes(".auth-err {") &&
+        /@media\s*\(max-width:\s*899px\)\s*\{\s*\.modal-card textarea\s*\{\s*font-size:\s*16px;\s*\}/.test(baseCss),
+        "expected base.css to elevate .toast (1400) & .modal-back (200), style .auth-err, and set 16px mobile textarea"
+      );
+
+      for (const [cssName, cssSrc] of [["frontend/styles/marketplace.css", mktCssFront], ["ux-ui/styles/marketplace.css", mktCssUx]]) {
+        assert(
+          !cssSrc.includes("var(--ink2)") &&
+          cssSrc.includes(".mkt-subj-empty {") &&
+          /\.tc-gcal-shell\.is-mode-week\s*\{[^}]*isolation:\s*isolate;/.test(cssSrc) &&
+          cssSrc.includes(".mc-input,") &&
+          cssSrc.includes(".mc-search-inp,") &&
+          cssSrc.includes("font-size: 16px;"),
+          `expected ${cssName} to fix --ink2 -> --ink-2, style .mkt-subj-empty, isolate gcal shell, and enforce 16px mobile inputs`
+        );
+      }
+
+      const mirrorBlockMatch = /\.ta-input-mirror\s*\{([^}]+)\}/.exec(taCss);
+      assert(
+        mirrorBlockMatch &&
+        mirrorBlockMatch[1].includes("padding: 2px 4px 2px;") &&
+        mirrorBlockMatch[1].includes("font-size: 15px;") &&
+        mirrorBlockMatch[1].includes("line-height: 1.46;") &&
+        /#ta-workspace \.ta-ag-input,\s*#ta-workspace \.ta-input-mirror\s*\{\s*font-size:\s*16px;\s*\}/.test(taCss),
+        "expected teacher-agent.css .ta-input-mirror to match .ta-ag-input and enforce 16px on mobile"
+      );
+
+      assert(
+        taCardsCss.includes(':root[data-theme="dark"] .ta-doc-toggle-btn.is-zoom') &&
+        taCardsCss.includes(':root[data-theme="dark"] .ta-doc-zoom-fit-btn.is-active'),
+        "expected teacher-agent-cards.css to keep dark-mode specificity for .is-zoom and .is-active"
+      );
+
+      assert(
+        admCss.includes(".adm-status {") &&
+        admCss.includes(".adm-status.is-ok") &&
+        admCss.includes(".adm-status.is-warn"),
+        "expected admin.css to style .adm-status gateway banner pills"
+      );
+
+      assert(
+        !cbJs.includes("cb-mat-upload-progress") &&
+        !cbJs.includes('mkt-subj-group"') &&
+        !cbJs.includes("mkt-subj-group-title"),
+        "expected course-builder.js to use canonical .cb-mat-upload-prog and .mkt-subj-cat classes"
+      );
+
+      const hours = ["16:00", "17:00", "18:00", "19:00", "20:00", "21:00", "22:00", "23:00", "00:00", "01:00", "02:00", "03:00", "04:00", "05:00", "06:00", "07:00", "08:00", "09:00", "10:00", "11:00", "12:00", "13:00"];
+      const buckets24 = [{ label: "12-01 15:00", totalCalls: 0, totalCostRub: 0, totalCostUsd: 0, totalTokens: 0, byModel: {} }]
+        .concat(hours.map((lbl, idx) => ({
+          label: lbl,
+          totalCalls: idx === 10 ? 1 : 0,
+          totalCostRub: idx === 10 ? 15 : 0,
+          totalCostUsd: idx === 10 ? 0.16 : 0,
+          totalTokens: idx === 10 ? 1200 : 0,
+          byModel: idx === 10 ? { "claude-fable-5-2": { calls: 1, costRub: 15, costUsd: 0.16, tokens: 1200 } } : {}
+        })))
+        .concat([{ label: "12-02 14:00", totalCalls: 0, totalCostRub: 0, totalCostUsd: 0, totalTokens: 0, byModel: {} }]);
+
+      const envUxAdm = installGlobals({
+        host: { backend: true, site: "admin" },
+        hash: "#admin-ai",
+        fetch: async (url) => {
+          const j = (obj) => ({ ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => obj });
+          const u = String(url || "");
+          if (u === "/api/me") return j({ user: { id: 1, username: "adm", displayName: "Админ", role: "admin" }, providers: { local: true } });
+          if (u === "/api/docs") return j({ docs: {} });
+          if (u === "/api/admin/auth/status") return j({ ok: true, authenticated: true, user: { id: 1, role: "admin" } });
+          if (u.startsWith("/api/admin/ai-analytics")) {
+            return j({
+              ok: true,
+              window: "24h",
+              modelFilter: "all",
+              usdRubRate: 95,
+              summary: { totalCalls: 1, successCalls: 1, errorCalls: 0, rateLimitedCalls: 0, successRatePct: 100, totalCostUsd: 0.16, totalCostRub: 15, totalTokens: 1200, inputTokens: 800, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 400, cacheHitPct: 0, avgRpm: 0, peakRpm: 1, avgTpm: 50, avgTokensPerCall: 1200 },
+              dailyBurn: { avgDailyCostUsd: 0.16, avgDailyCostRub: 15, ewmaDailyCostUsd: 0.16, ewmaDailyCostRub: 15, projectedMonthlyUsd: 4.8, projectedMonthlyRub: 450, todayCostUsd: 0.16, todayCostRub: 15, cacheSavedUsd: 0, cacheSavedRub: 0, spanDays: 1, byDay: [] },
+              smartKeyCapacity: { totalKeys: 1, availableKeys: 1, availabilityPct: 100, effectiveAvailableKeys: 1, effectiveAvailabilityPct: 100, byModel: [], slots: [], unusedKeys: [] },
+              gateway: { enabled: true, newApiOk: true, telemetry: {} },
+              performanceByModel: [{ model: "claude-fable-5-2", calls: 1, costRub: 15, costUsd: 0.16, tokens: 1200 }],
+              timeSeries: { buckets: buckets24, models: [{ id: "claude-fable-5-2", color: "#16a34a" }] },
+              userAnalytics: [],
+              availableModels: ["claude-fable-5-2"],
+              modelCatalog: [],
+              planLimits: [],
+              modelPrices: []
+            });
+          }
+          return j({ ok: true, items: [], users: [], requests: [], verifications: [], applications: [], payouts: [], payments: [], refunds: [], threads: [] });
+        }
+      });
+      loadScripts(dataScripts);
+      vmRun(readFileText("frontend/views/admin-ai.js"), "frontend/views/admin-ai.js");
+      vmRun(readFileText("frontend/views/admin.js"), "frontend/views/admin.js");
+      vmRun(readFileText("frontend/app.js"), "frontend/app.js");
+      await flushMicrotasks(20);
+
+      const picked24 = globalThis.EGE._adminAi.pickNonOverlappingXTicks(buckets24, (i) => 56 + (i + 0.5) * (688 / 24), 8, 8);
+      assert(
+        picked24[0] === 0 &&
+        picked24[picked24.length - 1] === 23 &&
+        !picked24.includes(20),
+        `expected pickNonOverlappingXTicks to drop colliding 11:00 tick (idx 20), got ${JSON.stringify(picked24)}`
+      );
+
+      const admSvgHtml = envUxAdm.elements.get("main").innerHTML;
+      const chartSvgStart = admSvgHtml.indexOf('<svg class="adm-ai-svg"');
+      const firstSvgEnd = chartSvgStart >= 0 ? admSvgHtml.indexOf("</svg>", chartSvgStart) : -1;
+      const firstSvg = (chartSvgStart >= 0 && firstSvgEnd > chartSvgStart) ? admSvgHtml.slice(chartSvgStart, firstSvgEnd) : "";
+      const xAxisSpans = [];
+      const xTxtRe = /<text class="adm-ai-axis-txt[^"]*" x="([^"]+)" y="225" text-anchor="([^"]+)">([^<]+)<\/text>/g;
+      let xm;
+      while ((xm = xTxtRe.exec(firstSvg)) !== null) {
+        const x = Number(xm[1]);
+        const anc = xm[2];
+        const lbl = xm[3];
+        const w = Math.max(24, lbl.length * 6.9);
+        const left = anc === "start" ? x : (anc === "end" ? x - w : x - w / 2);
+        const right = anc === "start" ? x + w : (anc === "end" ? x : x + w / 2);
+        xAxisSpans.push({ lbl, left, right });
+      }
+      assert(xAxisSpans.length >= 4 && xAxisSpans[0].lbl === "12-01 15:00" && xAxisSpans[xAxisSpans.length - 1].lbl === "12-02 14:00", "expected first and last X-axis labels preserved in SVG");
+      for (let i = 1; i < xAxisSpans.length; i += 1) {
+        assert(
+          xAxisSpans[i].left > xAxisSpans[i - 1].right,
+          `expected non-overlapping SVG X-axis labels, but '${xAxisSpans[i - 1].lbl}' (${xAxisSpans[i - 1].right.toFixed(1)}) overlapped '${xAxisSpans[i].lbl}' (${xAxisSpans[i].left.toFixed(1)})`
+        );
+      }
+
+      globalThis.EGE.views.admin._state.modal = { kind: "user-delete", id: "u-x", name: "Тест" };
+      envUxAdm.emitDoc("keydown", { key: "Escape", preventDefault() {} });
+      await flushMicrotasks(2);
+      assert(globalThis.EGE.views.admin._state.modal === null, "expected global Escape to dismiss admin modal");
+
+      globalThis.EGE.views.admin._state.modal = { kind: "user-delete", id: "u-x", name: "Тест" };
+      const grabberTarget = {
+        tagName: "DIV",
+        isContentEditable: false,
+        dataset: { a: "adm-modal-close" },
+        getAttribute: (k) => (k === "role" ? "button" : null),
+        closest: (sel) => (sel === '[role="button"][data-a]' ? grabberTarget : null)
+      };
+      envUxAdm.emitDoc("keydown", { key: "Enter", target: grabberTarget, preventDefault() {} });
+      await flushMicrotasks(2);
+      assert(globalThis.EGE.views.admin._state.modal === null, "expected Enter on [role='button'][data-a] to activate adm-modal-close");
+
+      const envUxTa = installGlobals({
+        host: { backend: true },
+        hash: "#teacher-agent",
+        fetch: async (url) => {
+          const j = (obj) => ({ ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => obj });
+          if (url === "/api/me") {
+            return j({
+              user: { id: 909, username: "ux_ta", displayName: "Тьютор", role: "tutor", roles: ["tutor"] },
+              ai: { enabled: true, provider: "mock" },
+              providers: { local: true }
+            });
+          }
+          if (url === "/api/teacher-agent/state") {
+            return j({
+              ok: true,
+              config: {
+                defaultModelId: "claude-sonnet-4-6",
+                availableModels: [
+                  { id: "claude-sonnet-4-6", name: "Claude Sonnet 4.6", locked: false, hasThinking: true, thinkingLevels: ["Low", "Medium", "High"], defaultEffort: "Medium" }
+                ]
+              },
+              chatSessions: [],
+              workSessions: [],
+              workProjects: []
+            });
+          }
+          if (String(url).startsWith("/api/teacher-agent/resources")) return j({ ok: true, items: [], categories: [] });
+          if (String(url).startsWith("/api/teacher-agent/automations")) return j({ ok: true, schedules: [], jobs: [], summary: {} });
+          return j({ ok: true, bookings: [], leads: [], profiles: [], threads: [], notifications: [] });
+        }
+      });
+      loadScripts(dataScripts);
+      vmRun(readFileText("frontend/app.js"), "frontend/app.js");
+      await flushMicrotasks(15);
+
+      const uxTaState = globalThis.EGE.views.teacherAgent._state;
+      clickAction(envUxTa, { a: "ta-res-open" });
+      await flushMicrotasks(6);
+      assert(uxTaState.resModalOpen === true, "expected ta-res-open to open MCP resources modal");
+      envUxTa.emitDoc("keydown", { key: "Escape", preventDefault() {} });
+      await flushMicrotasks(2);
+      assert(uxTaState.resModalOpen === false, "expected Escape to close MCP resources modal");
+
+      clickAction(envUxTa, { a: "ta-auto-open" });
+      await flushMicrotasks(6);
+      assert(uxTaState.autoModalOpen === true, "expected ta-auto-open to open automations modal");
+      envUxTa.emitDoc("keydown", { key: "Escape", preventDefault() {} });
+      await flushMicrotasks(2);
+      assert(uxTaState.autoModalOpen === false, "expected Escape to close automations modal");
+
+      clickAction(envUxTa, { a: "tutor-contact-open", tutorId: "t-1", tutorName: "Репетитор", ch: "tg" });
+      await flushMicrotasks(2);
+      assert(envUxTa.elements.get("modal-root").innerHTML.includes("Репетитор"), "expected tutor-contact-open to render tutor contact modal");
+      envUxTa.emitDoc("keydown", { key: "Escape", preventDefault() {} });
+      await flushMicrotasks(2);
+      assert(!envUxTa.elements.get("modal-root").innerHTML.trim(), "expected global Escape to dismiss tutorContactModal");
+
+      clickAction(envUxTa, { a: "ta-model-effort-open", model: "claude-sonnet-4-6" });
+      await flushMicrotasks(2);
+      assert(uxTaState.modelMenuOpen === true && uxTaState.effortFlyoutModelId === "claude-sonnet-4-6", "expected effort flyout open inside model menu");
+      envUxTa.emitDoc("click", {
+        target: { closest: (sel) => (sel === "#ta-model-popover" ? {} : null) },
+        preventDefault() {}
+      });
+      await flushMicrotasks(2);
+      assert(uxTaState.modelMenuOpen === true && uxTaState.effortFlyoutModelId === "", "expected tapping inside #ta-model-popover outside flyout to close only effort flyout");
     }
 
     out("APP_SMOKE_TESTS_OK");

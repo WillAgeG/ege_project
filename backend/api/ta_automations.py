@@ -12,7 +12,12 @@ from ..teacher_agent import (
     TeacherAgentAutomationRunner,
 )
 from ..teacher_agent.cron_utils import DEFAULT_TZ_NAME, SUPPORTED_TIMEZONES
-from .ta_common import _components, _resolve_context, _translate_store_err
+from .ta_common import (
+    _components,
+    _resolve_and_assert_turn_model,
+    _resolve_context,
+    _translate_store_err,
+)
 
 
 class CreateScheduleRequest(BaseModel):
@@ -89,9 +94,14 @@ def register_automation_routes(router: APIRouter, settings: Settings) -> None:
 
     @router.post("/automations/schedules")
     async def create_schedule(body: CreateScheduleRequest, request: Request) -> dict:
-        store, _, _, _ = _components(request)
+        store, _, _, cfg = _components(request)
         owner_id, _, _ = _resolve_context(request, settings)
         runner = _automation_runner(request)
+        eff_mid = body.modelId
+        if body.modelId:
+            resolved_mid, _, _ = _resolve_and_assert_turn_model(request, store, cfg, owner_id, body.modelId)
+            if resolved_mid is not None:
+                eff_mid = resolved_mid
         try:
             sched = runner.create_schedule(
                 owner_id,
@@ -102,7 +112,7 @@ def register_automation_routes(router: APIRouter, settings: Settings) -> None:
                 run_at_iso=body.runAtIso,
                 tz_name=body.tzName,
                 project_id=body.projectId,
-                model_id=body.modelId,
+                model_id=eff_mid,
                 perm_mode=body.permMode,
             )
             return {
@@ -115,9 +125,14 @@ def register_automation_routes(router: APIRouter, settings: Settings) -> None:
 
     @router.patch("/automations/schedules/{schedule_id}")
     async def patch_schedule(schedule_id: str, body: PatchScheduleRequest, request: Request) -> dict:
-        store, _, _, _ = _components(request)
+        store, _, _, cfg = _components(request)
         owner_id, _, _ = _resolve_context(request, settings)
         runner = _automation_runner(request)
+        eff_mid = body.modelId
+        if body.modelId:
+            resolved_mid, _, _ = _resolve_and_assert_turn_model(request, store, cfg, owner_id, body.modelId)
+            if resolved_mid is not None:
+                eff_mid = resolved_mid
         try:
             res = runner.update_schedule(
                 owner_id,
@@ -131,7 +146,7 @@ def register_automation_routes(router: APIRouter, settings: Settings) -> None:
                 tz_name=body.tzName,
                 project_id=body.projectId,
                 clear_project=body.clearProject,
-                model_id=body.modelId,
+                model_id=eff_mid,
                 active=body.active,
             )
             return {
@@ -199,10 +214,17 @@ def register_automation_routes(router: APIRouter, settings: Settings) -> None:
 
     @router.post("/automations/jobs")
     async def create_job(body: LaunchBackgroundJobRequest, request: Request) -> dict:
-        store, _, _, _ = _components(request)
+        store, _, _, cfg = _components(request)
         owner_id, _, _ = _resolve_context(request, settings)
         runner = _automation_runner(request)
         clean_title = body.title.strip() or body.prompt.strip().splitlines()[0][:64]
+        eff_mid = body.modelId
+        if body.modelId:
+            resolved_mid, _, _ = _resolve_and_assert_turn_model(
+                request, store, cfg, owner_id, body.modelId, force_local=body.forceLocal
+            )
+            if resolved_mid is not None:
+                eff_mid = resolved_mid
         try:
             job = await runner.launch_job(
                 owner_id,
@@ -210,7 +232,7 @@ def register_automation_routes(router: APIRouter, settings: Settings) -> None:
                 prompt=body.prompt,
                 kind="manual",
                 project_id=body.projectId,
-                model_id=body.modelId,
+                model_id=eff_mid,
                 perm_mode=body.permMode,
                 force_local=body.forceLocal,
             )

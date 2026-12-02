@@ -11,6 +11,13 @@ import threading
 import time
 from typing import Any, Callable
 
+from .activity_trace import build_mcp_tool_step
+from .code_mode import (
+    CODE_MODE_TOOL_NAMES,
+    execute_code_mode_script,
+    list_code_mode_mcp_tools,
+    search_code_mode_tools,
+)
 from .mcp_registry import DISPATCH_ALLOWED_TOOL_NAMES, LEGACY_TOOL_ALIASES, list_mcp_tools
 from .mcp_resources import (
     list_mcp_resource_templates,
@@ -110,18 +117,21 @@ def _compact_tool_result_for_llm(raw_res: Any) -> dict[str, Any]:
     }
 
 
+_BRIDGE_TOOL_NAMES: frozenset[str] = DISPATCH_ALLOWED_TOOL_NAMES | CODE_MODE_TOOL_NAMES
+
+
 def _normalize_mcp_tool_name(raw_name: str) -> str:
     clean = str(raw_name or "").strip()
-    if clean in DISPATCH_ALLOWED_TOOL_NAMES:
+    if clean in _BRIDGE_TOOL_NAMES:
         return clean
     for prefix in ("mcp__vektor__", "vektor__", "vektor/"):
         if clean.startswith(prefix):
             cand = clean[len(prefix) :]
-            if cand in DISPATCH_ALLOWED_TOOL_NAMES:
+            if cand in _BRIDGE_TOOL_NAMES:
                 return cand
     if "__" in clean:
         tail = clean.rsplit("__", 1)[-1]
-        if tail in DISPATCH_ALLOWED_TOOL_NAMES:
+        if tail in _BRIDGE_TOOL_NAMES:
             return tail
     return clean
 
@@ -145,6 +155,7 @@ class VektorMcpHttpBridge:
         self._token = secrets.token_hex(24)
         self._lock = threading.Lock()
         self._channel_modes: dict[str, str] = {}
+        self._channel_code_mode: dict[str, bool] = {}
         self._channel_owners: dict[str, str] = {}
         self._turns: dict[str, DshTurnContext | None] = {}
         self._server: _LoopbackMcpServer | None = None
@@ -369,13 +380,19 @@ class VektorMcpHttpBridge:
 
                     if method == "tools/list":
                         mode = bridge.get_channel_mode(chan)
+                        use_code_mode = bridge.get_channel_code_mode(chan)
+                        catalog = (
+                            list_code_mode_mcp_tools(agent_mode=mode)
+                            if use_code_mode
+                            else list_mcp_tools(agent_mode=mode)
+                        )
                         tools_payload = [
                             {
                                 "name": t["name"],
                                 "description": t["description"],
                                 "inputSchema": t["inputSchema"],
                             }
-                            for t in list_mcp_tools(agent_mode=mode)
+                            for t in catalog
                         ]
                         self._send_json(200, {"jsonrpc": "2.0", "id": rpc_id, "result": {"tools": tools_payload}})
                         return
@@ -407,6 +424,81 @@ class VektorMcpHttpBridge:
                             )
                             return
                         try:
+                            if tname in CODE_MODE_TOOL_NAMES:
+                                on_ev = getattr(ctx, "on_event", None)
+                                cm_step_id = f"mcp-{secrets.token_hex(4)}"
+                                t0_cm = time.monotonic()
+                                if on_ev is not None:
+                                    try:
+                                        start_step = build_mcp_tool_step(cm_step_id, tname, targs, status="running")
+                                        on_ev({"type": "step", "step": start_step})
+                                        on_ev(
+                                            {
+                                                "type": "status",
+                                                "stage": "tool",
+                                                "label": str(start_step.get("label") or "Выполняю Code Mode…"),
+                                                "toolName": tname,
+                                            }
+                                        )
+                                    except Exception:
+                                        pass
+                                if isinstance(ctx.artifacts, dict):
+                                    ctx.artifacts["codeModeUsed"] = True
+                                if tname == "search_tools":
+                                    cm_res = search_code_mode_tools(
+                                        query=str(targs.get("query") or ""),
+                                        category=str(targs.get("category") or ""),
+                                        agent_mode=ctx.agent_mode,
+                                        allowed_tools=ctx.allowed_tools,
+                                        strict_tool_gate=ctx.strict_tool_gate,
+                                        include_resources=bool(bridge._get_store() is not None),
+                                    )
+                                else:
+                                    cm_res = execute_code_mode_script(
+                                        code=str(targs.get("code") or ""),
+                                        tool_caller=lambda inner_n, inner_a: executor(inner_n, inner_a, ctx),
+                                        agent_mode=ctx.agent_mode,
+                                        allowed_tools=ctx.allowed_tools,
+                                        strict_tool_gate=ctx.strict_tool_gate,
+                                        store=bridge._get_store(),
+                                        owner_id=ctx.owner_id,
+                                        request_id=ctx.request_id,
+                                        trace_id=ctx.trace_id,
+                                        artifacts=ctx.artifacts,
+                                    )
+                                dur_cm = max(1, int(round((time.monotonic() - t0_cm) * 1000)))
+                                is_cm_err = isinstance(cm_res, dict) and (cm_res.get("ok") is False)
+                                if on_ev is not None:
+                                    try:
+                                        done_step = build_mcp_tool_step(
+                                            cm_step_id,
+                                            tname,
+                                            targs,
+                                            status="error" if is_cm_err else "done",
+                                            result=cm_res if isinstance(cm_res, dict) else None,
+                                            duration_ms=dur_cm,
+                                        )
+                                        on_ev({"type": "step", "step": done_step})
+                                    except Exception:
+                                        pass
+                                self._send_json(
+                                    200,
+                                    {
+                                        "jsonrpc": "2.0",
+                                        "id": rpc_id,
+                                        "result": {
+                                            "isError": is_cm_err,
+                                            "content": [
+                                                {
+                                                    "type": "text",
+                                                    "text": json.dumps(cm_res, ensure_ascii=False),
+                                                }
+                                            ],
+                                        },
+                                    },
+                                )
+                                return
+
                             canonical_tname = "prepare_publish" if tname in LEGACY_TOOL_ALIASES else tname
                             eff_tname = canonical_tname
                             if ctx.allowed_tools is not None and eff_tname not in ctx.allowed_tools:
@@ -506,11 +598,19 @@ class VektorMcpHttpBridge:
         with self._lock:
             return self._tool_executor
 
-    def register_channel(self, channel_id: str, agent_mode: str, owner_id: str | None = None) -> str:
+    def register_channel(
+        self,
+        channel_id: str,
+        agent_mode: str,
+        owner_id: str | None = None,
+        *,
+        code_mode: bool = True,
+    ) -> str:
         port = self.ensure_started()
         eff_mode = "chat" if str(agent_mode or "").strip().lower() == "chat" else "work"
         with self._lock:
             self._channel_modes[channel_id] = eff_mode
+            self._channel_code_mode[channel_id] = bool(code_mode)
             if owner_id is not None and str(owner_id).strip():
                 self._channel_owners[channel_id] = str(owner_id).strip()
         return f"http://127.0.0.1:{port}/mcp/{channel_id}"
@@ -518,12 +618,17 @@ class VektorMcpHttpBridge:
     def unregister_channel(self, channel_id: str) -> None:
         with self._lock:
             self._channel_modes.pop(channel_id, None)
+            self._channel_code_mode.pop(channel_id, None)
             self._channel_owners.pop(channel_id, None)
             self._turns.pop(channel_id, None)
 
     def get_channel_mode(self, channel_id: str) -> str:
         with self._lock:
             return self._channel_modes.get(channel_id, "work")
+
+    def get_channel_code_mode(self, channel_id: str) -> bool:
+        with self._lock:
+            return self._channel_code_mode.get(channel_id, True)
 
     def get_channel_owner(self, channel_id: str) -> str:
         with self._lock:
@@ -548,6 +653,7 @@ class VektorMcpHttpBridge:
             self._thread = None
             self._port = 0
             self._channel_modes.clear()
+            self._channel_code_mode.clear()
             self._channel_owners.clear()
             self._turns.clear()
         if srv is not None:

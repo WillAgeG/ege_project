@@ -1893,6 +1893,7 @@
     bug: null,
     notifModal: false,
     mobileTabPage: 0,
+    mobileTabAnim: "",
     notifications: [],
     booking: null,
     balanceModal: null,
@@ -3563,8 +3564,14 @@
           ]
         : sideNav;
     const tabbarEl = $("#tabbar");
-    if (tabbarEl && tabbarEl.dataset) tabbarEl.dataset.tabPage = showTutorMorePage ? "1" : "0";
-    tabbarEl.innerHTML = mobileNav.map(([v, l, ic, cur, badge]) => {
+    const nextTabAnim = ui.mobileTabAnim || "";
+    ui.mobileTabAnim = "";
+    if (tabbarEl && tabbarEl.dataset) {
+      tabbarEl.dataset.tabPage = showTutorMorePage ? "1" : "0";
+      if (nextTabAnim) tabbarEl.dataset.tabAnim = nextTabAnim;
+      else delete tabbarEl.dataset.tabAnim;
+    }
+    const nextTabHtml = mobileNav.map(([v, l, ic, cur, badge]) => {
       if (v === "mobile-more") {
         return `<button type="button" class="tab-btn" data-a="mobile-more-toggle"${cur ? ' aria-current="page"' : ""} aria-label="Ещё разделы">${icon(ic)}<span>${esc(l)}</span>${badge ? `<i class="tab-badge">${badge}</i>` : ""}</button>`;
       }
@@ -3573,6 +3580,7 @@
       }
       return `<button type="button" class="tab-btn" data-a="go" data-v="${v}"${cur ? ' aria-current="page"' : ""}>${icon(ic)}<span>${esc(l)}</span>${badge ? `<i class="tab-badge">${badge}</i>` : ""}</button>`;
     }).join("");
+    if (tabbarEl && tabbarEl.innerHTML !== nextTabHtml) tabbarEl.innerHTML = nextTabHtml;
     renderSync();
   }
 
@@ -4762,9 +4770,9 @@
     "toast-close": () => { dismissSideToast(); },
     "notif-open": () => { ui.notifModal = true; renderModal(); },
     "notif-close": () => { ui.notifModal = false; renderModal(); },
-    "mobile-more-toggle": () => { ui.mobileTabPage = 1; renderChrome(); },
-    "mobile-more-back": () => { ui.mobileTabPage = 0; renderChrome(); },
-    "mobile-more-close": () => { ui.mobileTabPage = 0; renderChrome(); },
+    "mobile-more-toggle": () => { if (ui.mobileTabPage !== 1) ui.mobileTabAnim = "fwd"; ui.mobileTabPage = 1; renderChrome(); },
+    "mobile-more-back": () => { if (ui.mobileTabPage !== 0) ui.mobileTabAnim = "back"; ui.mobileTabPage = 0; renderChrome(); },
+    "mobile-more-close": () => { ui.mobileTabAnim = ""; ui.mobileTabPage = 0; renderChrome(); },
     "notif-remove": (el) => {
       const nid = String((el && el.dataset && el.dataset.id) || "");
       const itemEl = el && typeof el.closest === "function" ? el.closest(".notif-inbox-item") : null;
@@ -7072,10 +7080,32 @@
       e.preventDefault();
       return;
     }
-    if (e.key === "Escape" && (ui.bug || ui.notifModal || ui.cookieModal || ui.booking || ui.reviewsModal || ui.reviewModal || ui.disputeModal || ui.authModal || ui.workspaceOnboardingModal || ui.contactVerifyModal || ui.cardBindModal || ui.filterModal || ui.bbModal || ui.tutorApplyModal || ui.coopModal || ui.balanceModal || ui.payoutModal)) {
+    if (e.key === "Escape" && EGE.views.admin && typeof EGE.views.admin.dismissModal === "function" && EGE.views.admin.dismissModal()) {
+      e.preventDefault();
+      return;
+    }
+    if (e.key === "Escape" && (ui.bug || ui.notifModal || ui.cookieModal || ui.booking || ui.reviewsModal || ui.reviewModal || ui.disputeModal || ui.authModal || ui.workspaceOnboardingModal || ui.contactVerifyModal || ui.cardBindModal || ui.filterModal || ui.bbModal || ui.tutorApplyModal || ui.coopModal || ui.balanceModal || ui.payoutModal || ui.tutorContactModal)) {
       e.preventDefault();
       dismissActiveModal();
       return;
+    }
+    if ((e.key === "Enter" || e.key === " ") && !e.defaultPrevented && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      const tgt = e.target;
+      const tgtTag = (tgt && tgt.tagName ? String(tgt.tagName) : "").toUpperCase();
+      if (tgt && tgtTag !== "INPUT" && tgtTag !== "TEXTAREA" && tgtTag !== "SELECT" && tgtTag !== "BUTTON" && tgtTag !== "A" && !tgt.isContentEditable) {
+        const rb = typeof tgt.closest === "function"
+          ? tgt.closest('[role="button"][data-a]')
+          : (typeof tgt.getAttribute === "function" && tgt.getAttribute("role") === "button" && tgt.dataset && tgt.dataset.a ? tgt : null);
+        if (rb && !rb.disabled) {
+          e.preventDefault();
+          if (typeof rb.click === "function") rb.click();
+          else {
+            const act = rb.dataset && rb.dataset.a;
+            if (act && ACTIONS[act]) ACTIONS[act](rb, e);
+          }
+          return;
+        }
+      }
     }
     if (e.target && e.target.id === "mkt-subj-q" && e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
@@ -7097,7 +7127,7 @@
       }
       return;
     }
-    if (ui.bug || ui.notifModal || ui.booking || ui.authModal || ui.contactVerifyModal || ui.cardBindModal || ui.filterModal || ui.bbModal || ui.tutorApplyModal || ui.coopModal || ui.balanceModal || ui.payoutModal || ui.tutorContactModal) return;
+    if (ui.bug || ui.notifModal || ui.cookieModal || ui.booking || ui.reviewsModal || ui.reviewModal || ui.disputeModal || ui.authModal || ui.workspaceOnboardingModal || ui.contactVerifyModal || ui.cardBindModal || ui.filterModal || ui.bbModal || ui.tutorApplyModal || ui.coopModal || ui.balanceModal || ui.payoutModal || ui.tutorContactModal) return;
     if (((e.target && e.target.id === "ta-chat-input") || (ui.view === "teacher-agent" && e.key === "Escape")) && EGE.views.teacherAgent && typeof EGE.views.teacherAgent.onKeyDown === "function" && EGE.views.teacherAgent.onKeyDown(e)) return;
     if (e.target && e.target.id === "chat-input" && e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendChat(ui.chat.draft); return; }
     if (ui.view !== "quiz" || !ui.quiz || ui.quiz.done || e.ctrlKey || e.metaKey || e.altKey) return;

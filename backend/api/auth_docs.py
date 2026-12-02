@@ -26,6 +26,7 @@ from ..fast_json import FastORJSONResponse
 
 from ..ai import AIError, complete_ai_json, stream_ai_text
 from ..config import Settings
+from ..llm_gateway import build_session_cache_key
 from ..otp_delivery import OtpDeliveryService
 from databases.common import User, hash_token
 
@@ -1564,13 +1565,26 @@ def create_auth_docs_router(settings: Settings) -> APIRouter:
             settings.ai_rate_window_sec,
         )
 
+        s_key = build_session_cache_key(user.id, "proxy", "ai")
         if payload.mode == "json":
-            data = await complete_ai_json(request.app.state.http, settings.ai, payload.messages, payload.modelTier)
+            data = await complete_ai_json(
+                request.app.state.http,
+                settings.ai,
+                payload.messages,
+                payload.modelTier,
+                session_key=s_key,
+            )
             return {"data": data}
 
         async def sse_gen():
             try:
-                async for chunk in stream_ai_text(request.app.state.http, settings.ai, payload.messages, payload.modelTier):
+                async for chunk in stream_ai_text(
+                    request.app.state.http,
+                    settings.ai,
+                    payload.messages,
+                    payload.modelTier,
+                    session_key=s_key,
+                ):
                     yield f"data: {json.dumps({'delta': chunk}, ensure_ascii=False)}\n\n"
                 yield f"data: {json.dumps({'done': True})}\n\n"
             except AIError as exc:

@@ -414,14 +414,21 @@
     const curPhone = String(draft("pf.phone", prof.phone || (vc && vc.value) || ""));
     const curPhoneCountry = String(draft("pf.phoneCountry", prof.phoneCountry || (vc && vc.country) || "RU"));
     const curGoal = String(draft("pf.goal", prof.goal || ""));
+    const rawProfDoc = (store.docs && store.docs.profile && isObj(store.docs.profile)) ? store.docs.profile : {};
+    const linkedGoogleObj = (prof.linkedGoogle && prof.linkedGoogle.connected)
+      ? prof.linkedGoogle
+      : (isObj(rawProfDoc.linkedGoogle) ? rawProfDoc.linkedGoogle : (prof.linkedGoogle || {}));
+    const linkedGithubObj = isObj(prof.linkedGithub)
+      ? prof.linkedGithub
+      : (isObj(rawProfDoc.linkedGithub) ? rawProfDoc.linkedGithub : {});
     const lp = (store.user && store.user.linkedProviders) || {};
     const googleOAuthLinked = Boolean((store.user && store.user.authProvider === "google") || (lp.google && lp.google.connected));
-    const googleLinked = Boolean(googleOAuthLinked || (prof.linkedGoogle && prof.linkedGoogle.connected));
-    const googleEmail = String((lp.google && lp.google.email) || (prof.linkedGoogle && prof.linkedGoogle.email) || (store.user && store.user.email) || "").trim();
+    const googleLinked = Boolean(googleOAuthLinked || (linkedGoogleObj && linkedGoogleObj.connected));
+    const googleEmail = String((lp.google && lp.google.email) || (linkedGoogleObj && linkedGoogleObj.email) || (store.user && store.user.email) || "").trim();
     const canUnlinkGoogle = googleLinked && !googleOAuthLinked;
     const githubOAuthLinked = Boolean((store.user && store.user.authProvider === "github") || (lp.github && lp.github.connected));
-    const githubLinked = Boolean(githubOAuthLinked || (prof.linkedGithub && prof.linkedGithub.connected));
-    const githubUsername = String((lp.github && lp.github.username) || (prof.linkedGithub && prof.linkedGithub.username) || (lp.github && lp.github.email) || (store.user && store.user.authProvider === "github" && store.user.username) || "").trim();
+    const githubLinked = Boolean(githubOAuthLinked || (linkedGithubObj && linkedGithubObj.connected));
+    const githubUsername = String((lp.github && lp.github.username) || (linkedGithubObj && linkedGithubObj.username) || (lp.github && lp.github.email) || (store.user && store.user.authProvider === "github" && store.user.username) || "").trim();
     const canUnlinkGithub = githubLinked && !githubOAuthLinked;
     const tgBot = store.telegramBinding && store.telegramBinding.chatId ? store.telegramBinding : null;
     const tgBotConnected = Boolean(tgBot);
@@ -610,6 +617,7 @@
                       <input class="input" id="pf-link-google-inp" type="email" data-d="pf.linkGoogle" value="${esc(draft("pf.linkGoogle", ""))}" placeholder="name@gmail.com">
                       <button type="button" class="btn sm" data-a="pf-link-google-save">Привязать</button>
                       <button type="button" class="btn ghost sm" data-a="pf-link-cancel">Отмена</button>
+                      ${store.backend && !hasServerGoogle ? `<span class="small muted" style="flex:1 0 100%">Google OAuth не настроен на этом сервере — укажите email вручную.</span>` : ""}
                     </div>`
                   : (hasServerGoogle
                       ? `<a class="btn soft sm" href="/api/auth/google/start?${store.user ? "mode=link&" : ""}role=${encodeURIComponent(ui.role === "tutor" ? "tutor" : "student")}&next=${encodeURIComponent(((typeof location !== "undefined" && location.pathname) || "/") + "#profile")}">Привязать Google</a>`
@@ -633,6 +641,7 @@
                       <input class="input" id="pf-link-github-inp" type="text" data-d="pf.linkGithub" value="${esc(draft("pf.linkGithub", ""))}" placeholder="username или github.com/user">
                       <button type="button" class="btn sm" data-a="pf-link-github-save">Привязать</button>
                       <button type="button" class="btn ghost sm" data-a="pf-link-cancel">Отмена</button>
+                      ${store.backend && !hasServerGithub ? `<span class="small muted" style="flex:1 0 100%">GitHub OAuth не настроен на этом сервере — укажите логин вручную.</span>` : ""}
                     </div>`
                   : (hasServerGithub
                       ? `<a class="btn soft sm" href="/api/auth/github/start?${store.user ? "mode=link&scope=repo&" : ""}role=${encodeURIComponent(ui.role === "tutor" ? "tutor" : "student")}&next=${encodeURIComponent(((typeof location !== "undefined" && location.pathname) || "/") + "#profile")}">Привязать GitHub</a>`
@@ -825,7 +834,38 @@
     return true;
   }
 
+  function syncTutorAccountLink(field, val) {
+    if (EGE._tutorCab && typeof EGE._tutorCab.tState === "function") {
+      const tcSt = EGE._tutorCab.tState();
+      if (tcSt && tcSt.account && typeof tcSt.account === "object") {
+        tcSt.account[field] = val;
+        if (typeof EGE._tutorCab.saveState === "function") EGE._tutorCab.saveState();
+      }
+    }
+  }
+
   function registerActions(ACTIONS) {
+    if (!EGE._pfLinkKeyBound && typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      EGE._pfLinkKeyBound = true;
+      document.addEventListener("keydown", (e) => {
+        const el = e && e.target;
+        const id = el && el.id;
+        const saveMap = {
+          "pf-link-google-inp": "pf-link-google-save",
+          "pf-link-github-inp": "pf-link-github-save",
+          "pf-link-tg-inp": "pf-link-tg-save"
+        };
+        const saveAct = id && saveMap[id];
+        if (!saveAct) return;
+        if (e.key === "Enter" && typeof ACTIONS[saveAct] === "function") {
+          if (typeof e.preventDefault === "function") e.preventDefault();
+          ACTIONS[saveAct](el);
+        } else if (e.key === "Escape" && typeof ACTIONS["pf-link-cancel"] === "function") {
+          if (typeof e.preventDefault === "function") e.preventDefault();
+          ACTIONS["pf-link-cancel"](el);
+        }
+      });
+    }
     Object.assign(ACTIONS, {
     "plan-filter": (el) => { ui.planFilter = el.dataset.filter || "all"; scheduleRender(); },
     "stats-subj": (el) => { ui.statsSubj = el.dataset.sid || "all"; ui.statsRepAll = false; scheduleRender(); },
@@ -920,8 +960,10 @@
         return;
       }
       patchDoc("profile", { linkedGoogle: { connected: true, email } });
+      syncTutorAccountLink("google", email);
       ui.pfLinkOpen = "";
       if (ui.drafts) delete ui.drafts["pf.linkGoogle"];
+      toast("Аккаунт Google привязан ✓");
       scheduleRender();
     },
     "pf-link-github-save": () => {
@@ -936,8 +978,10 @@
         return;
       }
       patchDoc("profile", { linkedGithub: { connected: true, username: raw } });
+      syncTutorAccountLink("github", raw);
       ui.pfLinkOpen = "";
       if (ui.drafts) delete ui.drafts["pf.linkGithub"];
+      toast("Аккаунт GitHub привязан ✓");
       scheduleRender();
     },
     "pf-link-tg-save": () => {
@@ -955,10 +999,14 @@
     },
     "pf-unlink-google": () => {
       patchDoc("profile", { linkedGoogle: { connected: false, email: "" } });
+      syncTutorAccountLink("google", "");
+      toast("Аккаунт Google отвязан");
       scheduleRender();
     },
     "pf-unlink-github": () => {
       patchDoc("profile", { linkedGithub: { connected: false, username: "" } });
+      syncTutorAccountLink("github", "");
+      toast("Аккаунт GitHub отвязан");
       scheduleRender();
     },
     "pf-link-tg-bot": async () => {

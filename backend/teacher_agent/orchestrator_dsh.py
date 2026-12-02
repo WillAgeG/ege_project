@@ -106,9 +106,13 @@ class _OrchestratorDshMixin:
         """Единый контур выполнения запросов через `deepseek-harness` (MCP Вектора + песочница)."""
         from .dsh_mcp_bridge import DshTurnContext
 
-        spec = self.config.resolve_model_spec(model_id)
+        live_cat = self._resolve_live_catalog()
+        spec = live_cat.resolve_spec(model_id)
+        if spec is not None:
+            llm_base, llm_model = spec.base_url, spec.api_model
+        else:
+            llm_base, _, llm_model, _ = self.config.resolve_model_endpoint(model_id)
         via_gw = bool(spec and getattr(spec, "via_gateway", False))
-        llm_base, _, llm_model, _ = self.config.resolve_model_endpoint(model_id)
         now_dt = self.tools._stand_now()
 
         applied_mem = session_memory.get("appliedPractice") if isinstance(session_memory, dict) else None
@@ -332,6 +336,7 @@ class _OrchestratorDshMixin:
                 seed_files=proj_files if agent_mode == "work" else None,
                 attachment_images=attachment_images,
                 turn_ctx=turn_ctx,
+                model_spec_override=spec,
                 on_event=on_event,
             )
         finally:

@@ -16,7 +16,7 @@ import httpx
 from .. import fast_json as json
 from ..ai import AIError
 from ..backups import BackupManager
-from ..config import Settings, load_settings
+from ..config import Settings, env_or_dotenv, load_settings
 from ..fast_json import FastORJSONResponse
 from ..llm_gateway import NewApiChannelMonitor
 from ..media_storage import MediaStorageError, MediaValidationError, create_media_storage
@@ -108,6 +108,7 @@ class CsrfOriginMiddleware:
         self.app = app
         self.settings = settings
         self.session_cookie = str(getattr(settings, "session_cookie", "pvm_session") or "pvm_session")
+        self.admin_session_cookie = str(getattr(settings, "admin_session_cookie", "pvm_admin_session") or "pvm_admin_session")
         self.allowed_origins: set[str] = {
             norm for item in allowed_origins if (norm := _normalize_origin(item))
         }
@@ -172,7 +173,7 @@ class CsrfOriginMiddleware:
         if hdrs.get(b"x-admin-token") or hdrs.get(b"authorization", b"").lower().startswith(b"bearer "):
             await self.app(scope, receive, send)
             return
-        if not _has_cookie(hdrs, self.session_cookie):
+        if not (_has_cookie(hdrs, self.session_cookie) or _has_cookie(hdrs, self.admin_session_cookie)):
             await self.app(scope, receive, send)
             return
 
@@ -434,7 +435,7 @@ def create_api_app(
         ensure_platform_courses(ta_store)
         from ..ai_key_vault import AiKeyVault
 
-        vault_env_secret = (os.environ.get("AI_KEY_VAULT_SECRET") or os.environ.get("SESSION_SECRET") or "").strip()
+        vault_env_secret = env_or_dotenv("AI_KEY_VAULT_SECRET") or env_or_dotenv("SESSION_SECRET")
         if not vault_env_secret and str(getattr(settings, "env", "development") or "").strip().lower() == "production":
             logging.getLogger("vektor.security").warning(
                 "AI_KEY_VAULT_SECRET (or SESSION_SECRET) is not set in production; falling back to admin/database secret."
@@ -465,6 +466,7 @@ def create_api_app(
             user_id=ta_cfg.new_api_user_id,
             min_healthy_ratio=ta_cfg.new_api_alert_min_healthy_ratio,
         )
+        ta_orch.new_api_monitor = new_api_monitor
         app.state.new_api_monitor = new_api_monitor
         scheduler.new_api_monitor = new_api_monitor
         scheduler.start()

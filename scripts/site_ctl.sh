@@ -6,6 +6,8 @@ HOST="${SITE_HOST:-127.0.0.1}"
 PORT="${SITE_PORT:-8770}"
 PID_FILE="${SITE_PID_FILE:-/tmp/vektor-main.pid}"
 LOG_FILE="${SITE_LOG_FILE:-/tmp/vektor-main.log}"
+RELOAD="${SITE_RELOAD:-1}"
+LIVE_RELOAD="${SITE_DEV_LIVE_RELOAD:-1}"
 
 pick_python() {
   local main_py="${ROOT_DIR}/.venv/bin/python"
@@ -38,9 +40,35 @@ cmd_start() {
   rm -f "$PID_FILE"
   local py
   py="$(pick_python)"
+  local -a granian_args=(
+    --interface asgi
+    --host "$HOST"
+    --port "$PORT"
+    --workers 1
+    --http auto
+    --ws
+  )
+  local reload_label="no-reload"
+  if [ "$RELOAD" = "1" ] && "$py" -c "import watchfiles" >/dev/null 2>&1; then
+    granian_args+=(
+      --workers-kill-timeout 2
+      --reload
+      --reload-paths backend
+      --reload-paths databases
+      --reload-ignore-dirs .local_data
+      --reload-ignore-dirs .venv
+      --reload-ignore-dirs frontend
+      --reload-ignore-dirs ux-ui
+      --reload-ignore-dirs tests
+      --reload-ignore-dirs __pycache__
+    )
+    reload_label="hot-reload"
+  fi
   (
     cd "$ROOT_DIR"
-    nohup "$py" -m granian --interface asgi --host "$HOST" --port "$PORT" --workers 1 --http auto --ws backend.main:app \
+    VEKTOR_ENV="${VEKTOR_ENV:-development}" \
+    VEKTOR_DEV_LIVE_RELOAD="$LIVE_RELOAD" \
+      nohup "$py" -m granian "${granian_args[@]}" backend.main:app \
       >"$LOG_FILE" 2>&1 </dev/null &
     echo $! > "$PID_FILE"
   )
@@ -54,12 +82,12 @@ cmd_start() {
       exit 1
     fi
     if curl -sf "http://${HOST}:${PORT}/api/health" >/dev/null 2>&1; then
-      echo "vektor-main started (PID ${pid}) on http://${HOST}:${PORT}"
+      echo "vektor-main started (${reload_label}, PID ${pid}) on http://${HOST}:${PORT}"
       return 0
     fi
     sleep 0.2
   done
-  echo "vektor-main started (PID ${pid}) on http://${HOST}:${PORT}"
+  echo "vektor-main started (${reload_label}, PID ${pid}) on http://${HOST}:${PORT}"
 }
 
 cmd_stop() {
@@ -67,7 +95,7 @@ cmd_stop() {
     local pid
     pid="$(cat "$PID_FILE")"
     kill "$pid" 2>/dev/null || true
-    for _ in $(seq 1 25); do
+    for _ in $(seq 1 40); do
       if ! kill -0 "$pid" 2>/dev/null; then
         break
       fi
