@@ -226,6 +226,7 @@ class PgPayoutsMixin:
         clean_reason = str(reason or "canceled").strip()[:300]
         clean_pstat = str(provider_status or "canceled").strip()[:32] or "canceled"
         newly_canceled = False
+        already_paid = False
         with self._pool.connection() as conn:
             with conn.transaction():
                 row = conn.execute(
@@ -236,76 +237,79 @@ class PgPayoutsMixin:
                     raise StorageError("not_found", "Выплата не найдена.", 404)
                 cur_st = str(row["status"] or "")
                 if cur_st == "paid":
-                    return {"payout": self.get_payout(pid), "newlyCanceled": False}
-                already_failed = cur_st == "failed"
-                conn.execute(
-                    """
-                    UPDATE oltp.payout_requests
-                    SET status = 'failed',
-                        provider_status = %s,
-                        sbp_phone = '',
-                        payout_token = '',
-                        error_message = COALESCE(NULLIF(%s, ''), error_message),
-                        updated_at = NOW()
-                    WHERE id = %s
-                    """,
-                    (clean_pstat, clean_reason, pid),
-                )
-                if not already_failed:
-                    newly_canceled = True
-                    tut_row = conn.execute(
-                        "SELECT user_id FROM oltp.tutors WHERE id = %s",
-                        (str(row["tutor_id"]),),
-                    ).fetchone()
-                    owner_uid = int(tut_row["user_id"]) if (tut_row and tut_row.get("user_id") is not None) else None
-                    if owner_uid is not None and int(row["amount_rub"]) > 0:
-                        amt_ret = int(row["amount_rub"])
-                        conn.execute(
-                            """
-                            INSERT INTO oltp.wallets (user_id, balance_rub, initial_paid, plan_id, saved_cards)
-                            VALUES (%s, 0, FALSE, 'trial5k', '[]'::jsonb)
-                            ON CONFLICT (user_id) DO NOTHING
-                            """,
-                            (owner_uid,),
-                        )
-                        w_ret = conn.execute(
-                            "SELECT balance_rub FROM oltp.wallets WHERE user_id = %s FOR UPDATE",
-                            (owner_uid,),
-                        ).fetchone()
-                        new_bal = (int(w_ret["balance_rub"]) if w_ret else 0) + amt_ret
-                        conn.execute(
-                            "UPDATE oltp.wallets SET balance_rub = %s, updated_at = NOW() WHERE user_id = %s",
-                            (new_bal, owner_uid),
-                        )
-                        conn.execute(
-                            """
-                            INSERT INTO oltp.wallet_ledger (
-                                user_id, kind, amount_rub, balance_after_rub, fee_rub, method, ref_type, ref_id, note
-                            ) VALUES (%s, 'payout_revert', %s, %s, 0, %s, 'payout', %s, %s)
-                            """,
-                            (
-                                owner_uid,
-                                amt_ret,
-                                new_bal,
-                                str(row.get("method") or "sbp"),
-                                pid,
-                                clean_reason or f"Возврат на баланс: выплата {pid} не выполнена",
-                            ),
-                        )
-                    self._insert_outbox(
-                        conn,
-                        topic="vektor.payments.ledger.v1",
-                        partition_key=pid,
-                        event_type="payments.payout.canceled",
-                        role="tutor",
-                        view="fees",
-                        payload={
-                            "payoutId": pid,
-                            "tutorId": str(row["tutor_id"]),
-                            "amountRub": int(row["amount_rub"]),
-                            "reason": clean_reason,
-                        },
+                    already_paid = True
+                else:
+                    already_failed = cur_st == "failed"
+                    conn.execute(
+                        """
+                        UPDATE oltp.payout_requests
+                        SET status = 'failed',
+                            provider_status = %s,
+                            sbp_phone = '',
+                            payout_token = '',
+                            error_message = COALESCE(NULLIF(%s, ''), error_message),
+                            updated_at = NOW()
+                        WHERE id = %s
+                        """,
+                        (clean_pstat, clean_reason, pid),
                     )
+                    if not already_failed:
+                        newly_canceled = True
+                        tut_row = conn.execute(
+                            "SELECT user_id FROM oltp.tutors WHERE id = %s",
+                            (str(row["tutor_id"]),),
+                        ).fetchone()
+                        owner_uid = int(tut_row["user_id"]) if (tut_row and tut_row.get("user_id") is not None) else None
+                        if owner_uid is not None and int(row["amount_rub"]) > 0:
+                            amt_ret = int(row["amount_rub"])
+                            conn.execute(
+                                """
+                                INSERT INTO oltp.wallets (user_id, balance_rub, initial_paid, plan_id, saved_cards)
+                                VALUES (%s, 0, FALSE, 'trial5k', '[]'::jsonb)
+                                ON CONFLICT (user_id) DO NOTHING
+                                """,
+                                (owner_uid,),
+                            )
+                            w_ret = conn.execute(
+                                "SELECT balance_rub FROM oltp.wallets WHERE user_id = %s FOR UPDATE",
+                                (owner_uid,),
+                            ).fetchone()
+                            new_bal = (int(w_ret["balance_rub"]) if w_ret else 0) + amt_ret
+                            conn.execute(
+                                "UPDATE oltp.wallets SET balance_rub = %s, updated_at = NOW() WHERE user_id = %s",
+                                (new_bal, owner_uid),
+                            )
+                            conn.execute(
+                                """
+                                INSERT INTO oltp.wallet_ledger (
+                                    user_id, kind, amount_rub, balance_after_rub, fee_rub, method, ref_type, ref_id, note
+                                ) VALUES (%s, 'payout_revert', %s, %s, 0, %s, 'payout', %s, %s)
+                                """,
+                                (
+                                    owner_uid,
+                                    amt_ret,
+                                    new_bal,
+                                    str(row.get("method") or "sbp"),
+                                    pid,
+                                    clean_reason or f"Возврат на баланс: выплата {pid} не выполнена",
+                                ),
+                            )
+                        self._insert_outbox(
+                            conn,
+                            topic="vektor.payments.ledger.v1",
+                            partition_key=pid,
+                            event_type="payments.payout.canceled",
+                            role="tutor",
+                            view="fees",
+                            payload={
+                                "payoutId": pid,
+                                "tutorId": str(row["tutor_id"]),
+                                "amountRub": int(row["amount_rub"]),
+                                "reason": clean_reason,
+                            },
+                        )
+        if already_paid:
+            return {"payout": self.get_payout(pid), "newlyCanceled": False}
         return {"payout": self.get_payout(pid), "newlyCanceled": newly_canceled}
 
     def save_npd_receipt(

@@ -28,9 +28,12 @@ from ..teacher_agent import (
     build_quota_summary,
     decorate_available_models,
     extract_course_hierarchy,
+    format_reset_countdown_ru,
+    is_model_free_quota,
     is_model_unlocked,
     list_paid_plans_public,
     load_dsh_worker_config,
+    public_quota_summary,
     required_plan_for_model,
 )
 from ..teacher_agent.activity_trace import sanitize_activity_trace
@@ -594,24 +597,51 @@ def _assert_model_subscription_allowed(
                 "requiredPriceRub": int(req["priceRub"]),
             },
         )
+    model_prices = store.get_model_prices_overrides() if hasattr(store, "get_model_prices_overrides") else None
+    if is_model_free_quota(clean_model, price_overrides=model_prices):
+        return
     overrides = store.get_plan_limits_overrides() if hasattr(store, "get_plan_limits_overrides") else None
     usage_5h = store.summarize_usage(owner_id, window_hours=5.0)
     usage_7d = store.summarize_usage(owner_id, window_hours=168.0)
-    quota = build_quota_summary(sub.get("planId"), usage_5h, usage_7d, overrides=overrides)
+    quota = build_quota_summary(
+        sub.get("planId"),
+        usage_5h,
+        usage_7d,
+        overrides=overrides,
+        model_prices=model_prices,
+    )
     if quota.get("exceeded"):
         win = str(quota.get("exceededWindow") or "7d")
-        msg = (
-            f"Исчерпан 5-часовой лимит тарифа «{quota['planName']}». Лимит восстановится автоматически по скользящему 5-часовому окну или после повышения тарифа."
-            if win == "5h"
-            else f"Исчерпан недельный лимит тарифа «{quota['planName']}». Лимит восстановится по скользящему 7-дневному окну или после повышения тарифа."
-        )
+        reset_at_5h = quota.get("resetAt5h")
+        reset_at_7d = quota.get("resetAt7d")
+        reset_at = quota.get("resetAt")
+        reset_in_sec = quota.get("resetInSec")
+        countdown = format_reset_countdown_ru(reset_in_sec)
+        if win == "5h":
+            msg = (
+                f"Исчерпан 5-часовой лимит тарифа «{quota['planName']}». Лимит обновится через {countdown}. Вы также можете повысить тариф."
+                if countdown
+                else f"Исчерпан 5-часовой лимит тарифа «{quota['planName']}». Лимит восстановится автоматически по скользящему 5-часовому окну или после повышения тарифа."
+            )
+        else:
+            msg = (
+                f"Исчерпан недельный лимит тарифа «{quota['planName']}». Лимит обновится через {countdown}. Вы также можете повысить тариф."
+                if countdown
+                else f"Исчерпан недельный лимит тарифа «{quota['planName']}». Лимит восстановится по скользящему 7-дневному окну или после повышения тарифа."
+            )
+        headers = {"Retry-After": str(max(1, int(reset_in_sec)))} if (reset_in_sec is not None and int(reset_in_sec) > 0) else None
         raise HTTPException(
             status_code=429,
+            headers=headers,
             detail={
                 "code": "quota_exceeded",
                 "window": win,
                 "message": msg,
-                "quota": quota,
+                "resetAt5h": reset_at_5h,
+                "resetAt7d": reset_at_7d,
+                "resetAt": reset_at,
+                "resetInSec": reset_in_sec,
+                "quota": public_quota_summary(quota),
             },
         )
 
@@ -659,9 +689,18 @@ def _build_state_payload(
     dsh_ready = bool((dsh_status or {}).get("ready"))
     sub = store.get_subscription(owner_id)
     overrides = store.get_plan_limits_overrides() if hasattr(store, "get_plan_limits_overrides") else None
+    model_prices = store.get_model_prices_overrides() if hasattr(store, "get_model_prices_overrides") else None
     usage_5h = store.summarize_usage(owner_id, window_hours=5.0)
     usage_7d = store.summarize_usage(owner_id, window_hours=168.0)
-    quota = build_quota_summary(sub["planId"], usage_5h, usage_7d, overrides=overrides)
+    quota = public_quota_summary(
+        build_quota_summary(
+            sub["planId"],
+            usage_5h,
+            usage_7d,
+            overrides=overrides,
+            model_prices=model_prices,
+        )
+    )
     raw_models = cfg.available_models_public(dsh_ready=dsh_ready)
     available_models = decorate_available_models(raw_models, sub["planId"])
     plans_public = list_paid_plans_public(sub["planId"], available_models, overrides=overrides)
@@ -902,6 +941,23 @@ def _safe_att_list(
     return out
 
 
+def _sanitize_public_dsh_worker(dsh_worker: Any) -> Any:
+    """Убирает внутренние поля стоимости (`costUsd`, `costRub`) из метаданных DSH worker."""
+    if not isinstance(dsh_worker, dict):
+        return dsh_worker
+    return {k: v for k, v in dsh_worker.items() if k not in {"costUsd", "costRub"}}
+
+
+def _sanitize_public_turn_result(res: Any) -> Any:
+    """Убирает внутренние суммы стоимости (`costUsd`, `costRub`) из ответа ассистента для пользователя."""
+    if not isinstance(res, dict):
+        return res
+    cleaned = {k: v for k, v in res.items() if k not in {"costUsd", "costRub"}}
+    if "dshWorker" in cleaned and isinstance(cleaned["dshWorker"], dict):
+        cleaned["dshWorker"] = _sanitize_public_dsh_worker(cleaned["dshWorker"])
+    return cleaned
+
+
 def _build_assistant_meta(res: dict[str, Any], orig_query: str, *, force_local: bool = False) -> dict[str, Any]:
     reply_txt = str(res.get("reply") or res.get("error") or "")
     is_err = (not bool(res.get("ok", True))) or ("таймаут" in reply_txt.lower() and "повторите запрос" in reply_txt.lower())
@@ -929,7 +985,7 @@ def _build_assistant_meta(res: dict[str, Any], orig_query: str, *, force_local: 
         "publishProposal": res.get("publishProposal") or None,
         "announcementProposal": res.get("announcementProposal") or None,
         "reviewCard": res.get("reviewCard") or None,
-        "dshWorker": res.get("dshWorker") or None,
+        "dshWorker": _sanitize_public_dsh_worker(res.get("dshWorker")) or None,
         "activityTrace": sanitize_activity_trace(res.get("activityTrace")),
         "automationsChanged": bool(res.get("automationsChanged")),
         "fallbackFrom": res.get("fallbackFrom") or None,

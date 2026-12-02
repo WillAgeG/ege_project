@@ -48,8 +48,17 @@
     checkSubscriptionExpiryNotice
   } = TA;
 
+  function isAiWorkspaceMode() {
+    const c = typeof getCtx === "function" ? getCtx() : (TA.getCtx ? TA.getCtx() : null);
+    return Boolean(c && c.ui && c.ui.workspaceMode === "ai");
+  }
+
   function defaultProjectFormState(sourceMode) {
-    const mode = (sourceMode === "remote" || sourceMode === "computer") ? sourceMode : "courses";
+    const aiMode = isAiWorkspaceMode();
+    const fallbackMode = aiMode ? "remote" : "courses";
+    const mode = (sourceMode === "remote" || sourceMode === "computer")
+      ? sourceMode
+      : ((sourceMode === "courses" && !aiMode) ? "courses" : fallbackMode);
     return {
       title: "",
       description: "",
@@ -511,8 +520,11 @@
       return `Проект ${n}`;
     }
 
-    const pf = state.projectForm || defaultProjectFormState("courses");
-    const srcMode = (pf.sourceMode === "remote" || pf.sourceMode === "computer") ? pf.sourceMode : "courses";
+    const isAiMode = isAiWorkspaceMode();
+    const pf = state.projectForm || defaultProjectFormState(isAiMode ? "remote" : "courses");
+    const srcMode = (pf.sourceMode === "remote" || pf.sourceMode === "computer")
+      ? pf.sourceMode
+      : (isAiMode ? "remote" : "courses");
     const srcUploadSvg = `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="12" y1="18" x2="12" y2="12"/><polyline points="9 15 12 12 15 15"/></svg>`;
     const srcDriveSvg = `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 3 21 19 3 19"/><line x1="7.5" y1="11" x2="16.5" y2="11"/></svg>`;
     const srcGitSvg = `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9 19c-4 1.2-4-2-5-2m10 4v-3.5c0-1 .1-1.4-.5-2 2.8-.3 5.5-1.4 5.5-6a4.6 4.6 0 0 0-1.3-3.2 4.2 4.2 0 0 0-.1-3.2s-1.1-.3-3.5 1.3a12.3 12.3 0 0 0-6.2 0C6.5 6.8 5.4 7.1 5.4 7.1a4.2 4.2 0 0 0-.1 3.2A4.6 4.6 0 0 0 4 13.5c0 4.6 2.7 5.7 5.5 6-.6.5-.6 1.2-.5 2V21"/></svg>`;
@@ -641,7 +653,7 @@
             <input type="text" class="ta-proj-form-inp" id="ta-proj-title-inp" data-ta-input="projTitle" value="${esc(pf.title || "")}" placeholder="${esc(defaultProjTitle)}" aria-label="Название проекта (необязательно)" maxlength="80">
           </div>
           <div class="ta-proj-src-seg" role="tablist" aria-label="Источник проекта">
-            <button type="button" role="tab" aria-selected="${srcMode === "courses"}" class="ta-proj-src-tab${srcMode === "courses" ? " is-active" : ""}" data-a="ta-proj-source-mode" data-mode="courses">${railSvgs.book}<span>Курсы</span></button>
+            ${isAiMode ? "" : `<button type="button" role="tab" aria-selected="${srcMode === "courses"}" class="ta-proj-src-tab${srcMode === "courses" ? " is-active" : ""}" data-a="ta-proj-source-mode" data-mode="courses">${railSvgs.book}<span>Курсы</span></button>`}
             <button type="button" role="tab" aria-selected="${srcMode === "remote"}" class="ta-proj-src-tab${srcMode === "remote" ? " is-active" : ""}" data-a="ta-proj-source-mode" data-mode="remote">${railSvgs.cloud}<span>Remote</span></button>
             <button type="button" role="tab" aria-selected="${srcMode === "computer"}" class="ta-proj-src-tab${srcMode === "computer" ? " is-active" : ""}" data-a="ta-proj-source-mode" data-mode="computer">${railSvgs.pc}<span>Компьютер</span></button>
           </div>
@@ -1297,6 +1309,7 @@
 
 
 
+  TA.isAiWorkspaceMode = isAiWorkspaceMode;
   TA.defaultProjectFormState = defaultProjectFormState;
   TA.ensureProjectFormState = ensureProjectFormState;
   TA.mergeRemoteFilesIntoForm = mergeRemoteFilesIntoForm;

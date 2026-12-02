@@ -18,7 +18,7 @@ from ..media_storage import (
     detect_and_validate_media,
     normalize_avatar_image,
 )
-from .admin import _clamp_limit, _extract_admin_token, _require_admin
+from .admin import _clamp_limit, _extract_admin_token, _require_admin, current_admin_session
 from .auth_docs import current_user, require_tutor, require_user
 from .telegram import send_telegram_to_user
 
@@ -106,7 +106,11 @@ def create_media_router(settings: Settings) -> APIRouter:
             original_filename=clean_name,
             public_url=public_url,
         )
-        sync_tutor = str(target or "").strip().lower() == "tutor" or str(user.role or "").lower() == "tutor"
+        sync_tutor = (
+            str(target or "").strip().lower() == "tutor"
+            or str(getattr(user, "role", "") or "").lower() == "tutor"
+            or (callable(getattr(user, "has_role", None)) and bool(user.has_role("tutor")))
+        )
         av_res = request.app.state.db.set_user_avatar_url(user.id, public_url, update_tutor=sync_tutor)
         return {
             "ok": True,
@@ -249,13 +253,20 @@ def create_media_router(settings: Settings) -> APIRouter:
             raise HTTPException(status_code=404, detail={"code": "media_not_found", "message": "Документ не найден."})
 
         user = current_user(request, settings)
+        admin_session = current_admin_session(request, settings)
         expected_token = (getattr(settings, "admin_api_token", "") or "").strip()
         candidate_token = _extract_admin_token(request)
         token_ok = bool(expected_token and candidate_token and hmac.compare_digest(candidate_token, expected_token))
-        is_admin_user = bool(user is not None and str(getattr(user, "role", "student") or "").lower() == "admin")
+        is_admin_user = bool(
+            user is not None
+            and (
+                str(getattr(user, "role", "student") or "").lower() == "admin"
+                or getattr(user, "is_admin", False)
+            )
+        )
         is_owner = bool(user is not None and asset.get("userId") is not None and int(user.id) == int(asset["userId"]))
 
-        if not (token_ok or is_admin_user or is_owner):
+        if not (token_ok or admin_session is not None or is_admin_user or is_owner):
             if user is None:
                 raise HTTPException(
                     status_code=401,

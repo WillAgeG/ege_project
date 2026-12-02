@@ -2390,6 +2390,29 @@
   transition: border-color .15s ease, background-color .15s ease, box-shadow .15s ease;
 }
 
+.adm-lim-inp-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 126px;
+}
+
+.adm-lim-inp-wrap .adm-lim-inp {
+  width: 100%;
+  padding-right: 28px;
+}
+
+.adm-lim-unit {
+  position: absolute;
+  right: 10px;
+  top: 50%;
+  transform: translateY(-50%);
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--muted);
+  pointer-events: none;
+}
+
 .adm-lim-inp.is-narrow {
   width: 96px;
 }
@@ -2453,4 +2476,26 @@
   gap: 8px;
   flex-wrap: wrap;
   font-size: 13px;
+}
+
+.adm-mw-head-card {
+  gap: 8px;
+}
+
+.adm-lim-inp-wrap.is-price {
+  width: 102px;
+}
+
+.adm-mw-model-cell {
+  display: grid;
+  gap: 3px;
+  min-width: 195px;
+}
+
+.adm-mw-cap {
+  padding-top: 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink-2);
+  white-space: nowrap;
 }

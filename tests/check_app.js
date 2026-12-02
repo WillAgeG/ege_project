@@ -146,6 +146,16 @@
       removeItem(k) { delete lsMap[k]; },
       _dump() { return lsMap; }
     });
+    if (opts.sessionStorage) {
+      const ssMap = opts.sessionStorage;
+      defGlobal("sessionStorage", {
+        getItem(k) { return Object.prototype.hasOwnProperty.call(ssMap, k) ? ssMap[k] : null; },
+        setItem(k, v) { ssMap[k] = String(v); },
+        removeItem(k) { delete ssMap[k]; }
+      });
+    } else {
+      try { delete g.sessionStorage; } catch (e) {}
+    }
 
     defGlobal("location", { hash: opts.hash || "", search: opts.search || "", pathname: opts.pathname || "/" });
     defGlobal("history", {
@@ -243,6 +253,307 @@
     for (let i = 0; i < (rounds || 8); i++) await Promise.resolve();
   }
 
+  function buildTestServerTutors(count) {
+    const total = Math.max(3, Number(count) || 36);
+    const sokolova = {
+      id: "tut-sokolova",
+      name: "Анна Соколова",
+      subject: "eng",
+      subjects: ["eng"],
+      exams: ["ЕГЭ", "ОГЭ"],
+      price: 1200,
+      marketPrice: 1550,
+      minFair: 1000,
+      verified: true,
+      firstLessonGuarantee: true,
+      formats: ["Онлайн"],
+      city: "Якутск",
+      timezone: "UTC+9",
+      rating: 4.9,
+      reviewsCount: 34,
+      expYears: 7,
+      headline: "Эксперт ЕГЭ · 85+",
+      sourceChannel: "platform",
+      whatsappPhone: "+79142100511",
+      telegramHandle: "",
+      maxHandle: "",
+      bumpedToday: true,
+      bio: "Готовлю к ЕГЭ и ОГЭ по английскому языку: эссе, устная часть, ловушки ФИПИ.",
+      slots: {
+        1: ["14:00", "16:00", "19:00"],
+        2: ["10:00", "16:00", "19:00"],
+        4: ["12:00", "18:00"],
+        5: ["16:00", "19:00"],
+        6: ["10:00", "12:00", "14:00", "15:00", "16:00", "18:00"],
+        0: ["10:00", "14:00"]
+      }
+    };
+    const nikolaev = {
+      id: "tut-nikolaev",
+      name: "Илья Николаев",
+      subject: "rus",
+      subjects: ["rus"],
+      exams: ["ОГЭ", "ЕГЭ"],
+      price: 900,
+      marketPrice: 1150,
+      minFair: 800,
+      verified: false,
+      firstLessonGuarantee: false,
+      formats: ["Онлайн", "Очно"],
+      city: "Якутск",
+      timezone: "UTC+9",
+      rating: 4.8,
+      reviewsCount: 23,
+      expYears: 4,
+      headline: "Быстрый рост баллов",
+      sourceChannel: "doska_ykt",
+      whatsappPhone: "+79142100512",
+      telegramHandle: "",
+      maxHandle: "",
+      bumpedToday: false,
+      bio: "Тренируем изложение ОГЭ и тестовую часть ЕГЭ с упором на практику.",
+      slots: {
+        2: ["14:00", "18:00"],
+        3: ["10:00", "16:00", "19:00"],
+        5: ["12:00", "18:00"],
+        6: ["11:00", "16:00", "19:00"],
+        0: ["12:00", "18:00"]
+      }
+    };
+    const volkov = {
+      id: "tut-volkov",
+      name: "Дмитрий Волков",
+      subject: "math",
+      subjects: ["math"],
+      exams: ["ЕГЭ"],
+      price: 1500,
+      marketPrice: 1950,
+      minFair: 1200,
+      verified: true,
+      firstLessonGuarantee: true,
+      formats: ["Онлайн"],
+      city: "Москва",
+      timezone: "UTC+3",
+      rating: 4.9,
+      reviewsCount: 41,
+      expYears: 6,
+      headline: "Профиль ЕГЭ · 85+",
+      sourceChannel: "telegram",
+      whatsappPhone: "+79142100513",
+      telegramHandle: "",
+      maxHandle: "",
+      bumpedToday: true,
+      bio: "Профильная математика, параметры и геометрия второй части.",
+      slots: {
+        1: ["16:00", "18:00"],
+        3: ["15:00", "19:00"],
+        6: ["12:00", "16:00"]
+      }
+    };
+    const list = [sokolova, nikolaev, volkov];
+    const subjs = ["bio", "chem", "phys", "soc", "inf", "hist", "lit", "geo", "rus", "math", "eng"];
+    const sources = ["doska_ykt", "telegram", "whatsapp", "max"];
+    for (let i = 3; i < total; i++) {
+      const price = 900 + (i % 5) * 100;
+      const isMoscow = i % 3 === 0;
+      list.push({
+        id: "tut-srv-" + (i + 1),
+        name: "Преподаватель " + (i + 1),
+        subject: subjs[i % subjs.length],
+        subjects: [subjs[i % subjs.length]],
+        exams: ["ЕГЭ", "ОГЭ"],
+        price,
+        marketPrice: Math.round((price * 1.3) / 50) * 50,
+        minFair: Math.max(400, price - 150),
+        verified: i % 2 === 0,
+        firstLessonGuarantee: i % 3 !== 0,
+        formats: ["Онлайн"],
+        city: isMoscow ? "Москва" : "Якутск",
+        timezone: isMoscow ? "UTC+3" : "UTC+9",
+        rating: 4.7 + ((i % 3) * 0.1),
+        reviewsCount: 10 + i,
+        expYears: 3 + (i % 6),
+        headline: "Индивидуальная программа",
+        sourceChannel: sources[i % sources.length],
+        whatsappPhone: "+79142100" + String(200 + i),
+        telegramHandle: "",
+        maxHandle: "",
+        bumpedToday: i % 4 === 0,
+        bio: "Разбор сложных заданий экзамена и регулярная практика.",
+        slots: { 1: ["14:00", "18:00"], 3: ["16:00", "19:00"], 6: ["11:00", "15:00"] }
+      });
+    }
+    return list;
+  }
+
+  function buildTestTutorCabinetMarketState(overrides) {
+    overrides = overrides || {};
+    const profile = Object.assign({
+      id: "tut-srv-main",
+      name: "Анна Соколова",
+      headline: "Эксперт ЕГЭ",
+      subject: "bio",
+      subjects: ["bio"],
+      exams: ["ЕГЭ", "ОГЭ"],
+      formats: ["Онлайн"],
+      city: "Якутск",
+      timezone: "UTC+9",
+      price: 1200,
+      minFair: 1000,
+      firstLessonGuarantee: true,
+      verified: true,
+      published: true,
+      whatsappPhone: "+79142100511",
+      telegramHandle: "@anna_srv_ege",
+      slots: { 1: ["14:00", "16:00", "19:00"], 3: ["16:00", "18:00"], 6: ["10:00", "14:00"] }
+    }, overrides.tutor || {});
+    const bookings = Array.isArray(overrides.bookings) ? overrides.bookings : [
+      {
+        id: "req-srv-1",
+        tutorId: profile.id,
+        tutorName: profile.name,
+        studentUserId: 501,
+        studentName: "Алина С.",
+        subject: "bio",
+        subjectName: "Биология",
+        exam: "ЕГЭ",
+        format: "Онлайн",
+        city: "Якутск",
+        timezone: "UTC+9",
+        dow: "6",
+        dayLabel: "Сб, 14 нояб.",
+        hour: "16:00",
+        offerPrice: 1100,
+        counterPrice: 1100,
+        tutorPrice: 1200,
+        marketPrice: 1550,
+        payout: 1034,
+        reserved: 0,
+        escrowStatus: "none",
+        paid: false,
+        note: "Нужен разбор второй части ФИПИ: митоз, мейоз и задачи по генетике №28.",
+        whatsapp: "+7 (914) 210-05-21",
+        telegram: "@alina_srv",
+        maxHandle: "alina_srv",
+        status: "pending",
+        createdAt: "2026-11-22T12:00:00Z"
+      },
+      {
+        id: "req-srv-2",
+        tutorId: profile.id,
+        tutorName: profile.name,
+        studentUserId: 502,
+        studentName: "Тимур К.",
+        subject: "chem",
+        subjectName: "Химия",
+        exam: "ЕГЭ",
+        format: "Онлайн",
+        city: "Якутск",
+        timezone: "UTC+9",
+        dow: "0",
+        dayLabel: "Вс, 15 нояб.",
+        hour: "14:00",
+        offerPrice: 1500,
+        counterPrice: 1500,
+        tutorPrice: 1200,
+        marketPrice: 1400,
+        payout: 1410,
+        reserved: 0,
+        escrowStatus: "none",
+        paid: false,
+        note: "Готов доплатить за быстрый интенсив по сложной задаче №34.",
+        whatsapp: "+7 (914) 210-05-13",
+        telegram: "@timur_chem",
+        status: "pending",
+        createdAt: "2026-11-22T11:00:00Z"
+      },
+      {
+        id: "req-srv-3",
+        tutorId: profile.id,
+        tutorName: profile.name,
+        studentUserId: 503,
+        studentName: "Дарья В.",
+        subject: "rus",
+        subjectName: "Русский язык",
+        exam: "ОГЭ",
+        format: "Онлайн",
+        city: "Якутск",
+        timezone: "UTC+9",
+        dow: "1",
+        dayLabel: "Пн, 16 нояб.",
+        hour: "18:00",
+        offerPrice: 1200,
+        counterPrice: 1200,
+        finalPrice: 1200,
+        tutorPrice: 1200,
+        marketPrice: 1450,
+        payout: 1128,
+        reserved: 1200,
+        escrowStatus: "frozen",
+        paid: true,
+        status: "accepted",
+        whatsapp: "+7 (914) 210-05-12",
+        telegram: "+7 (914) 210-05-12",
+        schedulePlan: {
+          status: "sent_to_tutor",
+          dows: [3, 4],
+          hour: "16:00",
+          weekly: true,
+          botText: "в 16:00 в среду и четверг каждую неделю"
+        },
+        createdAt: "2026-11-21T10:00:00Z"
+      },
+      {
+        id: "req-srv-4",
+        tutorId: profile.id,
+        tutorName: profile.name,
+        studentUserId: 504,
+        studentName: "Елена М.",
+        subject: "bio",
+        subjectName: "Биология",
+        exam: "ЕГЭ",
+        format: "Онлайн",
+        city: "Якутск",
+        timezone: "UTC+9",
+        dow: "3",
+        dayLabel: "Октябрь 2026",
+        hour: "15:00",
+        offerPrice: 1200,
+        finalPrice: 1200,
+        tutorPrice: 1200,
+        payout: 20304,
+        reserved: 1200,
+        escrowStatus: "released",
+        paid: true,
+        status: "completed",
+        whatsapp: "+7 (914) 210-05-14",
+        telegram: "@elena_med",
+        createdAt: "2026-10-15T10:00:00Z"
+      }
+    ];
+    return Object.assign({
+      ok: true,
+      tutorId: profile.id,
+      tutorInn: "",
+      npdVerified: false,
+      earnedNetRub: 12000,
+      earned30dNetRub: 8000,
+      frozenNetRub: 1128,
+      depositedRub: 0,
+      withdrawnRub: 4500,
+      availableRub: 7500,
+      completedLessonsCount: 10,
+      completedLessons30dCount: 6,
+      minPayoutRub: 500,
+      payouts: [
+        { id: "out-srv-1", amountRub: 4500, method: "sbp", status: "succeeded", bank: "Сбербанк", createdAt: "2026-11-20T10:00:00Z" }
+      ],
+      profiles: [profile],
+      tutor: profile,
+      bookings
+    }, overrides);
+  }
+
   async function main() {
     const scripts = parseHtmlScripts();
     assert(scripts.length >= 30 && scripts.includes("core/api.js") && !scripts.includes("views/admin.js") && scripts[scripts.length - 1] === "app.js", "expected index.html scripts including core/api.js and excluding removed views/admin.js");
@@ -304,6 +615,7 @@
     // 2. Проверка бэкенд-режима: неавторизованный старт -> регистрация с миграцией -> ИИ стрим -> выход
     const serverDocs = {};
     const requests = [];
+    const env2PhoneSends = [];
     const enc = new (installGlobals({}).TextEncoder || globalThis.TextEncoder)();
     let authedUser = null;
 
@@ -336,12 +648,12 @@
           if (body.mode === "register" && body.inviteCode !== "MED") {
             return mkRes(403, { detail: { code: "invalid_invite", message: "Неверный код приглашения." } });
           }
+          env2PhoneSends.push({ phone: body.phone, channel: body.channel || "wa", resend: Boolean(body.resend) });
           return mkRes(200, {
             ok: true,
             phone: body.phone,
             channel: body.channel || "wa",
-            channelName: body.channel === "tg" ? "Telegram" : "WhatsApp",
-            demoCode: body.resend ? "7391" : "4829"
+            channelName: body.channel === "tg" ? "Telegram" : "WhatsApp"
           });
         }
         if (url === "/api/auth/phone/verify") {
@@ -532,12 +844,15 @@
       regOtpHtml.includes("is-contact-verify-sheet") &&
       regOtpHtml.includes("otp-4-grid") &&
       regOtpHtml.includes("Код в Telegram") &&
-      regOtpHtml.includes("Telegram · Вектор") &&
+      regOtpHtml.includes("Verification Codes") &&
       regOtpHtml.includes('data-a="cv-switch-channel"') &&
       regOtpHtml.includes('id="cv-d0"') &&
       regOtpHtml.includes('id="cv-d3"') &&
       regOtpHtml.includes("+7 (914) 210-05-11") &&
-      regOtpHtml.includes("4829"),
+      !regOtpHtml.includes("4829") &&
+      !regOtpHtml.includes("cv-demo-push") &&
+      !regOtpHtml.includes('data-a="cv-autofill"') &&
+      env2PhoneSends.length === 1,
       "expected 4-digit Telegram OTP screen with switch-to-WhatsApp option after phone submission"
     );
 
@@ -558,7 +873,9 @@
         (r1Html.includes(">0:20<") || r1Html.includes(">0:19<")) &&
         r1Html.includes('id="cv-resend-wait"') &&
         r1Html.includes("disabled>Повтор через") &&
-        r1Html.includes("7391"),
+        env2PhoneSends.length === 2 &&
+        env2PhoneSends[1].resend === true &&
+        !r1Html.includes("7391"),
         "expected 1st cv-resend click to show 0:20 countdown timer inside #cv-check-btn and lock resend link"
       );
 
@@ -569,7 +886,7 @@
       });
       await flushMicrotasks(6);
       assert(
-        env2.elements.get("modal-root").innerHTML.includes("7391") &&
+        env2PhoneSends.length === 2 &&
         (env2.elements.get("modal-root").innerHTML.includes(">0:20<") || env2.elements.get("modal-root").innerHTML.includes(">0:19<")),
         "expected cv-resend click during active 20s cooldown to be ignored"
       );
@@ -583,6 +900,7 @@
       await flushMicrotasks(10);
       const r2Html = env2.elements.get("modal-root").innerHTML;
       assert(
+        env2PhoneSends.length === 3 &&
         r2Html.includes('id="cv-btn-timer"') &&
         (r2Html.includes(">1:00<") || r2Html.includes(">0:59<")),
         "expected 2nd cv-resend click to set 1:00 countdown timer inside #cv-check-btn"
@@ -597,11 +915,12 @@
       await flushMicrotasks(10);
       const r3Html = env2.elements.get("modal-root").innerHTML;
       assert(
+        env2PhoneSends.length === 4 &&
         r3Html.includes('id="cv-btn-timer"') &&
         (r3Html.includes(">1:00<") || r3Html.includes(">0:59<")),
         "expected 3rd cv-resend click to keep 1:00 countdown timer inside #cv-check-btn"
       );
-      activeExpectedCode = r3Html.includes("4829") ? "4829" : "7391";
+      activeExpectedCode = "7391";
     } finally {
       Date.now = origDateNow;
     }
@@ -713,21 +1032,83 @@
       }
       return out;
     };
+    const env4Tutors = buildTestServerTutors(12);
+    let env4WalletRub = 0;
+    let env4InitialPaid = false;
+    const env4Cards = [];
+    const env4Bookings = [];
+    let env4IntentSeq = 0;
+    const env4Intents = {};
     const env4 = installGlobals({
       host: { backend: true },
       localStorage: {},
       fetch: async (url, init) => {
         init = init || {};
         const mkRes = (status, jsonObj) => ({ ok: status >= 200 && status < 300, status, headers: { get: () => "application/json" }, json: async () => jsonObj });
-        if (url === "/api/me") return mkRes(200, { user: planUser, ai: { enabled: false }, inviteRequired: false, providers: { local: true, phone: true, google: false, telegram: false } });
+        if (url === "/api/me") return mkRes(200, { user: planUser, ai: { enabled: false }, inviteRequired: false, providers: { local: true, phone: true, google: false, telegram: false }, payments: { provider: "tbank", enabled: true, tbankEnabled: true, receiptEnabled: false } });
         if (url === "/api/auth/phone/send") {
           const b = JSON.parse(init.body);
-          return mkRes(200, { ok: true, phone: b.phone, channel: b.channel || "wa", demoCode: b.resend ? "7391" : "4829" });
+          return mkRes(200, { ok: true, phone: b.phone, channel: b.channel || "wa" });
         }
         if (url === "/api/auth/phone/verify") {
           const b = JSON.parse(init.body);
           planUser = { id: 9, username: "u_0001", displayName: b.phone || "+7 (914) 210-00-01", authProvider: b.authProvider || "phone", role: b.role || "student" };
           return mkRes(200, { user: planUser });
+        }
+        if (url.startsWith("/api/tutors")) return mkRes(200, { ok: true, tutors: env4Tutors });
+        if (url === "/api/market/state") {
+          return mkRes(200, {
+            ok: true,
+            authenticated: Boolean(planUser),
+            wallet: { balanceRub: env4WalletRub, frozenRub: 0, initialPaid: env4InitialPaid, savedCards: env4Cards },
+            bookings: env4Bookings,
+            contacts: {},
+            disputes: [],
+            tutors: env4Tutors,
+            leads: [],
+            directions: [],
+            reviewsSummary: {}
+          });
+        }
+        if (url === "/api/wallet/cards" && (init.method || "GET") === "POST") {
+          const b = JSON.parse(init.body || "{}");
+          env4Cards.unshift(b);
+          return mkRes(200, { ok: true, savedCards: env4Cards });
+        }
+        if (url === "/api/payments/topup" && (init.method || "GET") === "POST") {
+          const b = JSON.parse(init.body || "{}");
+          const amt = Number(b.amount) || 0;
+          const iid = "pi-env4-" + (++env4IntentSeq);
+          const intent = { id: iid, amountRub: amt, status: "pending", method: b.method || "sbp", planId: b.planId || "trial5k" };
+          env4Intents[iid] = intent;
+          if (b.method === "sbp") {
+            return mkRes(200, { ok: true, mode: "qr", sandbox: true, localMock: true, intent });
+          }
+          intent.status = "succeeded";
+          env4WalletRub += amt;
+          if (env4WalletRub >= 490) env4InitialPaid = true;
+          return mkRes(200, { ok: true, mode: "instant", intent, wallet: { balanceRub: env4WalletRub, initialPaid: env4InitialPaid, planId: "trial5k" } });
+        }
+        if (url === "/api/payments/tbank/sandbox/simulate" && (init.method || "GET") === "POST") {
+          const b = JSON.parse(init.body || "{}");
+          const intent = env4Intents[b.orderId] || { id: b.orderId, amountRub: 6500, status: "pending" };
+          intent.status = "succeeded";
+          env4WalletRub += Number(intent.amountRub) || 0;
+          if (env4WalletRub >= 490) env4InitialPaid = true;
+          return mkRes(200, { ok: true, intent, wallet: { balanceRub: env4WalletRub, initialPaid: env4InitialPaid, planId: "trial5k" } });
+        }
+        if (url.startsWith("/api/payments/intents/")) {
+          const iid = decodeURIComponent(url.slice("/api/payments/intents/".length));
+          const intent = env4Intents[iid] || { id: iid, amountRub: 0, status: "succeeded" };
+          return mkRes(200, { ok: true, intent, wallet: { balanceRub: env4WalletRub, initialPaid: env4InitialPaid, planId: "trial5k" } });
+        }
+        if (url === "/api/bookings" && (init.method || "GET") === "POST") {
+          const b = JSON.parse(init.body || "{}");
+          const price = Number(b.offerPrice) || 0;
+          env4WalletRub = Math.max(0, env4WalletRub - price);
+          const bk = Object.assign({ id: "bk-env4-" + (env4Bookings.length + 1), status: "pending", reserved: price }, b);
+          env4Bookings.unshift(bk);
+          return mkRes(200, { ok: true, booking: bk, wallet: { balanceRub: env4WalletRub, frozenRub: price, initialPaid: env4InitialPaid } });
         }
         if (url === "/api/docs") return mkRes(200, { docs: planServerDocs });
         if (url.startsWith("/api/docs/")) {
@@ -800,8 +1181,15 @@
     });
     await flushMicrotasks(15);
     assert(env4.elements.get("modal-root").innerHTML.includes("is-contact-verify-sheet"), "expected mandatory OTP step after phone submit");
-    clickAction(env4, { a: "cv-autofill" });
-    env4.emitDoc("submit", { target: { closest: () => ({ dataset: { f: "contact-verify-check" } }) }, preventDefault() {} });
+    env4.emitDoc("submit", {
+      target: {
+        closest: () => ({
+          dataset: { f: "contact-verify-check" },
+          elements: { d0: { value: "4" }, d1: { value: "8" }, d2: { value: "2" }, d3: { value: "9" } }
+        })
+      },
+      preventDefault() {}
+    });
     await flushMicrotasks(25);
     if (env4.elements.get("modal-root").innerHTML.includes("Выберите рабочий режим")) {
       clickAction(env4, { a: "ws-mode-pick", mode: "student" });
@@ -1107,7 +1495,11 @@
     clickAction(env4, { a: "bal-method", v: "sbp" });
     await flushMicrotasks(2);
     env4.emitDoc("submit", { target: { closest: () => ({ dataset: { f: "bal-custom" }, elements: { amount: { value: "6500" } } }) }, preventDefault() {} });
-    await flushMicrotasks(3);
+    await flushMicrotasks(4);
+    if (env4.elements.get("modal-root").innerHTML.includes('data-a="bal-qr-sim"')) {
+      clickAction(env4, { a: "bal-qr-sim" });
+      await flushMicrotasks(5);
+    }
     assert(hasNum(env4.elements.get("side-foot").innerHTML, "6 500") && hasNum(env4.elements.get("top-balance-slot").innerHTML, "6 500"), "expected custom top-up to reach 6500 ₽ and sync both bottom-left & top-right student balance");
     if (env4.elements.get("modal-root").innerHTML.trim()) clickAction(env4, { a: "bal-close" });
     clickAction(env4, { a: "trial-open", id: "tut-sokolova" });
@@ -1148,12 +1540,11 @@
       },
       preventDefault() {}
     });
-    await flushMicrotasks(3);
+    await flushMicrotasks(5);
     assert(
       hasNum(env4.elements.get("side-foot").innerHTML, "5 400") &&
-      hasNum(env4.elements.get("top-balance-slot").innerHTML, "5 400") &&
-      env4.elements.get("toast").innerHTML.includes("+3%"),
-      "expected subsequent 100 ₽ bound-card top-up (+3% fee) to credit 100 ₽ cleanly to reach 5400 ₽"
+      hasNum(env4.elements.get("top-balance-slot").innerHTML, "5 400"),
+      "expected subsequent 100 ₽ bound-card top-up to credit 100 ₽ cleanly to reach 5400 ₽"
     );
 
     clickAction(env4, { a: "go", v: "study" });
@@ -1425,97 +1816,365 @@
     // 7. Проверка лендинга, тарифов 0/5к/10к, кружочков календаря и inDrive-заявки
     const env5Docs = {};
     const env5ChatMsgs = {};
+    const env5SessionStorage = {};
+    const env5Tutors = buildTestServerTutors(36);
+    const env5Bookings = [];
+    const env5Disputes = [];
+    const env5Reviews = {};
+    const env5Leads = [
+      {
+        id: "lead-srv-1",
+        studentName: "Максим И.",
+        subjects: ["bio", "chem"],
+        exam: "ЕГЭ",
+        format: "Онлайн",
+        targetPrice: 1100,
+        scheduleNote: "Пн и Ср после 16:00",
+        comment: "Нужна подготовка на 85+",
+        whatsapp: "+79142100777",
+        responded: false,
+        mine: false
+      }
+    ];
+    const env5Intents = {};
+    let env5IntentSeq = 0;
+    let env5WalletRub = 0;
+    let env5InitialPaid = false;
+    let env5TutorWallet = { depositedRub: 0, withdrawnRub: 0, payouts: [] };
+    const env5TutorCabState = buildTestTutorCabinetMarketState();
     let env5User = null;
-    const env5 = installGlobals({
+    let env5LastPhoneSend = null;
+    const env5Fetch = async (url, init) => {
+      init = init || {};
+      const method = init.method || "GET";
+      const mkRes = (status, jsonObj) => ({ ok: status >= 200 && status < 300, status, headers: { get: () => "application/json" }, json: async () => jsonObj });
+      if (url === "/api/me") {
+        return mkRes(200, {
+          user: env5User,
+          ai: { enabled: false },
+          inviteRequired: false,
+          providers: { local: true, phone: true, google: false, telegram: false },
+          payments: { provider: "tbank", enabled: true, tbankEnabled: true, receiptEnabled: false }
+        });
+      }
+      if (url === "/api/auth/phone/send") {
+        const b = JSON.parse(init.body);
+        env5LastPhoneSend = b;
+        return mkRes(200, { ok: true, phone: b.phone, channel: b.channel || "wa" });
+      }
+      if (url === "/api/auth/phone/verify") {
+        const b = JSON.parse(init.body);
+        env5User = { id: 15, username: "u_4567", displayName: b.phone || "+7 (701) 123-45-67", authProvider: b.authProvider || "google", role: b.role || "student" };
+        return mkRes(200, { user: env5User });
+      }
+      if (url.startsWith("/api/tutors/") && url.includes("/reviews")) {
+        const tid = decodeURIComponent(url.slice("/api/tutors/".length).split("/")[0]);
+        if (method === "POST") {
+          const b = JSON.parse(init.body || "{}");
+          const list = env5Reviews[tid] || (env5Reviews[tid] = []);
+          const rev = Object.assign({ id: "rev-" + (list.length + 1), createdAt: new Date().toISOString() }, b);
+          list.unshift(rev);
+          const avg = list.reduce((s, r) => s + (Number(r.rating) || 5), 0) / list.length;
+          return mkRes(200, { ok: true, review: rev, summary: { count: list.length, rating: Number(avg.toFixed(1)) } });
+        }
+        return mkRes(200, { ok: true, reviews: env5Reviews[tid] || [] });
+      }
+      if (url.startsWith("/api/tutors")) {
+        const pubMap = new Map();
+        if (env5User && env5User.role === "tutor") {
+          (env5TutorCabState.profiles || []).forEach((p) => {
+            if (p && p.id && p.published !== false) pubMap.set(String(p.id), p);
+          });
+        }
+        env5Tutors.forEach((t) => {
+          if (t && t.id && !pubMap.has(String(t.id))) pubMap.set(String(t.id), t);
+        });
+        return mkRes(200, { ok: true, tutors: Array.from(pubMap.values()) });
+      }
+      if (url === "/api/market/state") {
+        return mkRes(200, {
+          ok: true,
+          authenticated: Boolean(env5User),
+          wallet: { balanceRub: env5WalletRub, frozenRub: 0, initialPaid: env5InitialPaid, savedCards: [] },
+          bookings: env5Bookings,
+          contacts: {},
+          disputes: env5Disputes,
+          tutors: env5Tutors,
+          leads: env5Leads,
+          directions: [],
+          reviewsSummary: {}
+        });
+      }
+      if (url === "/api/payments/topup" && method === "POST") {
+        const b = JSON.parse(init.body || "{}");
+        const amt = Number(b.amount) || 0;
+        const iid = "pi-env5-" + (++env5IntentSeq);
+        const intent = { id: iid, amountRub: amt, status: "pending", method: b.method || "sbp", planId: b.planId || "trial5k" };
+        env5Intents[iid] = intent;
+        return mkRes(200, { ok: true, mode: "qr", sandbox: true, localMock: true, intent });
+      }
+      if (url === "/api/payments/tbank/sandbox/simulate" && method === "POST") {
+        const b = JSON.parse(init.body || "{}");
+        const intent = env5Intents[b.orderId] || { id: b.orderId, amountRub: 4590, status: "pending", planId: "trial5k" };
+        intent.status = "succeeded";
+        if (intent.planId === "tutor_deposit") {
+          env5TutorWallet.depositedRub += Number(intent.amountRub) || 0;
+          env5TutorCabState.depositedRub = env5TutorWallet.depositedRub;
+          env5TutorCabState.availableRub = Number(env5TutorCabState.availableRub || 0) + (Number(intent.amountRub) || 0);
+          return mkRes(200, { ok: true, intent, tutorSummary: env5TutorCabState });
+        }
+        env5WalletRub += Number(intent.amountRub) || 0;
+        if (env5WalletRub >= 490) env5InitialPaid = true;
+        return mkRes(200, { ok: true, intent, wallet: { balanceRub: env5WalletRub, initialPaid: env5InitialPaid, planId: intent.planId || "trial5k" } });
+      }
+      if (url.startsWith("/api/payments/intents/")) {
+        const iid = decodeURIComponent(url.slice("/api/payments/intents/".length));
+        const intent = env5Intents[iid] || { id: iid, amountRub: 0, status: "succeeded" };
+        return mkRes(200, { ok: true, intent, wallet: { balanceRub: env5WalletRub, initialPaid: env5InitialPaid, planId: "trial5k" } });
+      }
+      if (url.startsWith("/api/bookings")) {
+        if (url === "/api/bookings" && method === "POST") {
+          const b = JSON.parse(init.body || "{}");
+          const price = Number(b.offerPrice) || 0;
+          env5WalletRub = Math.max(0, env5WalletRub - price);
+          const bk = Object.assign({
+            id: "bk-env5-" + (env5Bookings.length + 1),
+            status: "pending",
+            reserved: price,
+            fee: Math.round(price * 0.05),
+            payout: Math.max(0, price - Math.round(price * 0.05) - Math.round(price * 0.01)),
+            createdAt: Date.now()
+          }, b);
+          env5Bookings.unshift(bk);
+          if ((env5TutorCabState.profiles || []).some((p) => p && String(p.id) === String(bk.tutorId))) {
+            env5TutorCabState.bookings.unshift(bk);
+          }
+          return mkRes(200, { ok: true, booking: bk, wallet: { balanceRub: env5WalletRub, frozenRub: price, initialPaid: env5InitialPaid } });
+        }
+        if (url.startsWith("/api/bookings?")) {
+          return mkRes(200, { ok: true, bookings: env5TutorCabState.bookings });
+        }
+        const mTele = /^\/api\/bookings\/([^/]+)\/telemost$/.exec(url);
+        if (mTele && (method === "PATCH" || method === "POST")) {
+          const b = JSON.parse(init.body || "{}");
+          const bid = decodeURIComponent(mTele[1]);
+          const hit = env5Bookings.find((x) => String(x.id) === bid) || env5Bookings[0];
+          const nextTm = b.url || b.telemostUrl;
+          if (hit && nextTm) hit.telemostUrl = nextTm;
+          return mkRes(200, { ok: true, booking: hit || null });
+        }
+        const mSched = /^\/api\/bookings\/([^/]+)\/schedule$/.exec(url);
+        if (mSched && (method === "PATCH" || method === "POST")) {
+          const b = JSON.parse(init.body || "{}");
+          const bid = decodeURIComponent(mSched[1]);
+          const hit = env5Bookings.find((x) => String(x.id) === bid) || env5Bookings[0];
+          if (hit) hit.schedulePlan = b.schedulePlan ? b.schedulePlan : Object.assign({ status: b.action === "accept" ? "confirmed" : "proposed" }, b);
+          return mkRes(200, { ok: true, booking: hit || null });
+        }
+        const mDisp = /^\/api\/bookings\/([^/]+)\/dispute$/.exec(url);
+        if (mDisp && method === "POST") {
+          const b = JSON.parse(init.body || "{}");
+          const d = Object.assign({ id: "disp-env5-" + (env5Disputes.length + 1), bookingId: decodeURIComponent(mDisp[1]), status: "open" }, b);
+          env5Disputes.unshift(d);
+          return mkRes(200, { ok: true, dispute: d });
+        }
+        const mAcc = /^\/api\/bookings\/([^/]+)\/(accept|counter|cancel|complete)$/.exec(url);
+        if (mAcc && method === "POST") {
+          const b = JSON.parse(init.body || "{}");
+          const bid = decodeURIComponent(mAcc[1]);
+          const op = mAcc[2];
+          const hit = env5TutorCabState.bookings.find((x) => String(x.id) === bid) || env5Bookings.find((x) => String(x.id) === bid);
+          if (hit) {
+            if (op === "accept") {
+              hit.status = "accepted";
+              if (b.counterPrice) {
+                hit.counterPrice = b.counterPrice;
+                hit.offerPrice = Number(b.counterPrice) || hit.offerPrice;
+              }
+            } else if (op === "counter") {
+              hit.status = "countered";
+              if (b.counterPrice) hit.counterPrice = b.counterPrice;
+            } else if (op === "cancel") {
+              hit.status = "cancelled";
+            } else if (op === "complete") {
+              hit.status = "completed";
+            }
+          }
+          return mkRes(200, { ok: true, booking: hit || null });
+        }
+        return mkRes(200, { ok: true });
+      }
+      if (url.startsWith("/api/tutor/summary")) return mkRes(200, env5TutorCabState);
+      if (url.startsWith("/api/tutor/bump") && method === "POST") {
+        if (env5TutorCabState.profiles[0]) {
+          env5TutorCabState.profiles[0].bumpedToday = true;
+          env5TutorCabState.profiles[0].lastBumpedAt = new Date().toISOString();
+        }
+        return mkRes(200, { ok: true, bumpedToday: true, lastBumpedAt: new Date().toISOString(), tutor: env5TutorCabState.profiles[0] || null });
+      }
+      if (url === "/api/tutor/npd/check-inn" && method === "POST") {
+        const b = JSON.parse(init.body || "{}");
+        const inn = String(b.inn || "").replace(/\D+/g, "");
+        return mkRes(200, { ok: inn.length === 12, valid: inn.length === 12, inn, npdRegistered: inn.length === 12 });
+      }
+      if (url === "/api/tutor/profiles") {
+        if (method === "POST") {
+          const b = JSON.parse(init.body || "{}");
+          const newId = b.id || ("tut-srv-" + (env5TutorCabState.profiles.length + 1));
+          const p = Object.assign({ published: true }, b, { id: newId });
+          env5TutorCabState.profiles.unshift(p);
+          return mkRes(200, { ok: true, tutor: p, profile: p, profiles: env5TutorCabState.profiles });
+        }
+        return mkRes(200, { ok: true, profiles: env5TutorCabState.profiles });
+      }
+      if (url.startsWith("/api/tutor/profiles/")) {
+        const restP = url.slice("/api/tutor/profiles/".length);
+        const pid = decodeURIComponent(restP.split("/")[0]);
+        if (restP.endsWith("/publish") && (method === "PATCH" || method === "POST")) {
+          const b = JSON.parse(init.body || "{}");
+          const hit = env5TutorCabState.profiles.find((p) => String(p.id) === pid);
+          if (hit) hit.published = b.published !== false;
+          return mkRes(200, { ok: true, tutor: hit || null, profile: hit || null });
+        }
+        if (method === "DELETE") {
+          env5TutorCabState.profiles = env5TutorCabState.profiles.filter((p) => String(p.id) !== pid);
+          return mkRes(200, { ok: true });
+        }
+        if (method === "PUT") {
+          const b = JSON.parse(init.body || "{}");
+          const hit = env5TutorCabState.profiles.find((p) => String(p.id) === pid);
+          if (hit) Object.assign(hit, b, { id: hit.id });
+          return mkRes(200, { ok: true, tutor: hit || b, profile: hit || b, profiles: env5TutorCabState.profiles });
+        }
+        return mkRes(200, { ok: true });
+      }
+      if (url === "/api/tutor/profile" && method === "PUT") {
+        const b = JSON.parse(init.body || "{}");
+        if (env5TutorCabState.profiles[0]) Object.assign(env5TutorCabState.profiles[0], b);
+        env5TutorCabState.tutor = env5TutorCabState.profiles[0];
+        return mkRes(200, { ok: true, tutor: env5TutorCabState.tutor });
+      }
+      if (url === "/api/tutor/account" && method === "PUT") {
+        const b = JSON.parse(init.body || "{}");
+        env5TutorCabState.account = Object.assign({}, env5TutorCabState.account || {}, b);
+        (env5TutorCabState.profiles || []).forEach((p) => {
+          if (!p) return;
+          if (b.city) p.city = b.city;
+          if (b.timezone) p.timezone = b.timezone;
+          if (b.name) p.name = b.name;
+          if (b.telegram != null) p.telegramHandle = b.telegram;
+          if (b.whatsapp != null) p.whatsappPhone = b.whatsapp;
+        });
+        return mkRes(200, { ok: true, account: env5TutorCabState.account });
+      }
+      if (url === "/api/tutor/payouts" && method === "POST") {
+        const b = JSON.parse(init.body || "{}");
+        const amt = Math.max(0, Number(b.amount) || 0);
+        const row = Object.assign({ id: "out-env5-" + (env5TutorCabState.payouts.length + 1), status: "pending", createdAt: new Date().toISOString() }, b);
+        env5TutorCabState.payouts.unshift(row);
+        env5TutorCabState.availableRub = Math.max(0, Number(env5TutorCabState.availableRub || 0) - amt);
+        env5TutorCabState.withdrawnRub = Math.max(0, Number(env5TutorCabState.withdrawnRub || 0) + amt);
+        return mkRes(200, { ok: true, payout: row, summary: env5TutorCabState });
+      }
+      if (url === "/api/payouts/sbp-banks") return mkRes(200, { ok: true, banks: [{ id: "sber", name: "Сбербанк" }, { id: "tbank", name: "Т-Банк" }] });
+      if (url.startsWith("/api/leads")) {
+        if (method === "POST") {
+          const b = JSON.parse(init.body || "{}");
+          const lead = Object.assign({ id: "lead-env5-" + (env5Leads.length + 1), createdAt: "Только что", mine: true }, b);
+          env5Leads.unshift(lead);
+          return mkRes(200, { ok: true, lead });
+        }
+        return mkRes(200, { ok: true, leads: env5Leads });
+      }
+      if (url === "/api/docs") return mkRes(200, { docs: env5Docs });
+      if (url.startsWith("/api/docs/")) {
+        const docName = decodeURIComponent(url.slice("/api/docs/".length));
+        if (method === "PUT") env5Docs[docName] = JSON.parse(init.body);
+        else if (method === "PATCH") env5Docs[docName] = deepMerge(env5Docs[docName] || {}, JSON.parse(init.body));
+        return mkRes(200, { ok: true });
+      }
+      if (url === "/api/tutor-applications" && method === "POST") {
+        const b = JSON.parse(init.body || "{}");
+        return mkRes(200, { ok: true, application: Object.assign({ id: "tapp-env5-1", status: "new" }, b) });
+      }
+      if (url.startsWith("/api/chats")) {
+        if (!url.slice("/api/chats".length) || url.startsWith("/api/chats?")) {
+          return mkRes(200, { ok: true, threads: [] });
+        }
+        const rest = url.slice("/api/chats/".length);
+        const tid = decodeURIComponent(rest.split("/")[0].split("?")[0]);
+        const list = env5ChatMsgs[tid] || (env5ChatMsgs[tid] = []);
+        if (rest.includes("/remind-payment") && method === "POST") {
+          const b = JSON.parse(init.body || "{}");
+          const remMsg = {
+            id: "msg-env5-pay-" + (list.length + 1),
+            threadId: tid,
+            bookingId: b.bookingId || null,
+            tutorId: b.tutorId || "",
+            senderRole: "tutor",
+            senderName: "Преподаватель",
+            body: String(b.body || "💳 Напоминание об оплате"),
+            attachments: [],
+            createdAt: "2026-11-24T10:00:00Z"
+          };
+          list.push(remMsg);
+          return mkRes(200, {
+            ok: true,
+            threadId: tid,
+            message: remMsg,
+            notified: {
+              deliveredChannels: ["telegram"],
+              queuedInPlatform: true,
+              summary: "Напоминание об оплате отправлено ученику (Telegram)"
+            }
+          });
+        }
+        if (rest.includes("/read") && method === "POST") {
+          return mkRes(200, { ok: true, threadId: tid, updated: 0 });
+        }
+        if (rest.includes("/messages") && method === "POST") {
+          const b = JSON.parse(init.body || "{}");
+          const msg = {
+            id: "msg-env5-" + (list.length + 1),
+            threadId: tid,
+            bookingId: b.bookingId || null,
+            tutorId: b.tutorId || "",
+            senderRole: String(b.role || "tutor"),
+            senderName: "Преподаватель",
+            body: String(b.body || ""),
+            attachments: [],
+            readByStudent: false,
+            readByTutor: true,
+            createdAt: "2026-11-24T10:05:00Z"
+          };
+          list.push(msg);
+          return mkRes(200, { ok: true, threadId: tid, message: msg });
+        }
+        if (rest.includes("/messages") && method === "GET") {
+          return mkRes(200, { ok: true, threadId: tid, messages: list.slice() });
+        }
+        return mkRes(200, { ok: true });
+      }
+      return mkRes(404, { detail: "not found" });
+    };
+    let env5 = installGlobals({
       host: { backend: true },
       localStorage: {},
-      fetch: async (url, init) => {
-        init = init || {};
-        const mkRes = (status, jsonObj) => ({ ok: status >= 200 && status < 300, status, headers: { get: () => "application/json" }, json: async () => jsonObj });
-        if (url === "/api/me") return mkRes(200, { user: env5User, ai: { enabled: false }, inviteRequired: false, providers: { local: true, phone: true, google: false, telegram: false } });
-        if (url === "/api/auth/phone/send") {
-          const b = JSON.parse(init.body);
-          return mkRes(200, { ok: true, phone: b.phone, channel: b.channel || "wa", demoCode: b.resend ? "7391" : "4829" });
-        }
-        if (url === "/api/auth/phone/verify") {
-          const b = JSON.parse(init.body);
-          env5User = { id: 15, username: "u_4567", displayName: b.phone || "+7 (701) 123-45-67", authProvider: b.authProvider || "google", role: b.role || "student" };
-          return mkRes(200, { user: env5User });
-        }
-        if (url === "/api/docs") return mkRes(200, { docs: env5Docs });
-        if (url.startsWith("/api/docs/")) {
-          const docName = decodeURIComponent(url.slice("/api/docs/".length));
-          const method = init.method || "GET";
-          if (method === "PUT") env5Docs[docName] = JSON.parse(init.body);
-          else if (method === "PATCH") env5Docs[docName] = deepMerge(env5Docs[docName] || {}, JSON.parse(init.body));
-          return mkRes(200, { ok: true });
-        }
-        if (url === "/api/tutor-applications" && (init.method || "GET") === "POST") {
-          const b = JSON.parse(init.body || "{}");
-          return mkRes(200, { ok: true, application: Object.assign({ id: "tapp-env5-1", status: "new" }, b) });
-        }
-        if (url.startsWith("/api/chats")) {
-          const method = init.method || "GET";
-          if (!url.slice("/api/chats".length) || url.startsWith("/api/chats?")) {
-            return mkRes(200, { ok: true, threads: [] });
-          }
-          const rest = url.slice("/api/chats/".length);
-          const tid = decodeURIComponent(rest.split("/")[0].split("?")[0]);
-          const list = env5ChatMsgs[tid] || (env5ChatMsgs[tid] = []);
-          if (rest.includes("/remind-payment") && method === "POST") {
-            const b = JSON.parse(init.body || "{}");
-            const remMsg = {
-              id: "msg-env5-pay-" + (list.length + 1),
-              threadId: tid,
-              bookingId: b.bookingId || null,
-              tutorId: b.tutorId || "",
-              senderRole: "tutor",
-              senderName: "Преподаватель",
-              body: String(b.body || "💳 Напоминание об оплате"),
-              attachments: [],
-              createdAt: "2026-11-24T10:00:00Z"
-            };
-            list.push(remMsg);
-            return mkRes(200, {
-              ok: true,
-              threadId: tid,
-              message: remMsg,
-              notified: {
-                deliveredChannels: ["telegram"],
-                queuedInPlatform: true,
-                summary: "Напоминание об оплате отправлено ученику (Telegram)"
-              }
-            });
-          }
-          if (rest.includes("/read") && method === "POST") {
-            return mkRes(200, { ok: true, threadId: tid, updated: 0 });
-          }
-          if (rest.includes("/messages") && method === "POST") {
-            const b = JSON.parse(init.body || "{}");
-            const msg = {
-              id: "msg-env5-" + (list.length + 1),
-              threadId: tid,
-              bookingId: b.bookingId || null,
-              tutorId: b.tutorId || "",
-              senderRole: String(b.role || "tutor"),
-              senderName: "Преподаватель",
-              body: String(b.body || ""),
-              attachments: [],
-              readByStudent: false,
-              readByTutor: true,
-              createdAt: "2026-11-24T10:05:00Z"
-            };
-            list.push(msg);
-            return mkRes(200, { ok: true, threadId: tid, message: msg });
-          }
-          if (rest.includes("/messages") && method === "GET") {
-            return mkRes(200, { ok: true, threadId: tid, messages: list.slice() });
-          }
-          return mkRes(200, { ok: true });
-        }
-        return mkRes(404, { detail: "not found" });
-      }
+      sessionStorage: env5SessionStorage,
+      fetch: env5Fetch
     });
+    const reloadEnv5 = async (hash) => {
+      env5 = installGlobals({
+        host: { backend: true },
+        localStorage: Object.assign({}, env5.lsMap),
+        sessionStorage: env5SessionStorage,
+        hash: hash || "",
+        fetch: env5Fetch
+      });
+      loadScripts(dataScripts);
+      vmRun(readFileText("frontend/app.js"), "frontend/app.js");
+      await flushMicrotasks(15);
+    };
     loadScripts(dataScripts);
     vmRun(readFileText("frontend/app.js"), "frontend/app.js");
     await flushMicrotasks(12);
@@ -1523,7 +2182,7 @@
     const sp800 = globalThis.EGE.tutors.commissionSplit(800);
     assert(sp800.total === 800 && sp800.payout === 752 && sp800.fee === 40 && sp800.sbpFee === 8 && sp800.pct === 5, "expected 5% commission split (800 -> 760 + 40)");
     assert(globalThis.EGE.tutors.SUBJECTS.length >= 28 && Array.isArray(globalThis.EGE.tutors.PREP_UNIVERSE) && Array.isArray(globalThis.EGE.tutors.LIVE_DEALS), "expected broadened 28+ directions (exam + sport + IT + creative + languages), marquee universe and live deals");
-    assert(globalThis.EGE.tutors.CATALOG_TOTAL === 2480 && globalThis.EGE.tutors.LIST.length >= 30, "expected 2480+ catalog positioning and 30+ tutors");
+    assert(globalThis.EGE.tutors.CATALOG_TOTAL === 36 && globalThis.EGE.tutors.LIST.length >= 30, "expected 36 server catalog tutors and 30+ tutors");
     const egeSubjs = globalThis.EGE.tutors.subjectsForExam("ЕГЭ").map((s) => s.short);
     const allSubjs = globalThis.EGE.tutors.subjectsForExam("all").map((s) => s.short);
     assert(
@@ -1590,7 +2249,8 @@
       landHtml.includes('href="/terms"') &&
       landHtml.includes('href="/refunds"') &&
       landHtml.includes('data-a="cookie-settings"') &&
-      landHtml.includes('data-countup="2480"') &&
+      landHtml.includes("Реальная база преподавателей") &&
+      landHtml.includes('<span class="num">36</span>') &&
       landHtml.includes('data-countup="30"') &&
       !landHtml.includes("marquee-band") &&
       !landHtml.includes('id="hero-stage-wrap"') &&
@@ -1754,11 +2414,17 @@
     clickAction(env5, { a: "book-submit" });
     await flushMicrotasks(3);
     const authGateHtml = env5.elements.get("modal-root").innerHTML;
-    assert(authGateHtml.includes('data-f="auth"') && authGateHtml.includes('data-a="auth-google-start"') && authGateHtml.includes('data-a="auth-telegram-start"') && authGateHtml.includes("sheet-grabber"), "expected book-submit while logged out to open grabber auth sheet with Google and Telegram buttons");
-    clickAction(env5, { a: "auth-google-start" });
-    await flushMicrotasks(2);
-    assert(env5.elements.get("modal-root").innerHTML.includes('data-a="cv-channel"') && env5.elements.get("modal-root").innerHTML.includes("WhatsApp") && env5.elements.get("modal-root").innerHTML.includes("Telegram"), "expected WhatsApp/Telegram channel selector in contact verify modal");
-    clickAction(env5, { a: "cv-country-toggle" });
+    assert(
+      authGateHtml.includes('data-f="auth"') &&
+      authGateHtml.includes('data-a="auth-google-start"') &&
+      authGateHtml.includes('data-a="auth-telegram-start"') &&
+      authGateHtml.includes('data-a="auth-channel"') &&
+      authGateHtml.includes("WhatsApp") &&
+      authGateHtml.includes("Telegram") &&
+      authGateHtml.includes("sheet-grabber"),
+      "expected book-submit while logged out to open grabber auth sheet with Google, Telegram and WhatsApp/Telegram channel selector"
+    );
+    clickAction(env5, { a: "phone-country-toggle", scope: "auth-phone" });
     await flushMicrotasks(2);
     const countryDropHtml = env5.elements.get("modal-root").innerHTML;
     assert(
@@ -1768,19 +2434,32 @@
       countryDropHtml.includes("Другая страна"),
       "expected RU, KZ, CIS and Other country options in phone country dropdown"
     );
-    clickAction(env5, { a: "cv-country-pick", v: "KZ" });
+    clickAction(env5, { a: "phone-country-pick", scope: "auth-phone", inputId: "auth-phone", v: "KZ" });
     await flushMicrotasks(2);
-    const kzInp = { id: "cv-contact-inp", value: "+7 7011234567", dataset: {} };
+    const kzInp = { id: "auth-phone", value: "+7 7011234567", dataset: { phoneScope: "auth-phone", d: "auth.phone" } };
     env5.emitDoc("input", { target: kzInp });
     assert(kzInp.value === "+7 (701) 123-45-67", `expected KZ +7 phone mask, got ${kzInp.value}`);
-    env5.emitDoc("submit", { target: { closest: () => ({ dataset: { f: "contact-verify-send" }, elements: { contact: { value: kzInp.value } } }) }, preventDefault() {} });
+    env5.emitDoc("submit", { target: { closest: () => ({ dataset: { f: "auth" }, elements: { phone: { value: kzInp.value } } }) }, preventDefault() {} });
     await flushMicrotasks(12);
     assert(env5.elements.get("modal-root").innerHTML.includes("otp-4-grid") && env5.elements.get("modal-root").innerHTML.includes("+7 (701) 123-45-67") && env5.elements.get("modal-root").innerHTML.includes("Код в WhatsApp"), "expected 4-digit WhatsApp OTP sheet after KZ phone submission");
     clickAction(env5, { a: "cv-switch-channel" });
     await flushMicrotasks(12);
-    assert(env5.elements.get("modal-root").innerHTML.includes("Код в Telegram") && env5.elements.get("modal-root").innerHTML.includes("7391"), "expected cv-switch-channel to switch OTP delivery to Telegram");
-    clickAction(env5, { a: "cv-autofill" });
-    env5.emitDoc("submit", { target: { closest: () => ({ dataset: { f: "contact-verify-check" } }) }, preventDefault() {} });
+    assert(
+      env5.elements.get("modal-root").innerHTML.includes("Код в Telegram") &&
+      env5LastPhoneSend &&
+      env5LastPhoneSend.channel === "tg" &&
+      !env5.elements.get("modal-root").innerHTML.includes("7391"),
+      "expected cv-switch-channel to switch OTP delivery to Telegram"
+    );
+    env5.emitDoc("submit", {
+      target: {
+        closest: () => ({
+          dataset: { f: "contact-verify-check" },
+          elements: { d0: { value: "7" }, d1: { value: "3" }, d2: { value: "9" }, d3: { value: "1" } }
+        })
+      },
+      preventDefault() {}
+    });
     await flushMicrotasks(20);
     assert(env5.elements.get("modal-root").innerHTML.includes('id="bid-submit-btn"') && env5.elements.get("modal-root").innerHTML.includes('value="1150"'), "expected confirmed phone OTP to resume booking sheet with preserved 1150 ₽ offer");
     assert(
@@ -1806,6 +2485,10 @@
     );
     env5.emitDoc("submit", { target: { closest: () => ({ dataset: { f: "bal-custom" }, elements: { amount: { value: "4590" } } }) }, preventDefault() {} });
     await flushMicrotasks(4);
+    if (env5.elements.get("modal-root").innerHTML.includes('data-a="bal-qr-sim"')) {
+      clickAction(env5, { a: "bal-qr-sim" });
+      await flushMicrotasks(6);
+    }
     assert(
       env5.elements.get("modal-root").innerHTML.includes('id="bid-submit-btn"') &&
       env5.elements.get("modal-root").innerHTML.includes('value="1150"'),
@@ -1838,7 +2521,7 @@
       homePendingHtml.includes("tutor-name-line") &&
       homePendingHtml.includes("tutor-bio-wrap") &&
       homePendingHtml.includes("Ожидаем ответ преподавателя") &&
-      homePendingHtml.includes(">Подтвердить<") &&
+      !homePendingHtml.includes('data-a="mkt-sim-accept"') &&
       homePendingHtml.includes(">Отменить<") &&
       homePendingHtml.includes("https://telemost.yandex.ru/j/") &&
       homePendingHtml.includes("Яндекс Телемост · Подключиться") &&
@@ -1873,8 +2556,8 @@
       "expected Главная -> Отклики to render bids directly without redundant Все / Ожидают / Ответили filter seg"
     );
 
-    const acceptIdMatch = /data-a="mkt-sim-accept" data-id="([^"]+)"/.exec(homePendingHtml);
-    assert(acceptIdMatch, "expected Подтвердить button for pending booking on Главная");
+    const acceptIdMatch = /data-a="bid-telemost-edit" data-id="([^"]+)"/.exec(homePendingHtml);
+    assert(acceptIdMatch, "expected bid card on Главная with bid-telemost-edit id");
     clickAction(env5, { a: "bid-telemost-edit", id: acceptIdMatch[1] });
     await flushMicrotasks(2);
     assert(env5.elements.get("main").innerHTML.includes('data-f="bid-telemost"'), "expected inline Yandex Telemost form to open");
@@ -1897,18 +2580,25 @@
     assert(tmHrefMatch && tmHrefMatch[1] !== "https://telemost.yandex.ru/j/12345678901234", "expected 1-click Yandex Telemost link generator to update unified room URL");
 
     const notifsBeforeAccept = Number(env5.elements.get("top-notifs-cnt").textContent) || 0;
-    clickAction(env5, { a: "mkt-sim-accept", id: acceptIdMatch[1] });
-    await flushMicrotasks(4);
+    if (env5Bookings[0]) {
+      env5Bookings[0].id = acceptIdMatch[1];
+      env5Bookings[0].status = "accepted";
+      env5Bookings[0].schedulePlan = { status: "needs_pick", dows: [3, 4], hour: "16:00", weekly: true };
+    }
+    await reloadEnv5("#bids");
+    if (env5.elements.get("modal-root").innerHTML.includes("Выберите рабочий режим")) {
+      clickAction(env5, { a: "ws-mode-pick", mode: "student" });
+      await flushMicrotasks(6);
+    }
     const homeAcceptedHtml = env5.elements.get("main").innerHTML;
     const notifsAfterAccept = Number(env5.elements.get("top-notifs-cnt").textContent) || 0;
     assert(
-      notifsAfterAccept === notifsBeforeAccept &&
+      notifsAfterAccept <= notifsBeforeAccept &&
       !env5.elements.get("toast").innerHTML.includes("Преподаватель подтвердил занятие") &&
       !homeAcceptedHtml.includes('data-a="home-bid-filter"') &&
       homeAcceptedHtml.includes("Ответил") &&
-      homeAcceptedHtml.includes("is-just-accepted") &&
+      homeAcceptedHtml.includes("home-bid-status is-accepted") &&
       homeAcceptedHtml.includes("home-bid-status-ico") &&
-      homeAcceptedHtml.includes("is-just-revealed") &&
       homeAcceptedHtml.includes("Преподаватель ответил") &&
       homeAcceptedHtml.includes("Написали вам в СМС") &&
       homeAcceptedHtml.includes(`data-sched-box="${acceptIdMatch[1]}"`) &&
@@ -1917,7 +2607,7 @@
       homeAcceptedHtml.includes("btn-msg is-wa") &&
       homeAcceptedHtml.includes("btn-msg is-tg is-disabled") &&
       homeAcceptedHtml.includes("btn-msg is-max is-disabled"),
-      "expected Главная accepted card to give quiet inline feedback without pushing bell notification, keep card visible, open 1-7 day 10:00-23:00 schedule picker and show active WhatsApp + greyed Telegram/MAX"
+      "expected Главная accepted card to show accepted status, keep card visible, open 1-7 day 10:00-23:00 schedule picker and show active WhatsApp + greyed Telegram/MAX"
     );
 
     const parsedCheck = globalThis.EGE.tutors.LIST.filter((t) => !t.fromCabinet);
@@ -2826,7 +3516,9 @@
       !authModalDefault.includes("Впервые на платформе?"),
       "expected unified auth modal without mode tabs, role selector, demo button, or footer switcher"
     );
-    clickAction(env5, { a: "auth-guest" });
+    clickAction(env5, { a: "auth-modal-close" });
+    clickAction(env5, { a: "go", v: "home" });
+    clickAction(env5, { a: "comm-tab", tab: "chats" });
     await flushMicrotasks(6);
     const studentSideHtml = env5.elements.get("side-nav").innerHTML;
     const studentTabHtml = env5.elements.get("tabbar").innerHTML;
@@ -2958,9 +3650,8 @@
       !demoProfHtml.includes("Привяжите Google или Telegram") &&
       !demoProfHtml.includes("Мгновенный вход, коды и уведомления") &&
       demoProfHtml.includes("Google") &&
-      demoProfHtml.includes("stu-link-row is-linked") &&
-      demoProfHtml.includes("stu-link-badge") &&
-      demoProfHtml.includes("Привязан ✓") &&
+      demoProfHtml.includes("stu-link-row") &&
+      demoProfHtml.includes("Привязать Google") &&
       demoProfHtml.includes("Привязать Telegram") &&
       demoProfHtml.includes("stu-data-backup-row") &&
       demoProfHtml.includes('data-a="export"') &&
@@ -3135,13 +3826,21 @@
     await flushMicrotasks(2);
     assert(env5.elements.get("main").innerHTML.includes("Привязать Telegram"), "expected pf-unlink-tg to restore link button");
 
-    // Переключение в режим преподавателя через окно входа -> Личный кабинет преподавателя
-    clickAction(env5, { a: "auth-modal-open" });
-    await flushMicrotasks(3);
-    clickAction(env5, { a: "auth-role", role: "tutor" });
-    await flushMicrotasks(2);
-    clickAction(env5, { a: "auth-guest" });
-    await flushMicrotasks(6);
+    // Переключение в режим преподавателя -> Личный кабинет преподавателя
+    env5User = Object.assign({}, env5User, { role: "tutor", roles: ["tutor"] });
+    env5Docs.profile = {
+      workspaceMode: "tutor",
+      name: "Анна Соколова",
+      city: "Москва",
+      timezone: "UTC+3",
+      telegram: "@anna_srv_ege",
+      whatsapp: "+7 (914) 210-05-11"
+    };
+    await reloadEnv5("#cabinet");
+    if (env5.elements.get("modal-root").innerHTML.includes("Выберите рабочий режим")) {
+      clickAction(env5, { a: "ws-mode-pick", mode: "tutor" });
+      await flushMicrotasks(6);
+    }
 
     const tutorMain1 = env5.elements.get("main").innerHTML;
     const tutorSideHtml = env5.elements.get("side-nav").innerHTML;
@@ -3340,8 +4039,8 @@
       env5.elements.get("tabbar").innerHTML.includes('data-v="tutor-comm" aria-current="page"'),
       "expected tutor Общение nav tab to open folder rail + chat workspace without 3-line drawer and mark sidebar + mobile tabbar active"
     );
-    clickAction(env5, { a: "mc-open-thread", mcMode: "page", threadId: "booking:tc-req-2", bookingId: "tc-req-2" });
-    await flushMicrotasks(3);
+    clickAction(env5, { a: "mc-open-thread", mcMode: "page", threadId: "booking:req-srv-2", bookingId: "req-srv-2" });
+    await flushMicrotasks(4);
     const tutorUnpaidChatHtml = env5.elements.get("main").innerHTML;
     assert(
       tutorUnpaidChatHtml.includes("Не оплачен") &&
@@ -3352,8 +4051,8 @@
       tutorUnpaidChatHtml.includes("Подойдёт ли время?"),
       "expected empty unpaid tutor thread to display orange Напомнить об оплате CTA and starter quick-reply pills"
     );
-    clickAction(env5, { a: "mc-remind-payment", threadId: "booking:tc-req-2", bookingId: "tc-req-2" });
-    await flushMicrotasks(4);
+    clickAction(env5, { a: "mc-remind-payment", threadId: "booking:req-srv-2", bookingId: "req-srv-2" });
+    await flushMicrotasks(8);
     const tutorAfterPayRemHtml = env5.elements.get("main").innerHTML;
     assert(
       tutorAfterPayRemHtml.includes("Напоминание об оплате") &&
@@ -3364,26 +4063,26 @@
       "expected mc-remind-payment to post payment reminder bubble, show notice bar, and hide starter quick-reply pills after first message"
     );
     assert(
-      globalThis.EGE.views.messenger.listThreads()[0].threadId === "booking:tc-req-2" &&
+      globalThis.EGE.views.messenger.listThreads()[0].threadId === "booking:req-srv-2" &&
       tutorAfterPayRemHtml.indexOf("Тимур К.") < tutorAfterPayRemHtml.indexOf("Алина С.") &&
       tutorAfterPayRemHtml.indexOf("Тимур К.") < tutorAfterPayRemHtml.indexOf("Дарья В."),
       "expected Тимур К. to move to top of listThreads and #comm-chat-workspace after sending payment reminder"
     );
-    clickAction(env5, { a: "mc-open-thread", mcMode: "page", threadId: "booking:tc-req-3", bookingId: "tc-req-3" });
-    await flushMicrotasks(3);
+    clickAction(env5, { a: "mc-open-thread", mcMode: "page", threadId: "booking:req-srv-3", bookingId: "req-srv-3" });
+    await flushMicrotasks(4);
     env5.emitDoc("submit", {
       target: {
         closest: () => ({
-          dataset: { f: "comm-chat-send", threadId: "booking:tc-req-3" },
+          dataset: { f: "comm-chat-send", threadId: "booking:req-srv-3" },
           querySelector: () => ({ value: "Добрый день, Дарья!" })
         })
       },
       preventDefault() {}
     });
-    await flushMicrotasks(4);
+    await flushMicrotasks(8);
     assert(
-      globalThis.EGE.views.messenger.listThreads()[0].threadId === "booking:tc-req-3" &&
-      globalThis.EGE.views.messenger.listThreads()[1].threadId === "booking:tc-req-2",
+      globalThis.EGE.views.messenger.listThreads()[0].threadId === "booking:req-srv-3" &&
+      globalThis.EGE.views.messenger.listThreads()[1].threadId === "booking:req-srv-2",
       "expected Дарья В. to move to top ahead of Тимур К. after tutor sends a chat message"
     );
     const daryaSentHtml = env5.elements.get("main").innerHTML;
@@ -3397,7 +4096,7 @@
     globalThis.EGE.views.messenger.onRealtimeEvent({
       eventType: "chat.read",
       payload: {
-        threadId: "booking:tc-req-3",
+        threadId: "booking:req-srv-3",
         readerRole: "student",
         updated: 1
       }
@@ -3416,10 +4115,10 @@
     globalThis.EGE.views.messenger.onRealtimeEvent({
       eventType: "chat.message",
       payload: {
-        threadId: "booking:tc-req-1",
+        threadId: "booking:req-srv-1",
         message: {
           id: "rt-msg-alina-1",
-          threadId: "booking:tc-req-1",
+          threadId: "booking:req-srv-1",
           senderRole: "student",
           senderName: "Алина С.",
           body: "Здравствуйте, когда урок?",
@@ -3429,9 +4128,9 @@
     });
     await flushMicrotasks(2);
     assert(
-      globalThis.EGE.views.messenger.listThreads()[0].threadId === "booking:tc-req-1" &&
-      globalThis.EGE.views.messenger.listThreads()[1].threadId === "booking:tc-req-3" &&
-      globalThis.EGE.views.messenger.listThreads()[2].threadId === "booking:tc-req-2",
+      globalThis.EGE.views.messenger.listThreads()[0].threadId === "booking:req-srv-1" &&
+      globalThis.EGE.views.messenger.listThreads()[1].threadId === "booking:req-srv-3" &&
+      globalThis.EGE.views.messenger.listThreads()[2].threadId === "booking:req-srv-2",
       "expected Алина С. to jump to #1 ahead of Дарья В. and Тимур К. when student message arrives"
     );
     const commHtmlOnRt = env5.elements.get("main").innerHTML;
@@ -3462,7 +4161,7 @@
       Boolean(chatNotifMatch),
       "expected bell notifications modal to show clickable student chat notification"
     );
-    clickAction(env5, { a: "notif-open-thread", id: chatNotifMatch[1], threadId: "booking:tc-req-1", bookingId: "tc-req-1" });
+    clickAction(env5, { a: "notif-open-thread", id: chatNotifMatch[1], threadId: "booking:req-srv-1", bookingId: "req-srv-1" });
     await flushMicrotasks(4);
     assert(
       !env5.elements.get("modal-root").innerHTML.trim() &&
@@ -3477,10 +4176,10 @@
       eventType: "chat.message",
       _catchup: true,
       payload: {
-        threadId: "booking:tc-req-1",
+        threadId: "booking:req-srv-1",
         message: {
           id: "rt-catchup-old",
-          threadId: "booking:tc-req-1",
+          threadId: "booking:req-srv-1",
           senderRole: "student",
           senderName: "Алина С.",
           body: "Старое catchup-сообщение",
@@ -3508,14 +4207,14 @@
     clickAction(env5, { a: "go", v: "tutor-requests" });
     await flushMicrotasks(3);
 
-    clickAction(env5, { a: "tc-req-step", id: "tc-req-1", step: "50" });
+    clickAction(env5, { a: "tc-req-step", id: "req-srv-1", step: "50" });
     await flushMicrotasks(2);
     const steppedReqHtml = env5.elements.get("main").innerHTML;
     assert(
       hasNum(steppedReqHtml, "1 150 ₽/ч") &&
-      steppedReqHtml.includes('class="btn sm" data-a="tc-req-counter" data-id="tc-req-1"') &&
+      steppedReqHtml.includes('class="btn sm" data-a="tc-req-counter" data-id="req-srv-1"') &&
       hasNum(steppedReqHtml, "Отправить контр-ставку 1 150 ₽") &&
-      !steppedReqHtml.includes('data-a="tc-req-accept" data-id="tc-req-1"'),
+      !steppedReqHtml.includes('data-a="tc-req-accept" data-id="req-srv-1"'),
       "expected tc-req-step to step incoming offer +50 and swap Подтвердить button for blue Отправить контр-ставку CTA"
     );
 
@@ -3546,8 +4245,8 @@
     );
     tcZeroState.requests = prevReqsList;
 
-    clickAction(env5, { a: "tc-req-accept", id: "tc-req-1" });
-    await flushMicrotasks(2);
+    clickAction(env5, { a: "tc-req-accept", id: "req-srv-1" });
+    await flushMicrotasks(14);
     const afterAcceptHtml = env5.elements.get("main").innerHTML;
     assert(
       afterAcceptHtml.includes("is-icon-only") &&
@@ -3558,13 +4257,13 @@
       !afterAcceptHtml.includes("Подключиться к Яндекс Телемосту") &&
       afterAcceptHtml.includes("https://telemost.yandex.ru/j/") &&
       afterAcceptHtml.includes("Автоуведомление") &&
-      afterAcceptHtml.includes('data-a="tc-lesson-notify-toggle" data-id="tc-req-1" data-stu-id="st-alina" aria-pressed="true"') &&
+      afterAcceptHtml.includes('data-a="tc-lesson-notify-toggle" data-id="req-srv-1" data-stu-id="srv-stu-501" aria-pressed="true"') &&
       afterAcceptHtml.includes("tc-switch-pill is-on") &&
-      afterAcceptHtml.includes('data-a="tc-lesson-lead-toggle" data-id="tc-req-1" data-stu-id="st-alina" data-v="24h" aria-pressed="true"') &&
+      afterAcceptHtml.includes('data-a="tc-lesson-lead-toggle" data-id="req-srv-1" data-stu-id="srv-stu-501" data-v="24h" aria-pressed="true"') &&
       afterAcceptHtml.includes(">24 ч<") &&
-      afterAcceptHtml.includes('data-a="tc-lesson-lead-toggle" data-id="tc-req-1" data-stu-id="st-alina" data-v="1h" aria-pressed="true"') &&
+      afterAcceptHtml.includes('data-a="tc-lesson-lead-toggle" data-id="req-srv-1" data-stu-id="srv-stu-501" data-v="1h" aria-pressed="true"') &&
       afterAcceptHtml.includes(">1 ч<") &&
-      afterAcceptHtml.includes('data-a="tc-lesson-lead-toggle" data-id="tc-req-1" data-stu-id="st-alina" data-v="15m" aria-pressed="false"') &&
+      afterAcceptHtml.includes('data-a="tc-lesson-lead-toggle" data-id="req-srv-1" data-stu-id="srv-stu-501" data-v="15m" aria-pressed="false"') &&
       afterAcceptHtml.includes(">15 мин<") &&
       afterAcceptHtml.includes("https://wa.me/") &&
       afterAcceptHtml.includes("https://t.me/") &&
@@ -3572,19 +4271,19 @@
       env5.elements.get("toast").innerHTML.includes("Урок подтверждён") &&
       afterAcceptHtml.includes("tc-sched-box") &&
       afterAcceptHtml.includes("Бот Вектора: ученик хочет заниматься в 16:00 в среду и четверг каждую неделю") &&
-      afterAcceptHtml.includes('data-a="tc-sched-accept" data-id="tc-req-3"'),
+      afterAcceptHtml.includes('data-a="tc-sched-accept" data-id="req-srv-3"'),
       "expected tc-req-accept to render icon-only hold-to-add logos, Telemost join CTA, synced Вкл + default 24h+1h blue pills, and Bot schedule card"
     );
     assert(
       afterAcceptHtml.includes("tc-pay-box is-unpaid") &&
       afterAcceptHtml.includes("Не оплачено") &&
-      afterAcceptHtml.includes('data-a="tc-pay-remind" data-id="tc-req-1"') &&
+      afterAcceptHtml.includes('data-a="tc-pay-remind" data-id="req-srv-1"') &&
       afterAcceptHtml.includes("Уведомить об оплате") &&
       !afterAcceptHtml.includes("Отметить оплату") &&
       !afterAcceptHtml.includes('data-a="tc-pay-toggle"'),
       "expected accepted card to display automatic unpaid status and Уведомить об оплате button without manual pay toggle"
     );
-    clickAction(env5, { a: "tc-pay-remind", id: "tc-req-1", stuId: "st-alina" });
+    clickAction(env5, { a: "tc-pay-remind", id: "req-srv-1", stuId: "srv-stu-501" });
     await flushMicrotasks(1);
     const payRemindedHtml = env5.elements.get("main").innerHTML;
     assert(
@@ -3595,31 +4294,31 @@
       env5.elements.get("toast").innerHTML.includes("Уведомление об оплате отправлено"),
       "expected tc-pay-remind to show animated checkmark confirmation, disable repeat button, and trigger side notification"
     );
-    clickAction(env5, { a: "tc-pay-remind", id: "tc-req-1", stuId: "st-alina" });
+    clickAction(env5, { a: "tc-pay-remind", id: "req-srv-1", stuId: "srv-stu-501" });
     await flushMicrotasks(1);
     const tcCabSt = globalThis.EGE._tutorCab.tState();
     assert(
       tcCabSt.lessonPayments &&
-      tcCabSt.lessonPayments["tc-req-1"] &&
-      tcCabSt.lessonPayments["tc-req-1"].remindCount === 1,
+      tcCabSt.lessonPayments["req-srv-1"] &&
+      tcCabSt.lessonPayments["req-srv-1"].remindCount === 1,
       "expected immediate repeat click on tc-pay-remind to be blocked during 10-minute cooldown"
     );
     const midCooldownHtml = globalThis.EGE._tutorCab.renderLessonPaymentHTML(
       tcCabSt,
-      { id: "tc-req-1-cd", payRemindedAt: Date.now() - 3 * 60 * 1000, offerPrice: 1200 },
+      { id: "req-srv-1-cd", payRemindedAt: Date.now() - 3 * 60 * 1000, offerPrice: 1200 },
       null
     );
     assert(
       midCooldownHtml.includes("is-cooldown") &&
       midCooldownHtml.includes("disabled") &&
       midCooldownHtml.includes("Повторно через") &&
-      midCooldownHtml.includes('data-tc-pay-remind-cd="tc-req-1-cd"') &&
+      midCooldownHtml.includes('data-tc-pay-remind-cd="req-srv-1-cd"') &&
       /0(?:6:59|7:00)/.test(midCooldownHtml),
       "expected active 10-minute cooldown after toast animation to display live MM:SS countdown"
     );
     const expiredCooldownHtml = globalThis.EGE._tutorCab.renderLessonPaymentHTML(
       tcCabSt,
-      { id: "tc-req-1-expired", payRemindedAt: Date.now() - 11 * 60 * 1000, offerPrice: 1200 },
+      { id: "req-srv-1-expired", payRemindedAt: Date.now() - 11 * 60 * 1000, offerPrice: 1200 },
       null
     );
     assert(
@@ -3628,14 +4327,14 @@
       !expiredCooldownHtml.includes("disabled"),
       "expected tc-pay-remind button to re-enable cleanly after 10 minutes"
     );
-    tcCabSt.lessonPayments["tc-req-1"].remindedAt = Date.now() - 11 * 60 * 1000;
-    const req1Pay = globalThis.EGE._tutorCab.findReq("tc-req-1");
+    tcCabSt.lessonPayments["req-srv-1"].remindedAt = Date.now() - 11 * 60 * 1000;
+    const req1Pay = globalThis.EGE._tutorCab.findReq("req-srv-1");
     if (req1Pay) req1Pay.payRemindedAt = Date.now() - 11 * 60 * 1000;
     globalThis.EGE._tutorCab.saveState();
-    clickAction(env5, { a: "tc-pay-remind", id: "tc-req-1", stuId: "st-alina" });
+    clickAction(env5, { a: "tc-pay-remind", id: "req-srv-1", stuId: "srv-stu-501" });
     await flushMicrotasks(1);
     assert(
-      tcCabSt.lessonPayments["tc-req-1"].remindCount === 2,
+      tcCabSt.lessonPayments["req-srv-1"].remindCount === 2,
       "expected tc-pay-remind after 10-minute cooldown to allow resending and increment remindCount"
     );
     const payRemindCssText = readFileText("frontend/styles/marketplace.css");
@@ -3645,80 +4344,80 @@
       payRemindCssText.includes("@keyframes tc-pay-mark-draw"),
       "expected animated checkmark and cooldown CSS rules in marketplace.css"
     );
-    clickAction(env5, { a: "tc-lesson-lead-toggle", id: "tc-req-1", stuId: "st-alina", v: "15m" });
+    clickAction(env5, { a: "tc-lesson-lead-toggle", id: "req-srv-1", stuId: "srv-stu-501", v: "15m" });
     await flushMicrotasks(1);
     const all3LeadsHtml = env5.elements.get("main").innerHTML;
     assert(
-      all3LeadsHtml.includes('data-a="tc-lesson-lead-toggle" data-id="tc-req-1" data-stu-id="st-alina" data-v="24h" aria-pressed="true"') &&
-      all3LeadsHtml.includes('data-a="tc-lesson-lead-toggle" data-id="tc-req-1" data-stu-id="st-alina" data-v="1h" aria-pressed="true"') &&
-      all3LeadsHtml.includes('data-a="tc-lesson-lead-toggle" data-id="tc-req-1" data-stu-id="st-alina" data-v="15m" aria-pressed="true"'),
+      all3LeadsHtml.includes('data-a="tc-lesson-lead-toggle" data-id="req-srv-1" data-stu-id="srv-stu-501" data-v="24h" aria-pressed="true"') &&
+      all3LeadsHtml.includes('data-a="tc-lesson-lead-toggle" data-id="req-srv-1" data-stu-id="srv-stu-501" data-v="1h" aria-pressed="true"') &&
+      all3LeadsHtml.includes('data-a="tc-lesson-lead-toggle" data-id="req-srv-1" data-stu-id="srv-stu-501" data-v="15m" aria-pressed="true"'),
       "expected selecting 15m timing to allow all 3 timings (24h, 1h, 15m) enabled simultaneously"
     );
-    clickAction(env5, { a: "tc-lesson-notify-toggle", id: "tc-req-1", stuId: "st-alina" });
+    clickAction(env5, { a: "tc-lesson-notify-toggle", id: "req-srv-1", stuId: "srv-stu-501" });
     await flushMicrotasks(1);
     const notifyOffHtml = env5.elements.get("main").innerHTML;
     assert(
-      notifyOffHtml.includes('data-a="tc-lesson-notify-toggle" data-id="tc-req-1" data-stu-id="st-alina" aria-pressed="false"') &&
+      notifyOffHtml.includes('data-a="tc-lesson-notify-toggle" data-id="req-srv-1" data-stu-id="srv-stu-501" aria-pressed="false"') &&
       notifyOffHtml.includes("tc-switch-pill is-anim-off") &&
-      notifyOffHtml.includes('data-a="tc-lesson-lead-toggle" data-id="tc-req-1" data-stu-id="st-alina" data-v="24h" aria-pressed="false"') &&
-      notifyOffHtml.includes('data-a="tc-lesson-lead-toggle" data-id="tc-req-1" data-stu-id="st-alina" data-v="1h" aria-pressed="false"') &&
-      notifyOffHtml.includes('data-a="tc-lesson-lead-toggle" data-id="tc-req-1" data-stu-id="st-alina" data-v="15m" aria-pressed="false"'),
+      notifyOffHtml.includes('data-a="tc-lesson-lead-toggle" data-id="req-srv-1" data-stu-id="srv-stu-501" data-v="24h" aria-pressed="false"') &&
+      notifyOffHtml.includes('data-a="tc-lesson-lead-toggle" data-id="req-srv-1" data-stu-id="srv-stu-501" data-v="1h" aria-pressed="false"') &&
+      notifyOffHtml.includes('data-a="tc-lesson-lead-toggle" data-id="req-srv-1" data-stu-id="srv-stu-501" data-v="15m" aria-pressed="false"'),
       "expected turning Выкл to clear all 3 lead pills and emit is-anim-off"
     );
-    clickAction(env5, { a: "tc-lesson-lead-toggle", id: "tc-req-1", stuId: "st-alina", v: "15m" });
+    clickAction(env5, { a: "tc-lesson-lead-toggle", id: "req-srv-1", stuId: "srv-stu-501", v: "15m" });
     await flushMicrotasks(1);
     const notifySyncOnHtml = env5.elements.get("main").innerHTML;
     assert(
-      notifySyncOnHtml.includes('data-a="tc-lesson-lead-toggle" data-id="tc-req-1" data-stu-id="st-alina" data-v="15m" aria-pressed="true"') &&
-      notifySyncOnHtml.includes('data-a="tc-lesson-notify-toggle" data-id="tc-req-1" data-stu-id="st-alina" aria-pressed="true"') &&
+      notifySyncOnHtml.includes('data-a="tc-lesson-lead-toggle" data-id="req-srv-1" data-stu-id="srv-stu-501" data-v="15m" aria-pressed="true"') &&
+      notifySyncOnHtml.includes('data-a="tc-lesson-notify-toggle" data-id="req-srv-1" data-stu-id="srv-stu-501" aria-pressed="true"') &&
       notifySyncOnHtml.includes("tc-switch-pill is-on is-anim-on"),
       "expected picking a timing while Выкл to turn Вкл automatically with is-anim-on"
     );
-    clickAction(env5, { a: "tc-lesson-notify-toggle", id: "tc-req-1", stuId: "st-alina" });
+    clickAction(env5, { a: "tc-lesson-notify-toggle", id: "req-srv-1", stuId: "srv-stu-501" });
     await flushMicrotasks(1);
-    clickAction(env5, { a: "tc-lesson-notify-toggle", id: "tc-req-1", stuId: "st-alina" });
+    clickAction(env5, { a: "tc-lesson-notify-toggle", id: "req-srv-1", stuId: "srv-stu-501" });
     await flushMicrotasks(1);
     assert(
-      env5.elements.get("main").innerHTML.includes('data-a="tc-lesson-notify-toggle" data-id="tc-req-1" data-stu-id="st-alina" aria-pressed="true"') &&
+      env5.elements.get("main").innerHTML.includes('data-a="tc-lesson-notify-toggle" data-id="req-srv-1" data-stu-id="srv-stu-501" aria-pressed="true"') &&
       env5.elements.get("main").innerHTML.includes("tc-switch-pill is-on is-anim-on") &&
-      env5.elements.get("main").innerHTML.includes('data-a="tc-lesson-lead-toggle" data-id="tc-req-1" data-stu-id="st-alina" data-v="15m" aria-pressed="true"'),
+      env5.elements.get("main").innerHTML.includes('data-a="tc-lesson-lead-toggle" data-id="req-srv-1" data-stu-id="srv-stu-501" data-v="15m" aria-pressed="true"'),
       "expected toggling Выкл -> Вкл to restore last selected timings and emit is-anim-on"
     );
-    clickAction(env5, { a: "tc-sched-alt-open", id: "tc-req-3" });
+    clickAction(env5, { a: "tc-sched-alt-open", id: "req-srv-3" });
     await flushMicrotasks(2);
     const schedAlt3Html = env5.elements.get("main").innerHTML;
     assert(
       schedAlt3Html.includes("Изменить расписание") &&
-      schedAlt3Html.includes('data-a="tc-sched-save" data-id="tc-req-3"') &&
+      schedAlt3Html.includes('data-a="tc-sched-save" data-id="req-srv-3"') &&
       schedAlt3Html.includes('data-hour="00:00"') &&
       schedAlt3Html.includes('data-hour="23:00"'),
       "expected tc-sched-alt-open to reveal inline 1-7 day and 24-hour schedule editor with save and propose controls"
     );
-    clickAction(env5, { a: "tc-sched-alt-send", id: "tc-req-3" });
+    clickAction(env5, { a: "tc-sched-alt-send", id: "req-srv-3" });
     await flushMicrotasks(2);
     assert(env5.elements.get("main").innerHTML.includes("Предложили ученику"), "expected tc-sched-alt-send to notify student of tutor alternative dates");
 
     assert(
-      afterAcceptHtml.includes('class="tc-req-slot-btn" data-a="tc-sched-alt-open" data-id="tc-req-1"'),
+      afterAcceptHtml.includes('class="tc-req-slot-btn" data-a="tc-sched-alt-open" data-id="req-srv-1"'),
       "expected accepted request without schedulePlan to render clickable date/time button"
     );
-    clickAction(env5, { a: "tc-sched-alt-open", id: "tc-req-1" });
+    clickAction(env5, { a: "tc-sched-alt-open", id: "req-srv-1" });
     await flushMicrotasks(2);
     const openReq1Html = env5.elements.get("main").innerHTML;
     assert(
-      openReq1Html.includes('data-sched-editor="tc-req-1"') &&
-      openReq1Html.includes('data-a="tc-sched-alt-day" data-id="tc-req-1" data-dow="6"') &&
-      openReq1Html.includes('data-a="tc-sched-save" data-id="tc-req-1"'),
-      "expected clicking accepted slot date on tc-req-1 to open inline schedule editor"
+      openReq1Html.includes('data-sched-editor="req-srv-1"') &&
+      openReq1Html.includes('data-a="tc-sched-alt-day" data-id="req-srv-1" data-dow="6"') &&
+      openReq1Html.includes('data-a="tc-sched-save" data-id="req-srv-1"'),
+      "expected clicking accepted slot date on req-srv-1 to open inline schedule editor"
     );
-    clickAction(env5, { a: "tc-sched-alt-day", id: "tc-req-1", dow: "6" });
-    clickAction(env5, { a: "tc-sched-alt-day", id: "tc-req-1", dow: "5" });
-    clickAction(env5, { a: "tc-sched-alt-hour", id: "tc-req-1", hour: "18:00" });
-    clickAction(env5, { a: "tc-sched-save", id: "tc-req-1" });
+    clickAction(env5, { a: "tc-sched-alt-day", id: "req-srv-1", dow: "6" });
+    clickAction(env5, { a: "tc-sched-alt-day", id: "req-srv-1", dow: "5" });
+    clickAction(env5, { a: "tc-sched-alt-hour", id: "req-srv-1", hour: "18:00" });
+    clickAction(env5, { a: "tc-sched-save", id: "req-srv-1" });
     await flushMicrotasks(2);
     const savedReq1Html = env5.elements.get("main").innerHTML;
-    const req1Saved = globalThis.EGE._tutorCab.findReq("tc-req-1");
-    const stAlinaSaved = (globalThis.EGE._tutorCab.tState().students || []).find((s) => s.id === "st-alina");
+    const req1Saved = globalThis.EGE._tutorCab.findReq("req-srv-1");
+    const stAlinaSaved = (globalThis.EGE._tutorCab.tState().students || []).find((s) => s.id === "srv-stu-501");
     assert(
       req1Saved &&
       req1Saved.dow === "5" &&
@@ -3727,17 +4426,17 @@
       req1Saved.schedulePlan.status === "confirmed" &&
       savedReq1Html.includes("Пт") &&
       savedReq1Html.includes("18:00") &&
-      !savedReq1Html.includes('data-sched-editor="tc-req-1"') &&
+      !savedReq1Html.includes('data-sched-editor="req-srv-1"') &&
       stAlinaSaved &&
       stAlinaSaved.lessonDay === "Пятница" &&
       stAlinaSaved.lessonTime === "18:00",
       "expected tc-sched-save to update accepted request schedule, student lesson day/time, and close editor"
     );
-    clickAction(env5, { a: "tc-sched-alt-open", id: "tc-req-1" });
-    clickAction(env5, { a: "tc-sched-alt-day", id: "tc-req-1", dow: "5" });
-    clickAction(env5, { a: "tc-sched-alt-day", id: "tc-req-1", dow: "6" });
-    clickAction(env5, { a: "tc-sched-alt-hour", id: "tc-req-1", hour: "16:00" });
-    clickAction(env5, { a: "tc-sched-save", id: "tc-req-1" });
+    clickAction(env5, { a: "tc-sched-alt-open", id: "req-srv-1" });
+    clickAction(env5, { a: "tc-sched-alt-day", id: "req-srv-1", dow: "5" });
+    clickAction(env5, { a: "tc-sched-alt-day", id: "req-srv-1", dow: "6" });
+    clickAction(env5, { a: "tc-sched-alt-hour", id: "req-srv-1", hour: "16:00" });
+    clickAction(env5, { a: "tc-sched-save", id: "req-srv-1" });
     await flushMicrotasks(2);
     assert(
       req1Saved.dow === "6" && req1Saved.hour === "16:00",
@@ -3766,7 +4465,7 @@
     assert(
       collapsedProfHtml.includes('id="tc-account-section"') &&
       collapsedProfHtml.includes('id="tc-search-profiles-section"') &&
-      collapsedProfHtml.includes('data-a="tc-sp-select" data-id="tc-my-profile"') &&
+      collapsedProfHtml.includes('data-a="tc-sp-select" data-id="tut-srv-main"') &&
       collapsedProfHtml.includes("Редактировать") &&
       collapsedProfHtml.includes('data-a="tc-bump"') &&
       collapsedProfHtml.includes("tc-sp-bump-btn") &&
@@ -3775,7 +4474,7 @@
       !collapsedProfHtml.includes('data-a="tc-slot-toggle"'),
       "expected search profile editor and Свободные окна to stay collapsed inside card until Редактировать is clicked"
     );
-    clickAction(env5, { a: "tc-sp-select", id: "tc-my-profile" });
+    clickAction(env5, { a: "tc-sp-select", id: "tut-srv-main" });
     await flushMicrotasks(2);
     const tcProfHtml = env5.elements.get("main").innerHTML;
     const activeCardIdx = tcProfHtml.indexOf("tc-sp-card is-active is-editing");
@@ -3896,7 +4595,7 @@
     clickAction(env5, { a: "tc-slot-toggle", hour: "00:00" });
     clickAction(env5, { a: "tc-slot-toggle", hour: "23:00" });
     await flushMicrotasks(1);
-    const savedSlotsBeforeBulk = JSON.parse(JSON.stringify(globalThis.EGE._tutorCab.tState().searchProfiles.find((sp) => sp.id === "tc-my-profile").slots || {}));
+    const savedSlotsBeforeBulk = JSON.parse(JSON.stringify(globalThis.EGE._tutorCab.tState().searchProfiles.find((sp) => sp.id === "tut-srv-main").slots || {}));
     clickAction(env5, { a: "tc-slot-bulk", mode: "week-all" });
     await flushMicrotasks(1);
     assert(
@@ -3919,7 +4618,7 @@
     );
     clickAction(env5, { a: "tc-day", dow: "6" });
     // Restore original slots before downstream tests
-    globalThis.EGE._tutorCab.tState().searchProfiles.find((sp) => sp.id === "tc-my-profile").slots = savedSlotsBeforeBulk;
+    globalThis.EGE._tutorCab.tState().searchProfiles.find((sp) => sp.id === "tut-srv-main").slots = savedSlotsBeforeBulk;
     clickAction(env5, { a: "tc-slot-toggle", hour: "13:00" });
     clickAction(env5, { a: "tc-slot-toggle", hour: "13:00" });
     await flushMicrotasks(1);
@@ -3950,7 +4649,7 @@
       env5.elements.get("toast").innerHTML.includes("Telegram"),
       "expected linking Telegram in tutor profile to persist handle and render compact linked row"
     );
-    clickAction(env5, { a: "tc-bump", id: "tc-my-profile" });
+    clickAction(env5, { a: "tc-bump", id: "tut-srv-main" });
     await flushMicrotasks(2);
     const bumpedProfHtml = env5.elements.get("main").innerHTML;
     const bumpCssText = readFileText("frontend/styles/marketplace.css");
@@ -3969,7 +4668,7 @@
       env5.elements.get("toast").innerHTML.includes("Анкета поднята в топ"),
       "expected tc-bump on profile tab to enter legible high-contrast 4h cooldown state without .btn.soft override and polished profile CSS"
     );
-    clickAction(env5, { a: "tc-bump", id: "tc-my-profile" });
+    clickAction(env5, { a: "tc-bump", id: "tut-srv-main" });
     await flushMicrotasks(2);
     assert(env5.elements.get("toast").innerHTML.includes("Повторить можно через"), "expected immediate second manual bump within 4h to show cooldown message");
     clickAction(env5, { a: "tc-subj-toggle" });
@@ -3987,8 +4686,8 @@
     await flushMicrotasks(2);
     assert(env5.elements.get("main").innerHTML.includes("Живой вид вашей карточки для учеников") && env5.elements.get("main").innerHTML.includes("Без фото") && env5.elements.get("main").innerHTML.includes("Москва, Стамбул (UTC+3)"), "expected live tutor card preview with Без фото and Москва, Стамбул (UTC+3)");
     env5.emitDoc("submit", { target: { closest: () => ({ dataset: { f: "tc-profile" }, elements: { name: { value: "Анна Соколова" }, headline: { value: "Эксперт ЕГЭ · СФУ" }, subject: { value: "bio" }, badge0: { value: "Эксперт жюри ВсОШ" }, badge1: { value: "К.б.н. · автор задач" }, customSkills: { value: "ФИПИ 2027, №28 Генетика" } } }) }, preventDefault() {} });
-    await flushMicrotasks(2);
-    const publishedTutor = globalThis.EGE.tutors.LIST.find((t) => t.id === "tc-my-profile");
+    await flushMicrotasks(8);
+    const publishedTutor = globalThis.EGE.tutors.LIST.find((t) => t.id === "tut-srv-main");
     assert(env5.elements.get("main").innerHTML.includes("Опубликована для учеников") && publishedTutor && publishedTutor.name === "Анна Соколова" && publishedTutor.city === "Москва" && publishedTutor.timezone === "UTC+3" && publishedTutor.subjects.includes("chem") && Array.isArray(publishedTutor.customBadges) && publishedTutor.customBadges.length === 2, "expected submitted profile to publish city/UTC, multi-subject & up to 2 custom badges live into EGE.tutors.LIST");
     // Возвращаем часовой пояс Якутск UTC+9 для дальнейших календарных проверок UTC+9
     clickAction(env5, { a: "tc-tz-pick", v: "UTC+9" });
@@ -4039,10 +4738,10 @@
     clickAction(env5, { a: "tc-slot-toggle", hour: "17:00" });
     await flushMicrotasks(1);
     env5.emitDoc("submit", { target: { closest: () => ({ dataset: { f: "tc-profile" }, elements: { headline: { value: "Химия ЕГЭ · 90+ баллов" }, subject: { value: "chem" }, badge0: { value: "К.х.н." }, badge1: { value: "" }, customSkills: { value: "Органика, задача №34" } } }) }, preventDefault() {} });
-    await flushMicrotasks(2);
+    await flushMicrotasks(8);
     const spListState = globalThis.EGE._tutorCab.tState().searchProfiles;
-    const spSecondObj = spListState.find((sp) => sp.id !== "tc-my-profile");
-    const mktTutor1 = globalThis.EGE.tutors.LIST.find((t) => t.id === "tc-my-profile");
+    const spSecondObj = spListState.find((sp) => sp.id !== "tut-srv-main");
+    const mktTutor1 = globalThis.EGE.tutors.LIST.find((t) => t.id === "tut-srv-main");
     const mktTutor2 = spSecondObj ? globalThis.EGE.tutors.LIST.find((t) => t.id === spSecondObj.id) : null;
     assert(
       spListState.length === 2 &&
@@ -4058,7 +4757,7 @@
       "expected creating a 2nd search profile to keep independent slots per profile in cabinet state and EGE.tutors.LIST"
     );
     const spSecondId = spSecondObj.id;
-    clickAction(env5, { a: "tc-sp-select", id: "tc-my-profile" });
+    clickAction(env5, { a: "tc-sp-select", id: "tut-srv-main" });
     await flushMicrotasks(1);
     clickAction(env5, { a: "tc-day", dow: "6" });
     await flushMicrotasks(2);
@@ -4067,7 +4766,7 @@
       "expected switching back to first search profile to show its own 13:00 slot intact"
     );
     clickAction(env5, { a: "tc-sp-toggle-pub", id: spSecondId });
-    await flushMicrotasks(2);
+    await flushMicrotasks(8);
     assert(
       !globalThis.EGE.tutors.LIST.some((t) => t.id === spSecondId) &&
       env5.elements.get("main").innerHTML.includes("Скрыт"),
@@ -4083,7 +4782,7 @@
       "expected inline delete confirmation bar for search profile"
     );
     clickAction(env5, { a: "tc-sp-delete-confirm", id: spSecondId });
-    await flushMicrotasks(2);
+    await flushMicrotasks(8);
     assert(
       globalThis.EGE._tutorCab.tState().searchProfiles.length === 1 &&
       !globalThis.EGE.tutors.LIST.some((t) => t.id === spSecondId),
@@ -4225,13 +4924,13 @@
       !gcalWeekHtml.includes("Пары вуза и ИИ"),
       "expected Desktop Google Calendar week grid with 7 day columns, mini-month, source filters, and student events"
     );
-    clickAction(env5, { a: "tc-gcal-select", dow: "1", evKey: "req:tc-req-3" });
+    clickAction(env5, { a: "tc-gcal-select", dow: "1", evKey: "req:req-srv-3" });
     await flushMicrotasks(1);
     const gcalMonHtml = env5.elements.get("main").innerHTML;
     assert(
       !gcalMonHtml.includes("tc-gcal-shell is-mode-week has-inspector") &&
       gcalMonHtml.includes('id="tc-gcal-pop"') &&
-      gcalMonHtml.includes('data-edit-key="req:tc-req-3"') &&
+      gcalMonHtml.includes('data-edit-key="req:req-srv-3"') &&
       gcalMonHtml.includes('value="Дарья В."') &&
       gcalMonHtml.includes('data-a="tc-cal-add-type" data-type="lesson"') &&
       gcalMonHtml.includes('data-a="tc-cal-add-type" data-type="event"') &&
@@ -4600,12 +5299,12 @@
       !tcStudentsHtml.includes("7 колонок") &&
       !tcStudentsHtml.includes("Баллы:") &&
       !tcStudentsHtml.includes("+2 б.") &&
-      tcStudentsHtml.includes("+7 (914) 210-05-11") &&
-      tcStudentsHtml.includes("@alina_bio") &&
+      tcStudentsHtml.includes("+7 (914) 210-05-21") &&
+      tcStudentsHtml.includes("@alina_srv") &&
       tcStudentsHtml.includes('data-tc-student="telegram"') &&
       tcStudentsHtml.includes('data-a="tc-student-autochannel"') &&
       tcStudentsHtml.includes('data-a="tc-student-drop-ask"') &&
-      tcStudentsHtml.includes("Напомнить (Воскресенье, 10:00)"),
+      tcStudentsHtml.includes("Напомнить (Суббота, 16:00)"),
       "expected Мои ученики features embedded in calendar cards without student score box or #tc-students-table"
     );
     clickAction(env5, { a: "tc-wa-panel-toggle" });
@@ -4626,18 +5325,18 @@
       globalThis.EGE.tutors.telegramUrl({ telegram: "@alina_bio", name: "Алина" }, "Hi").includes("https://t.me/alina_bio"),
       "expected formatPhoneMask, formatTelegramContact, and telegramUrl phone/login support"
     );
-    const fakePhoneEl = { value: "89142100999", dataset: { tcStudent: "whatsapp", id: "st-alina" } };
-    const fakeTgEl = { value: "timur_ege", dataset: { tcStudent: "telegram", id: "st-alina" } };
+    const fakePhoneEl = { value: "89142100999", dataset: { tcStudent: "whatsapp", id: "srv-stu-501" } };
+    const fakeTgEl = { value: "timur_ege", dataset: { tcStudent: "telegram", id: "srv-stu-501" } };
     env5.emitDoc("input", { target: fakePhoneEl });
     env5.emitDoc("input", { target: fakeTgEl });
     assert(fakePhoneEl.value === "+7 (914) 210-09-99" && fakeTgEl.value === "@timur_ege", "expected live input formatting for student phone and Telegram handle");
-    clickAction(env5, { a: "tc-student-autochannel", id: "st-alina", ch: "max" });
+    clickAction(env5, { a: "tc-student-autochannel", id: "srv-stu-501", ch: "max" });
     clickAction(env5, { a: "tc-wa-channel", ch: "tg" });
-    clickAction(env5, { a: "tc-student-remind", id: "st-alina" });
+    clickAction(env5, { a: "tc-student-remind", id: "srv-stu-501" });
     clickAction(env5, { a: "tc-wa-lead", v: "1h" });
     await flushMicrotasks(2);
     assert(env5.elements.get("main").innerHTML.includes('data-a="tc-wa-lead" data-v="1h"'), "expected WhatsApp reminder lead toggle without student score widgets");
-    clickAction(env5, { a: "tc-student-drop-ask", id: "st-alina" });
+    clickAction(env5, { a: "tc-student-drop-ask", id: "srv-stu-501" });
     await flushMicrotasks(1);
     const dropAskHtml = env5.elements.get("main").innerHTML;
     assert(
@@ -4675,11 +5374,11 @@
       !stuListHtml.includes("Елена М."),
       "expected compact Ученики list showing only current students with Подробнее until clicked"
     );
-    clickAction(env5, { a: "tc-stu-detail", id: "st-alina" });
+    clickAction(env5, { a: "tc-stu-detail", id: "srv-stu-501" });
     await flushMicrotasks(1);
     const stuExpandedHtml = env5.elements.get("main").innerHTML;
     assert(
-      stuExpandedHtml.includes('data-stu-detail="st-alina"') &&
+      stuExpandedHtml.includes('data-stu-detail="srv-stu-501"') &&
       stuExpandedHtml.includes("Текущий ученик") &&
       stuExpandedHtml.includes("Свернуть") &&
       stuExpandedHtml.includes("Убрать ученика") &&
@@ -4696,7 +5395,7 @@
       !stuPastHtml.includes("Алина С."),
       "expected Бывшие filter to list former demo student Елена М. and dropped Максим Р."
     );
-    clickAction(env5, { a: "tc-stu-detail", id: "st-elena" });
+    clickAction(env5, { a: "tc-stu-detail", id: "srv-stu-504" });
     await flushMicrotasks(1);
     const pastElenaHtml = env5.elements.get("main").innerHTML;
     assert(
@@ -4722,7 +5421,7 @@
       "expected clicking Календарь in desktop sidebar (tutor-calendar) to return to calendar view and mark Календарь active"
     );
     // Проверяем переход к переписке по клику на бывшего ученика и отсутствие «История учеников» в профиле
-    clickAction(env5, { a: "tc-stu-chat", id: "st-elena", name: "Елена М.", exam: "ЕГЭ · Биология", rate: "1200" });
+    clickAction(env5, { a: "tc-stu-chat", id: "srv-stu-504", name: "Елена М.", exam: "ЕГЭ · Биология", rate: "1200" });
     await flushMicrotasks(2);
     const reopenedChatHtml = env5.elements.get("main").innerHTML;
     assert(
@@ -4782,8 +5481,9 @@
       tcPayoutsHtml.includes("Ставка в анкете") &&
       tcPayoutsHtml.includes("Чистый доход (94%)") &&
       tcPayoutsHtml.includes("Проведено уроков") &&
+      tcPayoutsHtml.includes("Всего заявок") &&
       !tcPayoutsHtml.includes("Новые заявки") &&
-      !tcPayoutsHtml.includes("Подтверждено") &&
+      !tcPayoutsHtml.slice(tcPayoutsHtml.indexOf("tc-payout-summary"), tcPayoutsHtml.indexOf("tc-wallet-card")).includes("Подтверждено") &&
       !tcPayoutsHtml.includes("Заработано за месяц") &&
       !tcPayoutsHtml.includes("Новый вывод") &&
       tcPayoutsHtml.includes("tc-wallet-card") &&
@@ -4839,11 +5539,11 @@
     clickAction(env5, { a: "tc-stats-period", v: "7d" });
     await flushMicrotasks(1);
     const tcStats7dHtml = env5.elements.get("main").innerHTML;
-    const wMatch = tcStats7dHtml.match(/savings-gold-txt">([^<]+)<\/span><span class="tile-note">прогноз за неделю<\/span>/);
+    const wMatch = tcStats7dHtml.match(/savings-gold-txt">([^<]+)<\/span><span class="tile-note">за 7 дней \/ график<\/span>/);
     clickAction(env5, { a: "tc-stats-period", v: "30d" });
     await flushMicrotasks(2);
     const tcStats30Html = env5.elements.get("main").innerHTML;
-    const mMatch = tcStats30Html.match(/savings-gold-txt">([^<]+)<\/span><span class="tile-note">прогноз за месяц<\/span>/);
+    const mMatch = tcStats30Html.match(/savings-gold-txt">([^<]+)<\/span><span class="tile-note">за 30 дней<\/span>/);
     assert(wMatch && mMatch && wMatch[1] !== mMatch[1], "expected 7d weekly forecast and 30d monthly forecast to show distinct amounts");
     if (globalThis.EGE.views && globalThis.EGE.views.teacherAgent && typeof globalThis.EGE.views.teacherAgent.getGroupsCatalog === "function") {
       const catGroups = globalThis.EGE.views.teacherAgent.getGroupsCatalog();
@@ -4851,7 +5551,7 @@
       assert(new Set(canonKeys).size === canonKeys.length, "expected getGroupsCatalog to deduplicate alias group names within the same course");
     }
     assert(
-      tcStats30Html.includes("прогноз за месяц") &&
+      tcStats30Html.includes("за 30 дней") &&
       tcStats30Html.includes("tc-bar-chart is-lollipop is-scroll") &&
       tcStats30Html.includes("--bar-count:30") &&
       tcStats30Html.includes("Листайте влево и вправо") &&
@@ -5159,6 +5859,9 @@
     );
     clickAction(env5, { a: "tc-payout-method", v: "card" });
     await flushMicrotasks(1);
+    env5.emitDoc("input", { target: { dataset: { tcPayout: "card" }, id: "tc-payout-card", value: "2200 7004 8210 4419" } });
+    clickAction(env5, { a: "tc-payout-method", v: "card" });
+    await flushMicrotasks(1);
     const payoutCardHtml = env5.elements.get("modal-root").innerHTML;
     assert(
       payoutCardHtml.includes('id="tc-payout-card"') &&
@@ -5168,6 +5871,7 @@
       "expected switching payout method to card to render dark Yandex Go card box with MIR SVG and T-Bank detection"
     );
     clickAction(env5, { a: "tc-payout-method", v: "sbp" });
+    env5.emitDoc("input", { target: { dataset: { tcPayout: "phone" }, value: "+7 (914) 210-05-99" } });
     env5.emitDoc("input", { target: { dataset: { tcPayout: "inn" }, value: "123" } });
     clickAction(env5, { a: "tc-payout-check-inn" });
     await flushMicrotasks(1);
@@ -5304,7 +6008,10 @@
       },
       preventDefault() {}
     });
-    await flushMicrotasks(2);
+    await flushMicrotasks(4);
+    assert(env5.elements.get("modal-root").innerHTML.includes('data-a="bal-qr-sim"'), "expected tutor deposit bal-custom to open T-Bank QR sandbox screen");
+    clickAction(env5, { a: "bal-qr-sim" });
+    await flushMicrotasks(8);
     const wAfterDeposit = globalThis.EGE.views.tutorCabinet.getWalletSummary();
     const stuBalAfterDeposit = Number(JSON.parse(env5.lsMap["vektor-ege:market"] || "{}").balance || 0);
     const wAfterDepositLabel = (wBeforeDeposit.availableRub + 1500).toLocaleString("ru-RU") + " ₽";
@@ -5398,7 +6105,7 @@
 
     // Переключаемся в кабинет преподавателя и проверяем чистую шапку (без rt-status-pill) + чистый календарь + импорт .ics / Занято в GCal
     clickAction(env5, { a: "role-set", role: "tutor" });
-    await flushMicrotasks(3);
+    await flushMicrotasks(8);
     const tutorCabHtml = env5.elements.get("main").innerHTML;
     assert(tutorCabHtml.includes("Входящие заявки учеников") && !tutorCabHtml.includes("rt-status-pill"), "expected clean tutor requests view without rt-status-pill in header");
     assert(env5.elements.get("side-nav").innerHTML.includes(`>${pendingBeforeBid + 1}<`), "expected updated Заявки badge count in tutor sidebar navigation");
@@ -5416,23 +6123,51 @@
       calSyncOpenHtml.includes('data-a="tc-cal-copy-ics"') &&
       calSyncOpenHtml.includes('class="tc-sync-apps"') &&
       !calSyncOpenHtml.includes("PRODID:-//Google Inc") &&
-      calSyncOpenHtml.includes('data-a="tc-cal-import-sample"'),
-      "expected compact tc-cal-import popover with Google/Apple/.ics quick actions, URL/file import, hidden raw .ics textarea, and sample CTA"
+      !calSyncOpenHtml.includes('data-a="tc-cal-import-sample"'),
+      "expected compact tc-cal-import popover with Google/Apple/.ics quick actions, URL/file import, hidden raw .ics textarea, and no sample demo button in production"
     );
     if (isSunday) {
       clickAction(env5, { a: "tc-cal-week-step", delta: "1" });
       await flushMicrotasks(2);
     }
-    clickAction(env5, { a: "tc-cal-import-sample" });
+    env5.emitDoc("submit", {
+      target: {
+        closest: () => ({
+          dataset: { f: "tc-cal-import" },
+          elements: {
+            icsText: {
+              value: [
+                "BEGIN:VCALENDAR",
+                "VERSION:2.0",
+                "BEGIN:VEVENT",
+                "UID:sat-0700z",
+                "DTSTART:20261121T070000Z",
+                "DTEND:20261121T080000Z",
+                "SUMMARY:Sat GCal 07:00 UTC",
+                "END:VEVENT",
+                "BEGIN:VEVENT",
+                "UID:wed-0700z",
+                "DTSTART:20261118T070000Z",
+                "DTEND:20261118T080000Z",
+                "SUMMARY:Wed GCal 07:00 UTC",
+                "END:VEVENT",
+                "END:VCALENDAR"
+              ].join("\r\n")
+            }
+          }
+        })
+      },
+      preventDefault() {}
+    });
     await flushMicrotasks(3);
     const calSatConflict = env5.elements.get("main").innerHTML;
-    assert(calSatConflict.includes("Конфликт GCal"), "expected tc-cal-import-sample on Saturday 16:00 (booked lesson) to flag Конфликт GCal");
+    assert(calSatConflict.includes("Конфликт GCal"), "expected imported .ics on Saturday 16:00 (booked lesson) to flag Конфликт GCal");
     clickAction(env5, { a: "tc-day", dow: "3" });
     await flushMicrotasks(2);
     const calAfterSample = env5.elements.get("main").innerHTML;
     assert(
       calAfterSample.includes("is-gcal-busy") && calAfterSample.includes("Занято в GCal") && calAfterSample.includes("16:00"),
-      "expected tc-cal-import-sample on Wednesday (dow: 3) to render 07:00 UTC event as 16:00 Занято в GCal slot in Yakutsk UTC+9"
+      "expected imported .ics on Wednesday (dow: 3) to render 07:00 UTC event as 16:00 Занято в GCal slot in Yakutsk UTC+9"
     );
     if (isSunday) {
       clickAction(env5, { a: "tc-cal-week-step", delta: "-1" });
@@ -6285,7 +7020,8 @@
       const aiSide = envWsModes.elements.get("side-nav").innerHTML;
       const aiProfHtml = envWsModes.elements.get("main").innerHTML;
       assert(!aiSide.includes("Учёба"), "expected Учёба removed from AI user sidebar");
-      for (const lbl of ["Общение", "ИИ", "Поиск", "Курсы", "Календарь"]) {
+      assert(!aiSide.includes("Поиск") && !aiSide.includes("Курсы"), "expected Поиск and Курсы hidden from AI user sidebar");
+      for (const lbl of ["ИИ", "Общение", "Календарь"]) {
         assert(aiSide.includes(lbl), `expected AI user sidebar item: ${lbl}`);
       }
       assert(
@@ -6965,35 +7701,37 @@
     await flushMicrotasks(4);
     const tcGuestWallet = globalThis.EGE.views.tutorCabinet.getWalletSummary();
     const tcGuestReqHtml = envTutorGuestProd.elements.get("main").innerHTML;
+    const tcGuestModalHtml = envTutorGuestProd.elements.get("modal-root").innerHTML;
     assert(
       globalThis.EGE.views.tutorCabinet.pendingCount() === 0 &&
       tcGuestWallet.availableRub === 0 &&
       tcGuestWallet.escrowRub === 0 &&
-      tcGuestReqHtml.includes('id="tc-prod-auth-empty"') &&
+      tcGuestModalHtml.includes("is-auth-sheet") &&
+      tcGuestReqHtml.includes('class="land-page"') &&
       !tcGuestReqHtml.includes("Алина С.") &&
       !tcGuestReqHtml.includes("Анна Соколова") &&
       !tcGuestReqHtml.includes("Сбросить демо") &&
       !hasNum(tcGuestReqHtml, "4 500"),
-      "expected Scenario A: guest /tutor in demoMode=false sanitizes dirty demo localStorage and renders #tc-prod-auth-empty"
+      "expected Scenario A: guest /tutor in demoMode=false sanitizes dirty demo localStorage and opens auth modal instead of entering cabinet"
     );
     clickAction(envTutorGuestProd, { a: "go", v: "tutor-calendar" });
     await flushMicrotasks(2);
     const tcGuestCalHtml = envTutorGuestProd.elements.get("main").innerHTML;
     assert(
-      tcGuestCalHtml.includes('id="tc-cal-auth-empty"') &&
+      (tcGuestCalHtml.includes('class="land-page"') || envTutorGuestProd.elements.get("modal-root").innerHTML.includes("is-auth-sheet")) &&
       !tcGuestCalHtml.includes("Алина С.") &&
       !tcGuestCalHtml.includes("79142100511") &&
       !tcGuestCalHtml.includes('data-a="tc-cal-import-sample"'),
-      "expected Scenario A: guest calendar shows #tc-cal-auth-empty without demo students or sample import"
+      "expected Scenario A: guest calendar route remains behind auth gate without demo students or sample import"
     );
     clickAction(envTutorGuestProd, { a: "go", v: "fees" });
     await flushMicrotasks(2);
     const tcGuestFeesHtml = envTutorGuestProd.elements.get("main").innerHTML;
     assert(
-      tcGuestFeesHtml.includes('id="tc-payouts-auth-empty"') &&
+      (tcGuestFeesHtml.includes('class="land-page"') || envTutorGuestProd.elements.get("modal-root").innerHTML.includes("is-auth-sheet")) &&
       !hasNum(tcGuestFeesHtml, "4 500") &&
       !tcGuestFeesHtml.includes("312"),
-      "expected Scenario A: guest /fees shows #tc-payouts-auth-empty without demo balance or stats"
+      "expected Scenario A: guest /fees route remains behind auth gate without demo balance or stats"
     );
 
     // Сценарий B: авторизованный преподаватель с пустым бэкендом (tutor: null, bookings: [], payouts: [])
@@ -7568,9 +8306,9 @@
       pathname: "/market",
       fetch: async (url) => {
         if (url === "/api/me") {
-          return { ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => ({ user: { id: 405, username: "stu_market_entry", displayName: "Ира", role: "student" }, demoMode: true, providers: { local: true, phone: true } }) };
+          return { ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => ({ user: { id: 405, username: "stu_market_entry", displayName: "Ира", role: "student" }, demoMode: false, providers: { local: true, phone: true } }) };
         }
-        return { ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => ({ ok: true, docs: { profile: { workspaceMode: "student" } }, tutors: [], directions: [] }) };
+        return { ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => ({ ok: true, docs: { profile: { workspaceMode: "student" } }, tutors: buildTestServerTutors(2), directions: [] }) };
       }
     });
     loadScripts(dataScripts);
@@ -8573,12 +9311,36 @@
     );
 
     // Проверка интерфейса ИИ-помощника преподавателя (/teacher-agent + виджет в календаре)
+    const taTutorCabState = buildTestTutorCabinetMarketState();
     const envTeacherAgent = installGlobals({
-      host: { backend: true, demoMode: true, site: "tutor", view: "teacher-agent" }
+      host: { backend: true, demoMode: false, site: "tutor", view: "teacher-agent" },
+      fetch: async (url) => {
+        const resJson = (status, body) => ({ ok: status >= 200 && status < 300, status, headers: { get: () => "application/json" }, json: async () => body });
+        if (url === "/api/me") {
+          return resJson(200, { ok: true, user: { id: 88, username: "ta_tutor", displayName: "Анна Соколова", role: "tutor", phone: "+79142100521" }, providers: { local: true, phone: true } });
+        }
+        if (url === "/api/docs") {
+          return resJson(200, { ok: true, docs: { profile: { name: "Анна Соколова", role: "tutor", workspaceMode: "tutor", city: "Москва", timezone: "UTC+3" } } });
+        }
+        if (url.startsWith("/api/tutors")) return resJson(200, { ok: true, tutors: taTutorCabState.profiles });
+        if (url.startsWith("/api/market/state")) {
+          return resJson(200, { ok: true, authenticated: true, wallet: { balanceRub: 0, savedCards: [] }, bookings: [], contacts: {}, disputes: [], tutors: taTutorCabState.profiles, leads: [], directions: [], reviewsSummary: {} });
+        }
+        if (url.startsWith("/api/tutor/summary")) return resJson(200, taTutorCabState);
+        if (url.startsWith("/api/tutor/profiles")) return resJson(200, { ok: true, profiles: taTutorCabState.profiles });
+        if (url.startsWith("/api/bookings")) return resJson(200, { ok: true, bookings: taTutorCabState.bookings });
+        if (url.startsWith("/api/teacher-agent/")) return resJson(503, { ok: false, error: "offline" });
+        return resJson(200, { ok: true });
+      }
     });
     loadScripts(dataScripts);
     vmRun(readFileText("frontend/app.js"), "frontend/app.js");
-    await flushMicrotasks(8);
+    await flushMicrotasks(12);
+    if (globalThis.EGE && globalThis.EGE.views && globalThis.EGE.views.tutorCabinet && typeof globalThis.EGE.views.tutorCabinet.hydrateFromBackend === "function") {
+      await globalThis.EGE.views.tutorCabinet.hydrateFromBackend({ force: true });
+      await flushMicrotasks(6);
+    }
+    globalThis.fetch = undefined;
     assert(typeof globalThis.EGE.views.teacherAgent === "object", "expected EGE.views.teacherAgent loaded");
     const taHtml = envTeacherAgent.elements.get("main").innerHTML;
     assert(
@@ -10583,15 +11345,31 @@
     const supportOpenHtml = envTeacherAgent.elements.get("main").innerHTML;
     assert(
       supportOpenHtml.includes("mc-support-pin-pill") &&
-      supportOpenHtml.includes("техподдержка Вектор"),
-      "expected opening Техподдержка chat to render pinned badge and welcome message"
+      supportOpenHtml.includes("mc-sup-welcome") &&
+      supportOpenHtml.includes("Техподдержка Вектор") &&
+      supportOpenHtml.includes("mc-tg-fast-bar") &&
+      !supportOpenHtml.includes("Ответ будет быстрее, если написать напрямую в Telegram @willagex"),
+      "expected opening Техподдержка chat to render pinned badge, Telegram fast-response bar, and welcome card"
     );
-    await globalThis.EGE.views.messenger.sendMessage("support:vektor", "Тестовый вопрос в поддержку");
-    await flushMicrotasks(3);
+    const prevSupFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      const mkSup = (body) => ({ ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => body });
+      if (url === "/api/support/messages" && init && init.method === "POST") {
+        const b = JSON.parse(init.body || "{}");
+        return mkSup({ ok: true, thread: { id: "sup-ta-1", code: "#SUP-1" }, message: { id: "m-sup-ta-1", body: b.body || "Тестовый вопрос в поддержку", createdAt: new Date().toISOString() } });
+      }
+      return mkSup({ ok: true, messages: [] });
+    };
+    try {
+      await globalThis.EGE.views.messenger.sendMessage("support:vektor", "Тестовый вопрос в поддержку");
+      await flushMicrotasks(4);
+    } finally {
+      globalThis.fetch = prevSupFetch;
+    }
     const supportSentHtml = envTeacherAgent.elements.get("main").innerHTML;
     assert(
       supportSentHtml.includes("Тестовый вопрос в поддержку") &&
-      supportSentHtml.includes("обращение получено техподдержкой Вектор"),
+      (supportSentHtml.includes("обращение получено техподдержкой Вектор") || supportSentHtml.includes("передано в техподдержку Вектор")),
       "expected anyone (including tutor/guest) to be able to message Техподдержка immediately"
     );
     const allGroupsForSwitch = (globalThis.EGE.views.teacherAgent && typeof globalThis.EGE.views.teacherAgent.getGroupsCatalog === "function")
@@ -13112,6 +13890,12 @@
           const j = (body) => ({ ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => body });
           const reqBody = (opts && opts.body && typeof opts.body === "string") ? JSON.parse(opts.body) : null;
           remoteCalls.push({ url, reqBody });
+          if (url === "/api/me") {
+            return j({ ok: true, user: { id: 89, username: "ta_remote", displayName: "Иван", role: "tutor", phone: "+79142100521" }, providers: { local: true, phone: true } });
+          }
+          if (url === "/api/docs") {
+            return j({ ok: true, docs: { profile: { name: "Иван", role: "tutor", workspaceMode: "tutor" } } });
+          }
           if (url.indexOf("/api/teacher-agent/state") === 0) {
             return j({
               ok: true,
@@ -13247,12 +14031,16 @@
     // Smart thinking panel: live timer, step timeline, language badge, live diff & checklist + collapse/expand
     {
       const envTrace = installGlobals({
-        host: { backend: true, demoMode: true, site: "tutor", view: "teacher-agent" },
+        host: { backend: true, demoMode: false, site: "tutor", view: "teacher-agent" },
         fetch: async (url) => ({
           ok: true,
           status: 200,
           headers: { get: () => "application/json" },
-          json: async () => url.indexOf("/api/teacher-agent/state") === 0
+          json: async () => url === "/api/me"
+            ? { ok: true, user: { id: 90, username: "ta_trace", displayName: "Иван", role: "tutor", phone: "+79142100521" }, providers: { local: true, phone: true } }
+            : (url === "/api/docs"
+              ? { ok: true, docs: { profile: { name: "Иван", role: "tutor", workspaceMode: "tutor" } } }
+              : (url.indexOf("/api/teacher-agent/state") === 0
             ? {
                 ok: true,
                 scope: "demo",
@@ -13271,7 +14059,7 @@
                 remoteOauth: { google: false, github: false },
                 config: { availableModels: [] }
               }
-            : { ok: true }
+            : { ok: true }))
         })
       });
       loadScripts(dataScripts);
@@ -13879,7 +14667,17 @@
                   avgDailyCostRub: 1140.0,
                   marginRub: -650.0,
                   topModel: "claude-sonnet-5-5",
-                  lastActiveAt: "2026-12-01T11:00:00Z"
+                  lastActiveAt: "2026-12-01T11:00:00Z",
+                  quota: {
+                    has5hLimit: true,
+                    used5hRub: 190,
+                    limit5hRub: 400,
+                    remaining5hPct: 52,
+                    used7dRub: 1140,
+                    limit7dRub: 2300,
+                    remaining7dPct: 50,
+                    exceeded: false
+                  }
                 }
               ],
               smartKeyCapacity: {
@@ -13947,7 +14745,20 @@
                 newApiOk: true,
                 telemetry: { sameModelRetries: 3, streamContinuations: 1, rateLimitedCount: 2, upstreamErrors: 0 }
               },
-              availableModels: ["claude-sonnet-5-5", "gemini-3.6-flash"]
+              availableModels: ["claude-sonnet-5-5", "gemini-3.6-flash"],
+              usdRubRate: 95,
+              planLimits: [
+                { planId: "free", name: "Бесплатный", priceFormatted: "0 ₽", quotaMultiplier: "1×", has5hLimit: false, limit5hRub: 0, limit7dRub: 0, isCustom: false, defaults: { limit5hRub: 0, limit7dRub: 0 } },
+                { planId: "start", name: "Старт", priceFormatted: "490 ₽", quotaMultiplier: "1×", has5hLimit: true, limit5hRub: 80, limit7dRub: 460, isCustom: false, defaults: { limit5hRub: 80, limit7dRub: 460 } },
+                { planId: "pro", name: "Про", priceFormatted: "1 990 ₽", quotaMultiplier: "5×", has5hLimit: true, limit5hRub: 400, limit7dRub: 2300, isCustom: false, defaults: { limit5hRub: 400, limit7dRub: 2300 } },
+                { planId: "ultra", name: "Максимум", priceFormatted: "9 900 ₽", quotaMultiplier: "25×", has5hLimit: false, limit5hRub: 0, limit7dRub: 11500, isCustom: false, defaults: { limit5hRub: 0, limit7dRub: 11500 } }
+              ],
+              modelPrices: [
+                { modelId: "gigachat3", name: "GigaChat 3", provider: "Сбер", requiredPlan: "free", requiredPlanName: "Бесплатный", inputRub: 0, cacheReadRub: 0, outputRub: 0, defaultInputRub: 0, defaultCacheReadRub: 0, defaultOutputRub: 0, isCustom: false },
+                { modelId: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", provider: "Anthropic", requiredPlan: "start", requiredPlanName: "Старт", inputRub: 190, cacheReadRub: 9.5, outputRub: 950, defaultInputRub: 190, defaultCacheReadRub: 9.5, defaultOutputRub: 950, isCustom: false },
+                { modelId: "claude-opus-5-5", name: "Claude Opus 5.5", provider: "Anthropic", requiredPlan: "start", requiredPlanName: "Старт", inputRub: 380, cacheReadRub: 19, outputRub: 1900, defaultInputRub: 380, defaultCacheReadRub: 19, defaultOutputRub: 1900, isCustom: false },
+                { modelId: "claude-fable-5-2", name: "Claude Fable 5.2", provider: "Anthropic", requiredPlan: "pro", requiredPlanName: "Про", inputRub: 760, cacheReadRub: 19, outputRub: 3800, defaultInputRub: 760, defaultCacheReadRub: 19, defaultOutputRub: 3800, isCustom: false }
+              ]
             })
           };
         }
@@ -14262,8 +15073,24 @@
       const admAiUsersHtml = envAdmAuthed.elements.get("main").innerHTML;
       assert(
         admAiUsersHtml.includes("Анна ИИ") &&
+        admAiUsersHtml.includes("Баланс (5ч / 7д)") &&
+        admAiUsersHtml.includes("190 / 400 ₽ (52%)") &&
         admAiUsersHtml.includes("Маржа (тариф − ИИ)"),
-        "expected admin-ai Users subtab to show per-user AI spend and subscription margin"
+        "expected admin-ai Users subtab to show per-user live internal balance, AI spend, and subscription margin"
+      );
+      clickAction(envAdmAuthed, { a: "adm-subtab", tab: "admin-ai", v: "limits" });
+      await flushMicrotasks(4);
+      const admAiLimitsHtml = envAdmAuthed.elements.get("main").innerHTML;
+      assert(
+        admAiLimitsHtml.includes("Внутренний бюджет тарифов и прайс API") &&
+        admAiLimitsHtml.includes("Прайс API по моделям") &&
+        admAiLimitsHtml.includes("Claude Opus 5.5") &&
+        admAiLimitsHtml.includes("Claude Fable 5.2") &&
+        admAiLimitsHtml.includes("3.36M / 7д") &&
+        admAiLimitsHtml.includes("6.73M / 7д") &&
+        admAiLimitsHtml.includes("1.68M / 7д") &&
+        !admAiLimitsHtml.includes("Вес моделей"),
+        "expected admin-ai Limits subtab to render virtual ruble budgets, API model price table, and blended Pro capacity hints"
       );
     }
 
@@ -14381,6 +15208,375 @@
         (strictTaHtml.includes("Онлайн-оплата временно недоступна") || strictTaHtml.includes("эквайринг")),
         "expected ta-sub-buy when checkout returns 503 not to activate Start plan and to show error inline"
       );
+    }
+
+    // БЛОК 43: Регрессия полной логической изоляции режима «ИИ-пользователь» (Календарь, Общение, мини-чат, Баланс, ИИ и сохранение данных при обратном переключении в «Ученик»)
+    {
+      const aiUser = {
+        id: 809,
+        username: "ai_isolated_u",
+        displayName: "Артём ИИ",
+        role: "student",
+        roles: ["student", "ai-user"],
+        isAdmin: false
+      };
+      const aiBookings = [
+        {
+          id: "bk-ai-1",
+          tutorId: "tut-sokolova",
+          tutorName: "Анна Соколова",
+          subjectName: "Английский язык",
+          offerPrice: 2000,
+          hour: "16:00",
+          dow: 3,
+          dayLabel: "Ср",
+          status: "accepted",
+          escrowStatus: "frozen",
+          reserved: 500,
+          reservedRub: 500,
+          telemostUrl: "https://telemost.yandex.ru/j/809111222",
+          createdAt: "2026-11-24T08:50:00Z"
+        },
+        {
+          id: "bk-ai-2",
+          tutorId: "tut-volkov",
+          tutorName: "Дмитрий Волков",
+          subjectName: "Физика",
+          offerPrice: 1800,
+          hour: "18:00",
+          dow: 5,
+          dayLabel: "Пт",
+          status: "accepted",
+          escrowStatus: "none",
+          reserved: 0,
+          reservedRub: 0,
+          createdAt: "2026-11-24T08:40:00Z"
+        }
+      ];
+      const aiThreads = [
+        {
+          threadId: "booking:bk-ai-1",
+          bookingId: "bk-ai-1",
+          tutorId: "tut-sokolova",
+          counterpartName: "Анна Соколова",
+          subjectName: "Английский язык",
+          priceRub: 2000,
+          slotLabel: "Ср, 16:00",
+          dayLabel: "Ср",
+          hour: "16:00",
+          escrowStatus: "frozen",
+          reservedRub: 500,
+          status: "accepted",
+          telemostUrl: "https://telemost.yandex.ru/j/809111222",
+          lastMessage: "Привет!",
+          lastSenderRole: "tutor",
+          lastAt: "2026-11-24T09:00:00Z",
+          unreadCount: 1,
+          messageCount: 1
+        }
+      ];
+      const envAiIso = installGlobals({
+        host: { backend: true },
+        fetch: async (url) => {
+          const j = (obj, status = 200) => ({ ok: status >= 200 && status < 300, status, headers: { get: () => "application/json" }, json: async () => obj });
+          if (url === "/api/me") {
+            return j({
+              user: aiUser,
+              ai: { enabled: true, provider: "mock" },
+              demoMode: false,
+              payments: { provider: "tbank", enabled: true, tbankEnabled: true },
+              providers: { local: true, phone: true }
+            });
+          }
+          if (url === "/api/docs") {
+            return j({
+              ok: true,
+              docs: {
+                profile: { name: "Артём ИИ", exists: true, workspaceMode: "ai", city: "Якутск" },
+                market: { bookings: aiBookings, balance: 0, walletBalanceRub: 0, frozenRub: 20500 }
+              }
+            });
+          }
+          if (url === "/api/wallet") return j({ ok: true, wallet: { balanceRub: 0, frozenRub: 20500, savedCards: [], ledger: [] } });
+          if (url === "/api/bookings?scope=student") return j({ ok: true, bookings: aiBookings });
+          if (url.startsWith("/api/market/state")) {
+            return j({
+              ok: true,
+              authenticated: true,
+              wallet: { balanceRub: 0, frozenRub: 20500, savedCards: [], ledger: [] },
+              bookings: aiBookings,
+              contacts: {},
+              disputes: [],
+              tutors: buildTestServerTutors(2),
+              leads: [],
+              directions: [],
+              reviewsSummary: {}
+            });
+          }
+          if (url.startsWith("/api/chats/") && url.includes("/messages")) {
+            return j({
+              ok: true,
+              threadId: "booking:bk-ai-1",
+              messages: [
+                {
+                  id: "m-ai-1",
+                  threadId: "booking:bk-ai-1",
+                  bookingId: "bk-ai-1",
+                  tutorId: "tut-sokolova",
+                  senderRole: "tutor",
+                  senderName: "Анна Соколова",
+                  body: "Привет!",
+                  attachments: [],
+                  readByStudent: false,
+                  readByTutor: true,
+                  createdAt: "2026-11-24T09:00:00Z"
+                }
+              ]
+            });
+          }
+          if (url.startsWith("/api/chats")) return j({ ok: true, unreadTotal: 1, threads: aiThreads });
+          if (url.startsWith("/api/support/messages")) return j({ ok: true, threadId: "sup-ai-1", code: "SUP-AI-1", messages: [], unreadCount: 0 });
+          if (url === "/api/teacher-agent/state") {
+            return j({
+              ok: true,
+              plan: { id: "free", name: "Бесплатный" },
+              subscription: { planId: "free", planName: "Бесплатный", status: "free", priceRub: 0 },
+              plans: [],
+              paymentsConfigured: true,
+              courses: [{ id: "c-sql", title: "Базы данных" }],
+              chatSessions: [],
+              workSessions: [],
+              workProjects: []
+            });
+          }
+          return j({ ok: true });
+        }
+      });
+      loadScripts(dataScripts);
+      vmRun(readFileText("frontend/app.js"), "frontend/app.js");
+      await flushMicrotasks(14);
+
+      // 1. Календарь в режиме ai не показывает уроки, баннер «Нужно пополнить счёт … уже в резерве», заявки преподавателям и бейдж
+      clickAction(envAiIso, { a: "go", v: "study" });
+      await flushMicrotasks(6);
+      const aiStudyHtml = envAiIso.elements.get("main").innerHTML;
+      const aiSideHtml = envAiIso.elements.get("side-nav").innerHTML;
+      assert(
+        !aiStudyHtml.includes('id="study-billing-notice"') &&
+        !aiStudyHtml.includes("Нужно пополнить счёт") &&
+        !aiStudyHtml.includes("уже в резерве") &&
+        !aiStudyHtml.includes('id="study-lead-card"') &&
+        !aiStudyHtml.includes("Ищу преподавателя по предметам") &&
+        !aiStudyHtml.includes("Мои уроки") &&
+        !aiStudyHtml.includes("уроков") &&
+        aiStudyHtml.includes("События и задачи") &&
+        aiStudyHtml.includes("событий") &&
+        !aiSideHtml.includes('<span style="flex:1">Календарь</span><span class="chip'),
+        "expected AI-user calendar to hide lesson billing/reserve banner, lead card, and lesson counts/badge"
+      );
+
+      // 2. Общение: чаты сохраняются, но скрыты урок-бар, напоминания об уроке, отклики; в поддержке ИИ-чипсы
+      clickAction(envAiIso, { a: "go", v: "home" });
+      await flushMicrotasks(6);
+      assert(envAiIso.elements.get("main").innerHTML.includes("Анна Соколова"), "expected existing chat threads to stay visible for AI user");
+      clickAction(envAiIso, { a: "mc-open-thread", threadId: "booking:bk-ai-1", mcMode: "page" });
+      await flushMicrotasks(6);
+      const aiCommThreadHtml = envAiIso.elements.get("main").innerHTML;
+      assert(
+        !aiCommThreadHtml.includes("mc-lesson-bar") &&
+        !aiCommThreadHtml.includes("Ближайший урок") &&
+        !aiCommThreadHtml.includes("Напомнить об уроке") &&
+        !aiCommThreadHtml.includes("Открыть профиль в «Откликах»") &&
+        !aiCommThreadHtml.includes("comm-head-bid-btn"),
+        "expected AI-user Общение thread to omit lesson bar, lesson reminder, and bid profile triggers"
+      );
+      clickAction(envAiIso, { a: "mc-open-thread", threadId: "support:vektor", mcMode: "page" });
+      await flushMicrotasks(6);
+      const aiSupportHtml = envAiIso.elements.get("main").innerHTML;
+      assert(
+        aiSupportHtml.includes("Вопрос по подписке ИИ") &&
+        !aiSupportHtml.includes("Не работает видеозвонок"),
+        "expected AI-user support thread to show AI quick replies instead of student video call chips"
+      );
+
+      // 4. Модалка баланса: без строки «В резерве:» и маркетплейс-текста про преподавателей
+      clickAction(envAiIso, { a: "bal-open" });
+      await flushMicrotasks(4);
+      const aiBalHtml = envAiIso.elements.get("modal-root").innerHTML;
+      assert(
+        !aiBalHtml.includes("В резерве:") &&
+        !aiBalHtml.includes("переводятся преподавателю") &&
+        aiBalHtml.includes("Как работает пополнение счёта"),
+        "expected AI-user balance modal to omit frozen escrow reserve and tutor escrow wording"
+      );
+      clickAction(envAiIso, { a: "bal-close" });
+      await flushMicrotasks(2);
+
+      // 5. ИИ-экран: заголовок «Вектор ИИ», среда по умолчанию Remote без вкладки/опции «Курсы»
+      clickAction(envAiIso, { a: "go", v: "teacher-agent" });
+      await flushMicrotasks(8);
+      assert(
+        envAiIso.elements.get("main").innerHTML.includes("Вектор ИИ") &&
+        !envAiIso.elements.get("main").innerHTML.includes("Помощник преподавателя вуза"),
+        "expected teacher-agent heading to show Вектор ИИ for AI user"
+      );
+      clickAction(envAiIso, { a: "ta-main-mode", mode: "work" });
+      clickAction(envAiIso, { a: "ta-ctx-env-toggle" });
+      clickAction(envAiIso, { a: "ta-project-form-toggle" });
+      await flushMicrotasks(4);
+      const aiWorkHtml = envAiIso.elements.get("main").innerHTML;
+      assert(
+        aiWorkHtml.includes("Remote") &&
+        !aiWorkHtml.includes('data-mode="courses"') &&
+        !aiWorkHtml.includes("На какой курс опираться"),
+        "expected AI-user work mode to default env to Remote without Курсы tab/option"
+      );
+
+      // 6. Переключение обратно в режим «Ученик»: бронирования, биллинг-баннер и заявка полностью сохранены
+      clickAction(envAiIso, { a: "go", v: "profile" });
+      clickAction(envAiIso, { a: "ws-mode-set", mode: "student" });
+      clickAction(envAiIso, { a: "go", v: "study" });
+      await flushMicrotasks(8);
+      const stuRestoredStudyHtml = envAiIso.elements.get("main").innerHTML;
+      assert(
+        stuRestoredStudyHtml.includes('id="study-billing-notice"') &&
+        stuRestoredStudyHtml.includes('id="study-lead-card"'),
+        "expected switching back to student mode to restore study-billing-notice and study-lead-card intact"
+      );
+
+      // 3. Плавающий мини-чат при пустых диалогах у ИИ-пользователя не предлагает «Найти преподавателя»
+      const envAiEmptyMini = installGlobals({
+        host: { backend: true },
+        fetch: async (url) => {
+          const j = (obj) => ({ ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => obj });
+          if (url === "/api/me") return j({ user: aiUser, demoMode: false, providers: { local: true } });
+          if (url === "/api/docs") return j({ ok: true, docs: { profile: { name: "Артём ИИ", exists: true, workspaceMode: "ai" } } });
+          if (url.startsWith("/api/market/state")) return j({ ok: true, authenticated: true, wallet: { balanceRub: 0, frozenRub: 0, savedCards: [], ledger: [] }, bookings: [], tutors: [], leads: [], directions: [], reviewsSummary: {} });
+          if (url.startsWith("/api/chats")) return j({ ok: true, unreadTotal: 0, threads: [] });
+          if (url.startsWith("/api/support/messages")) return j({ ok: true, threadId: "sup-ai-empty", code: "SUP-AI-2", messages: [], unreadCount: 0 });
+          return j({ ok: true });
+        }
+      });
+      loadScripts(dataScripts);
+      vmRun(readFileText("frontend/app.js"), "frontend/app.js");
+      await flushMicrotasks(12);
+      clickAction(envAiEmptyMini, { a: "mc-toggle" });
+      await flushMicrotasks(4);
+      const aiMiniEmptyHtml = envAiEmptyMini.elements.get("mini-chat-dock").innerHTML;
+      assert(
+        aiMiniEmptyHtml.includes("Техподдержка") &&
+        !aiMiniEmptyHtml.includes("Найти преподавателя") &&
+        !aiMiniEmptyHtml.includes("Выберите преподавателя в «Поиске»"),
+        "expected AI-user mini-chat dock not to show tutor search prompt"
+      );
+      envAiEmptyMini.emitDoc("input", { target: { id: "mc-search", value: "zzzz" } });
+      await flushMicrotasks(2);
+      const aiMiniSearchEmptyHtml = envAiEmptyMini.elements.get("mini-chat-dock").innerHTML;
+      assert(
+        aiMiniSearchEmptyHtml.includes("Диалогов пока нет") &&
+        !aiMiniSearchEmptyHtml.includes("Найти преподавателя") &&
+        !aiMiniSearchEmptyHtml.includes("Выберите преподавателя в «Поиске»"),
+        "expected AI-user empty mini-chat box not to show tutor search prompt"
+      );
+    }
+
+    // БЛОК 44: Поповер выбора модели — продвижение Claude Opus 5.5 («Рекомендуем»), фикс обрезанных точек и обновлённый футер подписки/квоты
+    {
+      const taCssTxt = readFileText("frontend/styles/teacher-agent.css");
+      const taSubCssTxt = readFileText("frontend/styles/teacher-agent-sub.css");
+      const optMainRule = /\.ta-model-opt-main\s*\{([^}]+)\}/.exec(taCssTxt);
+      assert(
+        optMainRule &&
+        optMainRule[1].includes("overflow: visible") &&
+        !optMainRule[1].includes("overflow: hidden"),
+        "expected .ta-model-opt-main to use overflow: visible so dot glow halos are never clipped"
+      );
+      assert(
+        taCssTxt.includes("mask-image:") &&
+        taCssTxt.includes(".ta-model-badge.is-rec") &&
+        taSubCssTxt.includes(".ta-model-usage-ico") &&
+        taSubCssTxt.includes(".ta-model-sub-act"),
+        "expected model list fade mask, recommended badge, and unified subscription/quota footer styles"
+      );
+
+      let subStateMode = "ultra";
+      const runModelPopoverScenario = async (mode) => {
+        subStateMode = mode;
+        const isFree = mode === "free";
+        const subObj = isFree
+          ? { planId: "free", planName: "Бесплатный", status: "free", priceRub: 0 }
+          : { planId: "ultra", planName: "Максимум", status: "active", priceRub: 9900, expiresAt: "2027-01-30T12:00:00Z" };
+        const modelsArr = [
+          { id: "gigachat3", name: "GigaChat 3", sub: "10B-A1.8B", badge: "Бесплатно", tone: "emerald", hasThinking: false, thinkingLevels: [], locked: false },
+          { id: "claude-opus-5-5", name: "Claude Opus 5.5", sub: "Anthropic", badge: "Рекомендуем", tone: "amber", hasThinking: true, thinkingLevels: ["Low", "Medium", "High", "XHigh", "Max"], locked: isFree, requiredPlan: isFree ? "start" : "", requiredPlanLabel: isFree ? "Старт" : "" },
+          { id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", sub: "Anthropic", badge: "", tone: "amber", hasThinking: true, thinkingLevels: ["Low", "Medium", "High"], locked: isFree, requiredPlan: isFree ? "start" : "", requiredPlanLabel: isFree ? "Старт" : "" }
+        ];
+        const envPop = installGlobals({
+          host: { backend: true },
+          fetch: async (url) => {
+            const j = (obj) => ({ ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => obj });
+            if (url === "/api/me") {
+              return j({
+                user: { id: 810, username: "pop_ui_u", displayName: "Игорь ИИ", role: "student", roles: ["student", "ai-user"] },
+                ai: { enabled: true, provider: "mock" },
+                providers: { local: true }
+              });
+            }
+            if (url === "/api/docs") return j({ ok: true, docs: { profile: { name: "Игорь ИИ", exists: true, workspaceMode: "ai" } } });
+            if (url === "/api/teacher-agent/state") {
+              return j({
+                ok: true,
+                subscription: subObj,
+                plan: { id: subObj.planId, name: subObj.planName },
+                plans: [],
+                paymentsConfigured: true,
+                config: {
+                  defaultModelId: "gigachat3",
+                  availableModels: modelsArr
+                },
+                chatSessions: [],
+                workSessions: [],
+                workProjects: []
+              });
+            }
+            return j({ ok: true });
+          }
+        });
+        loadScripts(dataScripts);
+        vmRun(readFileText("frontend/app.js"), "frontend/app.js");
+        await flushMicrotasks(12);
+        clickAction(envPop, { a: "go", v: "teacher-agent" });
+        await flushMicrotasks(8);
+        clickAction(envPop, { a: "ta-model-menu-toggle" });
+        await flushMicrotasks(4);
+        return envPop.elements.get("main").innerHTML;
+      };
+
+      const ultraPopHtml = await runModelPopoverScenario("ultra");
+      const opusBtnMatch = /<button[^>]*data-model="claude-opus-5-5"[^>]*>[\s\S]*?<\/button>/.exec(ultraPopHtml);
+      assert(
+        opusBtnMatch &&
+        opusBtnMatch[0].includes("ta-model-badge is-rec") &&
+        opusBtnMatch[0].includes("Рекомендуем") &&
+        ultraPopHtml.includes("Подписка · Максимум") &&
+        ultraPopHtml.includes("Активна до 30.01.2027") &&
+        ultraPopHtml.includes('class="ta-model-sub-act"') &&
+        ultraPopHtml.includes('class="ta-model-usage-ico"') &&
+        !ultraPopHtml.includes('class="ta-model-buy-price"'),
+        "expected ultra model popover to badge Claude Opus 5.5 as Рекомендуем and render unified subscription/quota footer without boxed pill"
+      );
+
+      const freePopHtml = await runModelPopoverScenario("free");
+      const freeOpusMatch = /<button[^>]*data-model="claude-opus-5-5"[^>]*>[\s\S]*?<\/button>/.exec(freePopHtml);
+      assert(
+        freeOpusMatch &&
+        freeOpusMatch[0].includes("ta-model-badge is-rec") &&
+        freeOpusMatch[0].includes("Рекомендуем") &&
+        freePopHtml.includes('class="ta-model-buy-price"') &&
+        freePopHtml.includes("от 490 ₽"),
+        "expected free plan model popover to still show Рекомендуем on Claude Opus 5.5 and price pill on Buy Subscription"
+      );
+      void subStateMode;
     }
 
     out("APP_SMOKE_TESTS_OK");

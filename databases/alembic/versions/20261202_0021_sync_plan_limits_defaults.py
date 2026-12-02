@@ -1,4 +1,4 @@
-"""Reset stale ta_plan_limits overrides so updated defaults (0.8M/3M, 4M/14M, 70M) apply."""
+"""Reset stale ta_plan_limits overrides so updated default plan limits apply."""
 from __future__ import annotations
 
 from alembic import op
@@ -10,6 +10,9 @@ depends_on = None
 
 
 def upgrade() -> None:
+    bind = op.get_bind()
+    if bind.dialect.name != "postgresql":
+        return
     op.execute(
         """
         DO $$

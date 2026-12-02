@@ -41,6 +41,9 @@
       planLimits() { return _admReq("/api/admin/plan-limits", { method: "GET" }); },
       setPlanLimit(planId, payload) { return _admReq("/api/admin/plan-limits/" + encodeURIComponent(planId), { method: "POST", body: payload || {} }); },
       resetPlanLimits(planId) { return _admReq("/api/admin/plan-limits/reset", { method: "POST", body: { planId: planId || "all" } }); },
+      modelPrices() { return _admReq("/api/admin/model-prices", { method: "GET" }); },
+      setModelPrice(modelId, payload) { return _admReq("/api/admin/model-prices/" + encodeURIComponent(modelId), { method: "POST", body: payload || {} }); },
+      resetModelPrices(modelId) { return _admReq("/api/admin/model-prices/reset", { method: "POST", body: { modelId: modelId || "all" } }); },
       aiKeys(params) { return _admReq("/api/admin/ai-keys" + _admQuery(params), { method: "GET" }); },
       aiKeysPreview(payload) { return _admReq("/api/admin/ai-keys/preview", { method: "POST", body: payload || {} }); },
       aiKeysAdd(payload) { return _admReq("/api/admin/ai-keys", { method: "POST", body: payload || {} }); },
@@ -236,6 +239,7 @@
       userRoles: {},
       userPlan: {},
       planLimits: {},
+      modelPrices: {},
       scopedPhone: {},
       phoneSubPlan: "pro",
       phoneSubNote: "",
@@ -2907,19 +2911,9 @@
   function handleChange(el) {
     if (!el || !el.dataset) return false;
     const kind = el.dataset.admChange;
+    if (!kind) return false;
     if (kind === "phone-sub-plan") {
       state.drafts.phoneSubPlan = el.value || "pro";
-      return true;
-    }
-    const id = el.dataset.id;
-    if (!kind || !id) return false;
-    if (kind === "req-status") { state.drafts.requestStatus[id] = el.value; return true; }
-    if (kind === "tutor-tariff") { state.drafts.tutorTariff[id] = el.value; return true; }
-    if (kind === "payout-status") { state.drafts.payoutStatus[id] = el.value; return true; }
-    if (kind === "user-role") { state.drafts.userRole[id] = el.value; return true; }
-    if (kind === "user-plan") {
-      state.drafts.userPlan[id] = el.value;
-      scheduleRender();
       return true;
     }
     if (kind === "ai-model") {
@@ -2932,6 +2926,17 @@
     }
     if (EGE._adminAi && typeof EGE._adminAi.handleChange === "function") {
       if (EGE._adminAi.handleChange(el, state, { scheduleRender })) return true;
+    }
+    const id = el.dataset.id;
+    if (!id) return false;
+    if (kind === "req-status") { state.drafts.requestStatus[id] = el.value; return true; }
+    if (kind === "tutor-tariff") { state.drafts.tutorTariff[id] = el.value; return true; }
+    if (kind === "payout-status") { state.drafts.payoutStatus[id] = el.value; return true; }
+    if (kind === "user-role") { state.drafts.userRole[id] = el.value; return true; }
+    if (kind === "user-plan") {
+      state.drafts.userPlan[id] = el.value;
+      scheduleRender();
+      return true;
     }
     return false;
   }

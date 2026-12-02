@@ -410,11 +410,12 @@ class VektorMcpHttpBridge:
                             canonical_tname = "prepare_publish" if tname in LEGACY_TOOL_ALIASES else tname
                             eff_tname = canonical_tname
                             if ctx.allowed_tools is not None and eff_tname not in ctx.allowed_tools:
-                                if not ctx.strict_tool_gate and eff_tname == "show_schedule_card":
+                                has_allowed = len(ctx.allowed_tools) > 0
+                                if not ctx.strict_tool_gate and has_allowed and eff_tname == "show_schedule_card":
                                     eff_tname = "get_schedule"
-                                elif not ctx.strict_tool_gate and eff_tname == "show_course_requirements":
+                                elif not ctx.strict_tool_gate and has_allowed and eff_tname == "show_course_requirements":
                                     eff_tname = "search_course"
-                                elif not ctx.strict_tool_gate and eff_tname in {"get_schedule", "search_course", "get_current_time"}:
+                                elif not ctx.strict_tool_gate and has_allowed and eff_tname in {"get_schedule", "search_course", "get_current_time"}:
                                     pass
                                 else:
                                     self._send_json(

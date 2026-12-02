@@ -1325,7 +1325,7 @@
         id: bk.tutorId,
         name: bk.tutorName,
         subjectName: bk.subjectName,
-        city: "Онлайн",
+        city: bk.city || bk.format || "Онлайн",
         exp: "Опытный преподаватель",
         rating: 5.0,
         reviews: 12,
@@ -1473,40 +1473,8 @@
             <button type="button" class="fav-btn bids-head-fav" data-a="mkt-fav" data-id="${esc(tutor.id)}" aria-pressed="${isFav}" aria-label="В избранное">${icon(isFav ? "heartFill" : "heart")}</button>
           </div>
         </div>
-        <div class="mc-lesson-bar bids-lesson-bar">
-          <div class="mc-lesson-info">
-            <div class="mc-lesson-top">
-              <span class="mc-lesson-when">${icon("cal")}<span>Слот: <b class="num">${slotInfo}</b></span></span>
-              <span class="mc-pay-pill is-paid">${esc(isTrial ? (trialRub === 0 ? "Пробный · 0 ₽" : `Пробный · ${trialRub.toLocaleString("ru-RU")} ₽`) : `${offerNum.toLocaleString("ru-RU")} ₽/ч`)}</span>
-            </div>
-            <span class="mc-lesson-sub small muted">${esc(bk.subjectName || tutor.subjectName)}${bk.note ? ` · «${esc(bk.note)}»` : ""}</span>
-          </div>
-          <div class="mc-lesson-acts">
-            <button type="button" class="btn ghost sm mc-tm-edit-btn${isEditingTm ? " is-active" : ""}" data-a="bid-telemost-edit" data-id="${esc(bk.id)}" aria-expanded="${isEditingTm ? "true" : "false"}">${icon("repeat")}<span>Изменить ссылку</span></button>
-            <a class="btn soft sm mc-tm-btn" href="${esc(telemostUrl)}" target="_blank" rel="noopener noreferrer">${icon("video")}<span>${esc(tmJoinLabel)}</span></a>
-          </div>
-          ${tmEditorHTML}
-        </div>
         <div class="mc-messages bids-detail-body">
           <article class="bids-detail-card tutor-card is-home-bid${isJustSent ? " is-just-sent" : ""}${isJustAccepted ? " is-just-accepted" : ""}${isBidHighlighted ? " is-bid-highlighted" : ""}" data-tutor-id="${esc(tutor.id)}" data-booking-id="${esc(bk.id)}">
-            ${accepted
-              ? `<div class="home-bid-status is-accepted${isJustAccepted ? " is-just-accepted" : ""}">
-                  <span class="home-bid-status-ico" aria-hidden="true">${icon("check")}</span>
-                  <div class="home-bid-status-copy">
-                    <b>Преподаватель ответил · подтверждено</b>
-                    <span>${acceptedHint}</span>
-                  </div>
-                </div>`
-              : `<div class="home-bid-status is-pending">
-                  <b>Ожидаем ответ преподавателя</b>
-                  <span>Придёт СМС${vc ? ` на ${esc(vc)}` : ""} · затем выберите дни</span>
-                </div>`}
-            <div class="bids-tm-note small muted">Единая постоянная ссылка · будет передана преподавателю сама (WhatsApp или Telegram-бот)</div>
-            ${accepted ? renderHomeScheduleBoxHTML(bk, tutor) : ""}
-            ${accepted ? ((EGE.kit && typeof EGE.kit.messengerLinksHTML === "function")
-              ? `<div class="bids-contacts-box">${EGE.kit.messengerLinksHTML({ entity: resolvedTutor, available: chAvail, allowHoldAdd: true, message: msgTxt, primaryLabel: "WhatsApp", compact: true })}<span class="study-hold-hint">Удерживайте WhatsApp, Telegram или MAX, чтобы указать или изменить контакт</span></div>`
-              : `<a class="btn confirm sm" href="${esc(waHref)}" target="_blank" rel="noopener">${icon("msg")}<span>WhatsApp</span></a>`) : ""}
-            ${bookingTrustActionsHTML(bk, tutor, st)}
             <section class="bids-tutor-info" aria-label="О преподавателе">
               <div class="bids-tutor-top">
                 <div class="tutor-name-line">
@@ -1532,6 +1500,36 @@
                 </button>
               </div>` : ""}
             </section>
+            ${accepted
+              ? `<div class="home-bid-status is-accepted${isJustAccepted ? " is-just-accepted" : ""}">
+                  <span class="home-bid-status-ico" aria-hidden="true">${icon("check")}</span>
+                  <div class="home-bid-status-copy">
+                    <b>Преподаватель ответил · подтверждено</b>
+                    <span>${acceptedHint}</span>
+                  </div>
+                </div>`
+              : `<div class="home-bid-status is-pending">
+                  <b>Ожидаем ответ преподавателя</b>
+                  <span>Придёт СМС${vc ? ` на ${esc(vc)}` : ""} · затем выберите дни</span>
+                </div>`}
+            <div class="bids-lesson-box">
+              <div class="bids-lesson-box-top">
+                <span class="mc-lesson-when">${icon("cal")}<span>Слот: <b class="num">${slotInfo}</b></span></span>
+                <span class="mc-pay-pill is-paid">${esc(isTrial ? (trialRub === 0 ? "Пробный · 0 ₽" : `Пробный · ${trialRub.toLocaleString("ru-RU")} ₽`) : `${offerNum.toLocaleString("ru-RU")} ₽/ч`)}</span>
+              </div>
+              <div class="bids-lesson-box-sub small muted">${esc(bk.subjectName || tutor.subjectName)}${bk.note ? ` · «${esc(bk.note)}»` : ""}</div>
+              <div class="bids-lesson-box-acts">
+                <a class="btn soft sm mc-tm-btn" href="${esc(telemostUrl)}" target="_blank" rel="noopener noreferrer">${icon("video")}<span>${esc(tmJoinLabel)}</span></a>
+                <button type="button" class="btn ghost sm mc-tm-edit-btn${isEditingTm ? " is-active" : ""}" data-a="bid-telemost-edit" data-id="${esc(bk.id)}" aria-expanded="${isEditingTm ? "true" : "false"}">${icon("repeat")}<span>Изменить ссылку</span></button>
+              </div>
+              ${tmEditorHTML}
+              <div class="bids-tm-note small muted">Единая постоянная ссылка · будет передана преподавателю сама (WhatsApp или Telegram-бот)</div>
+            </div>
+            ${accepted ? renderHomeScheduleBoxHTML(bk, tutor) : ""}
+            ${accepted ? ((EGE.kit && typeof EGE.kit.messengerLinksHTML === "function")
+              ? `<div class="bids-contacts-box">${EGE.kit.messengerLinksHTML({ entity: resolvedTutor, available: chAvail, allowHoldAdd: true, message: msgTxt, primaryLabel: "WhatsApp", compact: true })}<span class="study-hold-hint">Удерживайте WhatsApp, Telegram или MAX, чтобы указать или изменить контакт</span></div>`
+              : `<a class="btn confirm sm" href="${esc(waHref)}" target="_blank" rel="noopener">${icon("msg")}<span>WhatsApp</span></a>`) : ""}
+            ${bookingTrustActionsHTML(bk, tutor, st)}
           </article>
         </div>
         <div class="bids-bottom-bar">
@@ -2360,8 +2358,9 @@
     const TDATA = getTDATA();
     if (!TDATA) return "";
     const ui = getUi();
+    const isAiMode = Boolean(ui && ui.workspaceMode === "ai");
     const st = getMkt();
-    const tab = ui.studyTab || "week";
+    const tab = isAiMode ? "week" : (ui.studyTab || "week");
     const rawWeek = Number(ui.studyWeekOffset);
     const weekOffset = Number.isFinite(rawWeek) ? Math.max(-12, Math.min(12, Math.trunc(rawWeek))) : 0;
     const isPastWeek = weekOffset < 0;
@@ -2527,11 +2526,13 @@
     const nowInTz = new Date(Date.now() + tzOffsetMin * 60000);
     const todayIso = `${nowInTz.getUTCFullYear()}-${String(nowInTz.getUTCMonth() + 1).padStart(2, "0")}-${String(nowInTz.getUTCDate()).padStart(2, "0")}`;
 
-    const activeStudyBookings = (st.bookings || []).filter((bk) => {
-      if (!bk) return false;
-      const stLower = String(bk.status || "").toLowerCase();
-      return stLower !== "cancelled" && stLower !== "declined" && stLower !== "refunded";
-    });
+    const activeStudyBookings = isAiMode
+      ? []
+      : (st.bookings || []).filter((bk) => {
+          if (!bk) return false;
+          const stLower = String(bk.status || "").toLowerCase();
+          return stLower !== "cancelled" && stLower !== "declined" && stLower !== "refunded";
+        });
     const customEventsAll = Array.isArray(cs.customEvents) ? cs.customEvents : [];
 
     const weekTitle = weekOffset === 0
@@ -2758,7 +2759,7 @@
     const daysStripHTML = gcalMod.renderDaysStripHTML({
       isPastWeek,
       swipeKey: "study",
-      ariaLabel: "Дни недели и количество уроков",
+      ariaLabel: isAiMode ? "Дни недели и события" : "Дни недели и количество уроков",
       days: dayGroups.map((g) => ({
         wd: g.day.wd,
         num: g.day.num,
@@ -2863,8 +2864,10 @@
     const dayLessonsHTML = (lessonCardsHTML || customDayCardsHTML)
       ? `<div class="study-day-cards">${lessonCardsHTML}${customDayCardsHTML}</div>`
       : (isActivePast
-        ? `<div class="empty is-past"><b>На ${esc(activeDay ? activeDay.fullLabel : "этот день")} прошедших занятий нет</b><span>Листайте дни или недели влево и вправо, чтобы посмотреть историю.</span></div>`
-        : `<div class="empty"><b>${!bookedList.length ? "Вы пока не записаны ни к одному преподавателю" : `На ${esc(activeDay ? activeDay.fullLabel : "этот день")} событий нет`}</b><span>Нажмите «+ Добавить», чтобы запланировать задачу, или найдите преподавателя в «Поиске».</span></div>`);
+        ? `<div class="empty is-past"><b>На ${esc(activeDay ? activeDay.fullLabel : "этот день")} прошедших ${isAiMode ? "событий" : "занятий"} нет</b><span>Листайте дни или недели влево и вправо, чтобы посмотреть историю.</span></div>`
+        : (isAiMode
+          ? `<div class="empty"><b>На ${esc(activeDay ? activeDay.fullLabel : "этот день")} событий нет</b><span>Нажмите «+ Добавить», чтобы запланировать событие или задачу.</span></div>`
+          : `<div class="empty"><b>${!bookedList.length ? "Вы пока не записаны ни к одному преподавателю" : `На ${esc(activeDay ? activeDay.fullLabel : "этот день")} событий нет`}</b><span>Нажмите «+ Добавить», чтобы запланировать задачу, или найдите преподавателя в «Поиске».</span></div>`));
 
     const capFn = typeof gcalMod.capFirstStr === "function" ? gcalMod.capFirstStr : ((s) => String(s || ""));
     const monthHeading = typeof gcalMod.formatWeekMonthHeading === "function" ? gcalMod.formatWeekMonthHeading(weekDays) : weekRange;
@@ -2930,10 +2933,10 @@
 
     const calFiltersHTML = `<div class="tc-gcal-sources" aria-label="Мои календари">
       <div class="tc-gcal-sources-title">Мои календари</div>
-      <button type="button" class="tc-gcal-src-btn is-student${srcFilters.lessons ? " is-on" : ""}" data-a="study-gcal-filter" data-src="lessons" aria-pressed="${srcFilters.lessons}">
+      ${isAiMode ? "" : `<button type="button" class="tc-gcal-src-btn is-student${srcFilters.lessons ? " is-on" : ""}" data-a="study-gcal-filter" data-src="lessons" aria-pressed="${srcFilters.lessons}">
         <span class="tc-gcal-src-box" aria-hidden="true">${srcFilters.lessons ? "✓" : ""}</span>
         <span>Мои уроки</span>
-      </button>
+      </button>`}
       <button type="button" class="tc-gcal-src-btn is-custom${srcFilters.custom ? " is-on" : ""}" data-a="study-gcal-filter" data-src="custom" aria-pressed="${srcFilters.custom}">
         <span class="tc-gcal-src-box" aria-hidden="true">${srcFilters.custom ? "✓" : ""}</span>
         <span>События и задачи</span>
@@ -2943,7 +2946,7 @@
     const draftStateCheck = (sd.calAddDraft && typeof sd.calAddDraft === "object") ? sd.calAddDraft : null;
     if (sd.calAddOpen && draftStateCheck && String(draftStateCheck.editKey || "").startsWith("bk:")) {
       const checkBkId = String(draftStateCheck.editKey).slice(3);
-      if (!(st.bookings || []).some((b) => b && String(b.id) === checkBkId)) {
+      if (isAiMode || !(st.bookings || []).some((b) => b && String(b.id) === checkBkId)) {
         sd.calAddOpen = false;
         sd.calAddDraft = null;
         if (cs.selectedEvKey === "bk:" + checkBkId) cs.selectedEvKey = "";
@@ -2982,7 +2985,7 @@
         titleValue: draftState.title || "",
         titleRequired: false,
         titleMaxLen: 80,
-        titlePlaceholder: draftType === "task" ? "Добавьте задачу или ДЗ" : "Добавьте название",
+        titlePlaceholder: draftType === "task" ? (isAiMode ? "Добавьте задачу" : "Добавьте задачу или ДЗ") : "Добавьте название",
         activeTab: draftType,
         tabs: [
           { id: "event", label: "Событие", action: "study-cal-add-type" },
@@ -2997,8 +3000,8 @@
         videoValue: draftState.videoUrl || "",
         telemostAction: "study-cal-add-telemost",
         locationValue: draftState.location || "",
-        locationPlaceholder: "Место (Онлайн / Школа / Дом)",
-        locationChoices: ["Онлайн", "Школа", "Дом"],
+        locationPlaceholder: isAiMode ? "Место (Онлайн / Офис / Дом)" : "Место (Онлайн / Школа / Дом)",
+        locationChoices: isAiMode ? ["Онлайн", "Офис", "Дом"] : ["Онлайн", "Школа", "Дом"],
         locationPickAction: "study-cal-add-loc-pick",
         noteValue: draftState.note || "",
         notePlaceholder: "Добавить заметку или тему",
@@ -3049,7 +3052,7 @@
     }
 
     const billing = computeStudyWeekBilling(st, weekRows, weekOffset);
-    const billingBannerHTML = (!activeStudyBookings.length || isPastWeek) ? "" : studyBillingNoticeHTML(billing, ui, weekOffset);
+    const billingBannerHTML = (isAiMode || !activeStudyBookings.length || isPastWeek) ? "" : studyBillingNoticeHTML(billing, ui, weekOffset);
 
     const enrolledSection = `${billingBannerHTML}
       <section class="stack study-cal-card tc-cal-mode-${desktopMode}" id="study-week-strip">
@@ -3077,7 +3080,7 @@
                 <b>${esc(activeDay ? activeDay.fullLabel : "")}</b>
                 <div class="row" style="gap:6px;align-items:center">
                   ${isActivePast ? `<span class="chip tc-past-chip">${isPastWeek ? "Прошедшая неделя" : "Прошедший день"}</span>` : ""}
-                  <span class="chip num">${totalDayCount} ${plural(totalDayCount, "урок", "урока", "уроков")}</span>
+                  <span class="chip num">${totalDayCount} ${isAiMode ? plural(totalDayCount, "событие", "события", "событий") : plural(totalDayCount, "урок", "урока", "уроков")}</span>
                   <button type="button" class="icon-btn sm tc-gcal-inspector-close" data-a="study-gcal-inspector-close" aria-label="Закрыть панель дня">${icon("x")}</button>
                 </div>
               </div>
@@ -3089,7 +3092,7 @@
 
     return `${header}
       ${enrolledSection}
-      ${studentLeadCardHTML(TDATA, ui)}`;
+      ${isAiMode ? "" : studentLeadCardHTML(TDATA, ui)}`;
   }
 
   function publishStudentBid(booking, tutor) {

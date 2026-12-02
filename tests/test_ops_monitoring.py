@@ -55,10 +55,10 @@ def test_alembic_upgrade_downgrade_and_status(tmp_path: Path, pg_blank_url: str,
     st_head = get_migration_status(settings)
     assert st_head["configured"] is True
     assert st_head["dialect"] == "postgresql"
-    assert st_head["headRevision"] == "20261202_0021"
-    assert st_head["currentRevision"] == "20261202_0021"
+    assert st_head["headRevision"] == "20261202_0022"
+    assert st_head["currentRevision"] == "20261202_0022"
     assert st_head["upToDate"] is True
-    assert st_head["revisionsCount"] >= 20
+    assert st_head["revisionsCount"] >= 22
 
     fresh_parity_db = PostgresDatabase(pg_empty_url, seed_demo=False, min_size=1, max_size=2)
     try:
@@ -97,6 +97,24 @@ def test_alembic_upgrade_downgrade_and_status(tmp_path: Path, pg_blank_url: str,
                 assert "idx_oltp_user_blacklist_created" in idx_names
                 assert "idx_oltp_user_blacklist_phone" in idx_names
                 assert "idx_oltp_user_blacklist_user" in idx_names
+                assert "idx_oltp_tutors_user" in idx_names
+                assert "idx_oltp_escrow_holds_tutor" in idx_names
+                assert "idx_oltp_escrow_holds_student" in idx_names
+                assert "idx_oltp_payout_requests_tutor" in idx_names
+                assert "idx_oltp_student_leads_student" in idx_names
+                assert "idx_oltp_tutor_reviews_student" in idx_names
+                assert "idx_oltp_tutor_reviews_tutor" in idx_names
+                assert "idx_oltp_lesson_disputes_student" in idx_names
+                assert "idx_oltp_calendar_sync_tokens_user" in idx_names
+                assert "idx_oltp_tutor_applications_user" in idx_names
+                assert "idx_oltp_feedback_tickets_user" in idx_names
+                assert "idx_oltp_feedback_attachments_asset" in idx_names
+                assert "idx_oltp_chat_messages_sender" in idx_names
+                assert "idx_oltp_chat_msg_attachments_asset" in idx_names
+                assert "idx_oltp_support_messages_sender" in idx_names
+                assert "idx_oltp_support_msg_attachments_asset" in idx_names
+                assert "idx_oltp_telegram_link_tokens_user" in idx_names
+                assert "idx_oltp_tutor_verifications_asset" in idx_names
 
                 alembic_tables = {
                     (r["table_schema"], r["table_name"])
@@ -137,6 +155,32 @@ def test_alembic_upgrade_downgrade_and_status(tmp_path: Path, pg_blank_url: str,
                 }
                 assert idx_names - {"alembic_version_pkc"} == f_idxs
 
+                def _fetch_checks(c: psycopg.Connection) -> set[tuple[str, str, str, str]]:
+                    rows_chk = c.execute(
+                        """
+                        SELECT n.nspname, cl.relname, con.conname, pg_get_constraintdef(con.oid) AS def
+                        FROM pg_constraint con
+                        JOIN pg_class cl ON cl.oid = con.conrelid
+                        JOIN pg_namespace n ON n.oid = cl.relnamespace
+                        WHERE n.nspname IN ('oltp', 'outbox') AND con.contype = 'c'
+                        """
+                    ).fetchall()
+                    return {(r["nspname"], r["relname"], r["conname"], r["def"]) for r in rows_chk}
+
+                def _fetch_defaults(c: psycopg.Connection) -> dict[tuple[str, str, str], str | None]:
+                    rows_def = c.execute(
+                        """
+                        SELECT table_schema, table_name, column_name, column_default
+                        FROM information_schema.columns
+                        WHERE table_schema IN ('oltp', 'outbox')
+                          AND table_name <> 'alembic_version'
+                        """
+                    ).fetchall()
+                    return {(r["table_schema"], r["table_name"], r["column_name"]): r["column_default"] for r in rows_def}
+
+                assert _fetch_checks(conn) == _fetch_checks(fconn)
+                assert _fetch_defaults(conn) == _fetch_defaults(fconn)
+
                 # Проверяем, что channel='sms' разрешён после миграции 20261123_0009
                 with conn.transaction():
                     conn.execute(
@@ -167,6 +211,28 @@ def test_alembic_upgrade_downgrade_and_status(tmp_path: Path, pg_blank_url: str,
                     (tbl,),
                 ).fetchall()
             }
+
+    r_down_22 = subprocess.run(
+        [*alembic_cmd, "-x", f"url={db_url}", "downgrade", "-1"],
+        cwd=ROOT_DIR,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_down_22.returncode == 0, r_down_22.stderr
+    assert get_migration_status(settings)["currentRevision"] == "20261202_0021"
+    with psycopg.connect(db_url, row_factory=dict_row) as conn_d22:
+        idx_d22 = {
+            r["indexname"]
+            for r in conn_d22.execute(
+                "SELECT indexname FROM pg_indexes WHERE schemaname IN ('oltp', 'outbox')"
+            ).fetchall()
+        }
+        assert "idx_oltp_tutors_user" not in idx_d22
+        chk_d22 = conn_d22.execute(
+            "SELECT 1 FROM pg_constraint WHERE conrelid = 'oltp.users'::regclass AND conname = 'users_roles_check'"
+        ).fetchone()
+        assert chk_d22 is None
 
     r_down_21 = subprocess.run(
         [*alembic_cmd, "-x", f"url={db_url}", "downgrade", "-1"],
@@ -935,7 +1001,7 @@ def test_rustic_incremental_dedup_encrypted_snapshots_local_and_s3(
     if not shutil.which("pg_dump") or not shutil.which("pg_restore"):
         pytest.skip("pg_dump/pg_restore недоступны в PATH")
 
-    # Создаём ~2 МБ таблицу в PostgreSQL со случайными строками, чтобы CDC-чанки делились и дедуплицировались
+    # Создаём ~11 МБ таблицу в PostgreSQL со случайными строками (> max chunk 8 МБ), чтобы CDC-чанки гарантированно делились
     db = PostgresDatabase(pg_url, min_size=1, max_size=2)
     user1 = db.create_user("rustic_base", "StrongPass123", display_name="Базовый")
     rng = random.Random(2026)
@@ -945,7 +1011,7 @@ def test_rustic_incremental_dedup_encrypted_snapshots_local_and_s3(
             with con.cursor() as cur:
                 cur.executemany(
                     "INSERT INTO _pad (blob) VALUES (%s)",
-                    [(f"{i:05d}-" + rng.randbytes(400).hex(),) for i in range(6000)],
+                    [(f"{i:05d}-" + rng.randbytes(400).hex(),) for i in range(14000)],
                 )
     db.close()
 

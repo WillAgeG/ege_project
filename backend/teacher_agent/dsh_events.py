@@ -19,11 +19,20 @@ from .activity_trace import (
 )
 
 
+DEFAULT_USD_RUB_RATE: float = 95.0
+DEFAULT_FALLBACK_PRICE_USD: tuple[float, float, float] = (0.50, 0.05, 1.50)
+DEFAULT_FALLBACK_PRICE_RUB: tuple[float, float, float] = (47.5, 4.75, 142.5)
+
+_MODEL_PRICE_ALIASES: dict[str, str] = {
+    "ai-sage/gigachat3-10b-a1.8b": "gigachat3",
+    "deepseek-harness": "deepseek-v4-pro",
+}
+
 MODEL_PRICE_PER_1M_USD: dict[str, tuple[float, float, float]] = {
     # (uncached_input_usd, cache_read_usd, output_usd)
     "gigachat3": (0.0, 0.0, 0.0),
     "ai-sage/gigachat3-10b-a1.8b": (0.0, 0.0, 0.0),
-    "deepseek-flash": (0.22, 0.0045, 0.90),
+    "deepseek-flash": (0.225, 0.0045, 0.90),
     "deepseek-v4-pro": (0.99, 0.033, 2.97),
     "claude-haiku-5-5": (0.10, 0.01, 0.50),
     "claude-sonnet-5-5": (2.00, 0.10, 10.00),
@@ -31,14 +40,120 @@ MODEL_PRICE_PER_1M_USD: dict[str, tuple[float, float, float]] = {
     "claude-fable-5-2": (8.00, 0.20, 40.00),
     "gpt-6-luna": (0.10, 0.01, 0.50),
     "gpt-6.1-sol": (2.00, 0.10, 10.00),
-    "gpt-6-astra": (10.00, 0.50, 50.00),
-    "gemini-3.5-flash-lite": (0.10, 0.01, 0.40),
-    "gemini-3.1-flash-lite": (0.10, 0.01, 0.40),
-    "gemini-3.5-flash": (0.15, 0.015, 0.60),
-    "gemini-3.6-flash": (0.30, 0.03, 1.50),
+    "gpt-6-astra": (10.00, 1.00, 50.00),
+    "gemini-3.5-flash-lite": (0.30, 0.03, 2.50),
+    "gemini-3.1-flash-lite": (0.25, 0.025, 1.50),
+    "gemini-3.5-flash": (0.75, 0.075, 3.75),
+    "gemini-3.6-flash": (0.75, 0.075, 3.75),
     "gemini-3-flash-preview": (0.75, 0.075, 3.75),
-    "gemma-4-31b-it": (0.05, 0.005, 0.15),
+    "gemma-4-31b-it": (0.10, 0.05, 0.34),
 }
+
+# Базовый единый прайс в рублях за 1M токенов (uncached_input_rub, cache_read_rub, output_rub) при 95 ₽/$
+MODEL_PRICE_PER_1M_RUB: dict[str, tuple[float, float, float]] = {
+    "gigachat3": (0.0, 0.0, 0.0),
+    "ai-sage/gigachat3-10b-a1.8b": (0.0, 0.0, 0.0),
+    "gemma-4-31b-it": (9.5, 4.75, 32.3),
+    "claude-haiku-5-5": (9.5, 0.95, 47.5),
+    "gpt-6-luna": (9.5, 0.95, 47.5),
+    "deepseek-flash": (21.38, 0.43, 85.5),
+    "gemini-3.1-flash-lite": (23.75, 2.38, 142.5),
+    "gemini-3.5-flash-lite": (28.5, 2.85, 237.5),
+    "gemini-3.6-flash": (71.25, 7.13, 356.25),
+    "gemini-3-flash-preview": (71.25, 7.13, 356.25),
+    "gemini-3.5-flash": (71.25, 7.13, 356.25),
+    "deepseek-v4-pro": (94.05, 3.14, 282.15),
+    "deepseek-harness": (94.05, 3.14, 282.15),
+    "claude-sonnet-5-5": (190.0, 9.5, 950.0),
+    "gpt-6.1-sol": (190.0, 9.5, 950.0),
+    "claude-opus-5-5": (380.0, 19.0, 1900.0),
+    "claude-fable-5-2": (760.0, 19.0, 3800.0),
+    "gpt-6-astra": (950.0, 95.0, 4750.0),
+}
+
+
+def get_usd_rub_rate() -> float:
+    """Возвращает курс USD/RUB из переменной окружения с безопасным fallback."""
+    try:
+        val = float(os.environ.get("USD_RUB_RATE", str(DEFAULT_USD_RUB_RATE)) or str(DEFAULT_USD_RUB_RATE))
+        return val if val > 0.0 else DEFAULT_USD_RUB_RATE
+    except ValueError:
+        return DEFAULT_USD_RUB_RATE
+
+
+def normalize_model_price_id(model_id: str | None) -> str:
+    """Нормализует идентификатор модели к каноническому ключу единого прайса."""
+    clean = str(model_id or "").strip().lower()
+    if not clean:
+        return ""
+    if clean in _MODEL_PRICE_ALIASES:
+        return _MODEL_PRICE_ALIASES[clean]
+    if clean.startswith("gigachat") or clean.startswith("ai-sage/gigachat"):
+        return "gigachat3"
+    return clean
+
+
+def _has_price_override(model_id: str | None, price_overrides: dict[str, Any] | None) -> bool:
+    if not isinstance(price_overrides, dict) or not price_overrides:
+        return False
+    exact = str(model_id or "").strip().lower()
+    canon = normalize_model_price_id(exact)
+    return bool((exact and exact in price_overrides) or (canon and canon in price_overrides))
+
+
+def get_model_price_rub(
+    model_id: str | None,
+    *,
+    price_overrides: dict[str, Any] | None = None,
+) -> tuple[float, float, float]:
+    """Возвращает тариф модели в рублях за 1M токенов `(inputRub, cacheReadRub, outputRub)`."""
+    exact = str(model_id or "").strip().lower()
+    canon = normalize_model_price_id(exact)
+    if isinstance(price_overrides, dict) and price_overrides:
+        for key in (exact, canon):
+            if key and key in price_overrides:
+                ov = price_overrides[key]
+                if isinstance(ov, dict):
+                    try:
+                        return (
+                            max(0.0, float(ov.get("inputRub") or 0.0)),
+                            max(0.0, float(ov.get("cacheReadRub") or 0.0)),
+                            max(0.0, float(ov.get("outputRub") or 0.0)),
+                        )
+                    except (TypeError, ValueError):
+                        pass
+                elif isinstance(ov, (tuple, list)) and len(ov) >= 3:
+                    try:
+                        return (
+                            max(0.0, float(ov[0] or 0.0)),
+                            max(0.0, float(ov[1] or 0.0)),
+                            max(0.0, float(ov[2] or 0.0)),
+                        )
+                    except (TypeError, ValueError):
+                        pass
+    usd_rub = get_usd_rub_rate()
+    if abs(usd_rub - DEFAULT_USD_RUB_RATE) < 1e-6:
+        if exact in MODEL_PRICE_PER_1M_RUB:
+            return MODEL_PRICE_PER_1M_RUB[exact]
+        if canon in MODEL_PRICE_PER_1M_RUB:
+            return MODEL_PRICE_PER_1M_RUB[canon]
+        if canon == "gigachat3":
+            return (0.0, 0.0, 0.0)
+        return DEFAULT_FALLBACK_PRICE_RUB
+
+    if exact in MODEL_PRICE_PER_1M_USD:
+        in_u, cr_u, out_u = MODEL_PRICE_PER_1M_USD[exact]
+    elif canon in MODEL_PRICE_PER_1M_USD:
+        in_u, cr_u, out_u = MODEL_PRICE_PER_1M_USD[canon]
+    elif canon == "gigachat3":
+        return (0.0, 0.0, 0.0)
+    else:
+        in_u, cr_u, out_u = DEFAULT_FALLBACK_PRICE_USD
+    return (
+        round(in_u * usd_rub, 2),
+        round(cr_u * usd_rub, 2),
+        round(out_u * usd_rub, 2),
+    )
 
 
 def _normalize_usage_dict(raw: dict[str, Any] | None, *, default_steps: int = 1) -> dict[str, Any]:
@@ -105,21 +220,23 @@ def _extract_dsh_usage(events: list[Any]) -> dict[str, Any]:
     }
 
 
-def estimate_usage_cost(model_id: str | None, usage: dict[str, Any] | None) -> tuple[float, float]:
-    """Оценивает себестоимость запроса в USD и RUB по тарифам вход/кэш/выход за 1M токенов."""
+def estimate_usage_cost(
+    model_id: str | None,
+    usage: dict[str, Any] | None,
+    *,
+    price_overrides: dict[str, Any] | None = None,
+) -> tuple[float, float]:
+    """Оценивает стоимость запроса в USD и RUB по единому прайсу (₽ за 1M токенов)."""
     u = usage if isinstance(usage, dict) else {}
-    key = str(model_id or "").strip().lower()
-    in_p, cr_p, out_p = MODEL_PRICE_PER_1M_USD.get(key, (0.50, 0.05, 1.50))
-    inp = max(0, int(u.get("inputTokens") or 0))
-    cread = max(0, int(u.get("cacheReadTokens") or 0))
-    cwrite = max(0, int(u.get("cacheWriteTokens") or 0))
-    out = max(0, int(u.get("outputTokens") or 0))
-    cost_usd = ((inp + cwrite) * in_p + cread * cr_p + out * out_p) / 1_000_000.0
-    try:
-        usd_rub = float(os.environ.get("USD_RUB_RATE", "95.0") or "95.0")
-    except ValueError:
-        usd_rub = 95.0
-    return round(cost_usd, 6), round(cost_usd * usd_rub, 4)
+    usd_rub = get_usd_rub_rate()
+    in_r, cr_r, out_r = get_model_price_rub(model_id, price_overrides=price_overrides)
+    inp = max(0, int(u.get("inputTokens") or u.get("input_tokens") or 0))
+    cread = max(0, int(u.get("cacheReadTokens") or u.get("cache_read_tokens") or 0))
+    cwrite = max(0, int(u.get("cacheWriteTokens") or u.get("cache_write_tokens") or 0))
+    out = max(0, int(u.get("outputTokens") or u.get("output_tokens") or 0))
+    cost_rub = ((inp + cwrite) * in_r + cread * cr_r + out * out_r) / 1_000_000.0
+    cost_usd = cost_rub / usd_rub if usd_rub > 0 else 0.0
+    return round(cost_usd, 6), round(cost_rub, 4)
 
 
 def _extract_dsh_error(events: list[Any], final_text: str) -> str:

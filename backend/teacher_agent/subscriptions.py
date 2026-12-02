@@ -1,9 +1,15 @@
-"""Каталог тарифных планов ИИ-помощника (490 ₽ / 1 990 ₽ / 9 900 ₽) и расчёт квот моделей."""
+"""Каталог тарифных планов ИИ-помощника (490 ₽ / 1 990 ₽ / 9 900 ₽) и расчёт квот через внутренний бюджет."""
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from .dsh_events import (
+    _MODEL_PRICE_ALIASES,
+    get_model_price_rub,
+    normalize_model_price_id,
+)
 
 SUBSCRIPTION_PLANS: dict[str, dict[str, Any]] = {
     "free": {
@@ -39,10 +45,10 @@ SUBSCRIPTION_PLANS: dict[str, dict[str, Any]] = {
         "tagline": "Для повседневных учебных и рабочих задач с 11 моделями",
         "limitsHighlight": "11 ИИ-моделей платформы · оплата по СБП и картой РФ",
         "has5hLimit": True,
-        "limit5hTokens": 800_000,
-        "limit7dTokens": 3_000_000,
-        "limit5hRub": 0.0,
-        "limit7dRub": 0.0,
+        "limit5hTokens": 0,
+        "limit7dTokens": 0,
+        "limit5hRub": 80.0,
+        "limit7dRub": 460.0,
         "cacheReadWeight": 0.10,
         "quotaMultiplier": "1×",
         "features": (
@@ -62,10 +68,10 @@ SUBSCRIPTION_PLANS: dict[str, dict[str, Any]] = {
         "tagline": "Все передовые модели платформы и расширенные квоты",
         "limitsHighlight": "Расширенные квоты (в 5× выше «Старта») за счёт умного кэширования контекста",
         "has5hLimit": True,
-        "limit5hTokens": 4_000_000,
-        "limit7dTokens": 14_000_000,
-        "limit5hRub": 0.0,
-        "limit7dRub": 0.0,
+        "limit5hTokens": 0,
+        "limit7dTokens": 0,
+        "limit5hRub": 400.0,
+        "limit7dRub": 2300.0,
         "cacheReadWeight": 0.10,
         "quotaMultiplier": "5×",
         "features": (
@@ -87,9 +93,9 @@ SUBSCRIPTION_PLANS: dict[str, dict[str, Any]] = {
         "limitsHighlight": "Без 5-часовых лимитов · максимальный запас (в 5× выше «Про»)",
         "has5hLimit": False,
         "limit5hTokens": 0,
-        "limit7dTokens": 70_000_000,
+        "limit7dTokens": 0,
         "limit5hRub": 0.0,
-        "limit7dRub": 0.0,
+        "limit7dRub": 11500.0,
         "cacheReadWeight": 0.10,
         "quotaMultiplier": "25×",
         "features": (
@@ -126,6 +132,48 @@ MODEL_REQUIRED_PLAN: dict[str, str] = {
     "gpt-6-astra": "pro",
 }
 
+MODEL_PRICE_CATALOG: tuple[dict[str, Any], ...] = (
+    {"id": "gigachat3", "name": "GigaChat 3", "provider": "Сбер"},
+    {"id": "gemma-4-31b-it", "name": "Gemma 4 31B", "provider": "Google Open"},
+    {"id": "claude-haiku-5-5", "name": "Claude Haiku 5.5", "provider": "Anthropic"},
+    {"id": "gpt-6-luna", "name": "GPT-6 Luna", "provider": "OpenAI"},
+    {"id": "deepseek-flash", "name": "DeepSeek Flash", "provider": "DeepSeek"},
+    {"id": "gemini-3.1-flash-lite", "name": "Gemini 3.1 Flash Lite", "provider": "Google"},
+    {"id": "gemini-3.5-flash-lite", "name": "Gemini 3.5 Flash Lite", "provider": "Google"},
+    {"id": "gemini-3.6-flash", "name": "Gemini 3.6 Flash", "provider": "Google"},
+    {"id": "gemini-3-flash-preview", "name": "Gemini 3 Flash", "provider": "Google"},
+    {"id": "gemini-3.5-flash", "name": "Gemini 3.5 Flash", "provider": "Google"},
+    {"id": "deepseek-v4-pro", "name": "DeepSeek V4 Pro", "provider": "DeepSeek"},
+    {"id": "claude-sonnet-5-5", "name": "Claude Sonnet 5.5", "provider": "Anthropic"},
+    {"id": "gpt-6.1-sol", "name": "GPT-6.1 Sol", "provider": "OpenAI"},
+    {"id": "claude-opus-5-5", "name": "Claude Opus 5.5", "provider": "Anthropic"},
+    {"id": "claude-fable-5-2", "name": "Claude Fable 5.2", "provider": "Anthropic"},
+    {"id": "gpt-6-astra", "name": "GPT-6 Astra", "provider": "OpenAI"},
+)
+
+_PUBLIC_PLAN_INTERNAL_KEYS: tuple[str, ...] = (
+    "limit5hRub",
+    "limit7dRub",
+    "limit5hTokens",
+    "limit7dTokens",
+    "cacheReadWeight",
+)
+
+_PUBLIC_QUOTA_INTERNAL_KEYS: tuple[str, ...] = (
+    "used5hRub",
+    "used7dRub",
+    "limit5hRub",
+    "limit7dRub",
+    "remaining5hRubPct",
+    "remaining7dRubPct",
+    "limit5hTokens",
+    "limit7dTokens",
+    "remaining5hTokensPct",
+    "remaining7dTokensPct",
+    "raw5hTokens",
+    "raw7dTokens",
+)
+
 
 def format_rub(amount: int | float) -> str:
     val = int(round(float(amount or 0)))
@@ -137,6 +185,27 @@ def normalize_plan_id(plan_id: str | None) -> str:
     return clean if clean in SUBSCRIPTION_PLANS else "free"
 
 
+def is_model_free_quota(
+    model_id: str | None,
+    *,
+    price_overrides: dict[str, Any] | None = None,
+) -> bool:
+    """Возвращает True, если модель бесплатна (0 ₽ по всем типам токенов)."""
+    in_r, cr_r, out_r = get_model_price_rub(model_id, price_overrides=price_overrides)
+    return in_r <= 0.0 and cr_r <= 0.0 and out_r <= 0.0
+
+
+def _is_legacy_token_only_override(ov: dict[str, Any] | None) -> bool:
+    """Распознаёт устаревшие токен-переопределения без рублёвого бюджета (0 ₽)."""
+    if not isinstance(ov, dict):
+        return False
+    return (
+        float(ov.get("limit5hRub") or 0.0) <= 0.0
+        and float(ov.get("limit7dRub") or 0.0) <= 0.0
+        and (int(ov.get("limit5hTokens") or 0) > 0 or int(ov.get("limit7dTokens") or 0) > 0)
+    )
+
+
 def get_plan(
     plan_id: str | None,
     *,
@@ -145,20 +214,21 @@ def get_plan(
     pid = normalize_plan_id(plan_id)
     base = SUBSCRIPTION_PLANS[pid]
     ov = overrides.get(pid) if isinstance(overrides, dict) else None
+    active_ov = ov if (isinstance(ov, dict) and ov and not _is_legacy_token_only_override(ov)) else None
     merged = dict(base)
-    if isinstance(ov, dict) and ov:
-        if ov.get("has5hLimit") is not None:
-            merged["has5hLimit"] = bool(ov["has5hLimit"])
-        if ov.get("limit5hTokens") is not None:
-            merged["limit5hTokens"] = max(0, int(ov["limit5hTokens"]))
-        if ov.get("limit7dTokens") is not None:
-            merged["limit7dTokens"] = max(0, int(ov["limit7dTokens"]))
-    merged["limit5hRub"] = 0.0
-    merged["limit7dRub"] = 0.0
+    if active_ov is not None:
+        if active_ov.get("has5hLimit") is not None:
+            merged["has5hLimit"] = bool(active_ov["has5hLimit"])
+        if active_ov.get("limit5hRub") is not None:
+            merged["limit5hRub"] = round(max(0.0, float(active_ov["limit5hRub"])), 2)
+        if active_ov.get("limit7dRub") is not None:
+            merged["limit7dRub"] = round(max(0.0, float(active_ov["limit7dRub"])), 2)
+    merged["limit5hTokens"] = 0
+    merged["limit7dTokens"] = 0
     merged["cacheReadWeight"] = float(base.get("cacheReadWeight") if base.get("cacheReadWeight") is not None else 0.10)
     return {
         **merged,
-        "isCustom": isinstance(ov, dict) and bool(ov),
+        "isCustom": active_ov is not None,
         "features": list(merged.get("features") or ()),
         "priceFormatted": format_rub(merged["priceRub"]) if merged["priceRub"] > 0 else "0 ₽",
     }
@@ -167,14 +237,13 @@ def get_plan(
 def list_plan_limits_config(
     overrides: dict[str, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Возвращает настройки токен- и рублёвых лимитов по всем 4 тарифам."""
+    """Возвращает настройки внутреннего рублёвого бюджета по всем 4 тарифам для админки."""
     out: list[dict[str, Any]] = []
     for pid in ALL_PLAN_ORDER:
         base = SUBSCRIPTION_PLANS[pid]
         ov = overrides.get(pid) if isinstance(overrides, dict) else None
+        active_ov = ov if (isinstance(ov, dict) and ov and not _is_legacy_token_only_override(ov)) else None
         eff = get_plan(pid, overrides=overrides)
-        def_crw = float(base.get("cacheReadWeight") if base.get("cacheReadWeight") is not None else 0.10)
-        eff_crw = float(eff.get("cacheReadWeight") if eff.get("cacheReadWeight") is not None else 0.10)
         out.append(
             {
                 "planId": pid,
@@ -184,46 +253,156 @@ def list_plan_limits_config(
                 "badge": eff["badge"],
                 "quotaMultiplier": eff["quotaMultiplier"],
                 "has5hLimit": bool(eff.get("has5hLimit", True)),
-                "limit5hTokens": int(eff.get("limit5hTokens") or 0),
-                "limit7dTokens": int(eff.get("limit7dTokens") or 0),
                 "limit5hRub": round(float(eff.get("limit5hRub") or 0.0), 2),
                 "limit7dRub": round(float(eff.get("limit7dRub") or 0.0), 2),
-                "cacheReadWeight": round(eff_crw, 4),
-                "isCustom": isinstance(ov, dict) and bool(ov),
-                "updatedAt": str(ov.get("updatedAt") or "") if isinstance(ov, dict) else "",
-                "updatedBy": str(ov.get("updatedBy") or "") if isinstance(ov, dict) else "",
+                "isCustom": active_ov is not None,
+                "updatedAt": str(active_ov.get("updatedAt") or "") if active_ov is not None else "",
+                "updatedBy": str(active_ov.get("updatedBy") or "") if active_ov is not None else "",
                 "defaults": {
                     "has5hLimit": bool(base.get("has5hLimit", True)),
-                    "limit5hTokens": int(base.get("limit5hTokens") or 0),
-                    "limit7dTokens": int(base.get("limit7dTokens") or 0),
                     "limit5hRub": round(float(base.get("limit5hRub") or 0.0), 2),
                     "limit7dRub": round(float(base.get("limit7dRub") or 0.0), 2),
-                    "cacheReadWeight": round(def_crw, 4),
                 },
             }
         )
     return out
 
 
-def effective_tokens_from_usage(
+def list_model_prices_config(
+    price_overrides: dict[str, dict[str, Any]] | None = None,
+    *,
+    extra_models: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Возвращает единый каталог прайса моделей (₽ за 1M токенов) с учётом переопределений админа."""
+    overrides = price_overrides if isinstance(price_overrides, dict) else {}
+    entries: list[tuple[str, str, str]] = [
+        (str(item["id"]), str(item["name"]), str(item["provider"]))
+        for item in MODEL_PRICE_CATALOG
+    ]
+    seen = {mid for mid, _, _ in entries}
+    if isinstance(extra_models, list):
+        for raw_m in extra_models:
+            if not isinstance(raw_m, dict):
+                continue
+            mid_raw = str(raw_m.get("id") or raw_m.get("model") or "").strip().lower()
+            canon = normalize_model_price_id(mid_raw)
+            if not canon or canon in seen or mid_raw in _MODEL_PRICE_ALIASES:
+                continue
+            seen.add(canon)
+            mname = str(raw_m.get("name") or raw_m.get("id") or canon).strip() or canon
+            mprov = str(raw_m.get("sub") or raw_m.get("provider") or "Custom").strip() or "Custom"
+            entries.append((canon, mname, mprov))
+    for raw_k in overrides:
+        canon = normalize_model_price_id(raw_k)
+        if not canon or canon in seen:
+            continue
+        seen.add(canon)
+        entries.append((canon, canon, "Custom"))
+
+    out: list[dict[str, Any]] = []
+    for mid, mname, mprov in entries:
+        def_in, def_cr, def_out = get_model_price_rub(mid)
+        ov = overrides.get(mid)
+        has_custom = isinstance(ov, dict) and any(
+            ov.get(k) is not None for k in ("inputRub", "cacheReadRub", "outputRub")
+        )
+        eff_in, eff_cr, eff_out = get_model_price_rub(mid, price_overrides=overrides)
+        req_plan = required_plan_for_model(mid)
+        out.append(
+            {
+                "modelId": mid,
+                "name": mname,
+                "provider": mprov,
+                "requiredPlan": req_plan["id"],
+                "requiredPlanName": req_plan["name"],
+                "inputRub": round(eff_in, 4),
+                "cacheReadRub": round(eff_cr, 4),
+                "outputRub": round(eff_out, 4),
+                "defaultInputRub": round(def_in, 4),
+                "defaultCacheReadRub": round(def_cr, 4),
+                "defaultOutputRub": round(def_out, 4),
+                "isCustom": has_custom,
+                "updatedAt": str(ov.get("updatedAt") or "") if isinstance(ov, dict) else "",
+                "updatedBy": str(ov.get("updatedBy") or "") if isinstance(ov, dict) else "",
+            }
+        )
+    return out
+
+
+def _single_row_spent_rub(
+    row: dict[str, Any],
+    model_id: str | None,
+    *,
+    model_prices: dict[str, Any] | None = None,
+) -> tuple[float, int]:
+    """Вычисляет списанный виртуальный бюджет (₽) и сырые токены для одной записи или агрегата модели."""
+    u = row if isinstance(row, dict) else {}
+    inp = max(0, int(u.get("inputTokens") or u.get("input_tokens") or 0))
+    cread = max(0, int(u.get("cacheReadTokens") or u.get("cache_read_tokens") or 0))
+    cwrite = max(0, int(u.get("cacheWriteTokens") or u.get("cache_write_tokens") or 0))
+    outp = max(0, int(u.get("outputTokens") or u.get("output_tokens") or 0))
+    raw_tot = max(0, int(u.get("totalTokens") or u.get("total_tokens") or 0))
+    parts_sum = inp + cread + cwrite + outp
+    raw = max(raw_tot, parts_sum)
+    row_cost_rub = max(0.0, float(u.get("costRub") or u.get("cost_rub") or 0.0))
+
+    clean_mid = str(model_id or "").strip()
+    if clean_mid:
+        in_r, cr_r, out_r = get_model_price_rub(clean_mid, price_overrides=model_prices)
+        if in_r <= 0.0 and cr_r <= 0.0 and out_r <= 0.0:
+            return 0.0, 0
+        if parts_sum > 0:
+            spent = ((inp + cwrite) * in_r + cread * cr_r + outp * out_r) / 1_000_000.0
+            return spent, raw
+        if raw_tot > 0:
+            if row_cost_rub > 0.0:
+                return row_cost_rub, raw_tot
+            return (raw_tot * in_r) / 1_000_000.0, raw_tot
+        if row_cost_rub > 0.0:
+            return row_cost_rub, 0
+        return 0.0, 0
+
+    if row_cost_rub > 0.0:
+        return row_cost_rub, raw
+    in_r, cr_r, out_r = get_model_price_rub(None)
+    if parts_sum > 0:
+        spent = ((inp + cwrite) * in_r + cread * cr_r + outp * out_r) / 1_000_000.0
+        return spent, raw
+    if raw_tot > 0:
+        return (raw_tot * in_r) / 1_000_000.0, raw_tot
+    return 0.0, 0
+
+
+def spent_rub_from_usage(
     usage: dict[str, Any] | None,
     *,
-    cache_read_weight: float = 0.10,
-) -> tuple[int, int]:
-    """Считает эффективные токены с учётом скидки за чтение кэша промптов и возвращает (eff, raw)."""
+    model_prices: dict[str, Any] | None = None,
+) -> tuple[float, int]:
+    """Возвращает `(списано_руб, сырые_токены)` с учётом единого прайса моделей."""
     u = usage if isinstance(usage, dict) else {}
-    inp = max(0, int(u.get("inputTokens") or 0))
-    cread = max(0, int(u.get("cacheReadTokens") or 0))
-    cwrite = max(0, int(u.get("cacheWriteTokens") or 0))
-    outp = max(0, int(u.get("outputTokens") or 0))
-    raw_tot = max(0, int(u.get("totalTokens") or 0))
-    w = max(0.0, min(1.0, float(cache_read_weight)))
-    parts_sum = inp + cread + cwrite + outp
-    if parts_sum > 0:
-        eff = inp + cwrite + int(round(cread * w)) + outp
-        raw = max(raw_tot, parts_sum)
-        return eff, raw
-    return raw_tot, raw_tot
+    by_model = u.get("byModel")
+    if isinstance(by_model, list) and len(by_model) > 0:
+        total_rub = 0.0
+        raw_sum = 0
+        for row in by_model:
+            if not isinstance(row, dict):
+                continue
+            row_rub, row_raw = _single_row_spent_rub(
+                row,
+                row.get("model"),
+                model_prices=model_prices,
+            )
+            total_rub += row_rub
+            raw_sum += row_raw
+        return round(total_rub, 6), raw_sum
+
+    mod_name = str(u.get("model") or "").strip() or None
+    row_rub, row_raw = _single_row_spent_rub(
+        u,
+        mod_name,
+        model_prices=model_prices,
+    )
+    return round(row_rub, 6), row_raw
 
 
 def required_plan_for_model(model_id: str | None) -> dict[str, Any]:
@@ -254,7 +433,7 @@ def decorate_available_models(
     models: list[dict[str, Any]],
     active_plan_id: str | None,
 ) -> list[dict[str, Any]]:
-    """Добавляет признак блокировки и требуемый тариф каждой модели без изменения `badge`."""
+    """Добавляет признак блокировки и требуемый тариф без раскрытия внутренней экономики."""
     cur = get_plan(active_plan_id)
     out: list[dict[str, Any]] = []
     for item in models:
@@ -262,9 +441,10 @@ def decorate_available_models(
             continue
         req = required_plan_for_model(item.get("id"))
         locked = int(cur["rank"]) < int(req["rank"])
+        cleaned = {k: v for k, v in item.items() if k not in {"quotaWeight", "quotaWeightLabel"}}
         out.append(
             {
-                **item,
+                **cleaned,
                 "requiredPlan": req["id"],
                 "requiredPlanName": req["name"],
                 "requiredPriceRub": int(req["priceRub"]),
@@ -281,11 +461,13 @@ def list_paid_plans_public(
     *,
     overrides: dict[str, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Возвращает 3 платных тарифа (490 ₽ / 1 990 ₽ / 9 900 ₽) с привязанными моделями."""
+    """Возвращает 3 платных тарифа (490 ₽ / 1 990 ₽ / 9 900 ₽) без внутренних бюджетов."""
     cur = get_plan(active_plan_id, overrides=overrides)
     out: list[dict[str, Any]] = []
     for pid in PAID_PLAN_ORDER:
         plan = get_plan(pid, overrides=overrides)
+        for hidden_k in _PUBLIC_PLAN_INTERNAL_KEYS:
+            plan.pop(hidden_k, None)
         unlocked_names: list[str] = []
         if models:
             for m in models:
@@ -314,50 +496,152 @@ def _remaining_pct(used: float, limit: float) -> tuple[int | None, bool]:
     return max(1, min(100, pct)), False
 
 
+def _parse_utc_dt(raw: Any) -> datetime | None:
+    txt = str(raw or "").strip()
+    if not txt:
+        return None
+    norm = txt[:-1] + "+00:00" if txt.endswith("Z") else txt
+    try:
+        dt = datetime.fromisoformat(norm)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _compute_window_reset(
+    usage: dict[str, Any],
+    window_hours: float,
+    now_dt: datetime,
+    *,
+    active: bool,
+) -> tuple[str | None, int | None]:
+    if not active:
+        return None, None
+    oldest_raw = usage.get("oldestCreatedAt") or usage.get("oldest_created_at")
+    oldest_dt = _parse_utc_dt(oldest_raw)
+    if oldest_dt is None:
+        return None, None
+    reset_dt = oldest_dt + timedelta(hours=float(window_hours))
+    rem_sec = int((reset_dt - now_dt).total_seconds())
+    if rem_sec <= 0:
+        return None, None
+    return reset_dt.strftime("%Y-%m-%dT%H:%M:%SZ"), rem_sec
+
+
+def format_reset_countdown_ru(seconds: int | None) -> str:
+    """Форматирует оставшееся до сброса скользящего окна время на русском языке."""
+    if seconds is None:
+        return ""
+    sec = int(seconds)
+    if sec <= 0:
+        return ""
+    total_min = max(1, (sec + 59) // 60)
+    days, rem_min = divmod(total_min, 24 * 60)
+    hours, mins = divmod(rem_min, 60)
+    if days > 0:
+        return f"{days} д {hours} ч" if hours > 0 else f"{days} д"
+    if hours > 0:
+        return f"{hours} ч {mins} мин" if mins > 0 else f"{hours} ч"
+    return f"{mins} мин"
+
+
+def _quota_oldest_created_at(
+    usage: dict[str, Any],
+    *,
+    model_prices: dict[str, Any] | None = None,
+) -> str | None:
+    by_model = usage.get("byModel")
+    if isinstance(by_model, list) and len(by_model) > 0:
+        has_paid = False
+        earliest_dt: datetime | None = None
+        for row in by_model:
+            if not isinstance(row, dict):
+                continue
+            row_mid = row.get("model")
+            if row_mid and is_model_free_quota(row_mid, price_overrides=model_prices):
+                continue
+            row_rub, _ = _single_row_spent_rub(row, row_mid, model_prices=model_prices)
+            if row_rub <= 0.0:
+                continue
+            has_paid = True
+            row_ts = _parse_utc_dt(row.get("oldestCreatedAt") or row.get("oldest_created_at"))
+            if row_ts is not None and (earliest_dt is None or row_ts < earliest_dt):
+                earliest_dt = row_ts
+        if earliest_dt is not None:
+            return earliest_dt.isoformat()
+        if not has_paid:
+            return None
+        top_raw = usage.get("oldestCreatedAt") or usage.get("oldest_created_at")
+        return str(top_raw) if top_raw else None
+
+    mod_name = str(usage.get("model") or "").strip()
+    if mod_name and is_model_free_quota(mod_name, price_overrides=model_prices):
+        return None
+    top_raw = usage.get("oldestCreatedAt") or usage.get("oldest_created_at")
+    return str(top_raw) if top_raw else None
+
+
 def build_quota_summary(
     plan_id: str | None,
     usage_5h: dict[str, Any] | None,
     usage_7d: dict[str, Any] | None,
     *,
     overrides: dict[str, dict[str, Any]] | None = None,
+    model_prices: dict[str, Any] | None = None,
+    now_utc: datetime | None = None,
 ) -> dict[str, Any]:
-    """Считает остаток 5-часового и недельного лимита по токенам (с весом кэша) и ₽-потолку."""
+    """Считает остаток 5-часового и недельного лимита по внутреннему бюджету (₽) и время сброса окон."""
     plan = get_plan(plan_id, overrides=overrides)
+    if now_utc is None:
+        now_dt = datetime.now(timezone.utc)
+    elif now_utc.tzinfo is None:
+        now_dt = now_utc.replace(tzinfo=timezone.utc)
+    else:
+        now_dt = now_utc.astimezone(timezone.utc)
+
     u5 = usage_5h if isinstance(usage_5h, dict) else {}
     u7 = usage_7d if isinstance(usage_7d, dict) else {}
-    cache_weight = max(
-        0.0,
-        min(1.0, float(plan.get("cacheReadWeight") if plan.get("cacheReadWeight") is not None else 0.10)),
-    )
-    used5_eff, used5_raw = effective_tokens_from_usage(u5, cache_read_weight=cache_weight)
-    used7_eff, used7_raw = effective_tokens_from_usage(u7, cache_read_weight=cache_weight)
-    used5_rub = max(0.0, float(u5.get("costRub") or 0.0))
-    used7_rub = max(0.0, float(u7.get("costRub") or 0.0))
 
-    lim5_tok = max(0, int(plan.get("limit5hTokens") or 0))
-    lim7_tok = max(0, int(plan.get("limit7dTokens") or 0))
-    lim5_rub = 0.0
-    lim7_rub = 0.0
+    used5_rub, used5_raw = spent_rub_from_usage(u5, model_prices=model_prices)
+    used7_rub, used7_raw = spent_rub_from_usage(u7, model_prices=model_prices)
+
+    lim5_rub = max(0.0, float(plan.get("limit5hRub") or 0.0))
+    lim7_rub = max(0.0, float(plan.get("limit7dRub") or 0.0))
     has_5h = bool(plan.get("has5hLimit", True))
 
     if has_5h:
-        rem5_tok_pct, ex5_tok = _remaining_pct(float(used5_eff), float(lim5_tok))
-        rem5_rub_pct = None
-        rem5_pct = rem5_tok_pct if rem5_tok_pct is not None else 100
-        exceeded_5h = bool(ex5_tok)
+        rem5_rub_pct, ex5 = _remaining_pct(used5_rub, lim5_rub)
+        rem5_pct = rem5_rub_pct if rem5_rub_pct is not None else 100
+        exceeded_5h = bool(ex5)
     else:
-        rem5_tok_pct = None
-        rem5_rub_pct = None
         rem5_pct = 100
         exceeded_5h = False
 
-    rem7_tok_pct, ex7_tok = _remaining_pct(float(used7_eff), float(lim7_tok))
-    rem7_rub_pct = None
-    rem7_pct = rem7_tok_pct if rem7_tok_pct is not None else 100
-    exceeded_7d = bool(ex7_tok)
+    rem7_rub_pct, ex7 = _remaining_pct(used7_rub, lim7_rub)
+    rem7_pct = rem7_rub_pct if rem7_rub_pct is not None else 100
+    exceeded_7d = bool(ex7)
 
     exceeded = bool(exceeded_5h or exceeded_7d)
     exceeded_window = "5h" if exceeded_5h else ("7d" if exceeded_7d else None)
+
+    oldest_5h = _quota_oldest_created_at(u5, model_prices=model_prices)
+    oldest_7d = _quota_oldest_created_at(u7, model_prices=model_prices)
+    reset_at_5h, reset_in_5h_sec = _compute_window_reset(
+        {"oldestCreatedAt": oldest_5h},
+        5.0,
+        now_dt,
+        active=bool(has_5h and lim5_rub > 0.0 and used5_rub > 0.0),
+    )
+    reset_at_7d, reset_in_7d_sec = _compute_window_reset(
+        {"oldestCreatedAt": oldest_7d},
+        168.0,
+        now_dt,
+        active=bool(lim7_rub > 0.0 and used7_rub > 0.0),
+    )
+    active_reset_at = reset_at_5h if exceeded_window == "5h" else (reset_at_7d if exceeded_window == "7d" else None)
+    active_reset_sec = reset_in_5h_sec if exceeded_window == "5h" else (reset_in_7d_sec if exceeded_window == "7d" else None)
 
     return {
         "planId": plan["id"],
@@ -366,25 +650,30 @@ def build_quota_summary(
         "quotaMultiplier": plan.get("quotaMultiplier") or "1×",
         "remaining5hPct": rem5_pct,
         "remaining7dPct": rem7_pct,
-        "remaining5hTokensPct": rem5_tok_pct,
-        "remaining7dTokensPct": rem7_tok_pct,
-        "remaining5hRubPct": rem5_rub_pct,
-        "remaining7dRubPct": rem7_rub_pct,
-        "used5hTokens": used5_eff,
-        "used7dTokens": used7_eff,
-        "raw5hTokens": used5_raw,
-        "raw7dTokens": used7_raw,
-        "limit5hTokens": lim5_tok,
-        "limit7dTokens": lim7_tok,
-        "cacheReadWeight": round(cache_weight, 4),
-        "used5hRub": round(used5_rub, 2),
-        "used7dRub": round(used7_rub, 2),
-        "limit5hRub": lim5_rub,
-        "limit7dRub": lim7_rub,
+        "used5hTokens": used5_raw,
+        "used7dTokens": used7_raw,
+        "used5hRub": round(used5_rub, 4),
+        "used7dRub": round(used7_rub, 4),
+        "limit5hRub": round(lim5_rub, 2) if has_5h else 0.0,
+        "limit7dRub": round(lim7_rub, 2),
         "exceeded": exceeded,
         "exceededWindow": exceeded_window,
+        "resetAt5h": reset_at_5h,
+        "resetAt7d": reset_at_7d,
+        "resetIn5hSec": reset_in_5h_sec,
+        "resetIn7dSec": reset_in_7d_sec,
+        "resetAt": active_reset_at,
+        "resetInSec": active_reset_sec,
         "requests5h": int(u5.get("requests") or 0),
         "requests7d": int(u7.get("requests") or 0),
         "cacheHit5hPct": float(u5.get("cacheHitPct") or 0.0),
         "cacheHit7dPct": float(u7.get("cacheHitPct") or 0.0),
     }
+
+
+def public_quota_summary(quota: dict[str, Any] | None) -> dict[str, Any]:
+    """Очищает сводку квоты от внутренних рублёвых бюджетов для пользовательского интерфейса."""
+    q = dict(quota) if isinstance(quota, dict) else {}
+    for hidden_k in _PUBLIC_QUOTA_INTERNAL_KEYS:
+        q.pop(hidden_k, None)
+    return q

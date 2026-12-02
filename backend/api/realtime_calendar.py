@@ -101,7 +101,10 @@ def _assert_calendar_owner(
     *,
     existing_cal: dict[str, Any] | None = None,
 ) -> None:
-    if str(getattr(user, "role", "") or "").strip().lower() == "admin":
+    if (
+        str(getattr(user, "role", "") or "").strip().lower() == "admin"
+        or getattr(user, "is_admin", False)
+    ):
         return
     uid = int(user.id)
     cal = existing_cal if existing_cal is not None else (
@@ -157,7 +160,10 @@ def _make_event_filter(db: Any, user: Any) -> Callable[[dict[str, Any]], bool]:
     def _allowed(evt: dict[str, Any]) -> bool:
         if user is None or not isinstance(evt, dict):
             return False
-        if str(getattr(user, "role", "") or "").strip().lower() == "admin":
+        if (
+            str(getattr(user, "role", "") or "").strip().lower() == "admin"
+            or getattr(user, "is_admin", False)
+        ):
             return True
         uid = int(user.id)
         payload = evt.get("payload") if isinstance(evt.get("payload"), dict) else {}
@@ -226,7 +232,10 @@ def create_realtime_calendar_router(settings: Settings) -> APIRouter:
         limiter = getattr(request.app.state, "limiter", None)
         if limiter is not None:
             limiter.check(f"rt_pub:{int(user.id)}", 60, 60)
-        is_admin = str(getattr(user, "role", "") or "").strip().lower() == "admin"
+        is_admin = bool(
+            str(getattr(user, "role", "") or "").strip().lower() == "admin"
+            or getattr(user, "is_admin", False)
+        )
         if not is_admin and _is_private_event_type(payload.eventType):
             raise HTTPException(
                 status_code=403,
@@ -299,7 +308,10 @@ def create_realtime_calendar_router(settings: Settings) -> APIRouter:
         if ws_user is None:
             await websocket.close(code=4401)
             return
-        is_ws_admin = str(getattr(ws_user, "role", "") or "").strip().lower() == "admin"
+        is_ws_admin = bool(
+            str(getattr(ws_user, "role", "") or "").strip().lower() == "admin"
+            or getattr(ws_user, "is_admin", False)
+        )
         allow_evt = _make_event_filter(websocket.app.state.db, ws_user)
 
         await websocket.accept()

@@ -367,18 +367,6 @@ def _parse_requirement_items(content_md: str) -> list[str]:
     return items[:4]
 
 
-def _format_rubric_summary(rubric: list[dict[str, Any]]) -> str:
-    if not rubric:
-        return ""
-    pts = [int(r.get("maxPoints") or 0) for r in rubric if isinstance(r, dict) and r.get("maxPoints")]
-    if not pts:
-        return ""
-    total = sum(pts)
-    if len(pts) > 1:
-        return f"{' + '.join(str(p) for p in pts)} = {total} баллов"
-    return f"{total} баллов"
-
-
 def extract_requirements_for_query(
     *,
     store: TeacherAgentStore,
@@ -938,8 +926,11 @@ def _normalize_rubric(raw_rubric: Any) -> list[dict[str, Any]]:
 def _format_rubric_summary(rubric: list[dict[str, Any]]) -> str:
     if not rubric:
         return ""
-    parts = [f"{int(r.get('maxPoints') or 0)} б. — {r.get('name') or 'Критерий'}" for r in rubric]
-    total_pts = sum(int(r.get("maxPoints") or 0) for r in rubric)
+    items = [r for r in rubric if isinstance(r, dict)]
+    if not items:
+        return ""
+    parts = [f"{int(r.get('maxPoints') or 0)} б. — {r.get('name') or 'Критерий'}" for r in items]
+    total_pts = sum(int(r.get("maxPoints") or 0) for r in items)
     return "; ".join(parts) + f" (итого {total_pts})"
 
 

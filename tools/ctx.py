@@ -599,6 +599,7 @@ def open_db(
             )
             """
         )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_symbols_file_id ON symbols(file_id)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_symbols_kind ON symbols(kind)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_symbols_path ON symbols(repo, rel_path, start_line)")

@@ -21,6 +21,7 @@ from .otp_delivery import OtpDeliveryService
 from .pally import PallyClient
 from .payouts import YooKassaPayoutsClient
 from .realtime import RealtimeBroker
+from .tbank import TBankClient
 from .telegram_bot import TelegramBotService
 from .yookassa import YooKassaClient
 
@@ -95,6 +96,17 @@ def parse_iso_utc(raw: str | None) -> datetime | None:
     return dt.astimezone(timezone.utc)
 
 
+def _parse_owner_user_id(owner_id: str | None) -> int | None:
+    clean = str(owner_id or "").strip()
+    if not clean.startswith("user-"):
+        return None
+    raw_id = clean[5:]
+    if not raw_id.isdigit():
+        return None
+    uid = int(raw_id)
+    return uid if uid > 0 else None
+
+
 class BackgroundScheduler:
     """Асинхронный периодический воркер обслуживания эскроу и напоминаний по слотам."""
 
@@ -114,6 +126,7 @@ class BackgroundScheduler:
         payout_gateway: Any | None = None,
         npd_client: Any | None = None,
         ta_automation_runner: Any | None = None,
+        ta_store: Any | None = None,
         new_api_monitor: Any | None = None,
     ) -> None:
         self.settings = settings
@@ -130,6 +143,7 @@ class BackgroundScheduler:
         self.payout_gateway = payout_gateway
         self.npd_client = npd_client
         self.ta_automation_runner = ta_automation_runner
+        self.ta_store = ta_store
         self.new_api_monitor = new_api_monitor
         self._run_lock = asyncio.Lock()
         self._chat_lock = asyncio.Lock()
@@ -148,9 +162,11 @@ class BackgroundScheduler:
             "expired": 0,
             "refundedRub": 0,
             "reminders": 0,
+            "subscriptionReminders": 0,
             "chatAlerts": 0,
             "taSchedulesTriggered": 0,
             "paymentsSynced": 0,
+            "subscriptionOrdersSynced": 0,
             "refundsSynced": 0,
             "payoutsSynced": 0,
             "backups": 0,
@@ -428,7 +444,20 @@ class BackgroundScheduler:
                         "reason": "advisory_lock_held",
                         "ranAt": started_iso,
                     }
-                return await self._run_once_body(now_utc, started_iso)
+                result = await self._run_once_body(now_utc, started_iso)
+
+            chat_alerts, chat_errors = await self._process_unanswered_chats(now_utc)
+            ta_triggered = await self._process_ta_automations(now_utc)
+            result["chatAlertsCount"] = len(chat_alerts)
+            result["chatAlerts"] = chat_alerts
+            result["taSchedulesTriggered"] = ta_triggered
+            if chat_errors:
+                result["errors"].extend(chat_errors)
+                result["errorCount"] = len(result["errors"])
+                if not self._last_error:
+                    self._last_error = chat_errors[0]["error"]
+            self._last_result = result
+            return result
 
     async def _run_once_body(self, now_utc: datetime, started_iso: str) -> dict[str, Any]:
         if True:
@@ -687,6 +716,162 @@ class BackgroundScheduler:
                         logger.warning("Payment reconcile failed for %s: %s", pi.get("id"), exc)
                         errors.append({"bookingId": str(pi.get("id") or "_payment"), "error": str(exc)})
 
+            subscription_orders_synced = 0
+            eff_ta_store = self.ta_store or getattr(self.ta_automation_runner, "store", None)
+            pay_cfg = getattr(self.settings, "payments", None)
+            yk_sub_ready = bool(self.yookassa is not None and getattr(pay_cfg, "yookassa_configured", False))
+            pl_sub_ready = bool(self.pally is not None and getattr(pay_cfg, "pally_configured", False))
+            tb_sub_ready = bool(
+                self.tbank is not None
+                and getattr(pay_cfg, "tbank_configured", False)
+                and not getattr(self.tbank, "is_local_mock", False)
+            )
+            if (
+                eff_ta_store is not None
+                and hasattr(eff_ta_store, "list_pending_subscription_orders")
+                and (yk_sub_ready or pl_sub_ready or tb_sub_ready)
+            ):
+                from .api.ta_dsh_billing import reconcile_subscription_order
+
+                try:
+                    pending_sub_orders = eff_ta_store.list_pending_subscription_orders(status="pending", limit=200)
+                except Exception as exc:
+                    pending_sub_orders = []
+                    errors.append({"bookingId": "_subscription_orders", "error": str(exc)})
+
+                for sub_ord in pending_sub_orders:
+                    ord_prov = str(sub_ord.get("provider") or "").strip().lower()
+                    if ord_prov == "tbank" and not tb_sub_ready:
+                        continue
+                    if ord_prov == "pally" and not pl_sub_ready:
+                        continue
+                    if ord_prov == "yookassa" and not yk_sub_ready:
+                        continue
+                    if ord_prov not in {"tbank", "pally", "yookassa"}:
+                        continue
+                    ord_created = parse_iso_utc(sub_ord.get("createdAt"))
+                    if ord_created is None:
+                        continue
+                    age = now_utc - ord_created
+                    if age < timedelta(minutes=2) or age > timedelta(hours=24):
+                        continue
+                    try:
+                        sub_res = await reconcile_subscription_order(
+                            eff_ta_store,
+                            sub_ord["orderId"],
+                            payments_cfg=pay_cfg,
+                            tbank=self.tbank,
+                            yookassa=self.yookassa,
+                            pally=self.pally,
+                            db=self.db,
+                            realtime=self.realtime,
+                            telegram=self.telegram,
+                        )
+                        if sub_res.get("activatedNow") or sub_res.get("changed"):
+                            subscription_orders_synced += 1
+                    except Exception as exc:
+                        logger.warning(
+                            "Subscription order reconcile failed for %s: %s",
+                            sub_ord.get("orderId"),
+                            exc,
+                        )
+                        errors.append(
+                            {"bookingId": str(sub_ord.get("orderId") or "_subscription"), "error": str(exc)}
+                        )
+
+            subscription_reminders_sent: list[dict[str, Any]] = []
+            if (
+                eff_ta_store is not None
+                and hasattr(eff_ta_store, "list_expiring_subscriptions")
+                and self.telegram is not None
+                and getattr(self.telegram, "enabled", False)
+                and hasattr(self.telegram, "notify_subscription_expiry_reminder")
+            ):
+                try:
+                    expiring_subs = eff_ta_store.list_expiring_subscriptions(
+                        now_utc=now_utc,
+                        lookahead_hours=72,
+                        lookback_hours=24,
+                        limit=500,
+                    )
+                except Exception as exc:
+                    expiring_subs = []
+                    logger.warning("Listing expiring subscriptions failed: %s", exc)
+                    errors.append({"bookingId": "_sub_reminders", "error": str(exc)})
+
+                for sub in expiring_subs:
+                    owner_id = str(sub.get("ownerId") or "").strip()
+                    uid = _parse_owner_user_id(owner_id)
+                    if uid is None:
+                        continue
+                    exp_raw = str(sub.get("expiresAt") or "").strip()
+                    exp_dt = parse_iso_utc(exp_raw)
+                    if exp_dt is None:
+                        continue
+                    delta_hours = (exp_dt - now_utc).total_seconds() / 3600.0
+                    if 24.0 < delta_hours <= 72.0:
+                        rem_kind = "3d"
+                    elif 0.0 < delta_hours <= 24.0:
+                        rem_kind = "24h"
+                    elif -24.0 <= delta_hours <= 0.0:
+                        rem_kind = "expired"
+                    else:
+                        continue
+
+                    if eff_ta_store.has_subscription_reminder_sent(
+                        owner_id,
+                        exp_raw,
+                        rem_kind,
+                        channel="telegram",
+                    ):
+                        continue
+
+                    chat_id = ""
+                    if hasattr(self.telegram, "resolve_user_notif_chat_id"):
+                        chat_id = str(self.telegram.resolve_user_notif_chat_id(uid) or "").strip()
+                    elif hasattr(self.db, "get_telegram_binding_by_user"):
+                        binding = self.db.get_telegram_binding_by_user(uid)
+                        if binding and binding.get("notificationsEnabled", True):
+                            chat_id = str(binding.get("chatId") or "").strip()
+                    if not chat_id:
+                        continue
+
+                    try:
+                        sent = await self.telegram.notify_subscription_expiry_reminder(
+                            user_id=uid,
+                            plan_id=str(sub.get("planId") or ""),
+                            plan_name=str(sub.get("planName") or ""),
+                            price_rub=int(sub.get("priceRub") or 0),
+                            expires_at_iso=exp_raw,
+                            kind=rem_kind,
+                            chat_id=chat_id,
+                        )
+                        if sent:
+                            eff_ta_store.mark_subscription_reminder_sent(
+                                owner_id,
+                                exp_raw,
+                                rem_kind,
+                                channel="telegram",
+                                chat_id=chat_id,
+                                plan_id=str(sub.get("planId") or ""),
+                            )
+                            subscription_reminders_sent.append(
+                                {
+                                    "ownerId": owner_id,
+                                    "userId": uid,
+                                    "planId": str(sub.get("planId") or ""),
+                                    "kind": rem_kind,
+                                }
+                            )
+                    except Exception as exc:
+                        logger.warning(
+                            "Subscription reminder failed for %s (%s): %s",
+                            owner_id,
+                            rem_kind,
+                            exc,
+                        )
+                        errors.append({"bookingId": f"_sub_rem:{owner_id}", "error": str(exc)})
+
             refunds_synced = 0
             if (
                 self.yookassa is not None
@@ -790,10 +975,6 @@ class BackgroundScheduler:
                     logger.warning("Security state cleanup failed: %s", exc)
                     errors.append({"bookingId": "_security_prune", "error": str(exc)})
 
-            chat_alerts, chat_errors = await self._process_unanswered_chats(now_utc)
-            if chat_errors:
-                errors.extend(chat_errors)
-            ta_triggered = await self._process_ta_automations(now_utc)
             if self.new_api_monitor is not None and getattr(self.new_api_monitor, "configured", False):
                 try:
                     await self.new_api_monitor.check_and_alert(self.telegram)
@@ -808,7 +989,9 @@ class BackgroundScheduler:
             self._totals["expired"] += len(expired_ids)
             self._totals["refundedRub"] += refunded_rub
             self._totals["reminders"] += len(reminders_sent)
+            self._totals["subscriptionReminders"] += len(subscription_reminders_sent)
             self._totals["paymentsSynced"] += payments_synced
+            self._totals["subscriptionOrdersSynced"] += subscription_orders_synced
             self._totals["refundsSynced"] += refunds_synced
             self._totals["payoutsSynced"] += payouts_synced
             self._totals["backups"] += backups_created
@@ -817,7 +1000,7 @@ class BackgroundScheduler:
             self._totals["oauthStatesPruned"] += oauth_states_pruned
             self._totals["telegramTokensPruned"] += telegram_tokens_pruned
             self._totals["realtimePruned"] += realtime_pruned
-            self._totals["errors"] += len(errors) - len(chat_errors)
+            self._totals["errors"] += len(errors)
 
             result: dict[str, Any] = {
                 "ok": True,
@@ -831,10 +1014,13 @@ class BackgroundScheduler:
                 "refundedRub": refunded_rub,
                 "remindersCount": len(reminders_sent),
                 "reminders": reminders_sent,
-                "chatAlertsCount": len(chat_alerts),
-                "chatAlerts": chat_alerts,
-                "taSchedulesTriggered": ta_triggered,
+                "subscriptionRemindersCount": len(subscription_reminders_sent),
+                "subscriptionReminders": subscription_reminders_sent,
+                "chatAlertsCount": 0,
+                "chatAlerts": [],
+                "taSchedulesTriggered": 0,
                 "paymentsSynced": payments_synced,
+                "subscriptionOrdersSynced": subscription_orders_synced,
                 "refundsSynced": refunds_synced,
                 "payoutsSynced": payouts_synced,
                 "backupsCreated": backups_created,
@@ -879,6 +1065,7 @@ class BackgroundScheduler:
 
 async def _cli_main(*, once: bool, interval_sec: int | None) -> None:
     from databases.postgres.store import create_store
+    from .teacher_agent import TeacherAgentStore, load_teacher_agent_config
 
     settings = load_settings()
     if interval_sec is not None:
@@ -902,6 +1089,8 @@ async def _cli_main(*, once: bool, interval_sec: int | None) -> None:
         )
 
     db = create_store(settings)
+    ta_cfg = load_teacher_agent_config(settings)
+    ta_store = TeacherAgentStore(ta_cfg.database_url, data_dir=ta_cfg.data_dir)
     http = httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0))
     realtime = RealtimeBroker()
     telegram = TelegramBotService(
@@ -913,6 +1102,7 @@ async def _cli_main(*, once: bool, interval_sec: int | None) -> None:
     otp_delivery = OtpDeliveryService(settings.otp, http_getter=lambda: http)
     yookassa = YooKassaClient(settings.payments, http_getter=lambda: http)
     pally = PallyClient(settings.payments, payouts_cfg=settings.payouts, http_getter=lambda: http)
+    tbank = TBankClient(settings.payments, http_getter=lambda: http)
     payout_gateway = (
         pally
         if settings.payouts.active_provider == "pally"
@@ -927,8 +1117,10 @@ async def _cli_main(*, once: bool, interval_sec: int | None) -> None:
         otp_delivery=otp_delivery,
         yookassa=yookassa,
         pally=pally,
+        tbank=tbank,
         payout_gateway=payout_gateway,
         npd_client=npd_client,
+        ta_store=ta_store,
     )
     try:
         if once:
@@ -941,6 +1133,7 @@ async def _cli_main(*, once: bool, interval_sec: int | None) -> None:
                 await asyncio.sleep(float(scheduler.config.interval_sec))
     finally:
         await http.aclose()
+        ta_store.close()
         db.close()
 
 

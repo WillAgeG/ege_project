@@ -18,10 +18,24 @@ import re
 import threading
 import time
 from typing import Any
+import weakref
 
 import httpx
 
 from . import fast_json as json
+
+_SHARED_ASYNC_CLIENTS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient]" = weakref.WeakKeyDictionary()
+_SHARED_ASYNC_LIMITS = httpx.Limits(max_connections=32, max_keepalive_connections=16, keepalive_expiry=60.0)
+
+
+def _get_shared_async_client(timeout: httpx.Timeout) -> httpx.AsyncClient:
+    """Возвращает переиспользуемый `httpx.AsyncClient` с пулом соединений для текущего event loop."""
+    loop = asyncio.get_running_loop()
+    client = _SHARED_ASYNC_CLIENTS.get(loop)
+    if client is None or client.is_closed:
+        client = httpx.AsyncClient(timeout=timeout, limits=_SHARED_ASYNC_LIMITS)
+        _SHARED_ASYNC_CLIENTS[loop] = client
+    return client
 
 RETRYABLE_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
 _KEY_ROTATE_HTTP_STATUSES = frozenset({401, 402, 403, 429, 500, 502, 503, 504})
@@ -287,11 +301,13 @@ async def post_decision_with_pool(
         return None
     attempts = max(1, min(max_attempts, len(pool.keys)))
     tried: set[str] = set()
-    client_kw: dict[str, Any] = {"timeout": timeout}
-    if http_transport is not None:
-        client_kw["transport"] = http_transport
-
-    async with httpx.AsyncClient(**client_kw) as client:
+    own_client = http_transport is not None
+    client = (
+        httpx.AsyncClient(timeout=timeout, transport=http_transport)
+        if own_client
+        else _get_shared_async_client(timeout)
+    )
+    try:
         for _ in range(attempts):
             key = pool.pick_key(exclude=tried)
             if not key:
@@ -299,7 +315,7 @@ async def post_decision_with_pool(
             tried.add(key)
             headers = {"x-goog-api-key": key, "Content-Type": "application/json"}
             try:
-                resp = await client.post(url, headers=headers, json=payload)
+                resp = await client.post(url, headers=headers, json=payload, timeout=timeout)
             except (httpx.HTTPError, ValueError) as exc:
                 pool.mark_failure(key, reason=type(exc).__name__)
                 if on_key_result is not None:
@@ -340,6 +356,9 @@ async def post_decision_with_pool(
                     on_key_result(key, False, resp.status_code, err_snip)
                 continue
             return None
+    finally:
+        if own_client:
+            await client.aclose()
     return None
 
 
@@ -350,6 +369,7 @@ async def post_chat_completions_same_model(
     headers: dict[str, str],
     payload: dict[str, Any],
     max_retries: int = 2,
+    timeout: httpx.Timeout | None = None,
     telemetry: GatewayTelemetry | None = GATEWAY_TELEMETRY,
     sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> httpx.Response:
@@ -363,7 +383,10 @@ async def post_chat_completions_same_model(
         if telemetry is not None:
             telemetry.record_request(model_name)
         try:
-            resp = await client.post(url, headers=headers, json=payload)
+            if timeout is not None:
+                resp = await client.post(url, headers=headers, json=payload, timeout=timeout)
+            else:
+                resp = await client.post(url, headers=headers, json=payload)
         except (httpx.ConnectError, httpx.ReadError, httpx.RemoteProtocolError) as exc:
             last_exc = exc
             if attempt + 1 < attempts:

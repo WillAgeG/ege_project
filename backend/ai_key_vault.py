@@ -835,7 +835,6 @@ class AiKeyVault:
                     status_val = "trash"
                     trash_reason = str(pr.get("reason") or "Проверка при добавлении не пройдена")
                     trashed_at = _utc_iso()
-                    trashed_on_add += 1
                 elif not models_list and pr.get("discoveredModels"):
                     models_list = list(pr["discoveredModels"])[:12]
 
@@ -876,6 +875,8 @@ class AiKeyVault:
                 ).fetchone()
                 if saved:
                     added_items.append(self._row_to_public(dict(saved)))
+                    if status_val == "trash":
+                        trashed_on_add += 1
                 else:
                     duplicates += 1
 
@@ -1009,18 +1010,31 @@ class AiKeyVault:
 
         rr_key = f"{eff_pool}:{clean_model or '*'}"
         with self._lock:
-            cur = self._rr_cursors.get(rr_key, 0) % len(candidates)
-            picked_row = candidates[cur]
-            self._rr_cursors[rr_key] = (cur + 1) % len(candidates)
+            start_idx = self._rr_cursors.get(rr_key, 0) % len(candidates)
 
-        try:
-            raw_k = decrypt_secret(
-                str(picked_row["key_encrypted"]),
-                enc_key=self._enc_key,
-                mac_key=self._mac_key,
-            )
-        except ValueError:
+        picked_row: dict[str, Any] | None = None
+        raw_k = ""
+        chosen_idx = start_idx
+        for offset in range(len(candidates)):
+            idx = (start_idx + offset) % len(candidates)
+            row = candidates[idx]
+            try:
+                raw_k = decrypt_secret(
+                    str(row["key_encrypted"]),
+                    enc_key=self._enc_key,
+                    mac_key=self._mac_key,
+                )
+                picked_row = row
+                chosen_idx = idx
+                break
+            except ValueError:
+                continue
+
+        if picked_row is None:
             return None
+
+        with self._lock:
+            self._rr_cursors[rr_key] = (chosen_idx + 1) % len(candidates)
 
         return {
             "id": str(picked_row["id"]),
@@ -1195,7 +1209,7 @@ class AiKeyVault:
                     """,
                     (reason[:200], reason[:200], now_iso, now_iso, key_id),
                 )
-        else:
+        elif pr.get("ok"):
             existing_models = self._parse_models(row_d.get("models_json"))
             merged_models = existing_models or list(pr.get("discoveredModels") or [])[:12]
             with self.store.transaction() as conn:
@@ -1208,6 +1222,17 @@ class AiKeyVault:
                     WHERE id = %s
                     """,
                     (json.dumps(merged_models, ensure_ascii=False), now_iso, key_id),
+                )
+        else:
+            reason = str(pr.get("reason") or "Временная ошибка проверки")
+            with self.store.transaction() as conn:
+                conn.execute(
+                    """
+                    UPDATE ta_ai_key_vault
+                    SET last_error = %s, updated_at = %s
+                    WHERE id = %s
+                    """,
+                    (reason[:200], now_iso, key_id),
                 )
         with self.store.connection() as conn:
             updated = conn.execute("SELECT * FROM ta_ai_key_vault WHERE id = %s", (key_id,)).fetchone()

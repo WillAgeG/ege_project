@@ -1,0 +1,618 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8"/>
+<title>Смета расходов по проекту «Вектор» — ООО «СмартОм»</title>
+<style>
+@page {
+  size: A4 portrait;
+  margin: 0;
+}
+* { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  padding: 0;
+  font-family: "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Arial, sans-serif;
+  color: #0F172A;
+  background: #FFFFFF;
+  -webkit-print-color-adjust: exact;
+  print-color-adjust: exact;
+  font-variant-numeric: tabular-nums;
+}
+.page {
+  width: 210mm;
+  height: 297mm;
+  padding: 9.5mm 13mm 9mm 13mm;
+  position: relative;
+  overflow: hidden;
+  page-break-after: always;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  background: #FFFFFF;
+}
+.page:last-child { page-break-after: auto; }
+
+.doc-top {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.letterhead {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 6px;
+  border-bottom: 1.5px solid #0F172A;
+}
+.lh-left {
+  flex: 1;
+}
+.lh-org {
+  font-size: 10.2pt;
+  font-weight: 900;
+  color: #0F172A;
+  letter-spacing: -0.01em;
+  margin-bottom: 2px;
+}
+.lh-meta {
+  font-size: 7pt;
+  line-height: 1.28;
+  color: #475569;
+}
+.lh-meta b {
+  color: #0F172A;
+  font-weight: 700;
+}
+.lh-badge {
+  display: inline-block;
+  margin-top: 2px;
+  padding: 1.5px 6px;
+  border-radius: 4px;
+  background: #EFF6FF;
+  border: 1px solid #BFDBFE;
+  color: #1D4ED8;
+  font-size: 6.7pt;
+  font-weight: 800;
+}
+.approve-box {
+  width: 58mm;
+  flex-shrink: 0;
+  border: 1px solid #CBD5E1;
+  border-radius: 6px;
+  padding: 5.5px 8px;
+  background: #F8FAFC;
+  font-size: 7.2pt;
+  line-height: 1.25;
+}
+.approve-hdr {
+  font-size: 7.6pt;
+  font-weight: 900;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: #0F172A;
+  margin-bottom: 2px;
+}
+.sig-line-mini {
+  margin-top: 9px;
+  border-bottom: 1px solid #334155;
+  display: flex;
+  justify-content: space-between;
+  font-size: 7pt;
+  padding-bottom: 1px;
+}
+.sig-cap {
+  font-size: 6.2pt;
+  color: #64748B;
+  text-align: center;
+  margin-top: 1px;
+}
+.date-mp {
+  margin-top: 4px;
+  display: flex;
+  justify-content: space-between;
+  font-size: 7pt;
+  color: #334155;
+  font-weight: 700;
+}
+
+.doc-title-block {
+  text-align: center;
+  padding: 1px 0 0;
+}
+.doc-title {
+  margin: 0;
+  font-size: 12pt;
+  font-weight: 900;
+  letter-spacing: -0.01em;
+  color: #0F172A;
+  text-transform: uppercase;
+}
+.doc-sub {
+  margin: 2px 0 0;
+  font-size: 7.7pt;
+  line-height: 1.25;
+  color: #334155;
+  font-weight: 600;
+}
+.doc-context {
+  margin: 1.5px 0 0;
+  font-size: 7pt;
+  color: #64748B;
+}
+
+.kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+}
+.kpi-card {
+  border: 1px solid #CBD5E1;
+  border-radius: 6px;
+  padding: 5px 8px;
+  background: #F8FAFC;
+}
+.kpi-card.is-dark {
+  background: #0F172A;
+  border-color: #0F172A;
+  color: #FFFFFF;
+}
+.kpi-card.is-blue {
+  background: #EFF6FF;
+  border-color: #93C5FD;
+}
+.kpi-card.is-green {
+  background: #ECFDF5;
+  border-color: #86EFAC;
+}
+.kpi-lbl {
+  font-size: 6.5pt;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  opacity: 0.78;
+}
+.kpi-val {
+  font-size: 10.8pt;
+  font-weight: 900;
+  margin-top: 1px;
+}
+.kpi-card.is-blue .kpi-val { color: #1D4ED8; }
+.kpi-card.is-green .kpi-val { color: #15803D; }
+.kpi-note {
+  font-size: 6.6pt;
+  margin-top: 1px;
+  opacity: 0.82;
+}
+
+.sec-hdr {
+  font-size: 8.4pt;
+  font-weight: 900;
+  color: #0F172A;
+  margin: 1px 0 0;
+  padding-left: 7px;
+  border-left: 3px solid #0070FF;
+}
+table.smeta {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 7.2pt;
+  line-height: 1.22;
+}
+table.smeta th {
+  background: #0F172A;
+  color: #FFFFFF;
+  font-weight: 800;
+  text-align: left;
+  padding: 4px 5.5px;
+  border: 1px solid #0F172A;
+  font-size: 6.9pt;
+}
+table.smeta th.num, table.smeta td.num {
+  text-align: right;
+  white-space: nowrap;
+}
+table.smeta th.ctr, table.smeta td.ctr {
+  text-align: center;
+  white-space: nowrap;
+}
+table.smeta td {
+  padding: 3.4px 5.5px;
+  border: 1px solid #CBD5E1;
+  vertical-align: top;
+}
+tr.sec-row td {
+  background: #EFF6FF;
+  color: #1E3A8A;
+  font-weight: 900;
+  font-size: 7.3pt;
+  padding: 3.5px 5.5px;
+}
+tr.sec-row.is-own td {
+  background: #ECFDF5;
+  color: #14532D;
+}
+tr.sub-row td {
+  background: #F1F5F9;
+  font-weight: 800;
+  color: #0F172A;
+  padding: 3.5px 5.5px;
+}
+tr.grand-row td {
+  background: #0F172A;
+  color: #FFFFFF;
+  font-weight: 900;
+  font-size: 7.7pt;
+  padding: 4.5px 5.5px;
+  border-color: #0F172A;
+}
+.item-title {
+  font-weight: 800;
+  color: #0F172A;
+  margin-bottom: 1px;
+}
+.item-basis {
+  color: #475569;
+  font-size: 6.65pt;
+  line-height: 1.2;
+}
+.amt-bold {
+  font-weight: 800;
+  color: #0F172A;
+}
+
+.p2-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.rules-box {
+  border: 1px solid #CBD5E1;
+  border-radius: 7px;
+  padding: 8px 10px;
+  background: #F8FAFC;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 7.7pt;
+  line-height: 1.34;
+  color: #1E293B;
+}
+.rules-box b {
+  color: #0F172A;
+}
+table.reqs {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 7.6pt;
+  line-height: 1.3;
+}
+table.reqs td {
+  border: 1px solid #CBD5E1;
+  padding: 4.5px 7px;
+  vertical-align: top;
+}
+table.reqs td.lbl {
+  width: 24%;
+  background: #F8FAFC;
+  font-weight: 800;
+  color: #334155;
+}
+table.reqs td.val {
+  width: 26%;
+  color: #0F172A;
+}
+
+.sign-panel {
+  border: 1.5px solid #0F172A;
+  border-radius: 8px;
+  padding: 10px 14px 12px;
+  background: #FFFFFF;
+}
+.sign-grid {
+  display: grid;
+  grid-template-columns: 1.25fr 0.75fr;
+  gap: 18px;
+  align-items: end;
+}
+.sign-title {
+  font-size: 8.5pt;
+  font-weight: 900;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  margin-bottom: 6px;
+}
+.sign-role {
+  font-size: 8.2pt;
+  font-weight: 700;
+  color: #1E293B;
+  margin-bottom: 18px;
+}
+.sign-line-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 14px;
+}
+.sign-slot {
+  flex: 1;
+  border-bottom: 1px solid #0F172A;
+  text-align: center;
+  font-size: 8pt;
+  font-weight: 700;
+  padding-bottom: 2px;
+}
+.sign-sub {
+  font-size: 6.8pt;
+  color: #64748B;
+  text-align: center;
+  margin-top: 2px;
+}
+.mp-box {
+  border: 1px dashed #64748B;
+  border-radius: 8px;
+  height: 22mm;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  color: #475569;
+  font-size: 8pt;
+  font-weight: 800;
+  background: #F8FAFC;
+}
+.mp-date {
+  font-size: 7.4pt;
+  font-weight: 600;
+  margin-top: 4px;
+}
+
+.doc-ftr {
+  border-top: 1px solid #E2E8F0;
+  padding-top: 5px;
+  display: flex;
+  justify-content: space-between;
+  font-size: 7pt;
+  color: #64748B;
+}
+</style>
+</head>
+<body>
+  <section class="page">
+    <div class="doc-top">
+      <div class="letterhead">
+        <div class="lh-left">
+          <div class="lh-org">Общество с ограниченной ответственностью «СмартОм» (ООО «СмартОм»)</div>
+          <div class="lh-meta">
+            <b>ИНН</b> 1400005750 · <b>КПП</b> 140001001 · <b>ОГРН</b> 1221400002218<br/>
+            <b>Юр. адрес:</b> 678282, Республика Саха (Якутия), М. район Сунтарский, с. Тойбохой, Тойбохойский наслег, ул. Октябрьская, д. 8а, каб. 1<br/>
+            <b>Офис:</b> 677000, Республика Саха (Якутия), г. Якутск, пр. Ленина, д. 1, офис 514 (IT-парк «Якутск»)<br/>
+            <b>Банк:</b> АО «ТБанк» · <b>БИК</b> 044525974 · <b>Р/с</b> 40702810810001022396 · <b>К/с</b> 30101810145250000974<br/>
+            <b>Сайт:</b> https://smartom.dev · <b>E-mail:</b> willagegg@gmail.com · <b>Тел.:</b> +7 914 276-49-60
+          </div>
+          <span class="lh-badge">Решение Минцифры РФ от 26.07.2022 № АО-20220726-6436596351-3 (реестр № 30550)</span>
+        </div>
+
+        <div class="approve-box">
+          <div class="approve-hdr">УТВЕРЖДАЮ</div>
+          <div>Генеральный директор<br/>ООО «СмартОм»</div>
+          <div class="sig-line-mini">
+            <span></span>
+            <span>М.П. Михайлов</span>
+          </div>
+          <div class="sig-cap">подпись &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; расшифровка</div>
+          <div class="date-mp">
+            <span>«____» ___________ 2026 г.</span>
+            <span>М.П.</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="doc-title-block">
+        <h1 class="doc-title">Смета расходов по проекту «Вектор»</h1>
+        <div class="doc-sub">
+          Социальная образовательная ИИ-платформа, самообучающийся Big Data-оркестратор и ИИ-тренажёр ЕГЭ/ОГЭ для Республики Саха (Якутия)
+        </div>
+        <div class="doc-context">
+          К заявке на грант Лаборатории искусственного интеллекта РС(Я) (АНО «Якутский научный фонд», Приказ № 8) · Срок реализации: 12 месяцев
+        </div>
+      </div>
+
+      <div class="kpi-strip">
+        <div class="kpi-card is-dark">
+          <div class="kpi-lbl">Общий бюджет проекта</div>
+          <div class="kpi-val">3 000 000,00 ₽</div>
+          <div class="kpi-note">100,0% плановых затрат за 12 месяцев</div>
+        </div>
+        <div class="kpi-card is-blue">
+          <div class="kpi-lbl">Средства гранта (66,7%)</div>
+          <div class="kpi-val">2 000 000,00 ₽</div>
+          <div class="kpi-note">Строго целевой R&amp;D, ИИ-модели, Big Data и KPI</div>
+        </div>
+        <div class="kpi-card is-green">
+          <div class="kpi-lbl">Софинансирование (33,3%)</div>
+          <div class="kpi-val">1 000 000,00 ₽</div>
+          <div class="kpi-note">= 50,0% к сумме гранта (порог ≥ 30% выполнен)</div>
+        </div>
+      </div>
+
+      <div class="sec-hdr">Детализация сметы расходов по источникам финансирования</div>
+
+      <table class="smeta">
+        <thead>
+          <tr>
+            <th class="ctr" style="width:6%;">№</th>
+            <th style="width:52%;">Статья расходов и обоснование затрат</th>
+            <th class="ctr" style="width:12%;">Источник / Ед.</th>
+            <th class="num" style="width:14%;">Сумма, ₽</th>
+            <th class="num" style="width:8%;">Доля в разд.</th>
+            <th class="num" style="width:8%;">Доля в бюдж.</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr class="sec-row">
+            <td colspan="6">Раздел I. Расходы за счёт средств гранта Лаборатории ИИ РС(Я) — 2 000 000,00 ₽ (66,67%)</td>
+          </tr>
+          <tr><td class="ctr"><b>1.1</b></td><td><div class="item-title">Разработка программного ядра, ИИ-оркестратора и тренажёра ЕГЭ/ОГЭ</div><div class="item-basis">Работа ведущего разработчика-основателя (12 мес., безналичные выплаты, включая НДФЛ и страховые взносы): самообучающийся UCB1-оркестратор на 1 000+ чатов, Big Data-конвейер Kafka/Redis/Polars, расширение ИИ-тренажёра ФИПИ, сборка датасетов и весов.</div></td><td class="ctr">Грант<br/><span style="color:#64748B;font-size:6.8pt;">этап / 12 мес.</span></td><td class="num amt-bold">900 000,00 ₽</td><td class="num">45,0%</td><td class="num">30,0%</td></tr>
+<tr><td class="ctr"><b>1.2</b></td><td><div class="item-title">ИИ-модели Qwen 4 Max, Gemini Decision 1 и серверы Big Data</div><div class="item-basis">Оплата API-токенов и облачного инференса моделей Qwen 4 Max и Gemini Decision 1 через рублевые шлюзы резидентов РФ (без покупки иностранной валюты по п. 4.3.3) + аренда серверов РФ под Apache Kafka, Redis, Polars (Rust) и PostgreSQL/pgvector.</div></td><td class="ctr">Грант<br/><span style="color:#64748B;font-size:6.8pt;">токены + кластер</span></td><td class="num amt-bold">700 000,00 ₽</td><td class="num">35,0%</td><td class="num">23,3%</td></tr>
+<tr><td class="ctr"><b>1.3</b></td><td><div class="item-title">Техническая экспертиза, ML/DS-аудит и грантовое сопровождение (ООО «СмартОм»)</div><div class="item-basis">Привлечение 5 штатных специалистов аккредитованной ИТ-компании (DS, ML, DevOps, QA): аудит архитектуры, тестирование качества моделей, проверка безопасности 152-ФЗ, раздельный аналитический бухучёт и отчётность (п. 4.3.6).</div></td><td class="ctr">Грант<br/><span style="color:#64748B;font-size:6.8pt;">5 спец. / аудит</span></td><td class="num amt-bold">200 000,00 ₽</td><td class="num">10,0%</td><td class="num">6,7%</td></tr>
+<tr><td class="ctr"><b>1.4</b></td><td><div class="item-title">Научно-методическая валидация ФИПИ, научная статья и пилотное внедрение</div><div class="item-basis">Методическая проверка датасетов и заданий ОГЭ/ЕГЭ, выпуск совместной научной статьи с сотрудником Лаборатории ИИ РС(Я), доклад на федеральной конференции и пилотное внедрение платформы в РС(Я) (исполнение KPI Приложения № 1).</div></td><td class="ctr">Грант<br/><span style="color:#64748B;font-size:6.8pt;">KPI / пилот</span></td><td class="num amt-bold">200 000,00 ₽</td><td class="num">10,0%</td><td class="num">6,7%</td></tr>
+          <tr class="sub-row">
+            <td colspan="3">Итого по Разделу I (Средства гранта Лаборатории ИИ РС(Я))</td>
+            <td class="num">2 000 000,00 ₽</td>
+            <td class="num">100,0%</td>
+            <td class="num">66,7%</td>
+          </tr>
+
+          <tr class="sec-row is-own">
+            <td colspan="6">Раздел II. Расходы за счёт собственных средств Заявителя (софинансирование) — 1 000 000,00 ₽ (33,33%)</td>
+          </tr>
+          <tr><td class="ctr"><b>2.1</b></td><td><div class="item-title">Реклама и привлечение школьников, родителей и репетиторов в РС(Я)</div><div class="item-basis">Таргетированная реклама и информационное продвижение в Якутске и улусах (ВК, Telegram, Доска Ykt, школьные и родительские сообщества). Финансируется на 100% из собственных средств без привлечения средств гранта.</div></td><td class="ctr">Собств.<br/><span style="color:#64748B;font-size:6.8pt;">кампании / 12 мес.</span></td><td class="num amt-bold">550 000,00 ₽</td><td class="num">55,0%</td><td class="num">18,3%</td></tr>
+<tr><td class="ctr"><b>2.2</b></td><td><div class="item-title">Резерв на пиковые нагрузки ИИ и продуктовое развитие</div><div class="item-basis">Дополнительные лимиты токенов Qwen 4 Max и Gemini Decision 1 в весенне-летний экзаменационный пик ЕГЭ/ОГЭ, UX/UI-улучшения мобильной версии, нагрузочное масштабирование и техподдержка пользователей.</div></td><td class="ctr">Собств.<br/><span style="color:#64748B;font-size:6.8pt;">резерв / 10 мес.</span></td><td class="num amt-bold">300 000,00 ₽</td><td class="num">30,0%</td><td class="num">10,0%</td></tr>
+<tr><td class="ctr"><b>2.3</b></td><td><div class="item-title">Платёжная инфраструктура СБП, юридическое сопровождение и 152-ФЗ</div><div class="item-basis">Интеграция безопасных расчётов и выплат по СБП, подготовка публичных оферт, пакет документов по защите ПДн (152-ФЗ), доменные имена, SSL-сертификаты и прочие операционные расходы.</div></td><td class="ctr">Собств.<br/><span style="color:#64748B;font-size:6.8pt;">инфраструктура</span></td><td class="num amt-bold">150 000,00 ₽</td><td class="num">15,0%</td><td class="num">5,0%</td></tr>
+          <tr class="sub-row">
+            <td colspan="3">Итого по Разделу II (Собственные средства Заявителя, 50% к сумме гранта)</td>
+            <td class="num">1 000 000,00 ₽</td>
+            <td class="num">100,0%</td>
+            <td class="num">33,3%</td>
+          </tr>
+
+          <tr class="grand-row">
+            <td colspan="3">ВСЕГО РАСХОДОВ ПО ПРОЕКТУ «ВЕКТОР» (ГРАНТ + СОФИНАНСИРОВАНИЕ)</td>
+            <td class="num">3 000 000,00 ₽</td>
+            <td class="num">—</td>
+            <td class="num">100,0%</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="doc-ftr">
+      <span>ООО «СмартОм» · ИНН 1400005750 · ОГРН 1221400002218</span>
+      <span>Смета расходов проекта «Вектор» · Стр. 1 из 2</span>
+    </div>
+  </section>
+
+  <section class="page">
+    <div class="p2-grid">
+      <div class="sec-hdr">Раздел III. Календарный план расходования средств (2 мес. разработка + 10 мес. развитие и KPI)</div>
+
+      <table class="smeta">
+        <thead>
+          <tr>
+            <th class="ctr" style="width:6%;">№</th>
+            <th style="width:39%;">Статья расходов</th>
+            <th class="ctr" style="width:13%;">Источник</th>
+            <th class="num" style="width:14%;">Этап 1 (Мес. 1–2)</th>
+            <th class="num" style="width:14%;">Этап 2 (Мес. 3–12)</th>
+            <th class="num" style="width:14%;">Всего (12 мес.)</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td class="ctr"><b>1.1</b></td><td>Разработка программного ядра, ИИ-оркестратора и тренажёра ЕГЭ/ОГЭ</td><td class="ctr">Грант</td><td class="num">750 000,00 ₽</td><td class="num">150 000,00 ₽</td><td class="num amt-bold">900 000,00 ₽</td></tr><tr><td class="ctr"><b>1.2</b></td><td>ИИ-модели Qwen 4 Max, Gemini Decision 1 и серверы Big Data</td><td class="ctr">Грант</td><td class="num">300 000,00 ₽</td><td class="num">400 000,00 ₽</td><td class="num amt-bold">700 000,00 ₽</td></tr><tr><td class="ctr"><b>1.3</b></td><td>Техническая экспертиза, ML/DS-аудит и грантовое сопровождение (ООО «СмартОм»)</td><td class="ctr">Грант</td><td class="num">150 000,00 ₽</td><td class="num">50 000,00 ₽</td><td class="num amt-bold">200 000,00 ₽</td></tr><tr><td class="ctr"><b>1.4</b></td><td>Научно-методическая валидация ФИПИ, научная статья и пилотное внедрение</td><td class="ctr">Грант</td><td class="num">150 000,00 ₽</td><td class="num">50 000,00 ₽</td><td class="num amt-bold">200 000,00 ₽</td></tr><tr><td class="ctr"><b>2.1</b></td><td>Реклама и привлечение школьников, родителей и репетиторов в РС(Я)</td><td class="ctr">Свои средства</td><td class="num">50 000,00 ₽</td><td class="num">500 000,00 ₽</td><td class="num amt-bold">550 000,00 ₽</td></tr><tr><td class="ctr"><b>2.2</b></td><td>Резерв на пиковые нагрузки ИИ и продуктовое развитие</td><td class="ctr">Свои средства</td><td class="num">0,00 ₽</td><td class="num">300 000,00 ₽</td><td class="num amt-bold">300 000,00 ₽</td></tr><tr><td class="ctr"><b>2.3</b></td><td>Платёжная инфраструктура СБП, юридическое сопровождение и 152-ФЗ</td><td class="ctr">Свои средства</td><td class="num">100 000,00 ₽</td><td class="num">50 000,00 ₽</td><td class="num amt-bold">150 000,00 ₽</td></tr>
+          <tr class="sub-row">
+            <td colspan="3">в том числе по средствам гранта (Раздел I)</td>
+            <td class="num">1 350 000,00 ₽</td>
+            <td class="num">650 000,00 ₽</td>
+            <td class="num">2 000 000,00 ₽</td>
+          </tr>
+          <tr class="sub-row">
+            <td colspan="3">в том числе по собственным средствам (Раздел II)</td>
+            <td class="num">150 000,00 ₽</td>
+            <td class="num">850 000,00 ₽</td>
+            <td class="num">1 000 000,00 ₽</td>
+          </tr>
+          <tr class="grand-row">
+            <td colspan="3">ИТОГО ПО КАЛЕНДАРНОМУ ПЛАНУ</td>
+            <td class="num">1 500 000,00 ₽</td>
+            <td class="num">1 500 000,00 ₽</td>
+            <td class="num">3 000 000,00 ₽</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <div class="sec-hdr">Раздел IV. Подтверждение соответствия требованиям Порядка выдачи грантов (Приказ № 8)</div>
+      <div class="rules-box">
+        <div><b>1. Софинансирование 50% к сумме гранта (п. 2.2.6):</b> собственные средства в объёме <b>1 000 000,00 ₽</b> при запрашиваемом гранте <b>2 000 000,00 ₽</b> составляют <b>50,0%</b> (33,3% от общего бюджета 3 000 000,00 ₽), что превышает минимальный порог 30%.</div>
+        <div><b>2. Раздельный аналитический учёт и безналичные расчёты (п. 4.3.4, 4.3.6):</b> ООО «СмартОм» ведёт обособленный учёт средств гранта и собственных вложений; все платежи по гранту осуществляются строго в безналичной форме в валюте РФ резидентам РФ.</div>
+        <div><b>3. Отсутствие нецелевых расходов (п. 4.3.3):</b> средства гранта не расходуются на коммерческую рекламу, валютные операции, недвижимость, автотранспорт и погашение задолженности — маркетинг на 100% покрывается собственными средствами (ст. 2.1).</div>
+        <div><b>4. Достижение 7/7 KPI соглашения за 12 месяцев (Приложение № 1):</b> направление 100% средств гранта на проект, MVP/релиз, публикация в соавторстве с Лабораторией ИИ, доклад на конференции, передача датасетов и весов моделей, пилотное внедрение в РС(Я).</div>
+      </div>
+
+      <div class="sec-hdr">Раздел V. Реквизиты Организации-Заявителя</div>
+      <table class="reqs">
+        <tbody>
+          <tr>
+            <td class="lbl">Полное наименование</td>
+            <td class="val"><b>Общество с ограниченной ответственностью «СмартОм»</b></td>
+            <td class="lbl">Наименование банка</td>
+            <td class="val"><b>АО «ТБанк»</b></td>
+          </tr>
+          <tr>
+            <td class="lbl">Краткое наименование</td>
+            <td class="val">ООО «СмартОм»</td>
+            <td class="lbl">Расчётный счёт (р/с)</td>
+            <td class="val"><b>40702810810001022396</b></td>
+          </tr>
+          <tr>
+            <td class="lbl">ИНН / КПП</td>
+            <td class="val"><b>1400005750</b> / 140001001</td>
+            <td class="lbl">Корр. счёт (к/с)</td>
+            <td class="val">30101810145250000974</td>
+          </tr>
+          <tr>
+            <td class="lbl">ОГРН</td>
+            <td class="val"><b>1221400002218</b></td>
+            <td class="lbl">БИК</td>
+            <td class="val"><b>044525974</b></td>
+          </tr>
+          <tr>
+            <td class="lbl">Юридический адрес</td>
+            <td class="val">678282, Республика Саха (Якутия), М. район Сунтарский, с. Тойбохой, Тойбохойский наслег, ул. Октябрьская, д. 8а, каб. 1</td>
+            <td class="lbl">Фактический адрес</td>
+            <td class="val">677000, Республика Саха (Якутия), г. Якутск, пр. Ленина, д. 1, офис 514 (IT-парк «Якутск»)</td>
+          </tr>
+          <tr>
+            <td class="lbl">Коды ОКВЭД</td>
+            <td class="val">62.09 (осн.), 62.01, 62.02, 63.11.1</td>
+            <td class="lbl">Контакты и сайт</td>
+            <td class="val">https://smartom.dev · willagegg@gmail.com · +7 914 276-49-60</td>
+          </tr>
+          <tr>
+            <td class="lbl">ИТ-аккредитация</td>
+            <td class="val" colspan="3">Решение Минцифры РФ от 26.07.2022 № АО-20220726-6436596351-3 (реестр № 30550)</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <div class="sign-panel">
+        <div class="sign-title">Подпись руководителя организации-заявителя</div>
+        <div class="sign-grid">
+          <div>
+            <div class="sign-role">Генеральный директор Общества с ограниченной ответственностью «СмартОм»</div>
+            <div class="sign-line-row">
+              <div style="width:48%;">
+                <div class="sign-slot">&nbsp;</div>
+                <div class="sign-sub">подпись</div>
+              </div>
+              <div style="width:52%;">
+                <div class="sign-slot">Михайлов Максим Павлович</div>
+                <div class="sign-sub">ФИО</div>
+              </div>
+            </div>
+          </div>
+          <div class="mp-box">
+            <span>М.П.</span>
+            <span class="mp-date">«____» ______________ 2026 г.</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="doc-ftr">
+      <span>ООО «СмартОм» · ИНН 1400005750 · Р/с 40702810810001022396 в АО «ТБанк»</span>
+      <span>Смета расходов проекта «Вектор» · Стр. 2 из 2</span>
+    </div>
+  </section>
+</body>
+</html>

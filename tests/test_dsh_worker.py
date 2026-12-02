@@ -7,6 +7,7 @@ import http.server
 import json
 from pathlib import Path
 import threading
+from typing import Any
 import urllib.request
 
 from fastapi.testclient import TestClient
@@ -371,7 +372,7 @@ def test_multi_provider_available_models_and_endpoint_routing(
     monkeypatch.setenv("DSH_API_KEY", "sk-onekey-secret-value")
 
     cfg = load_teacher_agent_config()
-    assert cfg.default_model_id == "deepseek-v4-pro"
+    assert cfg.default_model_id == "claude-opus-5-5"
     assert cfg.embeddings_base_url == "https://generativelanguage.googleapis.com/v1beta/openai"
     assert cfg.embeddings_model == "gemini-embedding-2"
 
@@ -454,6 +455,8 @@ def test_gigachat3_is_first_default_and_only_free_when_enabled(
         avail = cfg_json["availableModels"]
         assert avail[0]["id"] == "gigachat3"
         assert avail[0]["badge"] == "Бесплатно"
+        assert avail[1]["id"] == "claude-opus-5-5"
+        assert avail[1]["badge"] == "Рекомендуем"
         for item in avail[1:]:
             assert item.get("badge") not in {"Free", "Бесплатно"}
 
@@ -944,26 +947,25 @@ def test_subscription_tiers_lock_paid_models_and_demo_checkout(
             else:
                 assert mdl["locked"] is False, f"{mid} должна быть открыта на 490 ₽"
 
-        # Апгрейд до Про (1990 ₽): открыты ВСЕ 13 моделей, лимиты 5× больше по токенам и 158 / 473 ₽
+        # Апгрейд до Про (1990 ₽): открыты ВСЕ 13 моделей, 5ч и 7д окна активны, внутренний ₽-бюджет скрыт от пользователя
         j_pro = _apply_plan("pro")
         by_pro = {m["id"]: m for m in j_pro["availableModels"]}
         assert all(not m["locked"] for m in by_pro.values())
         assert j_pro["quota"]["has5hLimit"] is True
-        assert j_pro["quota"]["limit5hTokens"] == j_start["quota"]["limit5hTokens"] * 5
-        assert j_pro["quota"]["limit7dTokens"] == j_start["quota"]["limit7dTokens"] * 5
-        assert j_pro["quota"]["limit5hRub"] == pytest.approx(158.0)
-        assert j_pro["quota"]["limit7dRub"] == pytest.approx(473.0)
+        assert j_pro["quota"]["remaining5hPct"] == 100
+        assert j_pro["quota"]["remaining7dPct"] == 100
+        for hidden_k in ("limit5hRub", "limit7dRub", "used5hRub", "used7dRub", "limit5hTokens", "limit7dTokens"):
+            assert hidden_k not in j_pro["quota"]
 
-        # Апгрейд до Максимум (9900 ₽): все 13 моделей, 25× от Старта по токенам (= 5× от Про), НЕТ 5-часового лимита
+        # Апгрейд до Максимум (9900 ₽): все 13 моделей, НЕТ 5-часового лимита
         j_ultra = _apply_plan("ultra")
         by_ultra = {m["id"]: m for m in j_ultra["availableModels"]}
         assert all(not m["locked"] for m in by_ultra.values())
         assert j_ultra["quota"]["has5hLimit"] is False
-        assert j_ultra["quota"]["limit5hTokens"] == 0
-        assert j_ultra["quota"]["limit5hRub"] == 0.0
-        assert j_ultra["quota"]["limit7dTokens"] == j_start["quota"]["limit7dTokens"] * 25
-        assert j_ultra["quota"]["limit7dTokens"] == j_pro["quota"]["limit7dTokens"] * 5
-        assert j_ultra["quota"]["limit7dRub"] == pytest.approx(2363.0)
+        assert j_ultra["quota"]["remaining5hPct"] == 100
+        assert j_ultra["quota"]["remaining7dPct"] == 100
+        for hidden_k in ("limit5hRub", "limit7dRub", "used5hRub", "used7dRub", "limit5hTokens", "limit7dTokens"):
+            assert hidden_k not in j_ultra["quota"]
 
         # Возврат на бесплатный тариф
         j_free = _apply_plan("free")

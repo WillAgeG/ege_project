@@ -737,3 +737,112 @@ class ChunkUploadManager:
         rec_path = self._tus_record_path(tus_id)
         rec_path.unlink(missing_ok=True)
         return {"ok": True, "terminated": True, "tusId": tus_id}
+
+    @staticmethod
+    def _unlink_safe_in_root(root: Path, filename: str) -> bool:
+        clean = str(filename or "").strip()
+        if not clean or clean in {".", ".."} or Path(clean).name != clean:
+            return False
+        try:
+            root_res = root.resolve()
+            candidate = root_res / clean
+            if candidate.is_symlink():
+                return False
+            cand_res = candidate.resolve()
+            if not cand_res.is_relative_to(root_res) or cand_res.parent != root_res:
+                return False
+            if not cand_res.is_file():
+                return False
+            cand_res.unlink(missing_ok=True)
+            return True
+        except OSError:
+            return False
+
+    def clear_owner_uploads(self, owner_id: str) -> dict[str, int]:
+        """Удаляет локальные загруженные файлы, медиа, PDF-превью, чанки и TUS-записи владельца."""
+        target_owner = str(owner_id or "").strip()
+        if not target_owner:
+            return {"filesRemoved": 0, "stagingRemoved": 0, "tusRemoved": 0}
+
+        files_removed = 0
+        staging_removed = 0
+        tus_removed = 0
+
+        files_root = self.files_dir.resolve()
+        media_root = (self.files_dir.parent / "course_media").resolve()
+        preview_dir = self.files_dir / "_pdf_preview_220"
+
+        def _remove_file_and_previews(fname: str) -> int:
+            removed = 0
+            if self._unlink_safe_in_root(files_root, fname):
+                removed += 1
+                if preview_dir.is_dir():
+                    stem = Path(fname).stem
+                    if stem:
+                        for preview_file in preview_dir.glob(f"{stem}-*.png"):
+                            self._unlink_safe_in_root(preview_dir, preview_file.name)
+            if self._unlink_safe_in_root(media_root, fname):
+                removed += 1
+            return removed
+
+        q_path = self._owner_quota_path(target_owner)
+        if q_path.is_file():
+            try:
+                data = json.loads(q_path.read_text(encoding="utf-8"))
+                files_map = data.get("files") if isinstance(data, dict) else {}
+                if isinstance(files_map, dict):
+                    for fname, entry in files_map.items():
+                        storage_kind = (
+                            str(entry.get("storage") or "disk").lower()
+                            if isinstance(entry, dict)
+                            else "disk"
+                        )
+                        if storage_kind != "s3":
+                            files_removed += _remove_file_and_previews(str(fname))
+            except Exception:
+                pass
+            try:
+                q_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+        if self.staging_root.is_dir():
+            for entry in self.staging_root.iterdir():
+                if not entry.is_dir() or not entry.name.startswith("up-"):
+                    continue
+                meta_path = entry / "meta.json"
+                if not meta_path.is_file():
+                    continue
+                try:
+                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                    if str(meta.get("ownerId") or "") == target_owner:
+                        self._cleanup_session(entry, meta)
+                        staging_removed += 1
+                except Exception:
+                    continue
+
+        if self.tus_registry_dir.is_dir():
+            for rec_file in self.tus_registry_dir.glob("*.json"):
+                try:
+                    data = json.loads(rec_file.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                if str(data.get("ownerId") or "") != target_owner:
+                    continue
+                res = data.get("result")
+                if isinstance(res, dict):
+                    storage_kind = str(res.get("storage") or "disk").lower()
+                    fname = str(res.get("filename") or "").strip()
+                    if storage_kind != "s3" and fname:
+                        files_removed += _remove_file_and_previews(fname)
+                try:
+                    rec_file.unlink(missing_ok=True)
+                    tus_removed += 1
+                except OSError:
+                    pass
+
+        return {
+            "filesRemoved": files_removed,
+            "stagingRemoved": staging_removed,
+            "tusRemoved": tus_removed,
+        }

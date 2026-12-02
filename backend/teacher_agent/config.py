@@ -314,11 +314,11 @@ def load_teacher_agent_config(settings: Any = None) -> TeacherAgentConfig:
     _full_levels = ("Low", "Medium", "High", "XHigh", "Max")
     _gem_levels = ("Low", "Medium", "High")
     onekey_catalog = (
+        ("claude-opus-5-5", "Claude Opus 5.5", "Anthropic", "Рекомендуем", "anthropic", "amber", _full_levels, "High", 1_000_000),
         ("deepseek-v4-pro", "DeepSeek V4 Pro", "Pro", "", "deepseek", "emerald", _std_levels, "Medium", 1_000_000),
         ("deepseek-flash", "DeepSeek Flash", "Быстрая", "", "deepseek", "emerald", _std_levels, "Low", 128_000),
         ("claude-fable-5-2", "Claude Fable 5.2", "Anthropic", "", "anthropic", "amber", _full_levels, "High", 1_000_000),
         ("claude-sonnet-5-5", "Claude Sonnet 5.5", "Anthropic", "", "anthropic", "amber", _mid_levels, "Medium", 1_000_000),
-        ("claude-opus-5-5", "Claude Opus 5.5", "Anthropic", "", "anthropic", "amber", _full_levels, "High", 1_000_000),
         ("claude-haiku-5-5", "Claude Haiku 5.5", "Быстрая", "", "anthropic", "amber", _std_levels, "Low", 200_000),
         ("gpt-6-astra", "GPT-6 Astra", "OpenAI", "", "openai", "blue", _full_levels, "High", 1_000_000),
         ("gpt-6.1-sol", "GPT-6.1 Sol", "OpenAI", "", "openai", "blue", _mid_levels, "Medium", 400_000),

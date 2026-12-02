@@ -14,7 +14,8 @@ import httpx
 
 from .ai_key_vault import POOL_LABELS, PROVIDER_LABELS as VAULT_PROVIDER_LABELS, VALID_KEY_POOLS, normalize_pool
 from .llm_gateway import GATEWAY_TELEMETRY, normalize_new_api_root
-from .teacher_agent.subscriptions import required_plan_for_model
+from .teacher_agent.dsh_events import _has_price_override, estimate_usage_cost
+from .teacher_agent.subscriptions import build_quota_summary, required_plan_for_model
 
 USD_RUB_DEFAULT = 95.0
 NEW_API_QUOTA_PER_USD_DEFAULT = 500_000.0
@@ -1136,6 +1137,11 @@ async def build_ai_analytics_payload(
     for m, b in model_usage_24h.items():
         b["avgLatencySec"] = round((b["latSumMs"] / b["latCnt"]) / 1000.0, 2) if b["latCnt"] > 0 else 0.0
 
+    price_overrides = (
+        ta_store.get_model_prices_overrides()
+        if (ta_store is not None and hasattr(ta_store, "get_model_prices_overrides"))
+        else {}
+    )
     parsed_rows: list[dict[str, Any]] = []
     for r in raw_rows:
         m = str(r.get("model") or "unknown").strip() or "unknown"
@@ -1150,7 +1156,18 @@ async def build_ai_analytics_payload(
         tot = max(0, int(r.get("total_tokens") or (inp + cr + cw + out)))
         cusd = max(0.0, float(r.get("cost_usd") or 0.0))
         crub = max(0.0, float(r.get("cost_rub") or 0.0))
-        if cusd > 0 and crub <= 0:
+        if price_overrides and tot > 0 and _has_price_override(m, price_overrides):
+            cusd, crub = estimate_usage_cost(
+                m,
+                {
+                    "inputTokens": inp,
+                    "cacheReadTokens": cr,
+                    "cacheWriteTokens": cw,
+                    "outputTokens": out,
+                },
+                price_overrides=price_overrides,
+            )
+        elif cusd > 0 and crub <= 0:
             crub = cusd * usd_rub
         elif crub > 0 and cusd <= 0:
             cusd = crub / usd_rub
@@ -1484,6 +1501,81 @@ async def build_ai_analytics_payload(
         except Exception:
             users_meta_by_uid = {}
 
+    plan_overrides = (
+        ta_store.get_plan_limits_overrides()
+        if (ta_store is not None and hasattr(ta_store, "get_plan_limits_overrides"))
+        else {}
+    )
+    u5_by_owner: dict[str, dict[str, Any]] = {}
+    u7_by_owner: dict[str, dict[str, Any]] = {}
+    if ta_store is not None and owner_ids:
+        cutoff_5h_iso = (ref_now_utc - timedelta(hours=5)).isoformat()
+        cutoff_7d_iso = (ref_now_utc - timedelta(hours=168)).isoformat()
+        with ta_store.connection() as conn:
+            q_rows = conn.execute(
+                """
+                SELECT owner_id, model,
+                       COALESCE(SUM(input_tokens), 0) AS inp7,
+                       COALESCE(SUM(cache_read_tokens), 0) AS cr7,
+                       COALESCE(SUM(cache_write_tokens), 0) AS cw7,
+                       COALESCE(SUM(output_tokens), 0) AS out7,
+                       COALESCE(SUM(total_tokens), 0) AS tot7,
+                       COALESCE(SUM(cost_rub), 0.0) AS rub7,
+                       COALESCE(SUM(CASE WHEN created_at >= %s THEN input_tokens ELSE 0 END), 0) AS inp5,
+                       COALESCE(SUM(CASE WHEN created_at >= %s THEN cache_read_tokens ELSE 0 END), 0) AS cr5,
+                       COALESCE(SUM(CASE WHEN created_at >= %s THEN cache_write_tokens ELSE 0 END), 0) AS cw5,
+                       COALESCE(SUM(CASE WHEN created_at >= %s THEN output_tokens ELSE 0 END), 0) AS out5,
+                       COALESCE(SUM(CASE WHEN created_at >= %s THEN total_tokens ELSE 0 END), 0) AS tot5,
+                       COALESCE(SUM(CASE WHEN created_at >= %s THEN cost_rub ELSE 0.0 END), 0.0) AS rub5
+                FROM ta_usage_logs
+                WHERE owner_id = ANY(%s)
+                  AND created_at >= %s
+                  AND NOT (steps = 0 AND COALESCE(status, 'ok') = 'ok')
+                GROUP BY owner_id, model
+                """,
+                (
+                    cutoff_5h_iso,
+                    cutoff_5h_iso,
+                    cutoff_5h_iso,
+                    cutoff_5h_iso,
+                    cutoff_5h_iso,
+                    cutoff_5h_iso,
+                    owner_ids,
+                    cutoff_7d_iso,
+                ),
+            ).fetchall()
+        for qr in q_rows:
+            q_oid = str(qr.get("owner_id") or "").strip() or "demo-teacher"
+            q_mod = str(qr.get("model") or "").strip()
+            u7_by_owner.setdefault(q_oid, {"byModel": []})["byModel"].append(
+                {
+                    "model": q_mod,
+                    "inputTokens": int(qr.get("inp7") or 0),
+                    "cacheReadTokens": int(qr.get("cr7") or 0),
+                    "cacheWriteTokens": int(qr.get("cw7") or 0),
+                    "outputTokens": int(qr.get("out7") or 0),
+                    "totalTokens": int(qr.get("tot7") or 0),
+                    "costRub": float(qr.get("rub7") or 0.0),
+                }
+            )
+            if (
+                int(qr.get("tot5") or 0) > 0
+                or int(qr.get("inp5") or 0) > 0
+                or int(qr.get("out5") or 0) > 0
+                or float(qr.get("rub5") or 0.0) > 0.0
+            ):
+                u5_by_owner.setdefault(q_oid, {"byModel": []})["byModel"].append(
+                    {
+                        "model": q_mod,
+                        "inputTokens": int(qr.get("inp5") or 0),
+                        "cacheReadTokens": int(qr.get("cr5") or 0),
+                        "cacheWriteTokens": int(qr.get("cw5") or 0),
+                        "outputTokens": int(qr.get("out5") or 0),
+                        "totalTokens": int(qr.get("tot5") or 0),
+                        "costRub": float(qr.get("rub5") or 0.0),
+                    }
+                )
+
     user_analytics: list[dict[str, Any]] = []
     for oid, ub in sorted(u_acc.items(), key=lambda kv: (-kv[1]["costUsd"], -kv[1]["calls"])):
         uid = uid_by_owner.get(oid)
@@ -1498,13 +1590,22 @@ async def build_ai_analytics_payload(
         denom = ub["inputTokens"] + ub["cacheReadTokens"] + ub["cacheWriteTokens"]
         top_m = max(ub["modelCounts"].items(), key=lambda x: x[1])[0] if ub["modelCounts"] else ""
         c_rub = round(ub["costRub"], 2)
+        plan_id_str = str(sub.get("planId") or "free")
+        q_user = build_quota_summary(
+            plan_id_str,
+            u5_by_owner.get(oid),
+            u7_by_owner.get(oid),
+            overrides=plan_overrides,
+            model_prices=price_overrides,
+            now_utc=ref_now_utc,
+        )
         user_analytics.append(
             {
                 "ownerId": oid,
                 "displayName": meta.get("displayName") or ("Демо-учитель" if oid == "demo-teacher" else oid),
                 "username": meta.get("username") or "",
                 "phone": meta.get("phone") or "",
-                "planId": str(sub.get("planId") or "free"),
+                "planId": plan_id_str,
                 "planName": str(sub.get("planName") or "Бесплатный"),
                 "planPriceRub": plan_price,
                 "calls": ub["calls"],
@@ -1516,6 +1617,17 @@ async def build_ai_analytics_payload(
                 "marginRub": round(plan_price - c_rub, 2),
                 "topModel": top_m,
                 "lastActiveAt": ub["lastActiveAt"],
+                "quota": {
+                    "has5hLimit": bool(q_user["has5hLimit"]),
+                    "used5hRub": round(float(q_user["used5hRub"]), 2),
+                    "limit5hRub": float(q_user["limit5hRub"]),
+                    "remaining5hPct": int(q_user["remaining5hPct"]),
+                    "used7dRub": round(float(q_user["used7dRub"]), 2),
+                    "limit7dRub": float(q_user["limit7dRub"]),
+                    "remaining7dPct": int(q_user["remaining7dPct"]),
+                    "exceeded": bool(q_user["exceeded"]),
+                    "exceededWindow": q_user["exceededWindow"],
+                },
             }
         )
 

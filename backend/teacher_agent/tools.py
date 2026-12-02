@@ -65,9 +65,15 @@ class TeacherAgentTools:
         """Привязывает серверный раннер расписаний и фоновых задач."""
         self.automation_runner = runner
 
-    def _stand_now(self) -> datetime:
+    def _stand_now(self, owner_id: str | None = None) -> datetime:
         state = self.store.get_stand_state()
-        raw_iso = state.get("stand_now_iso") or self.config.stand_now_iso
+        raw_iso = ""
+        if owner_id:
+            raw_iso = str(state.get(f"stand_now_iso:{owner_id}") or "").strip()
+        if not raw_iso and (owner_id is None or owner_id == "demo-teacher"):
+            raw_iso = str(state.get("stand_now_iso") or self.config.stand_now_iso or "").strip()
+        if not raw_iso:
+            return datetime.now(ZoneInfo(self.config.tz_name))
         try:
             dt = datetime.fromisoformat(raw_iso)
             if dt.tzinfo is None:
@@ -209,7 +215,7 @@ class TeacherAgentTools:
             except (ZoneInfoNotFoundError, ValueError):
                 now_local = datetime.now().astimezone()
                 eff_tz = now_local.tzname() or eff_tz
-            stand_dt = self._stand_now()
+            stand_dt = self._stand_now(owner_id)
             raw_off = now_local.strftime("%z") or "+0000"
             utc_offset = f"{raw_off[:3]}:{raw_off[3:]}" if len(raw_off) == 5 and raw_off[0] in "+-" else raw_off
             payload = {
@@ -256,20 +262,23 @@ class TeacherAgentTools:
         trace_id: str = "trace-local",
     ) -> dict[str, Any]:
         def _run() -> tuple[dict[str, Any], str, list[str]]:
-            if owner_id == "demo-teacher":
-                state = self.store.get_stand_state()
-                if state.get("schedule_outage") == "1":
-                    return (
-                        {
-                            "ok": False,
-                            "outage": True,
-                            "error": "Источник расписания временно недоступен. Попробуйте повторить запрос позже.",
-                        },
-                        "outage",
-                        [],
-                    )
+            state = self.store.get_stand_state()
+            outage_active = (
+                state.get(f"schedule_outage:{owner_id}") == "1"
+                or (owner_id == "demo-teacher" and state.get("schedule_outage") == "1")
+            )
+            if outage_active:
+                return (
+                    {
+                        "ok": False,
+                        "outage": True,
+                        "error": "Источник расписания временно недоступен. Попробуйте повторить запрос позже.",
+                    },
+                    "outage",
+                    [],
+                )
 
-            now_dt = self._stand_now() if owner_id == "demo-teacher" else datetime.now(ZoneInfo(self.config.tz_name))
+            now_dt = self._stand_now(owner_id)
             today_date = now_dt.date()
             today_iso = today_date.isoformat()
             per = (period or "today").strip().lower()

@@ -450,6 +450,7 @@ def create_api_app(
         ta_tools.attach_automation_runner(ta_automation_runner)
         ta_automation_runner.start()
         scheduler.ta_automation_runner = ta_automation_runner
+        scheduler.ta_store = ta_store
         dsh_worker.attach_vektor_mcp(ta_tools, ta_orch)
         app.state.ai_key_vault = ai_key_vault
         app.state.teacher_agent_config = ta_cfg
@@ -497,6 +498,7 @@ def create_api_app(
             realtime.stop_pg_listener()
             close_python_sandbox_pool()
             dsh_worker.close()
+            await ta_orch.aclose()
             await http.aclose()
             ta_store.close()
             db.close()

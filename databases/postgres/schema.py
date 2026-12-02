@@ -142,7 +142,12 @@ class PgSchemaMixin:
                         auth_provider TEXT NOT NULL DEFAULT 'local',
                         role TEXT NOT NULL DEFAULT 'student' CHECK (role IN ('student', 'tutor', 'ai-user', 'admin')),
                         roles TEXT[] NOT NULL DEFAULT ARRAY['student']::text[],
-                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        CONSTRAINT users_roles_check CHECK (
+                            cardinality(roles) >= 1
+                            AND role = ANY(roles)
+                            AND roles <@ ARRAY['student', 'tutor', 'ai-user', 'admin']::text[]
+                        )
                     )
                     """
                 )
@@ -242,6 +247,12 @@ class PgSchemaMixin:
                         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                     )
                     """
+                )
+                conn.execute(
+                    "ALTER TABLE IF EXISTS oltp.calendar_sync_tokens ALTER COLUMN tutor_name SET DEFAULT 'Преподаватель Вектор'"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_oltp_calendar_sync_tokens_user ON oltp.calendar_sync_tokens(user_id)"
                 )
                 conn.execute(
                     """
@@ -346,10 +357,30 @@ class PgSchemaMixin:
                 conn.execute(
                     """
                     UPDATE oltp.users
-                    SET roles = ARRAY[role]::text[]
-                    WHERE roles IS NULL OR cardinality(roles) = 0 OR NOT (role = ANY(roles))
+                    SET roles = ARRAY(
+                        SELECT DISTINCT r
+                        FROM unnest(COALESCE(roles, ARRAY[]::text[]) || ARRAY[role]::text[]) AS r
+                        WHERE r IN ('student', 'tutor', 'ai-user', 'admin')
+                    )
+                    WHERE roles IS NULL
+                       OR cardinality(roles) = 0
+                       OR NOT (role = ANY(roles))
+                       OR NOT (roles <@ ARRAY['student', 'tutor', 'ai-user', 'admin']::text[])
                     """
                 )
+                if run_constraint_migrations:
+                    conn.execute(
+                        "ALTER TABLE IF EXISTS oltp.users DROP CONSTRAINT IF EXISTS users_roles_check"
+                    )
+                    conn.execute(
+                        """
+                        ALTER TABLE oltp.users ADD CONSTRAINT users_roles_check CHECK (
+                            cardinality(roles) >= 1
+                            AND role = ANY(roles)
+                            AND roles <@ ARRAY['student', 'tutor', 'ai-user', 'admin']::text[]
+                        )
+                        """
+                    )
                 for sql in (
                     "ALTER TABLE IF EXISTS oltp.users ADD COLUMN IF NOT EXISTS phone TEXT NOT NULL DEFAULT ''",
                     "ALTER TABLE IF EXISTS oltp.users ADD COLUMN IF NOT EXISTS phone_country TEXT NOT NULL DEFAULT 'RU'",
@@ -415,6 +446,9 @@ class PgSchemaMixin:
                     "ALTER TABLE IF EXISTS oltp.tutors ADD COLUMN IF NOT EXISTS bumped_until TIMESTAMPTZ",
                 ):
                     conn.execute(sql)
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_oltp_tutors_user ON oltp.tutors(user_id)"
+                )
                 conn.execute(
                     """
                     UPDATE oltp.users u
@@ -522,8 +556,8 @@ class PgSchemaMixin:
                         tutor_id TEXT NOT NULL REFERENCES oltp.tutors(id) ON DELETE CASCADE,
                         student_user_id BIGINT REFERENCES oltp.users(id) ON DELETE SET NULL,
                         gross_rub INTEGER NOT NULL CHECK (gross_rub > 0),
-                        platform_fee_rub INTEGER NOT NULL CHECK (platform_fee_rub >= 0 AND platform_fee_rub <= gross_rub),
-                        tutor_payout_rub INTEGER NOT NULL CHECK (tutor_payout_rub >= 0 AND tutor_payout_rub <= gross_rub - platform_fee_rub),
+                        platform_fee_rub INTEGER NOT NULL CONSTRAINT escrow_holds_platform_fee_rub_check CHECK (platform_fee_rub >= 0 AND platform_fee_rub <= gross_rub),
+                        tutor_payout_rub INTEGER NOT NULL CONSTRAINT escrow_holds_tutor_payout_rub_check CHECK (tutor_payout_rub >= 0 AND tutor_payout_rub <= gross_rub - platform_fee_rub),
                         status TEXT NOT NULL CHECK (status IN ('frozen', 'captured', 'refunded')),
                         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                         settled_at TIMESTAMPTZ
@@ -535,6 +569,12 @@ class PgSchemaMixin:
                 )
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_oltp_escrow_holds_status_req ON oltp.escrow_holds(status, request_id)"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_oltp_escrow_holds_tutor ON oltp.escrow_holds(tutor_id)"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_oltp_escrow_holds_student ON oltp.escrow_holds(student_user_id)"
                 )
                 conn.execute(
                     """
@@ -572,6 +612,9 @@ class PgSchemaMixin:
                     conn.execute(sql)
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_oltp_payout_requests_status_created ON oltp.payout_requests(status, created_at)"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_oltp_payout_requests_tutor ON oltp.payout_requests(tutor_id)"
                 )
                 conn.execute(
                     """
@@ -666,6 +709,9 @@ class PgSchemaMixin:
                     """
                 )
                 conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_oltp_student_leads_student ON oltp.student_leads(student_user_id)"
+                )
+                conn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS oltp.tutor_contact_overrides (
                         user_id BIGINT NOT NULL REFERENCES oltp.users(id) ON DELETE CASCADE,
@@ -719,6 +765,12 @@ class PgSchemaMixin:
                     """
                 )
                 conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_oltp_tutor_reviews_student ON oltp.tutor_reviews(student_user_id)"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_oltp_tutor_reviews_tutor ON oltp.tutor_reviews(tutor_id, created_at DESC)"
+                )
+                conn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS oltp.lesson_disputes (
                         id TEXT PRIMARY KEY,
@@ -737,6 +789,9 @@ class PgSchemaMixin:
                         resolved_at TIMESTAMPTZ
                     )
                     """
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_oltp_lesson_disputes_student ON oltp.lesson_disputes(student_user_id)"
                 )
                 conn.execute(
                     """
@@ -771,6 +826,9 @@ class PgSchemaMixin:
                 )
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_oltp_telegram_link_tokens_expires ON oltp.telegram_link_tokens(expires_at)"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_oltp_telegram_link_tokens_user ON oltp.telegram_link_tokens(user_id)"
                 )
                 conn.execute(
                     """
@@ -835,6 +893,9 @@ class PgSchemaMixin:
                 )
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_oltp_tutor_verifications_user ON oltp.tutor_verifications(user_id, created_at DESC)"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_oltp_tutor_verifications_asset ON oltp.tutor_verifications(asset_id)"
                 )
                 conn.execute(
                     """
@@ -927,6 +988,9 @@ class PgSchemaMixin:
                     "CREATE INDEX IF NOT EXISTS idx_oltp_tutor_applications_status_created ON oltp.tutor_applications(status, created_at DESC)"
                 )
                 conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_oltp_tutor_applications_user ON oltp.tutor_applications(user_id)"
+                )
+                conn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS oltp.rate_limit_hits (
                         id BIGSERIAL PRIMARY KEY,
@@ -994,6 +1058,9 @@ class PgSchemaMixin:
                     "CREATE INDEX IF NOT EXISTS idx_oltp_feedback_tickets_kind_created ON oltp.feedback_tickets(kind, created_at DESC)"
                 )
                 conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_oltp_feedback_tickets_user ON oltp.feedback_tickets(user_id)"
+                )
+                conn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS oltp.feedback_attachments (
                         id TEXT PRIMARY KEY,
@@ -1005,6 +1072,9 @@ class PgSchemaMixin:
                 )
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_oltp_feedback_attachments_ticket ON oltp.feedback_attachments(ticket_id)"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_oltp_feedback_attachments_asset ON oltp.feedback_attachments(asset_id)"
                 )
                 conn.execute(
                     """
@@ -1038,6 +1108,9 @@ class PgSchemaMixin:
                     "CREATE INDEX IF NOT EXISTS idx_oltp_chat_messages_booking ON oltp.chat_messages(booking_id)"
                 )
                 conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_oltp_chat_messages_sender ON oltp.chat_messages(sender_user_id)"
+                )
+                conn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS oltp.chat_message_attachments (
                         id TEXT PRIMARY KEY,
@@ -1049,6 +1122,9 @@ class PgSchemaMixin:
                 )
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_oltp_chat_msg_attachments_message ON oltp.chat_message_attachments(message_id)"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_oltp_chat_msg_attachments_asset ON oltp.chat_message_attachments(asset_id)"
                 )
                 conn.execute(
                     """
@@ -1125,6 +1201,9 @@ class PgSchemaMixin:
                     "CREATE UNIQUE INDEX IF NOT EXISTS idx_oltp_support_messages_feedback_ticket ON oltp.support_messages(feedback_ticket_id) WHERE feedback_ticket_id IS NOT NULL"
                 )
                 conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_oltp_support_messages_sender ON oltp.support_messages(sender_user_id)"
+                )
+                conn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS oltp.support_message_attachments (
                         id TEXT PRIMARY KEY,
@@ -1136,6 +1215,9 @@ class PgSchemaMixin:
                 )
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_oltp_support_msg_attachments_message ON oltp.support_message_attachments(message_id)"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_oltp_support_msg_attachments_asset ON oltp.support_message_attachments(asset_id)"
                 )
                 conn.execute(
                     """

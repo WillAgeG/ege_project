@@ -611,19 +611,23 @@ class _StoreHomeworkUsageMixin:
         steps = max(0, int(raw_steps if raw_steps is not None else (1 if tot > 0 else 0)))
         eff_usd = float(cost_usd or 0.0)
         eff_rub = float(cost_rub or 0.0)
-        if eff_usd <= 0.0 and eff_rub <= 0.0 and tot > 0 and model and steps > 0:
+        if tot > 0 and model and steps > 0:
             try:
-                from .dsh_events import estimate_usage_cost
+                from .dsh_events import _has_price_override, estimate_usage_cost
 
-                eff_usd, eff_rub = estimate_usage_cost(
-                    model,
-                    {
-                        "inputTokens": inp,
-                        "cacheReadTokens": cread,
-                        "cacheWriteTokens": cwrite,
-                        "outputTokens": out,
-                    },
-                )
+                price_overrides = self.get_model_prices_overrides()
+                has_custom_price = _has_price_override(model, price_overrides)
+                if (eff_usd <= 0.0 and eff_rub <= 0.0) or has_custom_price:
+                    eff_usd, eff_rub = estimate_usage_cost(
+                        model,
+                        {
+                            "inputTokens": inp,
+                            "cacheReadTokens": cread,
+                            "cacheWriteTokens": cwrite,
+                            "outputTokens": out,
+                        },
+                        price_overrides=price_overrides,
+                    )
             except Exception:
                 pass
         clean_status = str(status or "ok").strip().lower()[:24] or "ok"
@@ -698,9 +702,17 @@ class _StoreHomeworkUsageMixin:
                    COALESCE(SUM(output_tokens), 0) AS outp,
                    COALESCE(SUM(total_tokens), 0) AS tot,
                    COALESCE(SUM(cost_usd), 0.0) AS cusd,
-                   COALESCE(SUM(cost_rub), 0.0) AS crub
+                   COALESCE(SUM(cost_rub), 0.0) AS crub,
+                   MIN(CASE WHEN COALESCE(total_tokens, 0) > 0
+                              OR COALESCE(input_tokens, 0) > 0
+                              OR COALESCE(output_tokens, 0) > 0
+                              OR COALESCE(cache_read_tokens, 0) > 0
+                              OR COALESCE(cache_write_tokens, 0) > 0
+                            THEN created_at END) AS oldest_tok_at,
+                   MIN(created_at) AS oldest_any_at
             FROM ta_usage_logs
             WHERE owner_id = %s
+              AND NOT (steps = 0 AND COALESCE(status, 'ok') = 'ok')
         """
         params: list[Any] = [str(owner_id or "demo-teacher")]
         if window_hours is not None and window_hours > 0:
@@ -720,8 +732,31 @@ class _StoreHomeworkUsageMixin:
         total_tok = 0
         total_usd = 0.0
         total_rub = 0.0
+        oldest_tok_dt: datetime | None = None
+        oldest_any_dt: datetime | None = None
         by_model: list[dict[str, Any]] = []
         for r in rows:
+            row_oldest_tok_dt: datetime | None = None
+            row_oldest_any_dt: datetime | None = None
+            for cand_raw, is_tok in ((r.get("oldest_tok_at"), True), (r.get("oldest_any_at"), False)):
+                raw_ts = str(cand_raw or "").strip()
+                if not raw_ts:
+                    continue
+                norm_ts = raw_ts[:-1] + "+00:00" if raw_ts.endswith("Z") else raw_ts
+                try:
+                    parsed_dt = datetime.fromisoformat(norm_ts)
+                except ValueError:
+                    continue
+                dt_utc = parsed_dt.replace(tzinfo=timezone.utc) if parsed_dt.tzinfo is None else parsed_dt.astimezone(timezone.utc)
+                if is_tok:
+                    row_oldest_tok_dt = dt_utc
+                    if oldest_tok_dt is None or dt_utc < oldest_tok_dt:
+                        oldest_tok_dt = dt_utc
+                else:
+                    row_oldest_any_dt = dt_utc
+                    if oldest_any_dt is None or dt_utc < oldest_any_dt:
+                        oldest_any_dt = dt_utc
+
             reqs = int(r["reqs"] or 0)
             steps = int(r["steps"] or 0)
             inp = int(r["inp"] or 0)
@@ -732,6 +767,8 @@ class _StoreHomeworkUsageMixin:
             cusd = float(r["cusd"] or 0.0)
             crub = float(r["crub"] or 0.0)
             denom = inp + cread + cwrite
+            has_row_tokens = tot > 0 or (inp + cread + cwrite + outp) > 0
+            row_oldest_dt = row_oldest_tok_dt or (row_oldest_any_dt if has_row_tokens else None)
             by_model.append(
                 {
                     "model": str(r["model"] or ""),
@@ -745,6 +782,7 @@ class _StoreHomeworkUsageMixin:
                     "cacheHitPct": round((cread / denom) * 100.0, 1) if denom > 0 else 0.0,
                     "costUsd": round(cusd, 6),
                     "costRub": round(crub, 4),
+                    "oldestCreatedAt": row_oldest_dt.isoformat() if row_oldest_dt is not None else None,
                 }
             )
             total_reqs += reqs
@@ -758,6 +796,7 @@ class _StoreHomeworkUsageMixin:
             total_rub += crub
 
         tot_denom = total_inp + total_cread + total_cwrite
+        eff_oldest_dt = oldest_tok_dt or oldest_any_dt
         return {
             "requests": total_reqs,
             "steps": total_steps,
@@ -769,6 +808,7 @@ class _StoreHomeworkUsageMixin:
             "cacheHitPct": round((total_cread / tot_denom) * 100.0, 1) if tot_denom > 0 else 0.0,
             "costUsd": round(total_usd, 6),
             "costRub": round(total_rub, 4),
+            "oldestCreatedAt": eff_oldest_dt.isoformat() if eff_oldest_dt is not None else None,
             "byModel": by_model,
         }
 
@@ -977,6 +1017,150 @@ class _StoreHomeworkUsageMixin:
             )
         return self.get_subscription(clean_owner)
 
+    def list_expiring_subscriptions(
+        self,
+        *,
+        now_utc: datetime | None = None,
+        lookahead_hours: int = 72,
+        lookback_hours: int = 24,
+        limit: int = 500,
+    ) -> list[dict[str, Any]]:
+        """Возвращает платные подписки, срок которых истекает в пределах окна уведомлений.
+
+        В отличие от `_serialize_sub_row_or_free`, просроченные записи не сбрасываются
+        в «Бесплатный», чтобы бот мог назвать исходный тариф и стоимость продления.
+        """
+        from .subscriptions import format_rub, get_plan, normalize_plan_id
+
+        if now_utc is None:
+            eff_now = datetime.now(timezone.utc)
+        elif now_utc.tzinfo is None:
+            eff_now = now_utc.replace(tzinfo=timezone.utc)
+        else:
+            eff_now = now_utc.astimezone(timezone.utc)
+
+        ahead_h = max(1, int(lookahead_hours))
+        back_h = max(1, int(lookback_hours))
+        min_dt = eff_now - timedelta(hours=back_h)
+        max_dt = eff_now + timedelta(hours=ahead_h)
+        low_iso = (eff_now - timedelta(hours=back_h + 24)).isoformat()
+        high_iso = (eff_now + timedelta(hours=ahead_h + 24)).isoformat()
+        eff_limit = max(1, min(2000, int(limit or 500)))
+
+        with self.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT owner_id, plan_id, status, provider, price_rub, started_at, expires_at, updated_at
+                FROM ta_subscriptions
+                WHERE plan_id != 'free'
+                  AND expires_at IS NOT NULL
+                  AND expires_at != ''
+                  AND expires_at >= %s
+                  AND expires_at <= %s
+                ORDER BY expires_at ASC
+                LIMIT %s
+                """,
+                (low_iso, high_iso, eff_limit),
+            ).fetchall()
+
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            pid = normalize_plan_id(row["plan_id"])
+            if pid == "free":
+                continue
+            raw_exp = str(row["expires_at"] or "").strip()
+            if not raw_exp:
+                continue
+            norm_exp = raw_exp[:-1] + "+00:00" if raw_exp.endswith("Z") else raw_exp
+            try:
+                exp_dt = datetime.fromisoformat(norm_exp)
+            except ValueError:
+                continue
+            if exp_dt.tzinfo is None:
+                exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+            else:
+                exp_dt = exp_dt.astimezone(timezone.utc)
+            if not (min_dt <= exp_dt <= max_dt):
+                continue
+
+            plan = get_plan(pid)
+            price_rub = int(plan["priceRub"] or 0)
+            out.append(
+                {
+                    "ownerId": str(row["owner_id"]),
+                    "planId": plan["id"],
+                    "planName": plan["name"],
+                    "priceRub": price_rub,
+                    "priceFormatted": format_rub(price_rub),
+                    "status": "expired" if exp_dt <= eff_now else str(row["status"] or "active"),
+                    "provider": str(row["provider"] or "manual"),
+                    "startedAt": str(row["started_at"] or ""),
+                    "expiresAt": raw_exp,
+                }
+            )
+        return out
+
+    def has_subscription_reminder_sent(
+        self,
+        owner_id: str,
+        expires_at: str,
+        kind: str,
+        *,
+        channel: str = "telegram",
+    ) -> bool:
+        clean_owner = str(owner_id or "").strip()
+        clean_exp = str(expires_at or "").strip()
+        clean_kind = str(kind or "").strip()
+        clean_chan = str(channel or "telegram").strip() or "telegram"
+        if not clean_owner or not clean_exp or not clean_kind:
+            return False
+        with self.connection() as conn:
+            row = conn.execute(
+                """
+                SELECT 1
+                FROM ta_subscription_reminders_sent
+                WHERE owner_id = %s AND expires_at = %s AND kind = %s AND channel = %s
+                """,
+                (clean_owner, clean_exp, clean_kind, clean_chan),
+            ).fetchone()
+            return row is not None
+
+    def mark_subscription_reminder_sent(
+        self,
+        owner_id: str,
+        expires_at: str,
+        kind: str,
+        *,
+        channel: str = "telegram",
+        chat_id: str = "",
+        plan_id: str = "",
+    ) -> None:
+        clean_owner = str(owner_id or "").strip()
+        clean_exp = str(expires_at or "").strip()
+        clean_kind = str(kind or "").strip()
+        clean_chan = str(channel or "telegram").strip() or "telegram"
+        if not clean_owner or not clean_exp or not clean_kind:
+            return
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO ta_subscription_reminders_sent (
+                    owner_id, expires_at, kind, channel, chat_id, plan_id, sent_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (owner_id, expires_at, kind, channel) DO NOTHING
+                """,
+                (
+                    clean_owner,
+                    clean_exp,
+                    clean_kind,
+                    clean_chan,
+                    str(chat_id or "").strip(),
+                    str(plan_id or "").strip(),
+                    now_iso,
+                ),
+            )
+
     @staticmethod
     def _serialize_subscription_order(row: Any) -> dict[str, Any]:
         return {
@@ -1066,6 +1250,28 @@ class _StoreHomeworkUsageMixin:
                 (pid,),
             ).fetchone()
         return self._serialize_subscription_order(row) if row else None
+
+    def list_pending_subscription_orders(
+        self,
+        *,
+        status: str = "pending",
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        lim = max(1, min(int(limit), 500))
+        clean_st = str(status or "pending").strip().lower() or "pending"
+        with self.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM ta_subscription_orders
+                WHERE status = %s
+                  AND provider_payment_id IS NOT NULL
+                  AND provider_payment_id != ''
+                ORDER BY created_at ASC, order_id ASC
+                LIMIT %s
+                """,
+                (clean_st, lim),
+            ).fetchall()
+        return [self._serialize_subscription_order(r) for r in rows]
 
     def complete_subscription_order_succeeded(
         self,
@@ -1293,6 +1499,7 @@ class _StoreHomeworkUsageMixin:
                 SELECT phone_digits, phone_display, plan_id, duration_days, note, status, created_at
                 FROM ta_phone_subscriptions
                 WHERE phone_digits = %s
+                FOR UPDATE
                 """,
                 (digits,),
             ).fetchone()
@@ -1472,6 +1679,7 @@ class _StoreHomeworkUsageMixin:
         cache_read_weight: float | None = None,
         updated_by: str = "admin",
     ) -> dict[str, Any]:
+        import math
         from .subscriptions import SUBSCRIPTION_PLANS, get_plan
 
         clean_plan = str(plan_id or "").strip().lower()
@@ -1479,20 +1687,18 @@ class _StoreHomeworkUsageMixin:
             raise ValueError("Допустимые тарифы: free, start, pro, ultra.")
         cur = get_plan(clean_plan, overrides=self.get_plan_limits_overrides())
         has5 = bool(has_5h_limit) if has_5h_limit is not None else bool(cur.get("has5hLimit", True))
-        raw_tok5 = limit_5h_tokens if limit_5h_tokens is not None else cur.get("limit5hTokens", 0)
-        raw_tok7 = limit_7d_tokens if limit_7d_tokens is not None else cur.get("limit7dTokens", 0)
         raw_rub5 = limit_5h_rub if limit_5h_rub is not None else cur.get("limit5hRub", 0.0)
         raw_rub7 = limit_7d_rub if limit_7d_rub is not None else cur.get("limit7dRub", 0.0)
-        raw_crw = (
-            cache_read_weight
-            if cache_read_weight is not None
-            else (cur.get("cacheReadWeight") if cur.get("cacheReadWeight") is not None else 0.10)
-        )
-        tok5 = max(0, min(5_000_000_000, int(raw_tok5 or 0)))
-        tok7 = max(0, min(50_000_000_000, int(raw_tok7 or 0)))
-        rub5 = round(max(0.0, min(1_000_000.0, float(raw_rub5 or 0.0))), 2)
-        rub7 = round(max(0.0, min(10_000_000.0, float(raw_rub7 or 0.0))), 2)
-        crw = round(max(0.0, min(1.0, float(raw_crw))), 4)
+        del limit_5h_tokens, limit_7d_tokens, cache_read_weight
+        val_rub5 = float(raw_rub5 or 0.0)
+        val_rub7 = float(raw_rub7 or 0.0)
+        if not (math.isfinite(val_rub5) and math.isfinite(val_rub7)):
+            raise ValueError("Лимит бюджета должен быть конечным числом.")
+        tok5 = 0
+        tok7 = 0
+        rub5 = round(max(0.0, min(1_000_000.0, val_rub5)), 2)
+        rub7 = round(max(0.0, min(10_000_000.0, val_rub7)), 2)
+        crw = 0.10
         clean_actor = str(updated_by or "admin").strip()[:64] or "admin"
         now_iso = datetime.now(timezone.utc).isoformat()
 
@@ -1530,3 +1736,171 @@ class _StoreHomeworkUsageMixin:
                     raise ValueError("Допустимые тарифы: free, start, pro, ultra.")
                 conn.execute("DELETE FROM ta_plan_limits WHERE plan_id = %s", (clean,))
         return self.list_plan_limits()
+
+    def get_model_prices_overrides(self) -> dict[str, dict[str, Any]]:
+        """Возвращает сохранённые админом цены моделей (₽ за 1M) из PostgreSQL."""
+        from .dsh_events import normalize_model_price_id
+
+        with self.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT model_id, input_rub, cache_read_rub, output_rub, updated_by, updated_at
+                FROM ta_model_prices
+                """
+            ).fetchall()
+        out: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            mid = normalize_model_price_id(r.get("model_id"))
+            if not mid:
+                continue
+            out[mid] = {
+                "inputRub": max(0.0, min(100_000.0, float(r.get("input_rub") or 0.0))),
+                "cacheReadRub": max(0.0, min(100_000.0, float(r.get("cache_read_rub") or 0.0))),
+                "outputRub": max(0.0, min(500_000.0, float(r.get("output_rub") or 0.0))),
+                "updatedBy": str(r.get("updated_by") or ""),
+                "updatedAt": str(r.get("updated_at") or ""),
+            }
+        return out
+
+    def list_model_prices(
+        self,
+        *,
+        extra_models: list[dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
+        from .subscriptions import list_model_prices_config
+
+        return list_model_prices_config(
+            self.get_model_prices_overrides(),
+            extra_models=extra_models,
+        )
+
+    def _sync_usage_logs_for_model(
+        self,
+        conn: Any,
+        canonical_model_id: str,
+        in_r: float,
+        cr_r: float,
+        out_r: float,
+        usd_rub: float,
+    ) -> None:
+        from .dsh_events import _MODEL_PRICE_ALIASES, DEFAULT_USD_RUB_RATE
+
+        clean_mid = str(canonical_model_id or "").strip().lower()
+        if not clean_mid:
+            return
+        aliases = [clean_mid] + [a for a, t in _MODEL_PRICE_ALIASES.items() if t == clean_mid]
+        placeholders = ", ".join(["%s"] * len(aliases))
+        if clean_mid == "gigachat3":
+            model_where = f"(LOWER(model) IN ({placeholders}) OR LOWER(model) LIKE %s OR LOWER(model) LIKE %s)"
+            model_params: tuple[Any, ...] = (*aliases, "gigachat%", "ai-sage/gigachat%")
+        else:
+            model_where = f"LOWER(model) IN ({placeholders})"
+            model_params = tuple(aliases)
+        safe_rate = float(usd_rub) if float(usd_rub or 0.0) > 0.0 else DEFAULT_USD_RUB_RATE
+        conn.execute(
+            f"""
+            UPDATE ta_usage_logs
+            SET cost_rub = ROUND(
+                    ((((COALESCE(input_tokens, 0) + COALESCE(cache_write_tokens, 0)) * %s)
+                      + (COALESCE(cache_read_tokens, 0) * %s)
+                      + (COALESCE(output_tokens, 0) * %s)) / 1000000.0)::numeric,
+                    4
+                )::double precision,
+                cost_usd = ROUND(
+                    (((((COALESCE(input_tokens, 0) + COALESCE(cache_write_tokens, 0)) * %s)
+                       + (COALESCE(cache_read_tokens, 0) * %s)
+                       + (COALESCE(output_tokens, 0) * %s)) / 1000000.0) / %s)::numeric,
+                    6
+                )::double precision
+            WHERE {model_where}
+              AND steps > 0
+              AND (
+                  COALESCE(input_tokens, 0)
+                  + COALESCE(cache_read_tokens, 0)
+                  + COALESCE(cache_write_tokens, 0)
+                  + COALESCE(output_tokens, 0)
+              ) > 0
+            """,
+            (float(in_r), float(cr_r), float(out_r), float(in_r), float(cr_r), float(out_r), safe_rate, *model_params),
+        )
+
+    def upsert_model_price(
+        self,
+        model_id: str,
+        *,
+        input_rub: float,
+        cache_read_rub: float,
+        output_rub: float,
+        updated_by: str = "admin",
+    ) -> dict[str, Any]:
+        import math
+        from .dsh_events import get_usd_rub_rate, normalize_model_price_id
+
+        clean_id = normalize_model_price_id(model_id)
+        if not clean_id or len(clean_id) > 96:
+            raise ValueError("Укажите корректный идентификатор модели.")
+        in_r = float(input_rub)
+        cr_r = float(cache_read_rub)
+        out_r = float(output_rub)
+        if not (math.isfinite(in_r) and 0.0 <= in_r <= 100_000.0):
+            raise ValueError("Цена входа должна быть от 0 до 100 000 ₽.")
+        if not (math.isfinite(cr_r) and 0.0 <= cr_r <= 100_000.0):
+            raise ValueError("Цена чтения кэша должна быть от 0 до 100 000 ₽.")
+        if not (math.isfinite(out_r) and 0.0 <= out_r <= 500_000.0):
+            raise ValueError("Цена выхода должна быть от 0 до 500 000 ₽.")
+        eff_in = round(in_r, 4)
+        eff_cr = round(cr_r, 4)
+        eff_out = round(out_r, 4)
+        clean_actor = str(updated_by or "admin").strip()[:64] or "admin"
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO ta_model_prices (
+                    model_id, input_rub, cache_read_rub, output_rub, updated_by, updated_at
+                ) VALUES (%s, %s, %s, %s, %s, %s)
+                ON CONFLICT (model_id) DO UPDATE SET
+                    input_rub = EXCLUDED.input_rub,
+                    cache_read_rub = EXCLUDED.cache_read_rub,
+                    output_rub = EXCLUDED.output_rub,
+                    updated_by = EXCLUDED.updated_by,
+                    updated_at = EXCLUDED.updated_at
+                """,
+                (clean_id, eff_in, eff_cr, eff_out, clean_actor, now_iso),
+            )
+            self._sync_usage_logs_for_model(
+                conn,
+                clean_id,
+                eff_in,
+                eff_cr,
+                eff_out,
+                get_usd_rub_rate(),
+            )
+        items = self.list_model_prices()
+        return next(it for it in items if it["modelId"] == clean_id)
+
+    def reset_model_price(self, model_id: str | None = None) -> list[dict[str, Any]]:
+        from .dsh_events import get_model_price_rub, get_usd_rub_rate, normalize_model_price_id
+
+        clean = str(model_id or "").strip().lower()
+        usd_rub = get_usd_rub_rate()
+        with self.transaction() as conn:
+            if not clean or clean == "all":
+                rows = conn.execute("SELECT model_id FROM ta_model_prices").fetchall()
+                affected: list[str] = []
+                for r in rows:
+                    mid = normalize_model_price_id(r.get("model_id"))
+                    if mid and mid not in affected:
+                        affected.append(mid)
+                conn.execute("DELETE FROM ta_model_prices")
+                for mid in affected:
+                    def_in, def_cr, def_out = get_model_price_rub(mid)
+                    self._sync_usage_logs_for_model(conn, mid, def_in, def_cr, def_out, usd_rub)
+            else:
+                canon = normalize_model_price_id(clean)
+                if not canon:
+                    raise ValueError("Укажите корректный идентификатор модели.")
+                conn.execute("DELETE FROM ta_model_prices WHERE model_id = %s", (canon,))
+                def_in, def_cr, def_out = get_model_price_rub(canon)
+                self._sync_usage_logs_for_model(conn, canon, def_in, def_cr, def_out, usd_rub)
+        return self.list_model_prices()

@@ -127,6 +127,33 @@
     return `${diffDays} дн. назад`;
   }
 
+  function formatQuotaResetEta(isoStr, fallbackSec, nowMs) {
+    const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+    let diffSec = null;
+    let hasValidIso = false;
+    const raw = String(isoStr || "").trim();
+    if (raw) {
+      const ts = Date.parse(raw);
+      if (Number.isFinite(ts)) {
+        hasValidIso = true;
+        diffSec = Math.floor((ts - now) / 1000);
+      }
+    }
+    if (diffSec == null && fallbackSec != null && Number.isFinite(Number(fallbackSec))) {
+      diffSec = Math.floor(Number(fallbackSec));
+    }
+    if (diffSec == null) return "";
+    if (diffSec <= 0) return hasValidIso ? "обновляется…" : "";
+    const totalMin = Math.max(1, Math.ceil(diffSec / 60));
+    const days = Math.floor(totalMin / (24 * 60));
+    const remMin = totalMin % (24 * 60);
+    const hours = Math.floor(remMin / 60);
+    const mins = remMin % 60;
+    if (days > 0) return hours > 0 ? `обновится через ${days} д ${hours} ч` : `обновится через ${days} д`;
+    if (hours > 0) return mins > 0 ? `обновится через ${hours} ч ${mins} мин` : `обновится через ${hours} ч`;
+    return `обновится через ${mins} мин`;
+  }
+
   let _relTimeTimerId = null;
   function ensureRelativeTimeTicker() {
     if (_relTimeTimerId) return;
@@ -137,6 +164,13 @@
         const node = nodes[i];
         const iso = node.getAttribute("data-ta-rel-ts");
         const txt = formatRelativeMsgTime(iso);
+        if (txt && node.textContent !== txt) node.textContent = txt;
+      }
+      const resetNodes = document.querySelectorAll("[data-ta-reset-at]");
+      for (let i = 0; i < resetNodes.length; i += 1) {
+        const node = resetNodes[i];
+        const iso = node.getAttribute("data-ta-reset-at");
+        const txt = formatQuotaResetEta(iso);
         if (txt && node.textContent !== txt) node.textContent = txt;
       }
     }, 30000);
@@ -384,14 +418,6 @@
 
   function formatTokenCount(n) {
     return String(Math.max(0, Math.round(Number(n) || 0))).replace(/\B(?=(\d{3})+(?!\d))/g, " ");
-  }
-
-  function formatCompactTokens(n) {
-    const v = Math.max(0, Math.round(Number(n) || 0));
-    if (v >= 1e9) return (v / 1e9).toFixed(2).replace(/\.?0+$/, "") + "B";
-    if (v >= 1e6) return (v / 1e6).toFixed(2).replace(/\.?0+$/, "") + "M";
-    if (v >= 1e3) return (v / 1e3).toFixed(1).replace(/\.0$/, "") + "K";
-    return formatTokenCount(v);
   }
 
   function fetchUsageSnapshot() {
@@ -660,7 +686,7 @@
       const p = Math.max(0, Math.min(100, Number(pct) || 0));
       const circ = 43.98;
       const offset = (circ * (1 - p / 100)).toFixed(2);
-      const cls = tone === "api" ? "ta-ring-api" : "ta-ring-ok";
+      const cls = tone === "api" ? "ta-ring-api" : (tone === "warn" ? "ta-ring-warn" : "ta-ring-ok");
       return `<svg class="ta-usage-ring ${cls}" viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><circle class="ta-ring-track" cx="10" cy="10" r="7"/><circle class="ta-ring-fill" cx="10" cy="10" r="7" stroke-dasharray="${circ}" stroke-dashoffset="${offset}"/></svg>`;
     };
 
@@ -674,6 +700,7 @@
     const standBar = "";
 
     const isWorkMode = activeSessionMode() === "work";
+    const isAiMode = Boolean(TA.isAiWorkspaceMode && TA.isAiWorkspaceMode());
     const activeMsgs = getActiveMessages();
     const sessionsList = isWorkMode ? (state.data.workSessions || []) : (state.data.chatSessions || []);
     const activeSessId = isWorkMode ? state.activeWorkSessionId : state.activeChatSessionId;
@@ -1068,7 +1095,7 @@
             }
             return "";
           }).join("");
-          const taskAskHTML = (m.taskPrompt && Array.isArray(m.taskPrompt.groups))
+          const taskAskHTML = (!isAiMode && m.taskPrompt && Array.isArray(m.taskPrompt.groups))
             ? `<div class="ta-task-choices">
                 ${m.taskPrompt.groups.map((grp) => `
                   <button type="button" class="btn soft sm" data-a="ta-task-create" data-kind="practice" data-group="${esc(grp)}" data-topic="${esc(m.taskPrompt.topic || "")}">Задание · ${esc(grp)}</button>
@@ -1077,7 +1104,7 @@
                 <button type="button" class="btn ghost sm ta-task-full" data-a="ta-task-create" data-kind="course" data-group="" data-topic="${esc(m.taskPrompt.topic || "")}">Дополнить ваш курс</button>
               </div>`
             : "";
-          const goCourseHTML = m.canGoCourses
+          const goCourseHTML = (!isAiMode && m.canGoCourses)
             ? `<div class="ta-msg-actions"><button type="button" class="btn sm" data-a="go" data-v="tutor-courses">Перейти в курс</button></div>`
             : "";
           const retryHTML = m.canRetryLocal
@@ -1195,14 +1222,10 @@
       const pct7d = qData && qData.remaining7dPct != null ? Number(qData.remaining7dPct) : 100;
       const pct5h = qData && qData.remaining5hPct != null ? Number(qData.remaining5hPct) : 100;
       const has5h = !(qData && qData.has5hLimit === false);
-      const sub5h = !has5h
-        ? "Без ограничений"
-        : (qData && Number(qData.limit5hTokens) > 0
-          ? `${formatTokenCount(Number(qData.used5hTokens) || 0)} / ${formatTokenCount(Number(qData.limit5hTokens) || 0)} ток.`
-          : "5-часовое окно");
-      const sub7d = (qData && Number(qData.limit7dTokens) > 0)
-        ? `${formatTokenCount(Number(qData.used7dTokens) || 0)} / ${formatTokenCount(Number(qData.limit7dTokens) || 0)} ток.`
-        : "Недельное окно";
+      const sub5h = !has5h ? "Без ограничений" : "5-часовое окно";
+      const sub7d = "Недельное окно";
+      const resetEta5h = (has5h && qData) ? formatQuotaResetEta(qData.resetAt5h, qData.resetIn5hSec) : "";
+      const resetEta7d = qData ? formatQuotaResetEta(qData.resetAt7d, qData.resetIn7dSec) : "";
       const ctxInfo = (state.usage && state.usage.context) || null;
       const ctxWin = Number((activeModelObj && activeModelObj.contextWindow) || (ctxInfo && ctxInfo.contextWindow) || 128000);
       let ctxUsed = (ctxInfo && ctxInfo.usedTokens != null && activeSessId) ? (Number(ctxInfo.usedTokens) || 0) : 0;
@@ -1224,15 +1247,17 @@
           <div class="ta-usage-copy">
             <span class="ta-usage-label">Лимит 5ч</span>
             <span class="ta-usage-sub ta-num">${esc(sub5h)}</span>
+            ${resetEta5h ? `<span class="ta-usage-reset${pct5h === 0 ? " is-exceeded" : ""} ta-num"${qData && qData.resetAt5h ? ` data-ta-reset-at="${esc(qData.resetAt5h)}"` : ""}>${esc(resetEta5h)}</span>` : ""}
           </div>
-          <div class="ta-usage-meter">${has5h ? `<span class="ta-usage-val ta-num">${pct5h}%</span>${usageRingSvg(pct5h, "ok")}` : `<span class="ta-pill is-ok">Без лимита</span>`}</div>
+          <div class="ta-usage-meter">${has5h ? `<span class="ta-usage-val ta-num">${pct5h}%</span>${usageRingSvg(pct5h, pct5h === 0 ? "warn" : "ok")}` : `<span class="ta-pill is-ok">Без лимита</span>`}</div>
         </div>
         <div class="ta-usage-row">
           <div class="ta-usage-copy">
             <span class="ta-usage-label">Недельный лимит</span>
             <span class="ta-usage-sub ta-num">${esc(sub7d)}</span>
+            ${resetEta7d ? `<span class="ta-usage-reset${pct7d === 0 ? " is-exceeded" : ""} ta-num"${qData && qData.resetAt7d ? ` data-ta-reset-at="${esc(qData.resetAt7d)}"` : ""}>${esc(resetEta7d)}</span>` : ""}
           </div>
-          <div class="ta-usage-meter"><span class="ta-usage-val ta-num">${pct7d}%</span>${usageRingSvg(pct7d, "ok")}</div>
+          <div class="ta-usage-meter"><span class="ta-usage-val ta-num">${pct7d}%</span>${usageRingSvg(pct7d, pct7d === 0 ? "warn" : "ok")}</div>
         </div>
         <div class="ta-usage-row">
           <div class="ta-usage-copy">
@@ -1241,6 +1266,7 @@
           </div>
           <div class="ta-usage-meter"><span class="ta-usage-val ta-num">${ctxPct}%</span>${usageRingSvg(ctxPct, "api")}</div>
         </div>
+        ${(qData && qData.exceeded) ? `<div class="ta-usage-upgrade-row"><button type="button" class="ta-usage-upgrade-btn" data-a="ta-sub-open">Повысить тариф</button></div>` : ""}
       </div>`;
     } else if (state.modelMenuOpen) {
       popoverBodyHTML = `<div class="ta-pop-view${slideCls}" id="ta-model-list-view">
@@ -1254,11 +1280,18 @@
               ? state.thinkingEffort
               : (m.id === "orchestrator" ? `Gemini 4 Neon ${state.thinkingEffort}` : m.sub);
             const dotCls = m.tone ? `is-${m.tone}` : `is-${m.id}`;
-            const extraBadge = (m.badge && m.badge !== "По умолчанию") ? m.badge : "";
+            const isRecommended = m.id === "claude-opus-5-5" || m.badge === "Рекомендуем";
+            const extraBadge = isRecommended
+              ? "Рекомендуем"
+              : ((m.badge && m.badge !== "По умолчанию") ? m.badge : "");
+            const badgeCls = extraBadge === "Бесплатно" ? " is-free" : (isRecommended ? " is-rec" : "");
+            const badgeHTML = extraBadge
+              ? `<span class="ta-model-badge${badgeCls}">${esc(extraBadge)}</span>`
+              : "";
             const rightSlot = isLocked
-              ? `<span class="ta-model-lock-pill">${lockSvg}<span>${esc(m.requiredPlanLabel || "Подписка")}</span></span>`
-              : `${extraBadge ? `<span class="ta-model-badge${extraBadge === "Бесплатно" ? " is-free" : ""}">${esc(extraBadge)}</span>` : ""}${isSel ? checkSvg : ""}${m.hasThinking ? chevRightSvg : ""}`;
-            return `<button type="button" class="ta-model-opt${isSel ? " is-active" : ""}${isLocked ? " is-locked" : ""}" data-a="ta-model-pick" data-model="${esc(m.id)}"${isLocked ? ` data-locked="1" data-req-plan="${esc(m.requiredPlan || "start")}"` : ""}>
+              ? `${isRecommended ? badgeHTML : ""}<span class="ta-model-lock-pill">${lockSvg}<span>${esc(m.requiredPlanLabel || "Подписка")}</span></span>`
+              : `${badgeHTML}${isSel ? `<span class="ta-model-check" aria-hidden="true">${checkSvg}</span>` : ""}${m.hasThinking ? `<span class="ta-model-chev" aria-hidden="true">${chevRightSvg}</span>` : ""}`;
+            return `<button type="button" class="ta-model-opt${isSel ? " is-active" : ""}${isRecommended ? " is-recommended" : ""}${isLocked ? " is-locked" : ""}" data-a="ta-model-pick" data-model="${esc(m.id)}"${isLocked ? ` data-locked="1" data-req-plan="${esc(m.requiredPlan || "start")}"` : ""}>
               <span class="ta-model-opt-main">
                 <span class="ta-model-dot ${esc(dotCls)}" aria-hidden="true"></span>
                 <b>${esc(m.name)}</b>
@@ -1273,14 +1306,18 @@
           ${(() => {
             const subDateStr = activePlanId !== "free" ? formatSubExpiresDate(activeSub && activeSub.expiresAt) : "";
             const subExpiring = activePlanId !== "free" && isSubExpiringSoon(activeSub);
-            const subTitle = activePlanId === "free" ? "Купить подписку" : `Подписка · ${esc(activePlanName)}`;
-            const subMeta = activePlanId === "free"
+            const isPaidSub = activePlanId !== "free";
+            const subTitle = isPaidSub ? `Подписка · ${esc(activePlanName)}` : "Купить подписку";
+            const subMeta = !isPaidSub
               ? "Claude, DeepSeek, GPT и Gemini"
               : (subExpiring
                   ? `Остался 1 день · до ${esc(subDateStr)}`
-                  : (subDateStr ? `до ${esc(subDateStr)}` : "Активна"));
-            const subPill = activePlanId === "free" ? "от 490 ₽" : (subExpiring ? "Продлить" : "Тарифы");
-            return `<button type="button" class="ta-model-buy-btn${activePlanId !== "free" ? " is-manage" : ""}${subExpiring ? " is-expiring" : ""}" data-a="ta-sub-open">
+                  : (subDateStr ? `Активна до ${esc(subDateStr)}` : "Активна"));
+            const subPill = !isPaidSub ? "от 490 ₽" : (subExpiring ? "Продлить" : "Тарифы");
+            const rightSubHTML = (!isPaidSub || subExpiring)
+              ? `<span class="ta-model-buy-price">${subPill}</span>`
+              : `<span class="ta-model-sub-act"><span>${subPill}</span><span class="ta-model-chev" aria-hidden="true">${chevRightSvg}</span></span>`;
+            return `<button type="button" class="ta-model-buy-btn${isPaidSub ? " is-manage" : ""}${subExpiring ? " is-expiring" : ""}" data-a="ta-sub-open">
               <span class="ta-model-sub-main">
                 <span class="ta-model-sub-ico" aria-hidden="true">${sparkSvg}</span>
                 <span class="ta-model-sub-copy">
@@ -1288,12 +1325,15 @@
                   <span class="ta-model-sub-meta">${subMeta}</span>
                 </span>
               </span>
-              <span class="ta-model-buy-price">${subPill}</span>
+              ${rightSubHTML}
             </button>`;
           })()}
           <button type="button" class="ta-model-usage-btn" data-a="ta-usage-toggle">
-            <span class="ta-model-opt-main">${usageSvg}<span>Квота</span></span>
-            <span class="ta-model-opt-right">${chevRightSvg}</span>
+            <span class="ta-model-opt-main">
+              <span class="ta-model-usage-ico" aria-hidden="true">${usageSvg}</span>
+              <span class="ta-model-usage-title">Квота</span>
+            </span>
+            <span class="ta-model-opt-right"><span class="ta-model-chev" aria-hidden="true">${chevRightSvg}</span></span>
           </button>
         </div>
       </div>`;
@@ -1311,14 +1351,14 @@
       ? state.workTools
       : { subagent: true, subagentFork: true, agentTeam: true, workflow: true, skills: true, web: true, askUser: true };
     const workToolRows = [
-      { id: "subagent", name: "Субагенты", desc: "Параллельная проверка пачки работ" },
+      { id: "subagent", name: "Субагенты", desc: isAiMode ? "Параллельная обработка нескольких задач" : "Параллельная проверка пачки работ" },
       { id: "subagentFork", name: "Форк субагента", desc: "Ответвление с копией истории чата" },
       { id: "agentTeam", name: "Команда агентов", desc: "Общая доска задач для команды" },
       { id: "workflow", name: "Пайплайны", desc: "Декларативные многошаговые сценарии" },
-      { id: "skills", name: "Навыки SKILL.md", desc: "Динамические методические навыки" },
+      { id: "skills", name: "Навыки SKILL.md", desc: isAiMode ? "Динамические навыки агента" : "Динамические методические навыки" },
       { id: "web", name: "Веб-источники", desc: "Поиск и загрузка материалов в сети" },
       { id: "askUser", name: "Карточки уточнения", desc: "Нативные вопросы перед действием" },
-      { id: "mcpResources", name: "Ресурсы MCP", desc: "Чтение живых курсов, черновиков и проектов (vektor://)" }
+      { id: "mcpResources", name: "Ресурсы MCP", desc: isAiMode ? "Чтение файлов и проектов рабочей среды" : "Чтение живых курсов, черновиков и проектов (vektor://)" }
     ];
     const permPopoverHTML = (state.mainMode === "work" && state.permMenuOpen)
       ? `<div class="ta-perm-popover${permEnterCls}" id="ta-perm-popover" role="dialog" aria-label="Разрешения">
@@ -1404,18 +1444,39 @@
     const micTitle = state.listening ? "Остановить запись (Ctrl+M)" : "Голосовой ввод (GigaASR)";
     const sendTipHTML = state.listening ? `<span class="ta-btn-tip is-right" role="tooltip">Остановить и отправить</span>` : "";
 
-    const limitsBannerHTML = (!state.limitsNoticeDismissed && !state.modelMenuOpen && activePlanId === "free")
-      ? `<div class="ta-limits-bar" id="ta-limits-banner" role="status">
-          <div class="ta-limits-bar-main">
-            <span class="ta-limits-notice-ico" aria-hidden="true">${boltSvg}</span>
-            <span class="ta-limits-bar-text"><b>Расширенные квоты «Вектор ИИ»</b> · доступ в РФ · СБП и карты РФ</span>
-          </div>
-          <div class="ta-limits-bar-acts">
-            <button type="button" class="ta-limits-cta-btn" data-a="ta-sub-open">Купить подписку</button>
-            <button type="button" class="ta-limits-close" data-a="ta-dismiss-limits-notice" title="Закрыть уведомление" aria-label="Закрыть уведомление">${closeMiniSvg}</button>
-          </div>
-        </div>`
-      : "";
+    const liveQuota = (state.usage && state.usage.quota) || (activeSub && activeSub.quota) || null;
+    const limitsBannerHTML = (liveQuota && liveQuota.exceeded)
+      ? (() => {
+          const exWin = liveQuota.exceededWindow === "5h" ? "5h" : "7d";
+          const exResetIso = exWin === "5h"
+            ? (liveQuota.resetAt5h || liveQuota.resetAt)
+            : (liveQuota.resetAt7d || liveQuota.resetAt);
+          const exResetSec = exWin === "5h"
+            ? (liveQuota.resetIn5hSec != null ? liveQuota.resetIn5hSec : liveQuota.resetInSec)
+            : (liveQuota.resetIn7dSec != null ? liveQuota.resetIn7dSec : liveQuota.resetInSec);
+          const exEta = formatQuotaResetEta(exResetIso, exResetSec);
+          return `<div class="ta-limits-bar is-quota-exceeded" id="ta-quota-exceeded-banner" role="alert">
+            <div class="ta-limits-bar-main">
+              <span class="ta-limits-notice-ico" aria-hidden="true">${boltSvg}</span>
+              <span class="ta-limits-bar-text"><b>Исчерпан ${exWin === "5h" ? "5-часовой" : "недельный"} лимит</b>${exEta ? ` · <span class="ta-num"${exResetIso ? ` data-ta-reset-at="${esc(exResetIso)}"` : ""}>${esc(exEta)}</span>` : ""}</span>
+            </div>
+            <div class="ta-limits-bar-acts">
+              <button type="button" class="ta-limits-cta-btn" data-a="ta-sub-open">Повысить тариф</button>
+            </div>
+          </div>`;
+        })()
+      : ((!state.limitsNoticeDismissed && !state.modelMenuOpen && activePlanId === "free")
+        ? `<div class="ta-limits-bar" id="ta-limits-banner" role="status">
+            <div class="ta-limits-bar-main">
+              <span class="ta-limits-notice-ico" aria-hidden="true">${boltSvg}</span>
+              <span class="ta-limits-bar-text"><b>Расширенные квоты «Вектор ИИ»</b> · доступ в РФ · СБП и карты РФ</span>
+            </div>
+            <div class="ta-limits-bar-acts">
+              <button type="button" class="ta-limits-cta-btn" data-a="ta-sub-open">Купить подписку</button>
+              <button type="button" class="ta-limits-close" data-a="ta-dismiss-limits-notice" title="Закрыть уведомление" aria-label="Закрыть уведомление">${closeMiniSvg}</button>
+            </div>
+          </div>`
+        : "");
 
     const activeProjectObj = isWorkMode && state.activeProjectId
       ? (state.data.workProjects || []).find((p) => p.id === state.activeProjectId) || null
@@ -1425,9 +1486,10 @@
       : null;
     const activeProjCourseTitle = activeProjCourse ? activeProjCourse.title : (activeProjectObj && activeProjectObj.courseId ? activeProjectObj.courseId : "");
     const isNewWorkChat = isWorkMode && !activeSessId && activeMsgs.length === 0 && !activeStreamMsg;
-    const effEnvMode = isWorkMode
-      ? ((activeProjectObj && activeProjectObj.sourceMode) || state.workEnvMode || "courses")
-      : "courses";
+    const rawEnvMode = isWorkMode
+      ? ((activeProjectObj && activeProjectObj.sourceMode) || state.workEnvMode || (isAiMode ? "remote" : "courses"))
+      : (isAiMode ? "remote" : "courses");
+    const effEnvMode = (isAiMode && rawEnvMode === "courses") ? "remote" : rawEnvMode;
     const envMeta = envIconAndLabel(effEnvMode);
     const projFileNames = (activeProjectObj && Array.isArray(activeProjectObj.files))
       ? activeProjectObj.files.map((f) => f && f.name).filter(Boolean)
@@ -1442,7 +1504,7 @@
 
     const ctxEnvPopoverHTML = (isNewWorkChat && state.ctxEnvMenuOpen)
       ? `<div class="ta-ctx-popover is-env" id="ta-ctx-env-popover" role="menu" aria-label="Среда работы">
-          ${["courses", "remote"].map((mKey) => {
+          ${(isAiMode ? ["remote"] : ["courses", "remote"]).map((mKey) => {
             const meta = envIconAndLabel(mKey);
             const isSel = effEnvMode === mKey;
             return `<button type="button" class="ta-ctx-env-opt${isSel ? " is-active" : ""}" role="menuitemradio" aria-checked="${isSel}" data-a="ta-ctx-env-pick" data-mode="${mKey}">
@@ -1494,7 +1556,7 @@
             ${ctxProjPopoverHTML}
             <button type="button" class="ta-ctx-pill${state.ctxProjMenuOpen ? " is-open" : ""}" id="ta-ctx-proj-btn" data-a="ta-ctx-proj-toggle" aria-expanded="${state.ctxProjMenuOpen}">${activeProjectObj ? `<span class="ta-proj-folder-ico is-${esc(activeProjectObj.color || "blue")}">${railSvgs.folder}</span>` : railSvgs.folderOff}<span>${esc(activeProjectObj ? activeProjectObj.title : "Без проекта")}</span>${chevDownSvg}</button>
           </span>
-          ${(activeProjCourseTitle && effEnvMode === "courses") ? `<span class="ta-ctx-meta-chip" title="Привязанный курс">${railSvgs.book}<span>${esc(activeProjCourseTitle)}</span></span>` : ""}
+          ${(!isAiMode && activeProjCourseTitle && effEnvMode === "courses") ? `<span class="ta-ctx-meta-chip" title="Привязанный курс">${railSvgs.book}<span>${esc(activeProjCourseTitle)}</span></span>` : ""}
           ${allCtxFiles.length ? `<span class="ta-ctx-anchor ta-ctx-files-anchor">${ctxFilesPopoverHTML}<button type="button" class="ta-ctx-meta-chip is-btn" data-a="ta-ctx-files-toggle" aria-expanded="${state.ctxFilesMenuOpen}" title="${esc(allCtxFiles.join(", "))}">${railSvgs.file}<span>${allCtxFiles.length} ${ruPlur(allCtxFiles.length, "файл", "файла", "файлов")}</span></button></span>` : ""}
         </div>`
       : "";
@@ -1598,9 +1660,6 @@
         badge: "1× лимиты",
         popular: false,
         has5hLimit: true,
-        limit5hTokens: 800000,
-        limit7dTokens: 3000000,
-        cacheReadWeight: 0.1,
         tagline: "Для повседневных учебных и рабочих задач с 11 моделями",
         features: [
           "Работает в РФ напрямую из браузера",
@@ -1617,9 +1676,6 @@
         badge: "Популярный · 5×",
         popular: true,
         has5hLimit: true,
-        limit5hTokens: 4000000,
-        limit7dTokens: 14000000,
-        cacheReadWeight: 0.1,
         tagline: "Все передовые модели платформы и расширенные квоты",
         features: [
           "Работает в РФ напрямую из браузера",
@@ -1637,9 +1693,6 @@
         badge: "25× · без 5ч лимита",
         popular: false,
         has5hLimit: false,
-        limit5hTokens: 0,
-        limit7dTokens: 70000000,
-        cacheReadWeight: 0.1,
         tagline: "Без 5-часовых ограничений для интенсивной работы",
         features: [
           "Работает в РФ напрямую из браузера",
@@ -1671,24 +1724,24 @@
                 <h2 id="ta-sub-modal-title">Выберите подписку на «Вектор ИИ»</h2>
                 <p class="ta-sub-sub">Доступ ко всем ИИ-моделям платформы на 30 дней с расширенными квотами за счёт умного кэширования контекста.</p>
                 ${activePlanId !== "free"
-                  ? `<p class="small" style="margin:6px 0 0;color:var(--ink-2)">Активная подписка: <b>${esc(activePlanName)}</b>${activeExpDateStr ? ` · действует до <b class="num">${esc(activeExpDateStr)}</b>` : ""}. Повторная покупка добавит +1 месяц (30 дней).</p>`
+                  ? `<p class="ta-sub-active-line">Активная подписка: <b>${esc(activePlanName)}</b>${activeExpDateStr ? ` · действует до <b class="num">${esc(activeExpDateStr)}</b>` : ""}. Повторная покупка добавит +1 месяц (30 дней).</p>`
                   : ""}
-                ${paymentsConfigured
-                  ? `<div class="adm-filter-pills" style="margin-top:8px" role="radiogroup" aria-label="Способ оплаты подписки">
-                      <button type="button" class="adm-filter-btn" data-a="ta-sub-method" data-v="sbp" aria-pressed="${subPayMethod === "sbp" ? "true" : "false"}">СБП (0%)</button>
-                      <button type="button" class="adm-filter-btn" data-a="ta-sub-method" data-v="card" aria-pressed="${subPayMethod === "card" ? "true" : "false"}">Карта РФ (МИР / Visa / MC)</button>
-                    </div>`
-                  : `<div class="ta-sub-tg-notice">
-                      <span class="ta-sub-tg-ico" aria-hidden="true">${tgPlaneSvg}</span>
-                      <div class="ta-sub-tg-copy">
-                        <b>Онлайн-оплата временно не работает — подключим подписку вручную</b>
-                        <span>Напишите мне в Telegram <a href="${esc(ownerTelegramUrl("Здравствуйте! Хочу подключить подписку на «Вектор ИИ».") )}" target="_blank" rel="noopener">@${esc(OWNER_TG_HANDLE)}</a>, и я сам активирую выбранный тариф для вашего аккаунта.</span>
-                      </div>
-                    </div>`}
-                ${state.subError ? `<div class="small" style="margin-top:8px;color:var(--bad,#d92d20);font-weight:600">${esc(state.subError)}</div>` : ""}
               </div>
               <button type="button" class="ta-sub-close-btn" data-a="ta-sub-close" aria-label="Закрыть окно подписки" title="Закрыть">${closeMiniSvg}</button>
             </div>
+            ${paymentsConfigured
+              ? `<div class="adm-filter-pills" role="radiogroup" aria-label="Способ оплаты подписки">
+                  <button type="button" class="adm-filter-btn" data-a="ta-sub-method" data-v="sbp" aria-pressed="${subPayMethod === "sbp" ? "true" : "false"}">СБП (0%)</button>
+                  <button type="button" class="adm-filter-btn" data-a="ta-sub-method" data-v="card" aria-pressed="${subPayMethod === "card" ? "true" : "false"}">Карта РФ (МИР / Visa / MC)</button>
+                </div>`
+              : `<div class="ta-sub-tg-notice">
+                  <span class="ta-sub-tg-ico" aria-hidden="true">${tgPlaneSvg}</span>
+                  <div class="ta-sub-tg-copy">
+                    <b>Онлайн-оплата временно не работает — подключим подписку вручную</b>
+                    <span>Напишите мне в Telegram <a href="${esc(ownerTelegramUrl("Здравствуйте! Хочу подключить подписку на «Вектор ИИ».") )}" target="_blank" rel="noopener">@${esc(OWNER_TG_HANDLE)}</a>, и я сам активирую выбранный тариф для вашего аккаунта.</span>
+                  </div>
+                </div>`}
+            ${state.subError ? `<div class="ta-sub-error">${esc(state.subError)}</div>` : ""}
             ${state.subQr ? (() => {
               const qr = state.subQr;
               const bankHref = qr.sbpPayload || qr.confirmationUrl || "";
@@ -1718,42 +1771,21 @@
                 const isBusy = state.subBusyPlanId === p.id;
                 const cardCls = `ta-sub-card${p.popular ? " is-popular" : ""}${isHl ? " is-highlight" : ""}${isCur ? " is-current" : ""}`;
                 const priceLabel = p.priceFormatted || `${p.priceRub} ₽`;
+                const nbPriceLabel = String(priceLabel).replace(/\s+/g, "\u00A0");
                 const badgeTxt = isCur ? (activeExpDateStr ? `Активен до ${activeExpDateStr}` : "Активный тариф") : (p.badge || "");
                 const btnLabel = isBusy
                   ? "Оформление…"
-                  : (isCur ? `Продлить на месяц · ${priceLabel}` : `Купить на 1 мес · ${priceLabel}`);
+                  : (isCur ? `Продлить на месяц · ${nbPriceLabel}` : `Купить на 1 мес · ${nbPriceLabel}`);
                 return `<article class="${cardCls}">
                   <div class="ta-sub-card-top">
                     <span class="ta-sub-card-name">${esc(p.name)}</span>
                     ${badgeTxt ? `<span class="ta-sub-card-badge">${esc(badgeTxt)}</span>` : ""}
                   </div>
                   <div class="ta-sub-price-row">
-                    <span class="ta-sub-price">${esc(p.priceFormatted || `${p.priceRub} ₽`)}</span>
+                    <span class="ta-sub-price">${esc(nbPriceLabel)}</span>
                     <span class="ta-sub-period">/ ${esc(p.periodLabel || "в месяц")}</span>
                   </div>
                   <div class="ta-sub-tagline">${esc(p.tagline || "")}</div>
-                  ${(() => {
-                    const has5 = p.has5hLimit !== false;
-                    const t5 = Math.max(0, Number(p.limit5hTokens) || 0);
-                    const t7 = Math.max(0, Number(p.limit7dTokens) || 0);
-                    const w = Math.max(0, Math.min(1, p.cacheReadWeight != null ? Number(p.cacheReadWeight) : 0.1));
-                    const raw7 = t7 > 0 ? Math.round(t7 / (0.25 + 0.75 * w)) : 0;
-                    const val5 = !has5 ? "без лимита" : (t5 > 0 ? `${formatCompactTokens(t5)} ток.` : "без лимита");
-                    const val7 = t7 > 0 ? `${formatCompactTokens(t7)} ток.` : "без лимита";
-                    const note7 = raw7 > t7 ? `≈ ${formatCompactTokens(raw7)} с кэшем` : "недельный запас";
-                    return `<div class="ta-sub-quota-strip" aria-label="Квоты тарифа">
-                      <div class="ta-sub-quota-item">
-                        <span class="ta-sub-quota-lbl">За 5 часов</span>
-                        <b class="ta-sub-quota-val ta-num">${esc(val5)}</b>
-                        <span class="ta-sub-quota-note">${!has5 ? "скользящее окно выкл." : "обновляется каждые 5ч"}</span>
-                      </div>
-                      <div class="ta-sub-quota-item">
-                        <span class="ta-sub-quota-lbl">За 7 дней</span>
-                        <b class="ta-sub-quota-val ta-num">${esc(val7)}</b>
-                        <span class="ta-sub-quota-note ta-num">${esc(note7)}</span>
-                      </div>
-                    </div>`;
-                  })()}
                   <ul class="ta-sub-features">
                     ${(Array.isArray(p.features) ? p.features : []).map((ft) => {
                       const s = String(ft || "");
@@ -1769,7 +1801,7 @@
                     : (() => {
                         const tgText = `Здравствуйте! Хочу ${isCur ? "продлить" : "подключить"} подписку «${p.name}» (${priceLabel}/мес) в «Вектор ИИ».`;
                         const tgHref = ownerTelegramUrl(tgText);
-                        return `<a class="ta-sub-buy-btn is-tg" href="${esc(tgHref)}" target="_blank" rel="noopener">${tgPlaneSvg}<span>Написать @${esc(OWNER_TG_HANDLE)} · ${esc(priceLabel)}</span></a>`;
+                        return `<a class="ta-sub-buy-btn is-tg" href="${esc(tgHref)}" target="_blank" rel="noopener">${tgPlaneSvg}<span>Написать @${esc(OWNER_TG_HANDLE)} · ${esc(nbPriceLabel)}</span></a>`;
                       })()}
                 </article>`;
               }).join("")}
@@ -1825,7 +1857,7 @@
             <div class="ta-src-body">${bodyHTML}</div>
           </div>
           <div class="ta-src-foot">
-            ${sp.courseId ? `<button type="button" class="btn primary sm" data-a="ta-rag-open-course" data-course-id="${esc(sp.courseId)}" data-tab="materials">Открыть в курсе</button>` : "<span></span>"}
+            ${(!isAiMode && sp.courseId) ? `<button type="button" class="btn primary sm" data-a="ta-rag-open-course" data-course-id="${esc(sp.courseId)}" data-tab="materials">Открыть в курсе</button>` : "<span></span>"}
             <button type="button" class="btn ghost sm" data-a="ta-source-close">Закрыть</button>
           </div>
         </div>
@@ -1833,7 +1865,7 @@
     };
 
     return `<section class="ta-shell" id="ta-workspace" data-mode="${esc(state.mainMode)}">
-      <h1 class="sr">Помощник преподавателя вуза</h1>
+      <h1 class="sr">${isAiMode ? "Вектор ИИ" : "Помощник преподавателя вуза"}</h1>
       ${topNavHTML}
       ${standBar}
       ${workDrawerHTML}
@@ -1845,7 +1877,7 @@
         <div class="ta-rail-resizer" id="ta-rail-resizer" role="separator" aria-orientation="vertical" aria-label="Изменить ширину панели чатов и проектов" aria-valuemin="216" aria-valuemax="460" aria-valuenow="${railW}" tabindex="0" title="Потяните, чтобы изменить ширину (двойной клик — сбросить)"></div>
         <section class="ta-open-chat" aria-label="Чат с ИИ-агентом">
           ${sessionBarHTML}
-          ${state.selectedCourse ? `<div class="ta-course-pill-row"><span class="ta-pill is-accent">Курс: ${esc(state.selectedCourse)}</span></div>` : ""}
+          ${(!isAiMode && state.selectedCourse) ? `<div class="ta-course-pill-row"><span class="ta-pill is-accent">Курс: ${esc(state.selectedCourse)}</span></div>` : ""}
           <div class="ta-chat-log" id="ta-chat-log" data-chat-key="${esc(`${state.mainMode}:${activeSessId || "new"}`)}" data-msg-count="${activeMsgs.length}" data-busy="${state.busy ? "1" : "0"}"><div class="ta-chat-inner">${chatHTML}</div></div>
           ${composerBlockHTML}
         </section>
@@ -2922,19 +2954,29 @@
         turnHadError = true;
         cancelPendingStreamPaint();
         state.streamMsg = null;
-        if (err && err.status === 402 && err.detail && typeof err.detail === "object" && err.detail.code === "subscription_required") {
+        const isSubRequired = Boolean(err && err.status === 402 && err.detail && typeof err.detail === "object" && err.detail.code === "subscription_required");
+        const isQuotaExceeded = Boolean(err && err.status === 429 && err.detail && typeof err.detail === "object" && err.detail.code === "quota_exceeded");
+        if (isSubRequired) {
           state.subHighlightPlan = err.detail.requiredPlan || "pro";
           state.subModalOpen = true;
           notify(err.message || "Выберите тариф подписки для этой модели.");
+        } else if (isQuotaExceeded) {
+          if (err.detail.quota && typeof err.detail.quota === "object") {
+            state.usage = Object.assign({}, state.usage || {}, { quota: err.detail.quota });
+            if (state.subscription && typeof state.subscription === "object") {
+              state.subscription.quota = err.detail.quota;
+            }
+          }
+          notify(err.message || "Лимит тарифа исчерпан.");
         }
         targetMessages.push({
           role: "assistant",
-          content: (err && err.status === 402)
-            ? (err.message || "Эта модель доступна по подписке.")
+          content: (err && (err.status === 402 || isQuotaExceeded))
+            ? (err.message || (isQuotaExceeded ? "Лимит тарифа исчерпан." : "Эта модель доступна по подписке."))
             : ("Ошибка запроса: " + err.message),
           modelLabel,
           origQuery: shown,
-          canRetryLocal: !useForceLocal,
+          canRetryLocal: !useForceLocal && !isQuotaExceeded,
           createdAt: new Date().toISOString()
         });
         state.pendingChatScroll = "bottom";
@@ -3750,6 +3792,7 @@
     registerActions,
     registerForms,
     closeMenus,
+    formatQuotaResetEta,
     formatSubExpiresDate,
     isSubExpiringSoon,
     checkSubscriptionExpiryNotice,

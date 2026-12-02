@@ -90,7 +90,8 @@
     const parts = [];
     if (store.mode === "local" && !store.backend) parts.push(localNotice());
     parts.push(staleNotice());
-    const validFolders = ["chats", "bids", "fav", "unread"];
+    const isAiMode = ui.workspaceMode === "ai";
+    const validFolders = isAiMode ? ["chats", "fav", "unread"] : ["chats", "bids", "fav", "unread"];
     const activeCommTab = validFolders.includes(ui.commTab) ? ui.commTab : "chats";
     const mApi = EGE.views.messenger;
     const mktApi = EGE.views.marketplace;
@@ -106,14 +107,32 @@
     const favSet = new Set(Array.isArray(favIds) ? favIds : []);
     const unreadFavCnt = allThreads.filter((t) => t && favSet.has(t.threadId) && Math.max(0, Number(t.unreadCount || 0)) > 0).length;
     const bidsCnt = Math.max(0, Number(commCounts.bids) || 0);
-    const folders = [
-      { id: "chats", ico: "all", label: "Все чаты", count: unreadCnt, accent: unreadCnt > 0 },
-      { id: "bids", ico: "bids", label: "Отклики", count: bidsCnt, accent: bidsCnt > 0 },
-      { id: "fav", ico: "fav", label: "Избранное", count: unreadFavCnt, accent: unreadFavCnt > 0 },
-      { id: "unread", ico: "unread", label: "Непрочитанные", count: unreadCnt, accent: unreadCnt > 0 }
-    ];
+    const folders = isAiMode
+      ? [
+          { id: "chats", ico: "all", label: "Все чаты", count: unreadCnt, accent: unreadCnt > 0 },
+          { id: "fav", ico: "fav", label: "Избранное", count: unreadFavCnt, accent: unreadFavCnt > 0 },
+          { id: "unread", ico: "unread", label: "Непрочитанные", count: unreadCnt, accent: unreadCnt > 0 }
+        ]
+      : [
+          { id: "chats", ico: "all", label: "Все чаты", count: unreadCnt, accent: unreadCnt > 0 },
+          { id: "bids", ico: "bids", label: "Отклики", count: bidsCnt, accent: bidsCnt > 0 },
+          { id: "fav", ico: "fav", label: "Избранное", count: unreadFavCnt, accent: unreadFavCnt > 0 },
+          { id: "unread", ico: "unread", label: "Непрочитанные", count: unreadCnt, accent: unreadCnt > 0 }
+        ];
+    const tr = ui.commTransition && ui.commTransition.seq && ui.commTransition.appliedSeq !== ui.commTransition.seq
+      ? ui.commTransition
+      : null;
+    let shellTransCls = "";
+    let glideDelta = 0;
+    if (tr) {
+      tr.appliedSeq = tr.seq;
+      if (tr.kind === "to-chat") shellTransCls = " is-comm-to-chat";
+      else if (tr.kind === "to-bids") shellTransCls = " is-comm-to-bids";
+      else shellTransCls = " is-comm-tab-switch";
+      if (tr.fromIdx != null && tr.toIdx != null) glideDelta = tr.fromIdx - tr.toIdx;
+    }
     const railHTML = mApi && typeof mApi.renderTgFolderRailHTML === "function"
-      ? mApi.renderTgFolderRailHTML({ folders, activeId: activeCommTab, action: "comm-tab", attrName: "data-tab", includeTitle: true })
+      ? mApi.renderTgFolderRailHTML({ folders, activeId: activeCommTab, action: "comm-tab", attrName: "data-tab", includeTitle: true, glideDelta })
       : "";
     let mainHTML = "";
     if (activeCommTab === "bids") {
@@ -127,7 +146,7 @@
         unreadOnly: activeCommTab === "unread"
       });
     }
-    parts.push(`<div class="tc-tg-shell" id="tc-tg-shell">
+    parts.push(`<div class="tc-tg-shell${shellTransCls}" id="tc-tg-shell">
       ${railHTML}
       <div class="tc-tg-main">${mainHTML}</div>
     </div>`);

@@ -411,7 +411,10 @@ def create_marketplace_router(settings: Settings) -> APIRouter:
     @router.get("/api/disputes")
     async def disputes_list(request: Request, limit: int = 100) -> dict[str, Any]:
         user = require_user(request, settings)
-        if str(getattr(user, "role", "student") or "").lower() == "admin":
+        if (
+            str(getattr(user, "role", "student") or "").lower() == "admin"
+            or getattr(user, "is_admin", False)
+        ):
             items = request.app.state.db.list_disputes(limit=limit)
         else:
             items = request.app.state.db.list_disputes(student_user_id=user.id, limit=limit)
@@ -778,6 +781,11 @@ def create_marketplace_router(settings: Settings) -> APIRouter:
 
     @router.post("/api/leads")
     async def leads_create(payload: StudentLeadCreatePayload, request: Request) -> dict[str, Any]:
+        limiter = getattr(request.app.state, "limiter", None)
+        if limiter is None:
+            limiter = RateLimiter(db_getter=lambda: getattr(request.app.state, "db", None))
+            request.app.state.limiter = limiter
+        limiter.check(f"leads_create:{client_ip(request)}", 15, 900)
         user = current_user(request, settings)
         lead = request.app.state.db.create_student_lead(
             user.id if user else None, payload.model_dump()

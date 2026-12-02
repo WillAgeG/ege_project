@@ -809,6 +809,27 @@ class PgAuthDocsMixin:
             with conn.transaction():
                 conn.execute("DELETE FROM oltp.sessions WHERE token_hash = %s", (th,))
 
+    def delete_user_sessions(self, user_id: int) -> int:
+        """Удаляет все активные сессии пользователя (выход на всех устройствах) и возвращает их количество."""
+        uid = int(user_id)
+        if uid <= 0:
+            return 0
+        with self._pool.connection() as conn:
+            with conn.transaction():
+                cur = conn.execute("DELETE FROM oltp.sessions WHERE user_id = %s", (uid,))
+                revoked = int(cur.rowcount or 0)
+                self._insert_outbox(
+                    conn,
+                    topic="vektor.user.clickstream.v1",
+                    partition_key=str(uid),
+                    event_type="auth.sessions.revoked_all",
+                    user_id=uid,
+                    role="student",
+                    view="profile",
+                    payload={"userId": uid, "revokedSessions": revoked},
+                )
+                return revoked
+
     def get_docs(self, user_id: int) -> dict[str, dict[str, Any]]:
         with self._pool.connection() as conn:
             rows = conn.execute(
@@ -1145,6 +1166,7 @@ class PgAuthDocsMixin:
                     (uid,),
                 ).fetchone()
                 revoked_sessions = int(sess_row["cnt"]) if sess_row else 0
+                conn.execute("DELETE FROM oltp.oauth_states WHERE link_user_id = %s", (uid,))
                 conn.execute("DELETE FROM oltp.calendar_sync_tokens WHERE user_id = %s", (uid,))
                 conn.execute("DELETE FROM oltp.student_leads WHERE student_user_id = %s", (uid,))
                 conn.execute(
@@ -1156,9 +1178,13 @@ class PgAuthDocsMixin:
                         telegram_handle = '',
                         max_handle = '',
                         photo_url = '',
+                        has_photo = FALSE,
                         bio = '',
                         education = '',
                         verified = FALSE,
+                        is_published = FALSE,
+                        bumped_today = FALSE,
+                        bumped_until = NULL,
                         updated_at = NOW()
                     WHERE user_id = %s
                     """,

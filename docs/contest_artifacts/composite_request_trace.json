@@ -1,0 +1,363 @@
+{
+  "step1_plan": {
+    "prompt": "Подготовь план и задание по JOIN для ИС-21",
+    "requestId": "req-40e20832",
+    "traceId": "tr-7f243ef5",
+    "mode": "local",
+    "toolRouter": "local_mcp",
+    "toolsCalled": [
+      "get_schedule",
+      "search_course",
+      "save_draft",
+      "prepare_assignment_proposal"
+    ],
+    "sources": [
+      {
+        "docId": "db-manual-2026",
+        "docTitle": "Методические указания по курсу «Базы данных»",
+        "section": "Практика 4",
+        "title": "Практика 4 · SQL JOIN (INNER JOIN и LEFT JOIN)"
+      },
+      {
+        "docId": "db-manual-2026",
+        "docTitle": "Методические указания по курсу «Базы данных»",
+        "section": "Практика 5",
+        "title": "Практика 5 · Агрегация (GROUP BY и HAVING)"
+      }
+    ],
+    "draftId": "drf-4df9cead",
+    "activityTrace": null
+  },
+  "step2_pptx": {
+    "prompt": "Сделай слайды по JOIN для ИС-21",
+    "requestId": "req-c2d07c24",
+    "traceId": "tr-73c5f285",
+    "toolsCalled": [
+      "export_presentation"
+    ],
+    "presentationId": null,
+    "slidesCount": 5,
+    "slideTitles": [
+      "Базы данных · Группа ИС-21",
+      "Цели и структура пары (90 минут)",
+      "Теория и пример",
+      "Практическое задание · Практика 4",
+      "Трассировка источников"
+    ],
+    "activityTrace": null
+  },
+  "step3_publish": {
+    "draftId": "drf-4df9cead",
+    "oldVersion": 2,
+    "newVersion": 3,
+    "stalePublishStatus": 409,
+    "pub1Status": 200,
+    "pub1Duplicate": false,
+    "pub2Status": 200,
+    "pub2Duplicate": true,
+    "publicationsCount": 1,
+    "groupMessagesWithPub": 1,
+    "publicationId": "pub-93a64af4"
+  },
+  "auditTraceLogs": [
+    {
+      "id": "tr-fc19740e",
+      "ownerId": "user-1",
+      "requestId": "req-40e20832",
+      "traceId": "tr-7f243ef5",
+      "toolName": "save_draft",
+      "status": "ok",
+      "durationMs": 2,
+      "sourceRefs": [
+        "db-manual-2026#Практика 4",
+        "draft:drf-4df9cead@v1"
+      ],
+      "createdAt": "2026-12-01T17:05:38+00:00"
+    },
+    {
+      "id": "tr-ddf345ba",
+      "ownerId": "user-1",
+      "requestId": "req-publish",
+      "traceId": "trace-publish",
+      "toolName": "publish_confirmed",
+      "status": "duplicate",
+      "durationMs": 1,
+      "sourceRefs": [
+        "publication:pub-93a64af4",
+        "draft:drf-4df9cead@v3"
+      ],
+      "createdAt": "2026-12-01T17:05:38+00:00"
+    },
+    {
+      "id": "tr-d6e76766",
+      "ownerId": "user-1",
+      "requestId": "req-0c2cdb27",
+      "traceId": "tr-fdeadb52",
+      "toolName": "search_course",
+      "status": "ok",
+      "durationMs": 3,
+      "sourceRefs": [
+        "db-manual-2026#Практика 4",
+        "db-manual-2026#Практика 5"
+      ],
+      "createdAt": "2026-12-01T17:05:38+00:00"
+    },
+    {
+      "id": "tr-d3ffa8d6",
+      "ownerId": "user-1",
+      "requestId": "req-40e20832",
+      "traceId": "tr-7f243ef5",
+      "toolName": "prepare_assignment_proposal",
+      "status": "ok",
+      "durationMs": 7,
+      "sourceRefs": [
+        "db-manual-2026#Практика 4"
+      ],
+      "createdAt": "2026-12-01T17:05:38+00:00"
+    },
+    {
+      "id": "tr-cdb31f51",
+      "ownerId": "user-1",
+      "requestId": "req-0c2cdb27",
+      "traceId": "tr-fdeadb52",
+      "toolName": "prepare_assignment_proposal",
+      "status": "ok",
+      "durationMs": 6,
+      "sourceRefs": [
+        "db-manual-2026#Практика 4"
+      ],
+      "createdAt": "2026-12-01T17:05:38+00:00"
+    },
+    {
+      "id": "tr-b7efb663",
+      "ownerId": "user-1",
+      "requestId": "req-03ccb7a8",
+      "traceId": "tr-cd8e214c",
+      "toolName": "show_course_requirements",
+      "status": "ok",
+      "durationMs": 55,
+      "sourceRefs": [
+        "da-workbook-2026#Тема 4"
+      ],
+      "createdAt": "2026-12-01T17:05:38+00:00"
+    },
+    {
+      "id": "tr-b3d73ce3",
+      "ownerId": "user-1",
+      "requestId": "req-0c2cdb27",
+      "traceId": "tr-fdeadb52",
+      "toolName": "get_schedule",
+      "status": "ok",
+      "durationMs": 2,
+      "sourceRefs": [
+        "schedule:les-db-join",
+        "schedule:les-db-agg"
+      ],
+      "createdAt": "2026-12-01T17:05:38+00:00"
+    },
+    {
+      "id": "tr-999d0198",
+      "ownerId": "user-1",
+      "requestId": "req-6c1a566f",
+      "traceId": "tr-e725de8d",
+      "toolName": "show_schedule_card",
+      "status": "outage",
+      "durationMs": 1,
+      "sourceRefs": [],
+      "createdAt": "2026-12-01T17:05:38+00:00"
+    },
+    {
+      "id": "tr-98aa1099",
+      "ownerId": "user-1",
+      "requestId": "req-local",
+      "traceId": "trace-local",
+      "toolName": "prepare_publish_preview",
+      "status": "ok",
+      "durationMs": 1,
+      "sourceRefs": [
+        "draft:drf-4df9cead@v2"
+      ],
+      "createdAt": "2026-12-01T17:05:38+00:00"
+    },
+    {
+      "id": "tr-87d50a61",
+      "ownerId": "user-1",
+      "requestId": "req-publish",
+      "traceId": "trace-publish",
+      "toolName": "publish_confirmed",
+      "status": "ok",
+      "durationMs": 3,
+      "sourceRefs": [
+        "publication:pub-93a64af4",
+        "draft:drf-4df9cead@v3"
+      ],
+      "createdAt": "2026-12-01T17:05:38+00:00"
+    },
+    {
+      "id": "tr-84059767",
+      "ownerId": "user-1",
+      "requestId": "req-98dfdbba",
+      "traceId": "tr-bac886c0",
+      "toolName": "review_submission",
+      "status": "ok",
+      "durationMs": 2,
+      "sourceRefs": [
+        "db-manual-2026#Практика 4",
+        "draft:drf-6e1cb71e@v1"
+      ],
+      "createdAt": "2026-12-01T17:05:38+00:00"
+    },
+    {
+      "id": "tr-70024309",
+      "ownerId": "user-1",
+      "requestId": "req-0c2cdb27",
+      "traceId": "tr-fdeadb52",
+      "toolName": "save_draft",
+      "status": "ok",
+      "durationMs": 2,
+      "sourceRefs": [
+        "db-manual-2026#Практика 4",
+        "draft:drf-38933ec0@v1"
+      ],
+      "createdAt": "2026-12-01T17:05:38+00:00"
+    },
+    {
+      "id": "tr-6726e1d7",
+      "ownerId": "user-1",
+      "requestId": "req-publish",
+      "traceId": "trace-publish",
+      "toolName": "publish_confirmed",
+      "status": "error",
+      "durationMs": 1,
+      "sourceRefs": [],
+      "createdAt": "2026-12-01T17:05:38+00:00"
+    },
+    {
+      "id": "tr-631ba8c8",
+      "ownerId": "user-1",
+      "requestId": "req-40e20832",
+      "traceId": "tr-7f243ef5",
+      "toolName": "get_schedule",
+      "status": "ok",
+      "durationMs": 3,
+      "sourceRefs": [
+        "schedule:les-db-join",
+        "schedule:les-db-agg"
+      ],
+      "createdAt": "2026-12-01T17:05:38+00:00"
+    },
+    {
+      "id": "tr-5ab45a6b",
+      "ownerId": "user-1",
+      "requestId": "req-46b3a5c6",
+      "traceId": "tr-06d81530",
+      "toolName": "show_course_requirements",
+      "status": "conflict",
+      "durationMs": 1,
+      "sourceRefs": [
+        "db-manual-2026#Практика 4",
+        "db-regulation-addendum-pdf#Практика 4 · Приложение 2",
+        "db-manual-2026#Практика 5"
+      ],
+      "createdAt": "2026-12-01T17:05:38+00:00"
+    },
+    {
+      "id": "tr-3ec1e2a1",
+      "ownerId": "user-1",
+      "requestId": "req-local",
+      "traceId": "trace-local",
+      "toolName": "prepare_publish_preview",
+      "status": "needs_deadline",
+      "durationMs": 1,
+      "sourceRefs": [
+        "draft:drf-4df9cead"
+      ],
+      "createdAt": "2026-12-01T17:05:38+00:00"
+    },
+    {
+      "id": "tr-29efed95",
+      "ownerId": "user-1",
+      "requestId": "req-40e20832",
+      "traceId": "tr-7f243ef5",
+      "toolName": "search_course",
+      "status": "ok",
+      "durationMs": 5,
+      "sourceRefs": [
+        "db-manual-2026#Практика 4",
+        "db-manual-2026#Практика 5"
+      ],
+      "createdAt": "2026-12-01T17:05:38+00:00"
+    },
+    {
+      "id": "tr-287da709",
+      "ownerId": "user-1",
+      "requestId": "req-277716b4",
+      "traceId": "tr-523f5ceb",
+      "toolName": "show_course_requirements",
+      "status": "ok",
+      "durationMs": 1,
+      "sourceRefs": [
+        "da-workbook-2026#Тема 4",
+        "db-manual-2026#Практика 4",
+        "db-manual-2026#Практика 5"
+      ],
+      "createdAt": "2026-12-01T17:05:38+00:00"
+    },
+    {
+      "id": "tr-23693c46",
+      "ownerId": "user-1",
+      "requestId": "req-sched",
+      "traceId": "trace-sched",
+      "toolName": "save_draft",
+      "status": "ok",
+      "durationMs": 2,
+      "sourceRefs": [
+        "schedule#les-db-agg",
+        "draft:drf-ae0e8962@v1"
+      ],
+      "createdAt": "2026-12-01T17:05:38+00:00"
+    },
+    {
+      "id": "tr-12532955",
+      "ownerId": "user-1",
+      "requestId": "req-75cd3943",
+      "traceId": "tr-9baede4e",
+      "toolName": "show_schedule_card",
+      "status": "ok",
+      "durationMs": 4,
+      "sourceRefs": [
+        "schedule:les-db-join",
+        "schedule:les-da-join"
+      ],
+      "createdAt": "2026-12-01T17:05:38+00:00"
+    },
+    {
+      "id": "tr-0339a219",
+      "ownerId": "user-1",
+      "requestId": "req-local",
+      "traceId": "trace-local",
+      "toolName": "prepare_publish_preview",
+      "status": "ok",
+      "durationMs": 1,
+      "sourceRefs": [
+        "draft:drf-4df9cead@v3"
+      ],
+      "createdAt": "2026-12-01T17:05:38+00:00"
+    },
+    {
+      "id": "tr-0225dea0",
+      "ownerId": "user-1",
+      "requestId": "req-c2d07c24",
+      "traceId": "tr-73c5f285",
+      "toolName": "export_presentation",
+      "status": "ok",
+      "durationMs": 16,
+      "sourceRefs": [
+        "db-manual-2026#Практика 4",
+        "db-manual-2026#Практика 5",
+        "presentation:pptx-d4635635"
+      ],
+      "createdAt": "2026-12-01T17:05:38+00:00"
+    }
+  ]
+}

@@ -40,11 +40,13 @@ from .ta_common import (
     _FILE_EXT_MIMES,
     _FILE_UPLOAD_CHUNK_BYTES,
     _MAX_COURSE_FILE_BYTES,
+    _assert_model_subscription_allowed,
     _components,
     _extract_docx_blocks,
     _render_pdf_preview_pages,
     _dsh_worker,
     _resolve_context,
+    _sanitize_public_turn_result,
     _upload_mgr,
 )
 
@@ -593,6 +595,7 @@ def register_file_and_homework_routes(router: APIRouter, settings: Settings) -> 
         sub = store.get_hw_submission(submission_id, owner_id=owner_id)
         if not sub:
             raise HTTPException(status_code=404, detail="Работа не найдена.")
+        _assert_model_subscription_allowed(store, cfg, owner_id, body.modelId)
         ai_review = await run_homework_autocheck(
             submission=sub,
             model_id=body.modelId,
@@ -604,6 +607,8 @@ def register_file_and_homework_routes(router: APIRouter, settings: Settings) -> 
             owner_id=owner_id,
         )
         dsh_meta = ai_review.pop("dshUsage", None) if isinstance(ai_review, dict) else None
+        if isinstance(ai_review, dict):
+            ai_review = _sanitize_public_turn_result(ai_review)
         if isinstance(dsh_meta, dict) and isinstance(dsh_meta.get("usage"), dict) and int(dsh_meta["usage"].get("totalTokens") or 0) > 0:
             store.record_usage_log(
                 owner_id=owner_id,

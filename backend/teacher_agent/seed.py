@@ -101,11 +101,15 @@ def seed_demo_stand(
             except OSError:
                 pass
 
-    store.set_stand_flag("stand_now_iso", stand_now_iso)
-    store.set_stand_flag("seeded_v1", "1")
-    store.set_stand_flag("schedule_outage", "0")
-    store.set_stand_flag("pdf_conflict_enabled", "0")
-    store.set_stand_flag("prompt_injection_enabled", "0")
+    if clean_owner == DEMO_OWNER_ID:
+        store.set_stand_flag("stand_now_iso", stand_now_iso)
+        store.set_stand_flag("seeded_v1", "1")
+        store.set_stand_flag("schedule_outage", "0")
+        store.set_stand_flag("pdf_conflict_enabled", "0")
+        store.set_stand_flag("prompt_injection_enabled", "0")
+    else:
+        store.set_stand_flag(f"stand_now_iso:{clean_owner}", stand_now_iso)
+        store.set_stand_flag(f"schedule_outage:{clean_owner}", "0")
 
     # 1. Два курса, оба доступны демонстрационному преподавателю
     store.create_course(
@@ -946,7 +950,11 @@ def set_prompt_injection(
     return store.get_stand_state()
 
 
-def set_schedule_outage(store: TeacherAgentStore, enabled: bool) -> dict[str, Any]:
+def set_schedule_outage(
+    store: TeacherAgentStore, enabled: bool, *, owner_id: str = DEMO_OWNER_ID
+) -> dict[str, Any]:
     """Включает или выключает симуляцию сбоя источника расписания (п. 2.2 ТЗ)."""
-    store.set_stand_flag("schedule_outage", "1" if enabled else "0")
+    clean_owner = str(owner_id or DEMO_OWNER_ID).strip() or DEMO_OWNER_ID
+    key = "schedule_outage" if clean_owner == DEMO_OWNER_ID else f"schedule_outage:{clean_owner}"
+    store.set_stand_flag(key, "1" if enabled else "0")
     return store.get_stand_state()

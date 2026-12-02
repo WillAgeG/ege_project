@@ -20,6 +20,11 @@
     ["Не работает видеозвонок", "Здравствуйте! Нужна помощь с подключением к видеозвонку."],
     ["Нашли ошибку", "Здравствуйте! Хочу сообщить об ошибке на платформе."]
   ];
+  const SUPPORT_QUICK_REPLIES_AI = [
+    ["Вопрос по подписке ИИ", "Здравствуйте! У меня вопрос по подписке на Вектор ИИ."],
+    ["Вопрос по ИИ-моделям", "Здравствуйте! Нужна помощь по работе ИИ-моделей или файлов."],
+    ["Нашли ошибку", "Здравствуйте! Хочу сообщить об ошибке на платформе."]
+  ];
   const SUPPORT_QUICK_REPLIES_TUTOR = [
     ["Вопрос по выплате", "Здравствуйте! У меня вопрос по балансу или выводу средств."],
     ["Помощь с расписанием", "Здравствуйте! Подскажите по работе календаря и расписания."],
@@ -220,7 +225,7 @@
       threadId: SUPPORT_THREAD_ID,
       senderRole: "support",
       senderName: "Техподдержка Вектор",
-      body: "Здравствуйте! Это техподдержка Вектор. Напишите любой вопрос по занятиям, оплате, курсам или работе сайта — можно прикрепить скриншот или файл. Ответ будет быстрее, если написать напрямую в Telegram @willagex.",
+      body: "Напишите любой вопрос по занятиям, оплате, курсам или работе сайта — можно сразу прикрепить скриншот или файл.",
       attachments: [],
       readByStudent: true,
       readByTutor: true,
@@ -240,7 +245,7 @@
       }
     } catch (_) {}
     if (!list.length) return [defaultSupportWelcomeMsg()];
-    return list;
+    return list.map((m) => (m && m.id === "support-welcome" ? defaultSupportWelcomeMsg() : m));
   }
 
   function writeSupportMessages(list) {
@@ -431,6 +436,80 @@
     } else if (typeof _ctx.scheduleRender === "function") {
       _ctx.scheduleRender();
     }
+  }
+
+  function getStudentCommFolders(ui) {
+    return (ui && ui.workspaceMode === "ai") ? ["chats", "fav", "unread"] : ["chats", "bids", "fav", "unread"];
+  }
+  let _commTransTimer = null;
+
+  function clearCommTransitionDom() {
+    if (typeof document === "undefined") return;
+    const shell = document.getElementById("tc-tg-shell");
+    if (shell && shell.classList) {
+      shell.classList.remove("is-comm-to-chat", "is-comm-to-bids", "is-comm-tab-switch");
+    }
+    if (typeof document.querySelectorAll === "function") {
+      document.querySelectorAll(".tc-tg-folder.is-gliding").forEach((node) => {
+        if (node && node.classList) node.classList.remove("is-gliding");
+        if (node && node.style && typeof node.style.removeProperty === "function") {
+          node.style.removeProperty("--tg-glide-delta");
+        }
+      });
+    }
+  }
+
+  function beginCommTransition(fromTab, toTab, kind) {
+    const ui = getUi();
+    const cleanFrom = String(fromTab || "chats");
+    const cleanTo = String(toTab || "chats");
+    if (!ui || cleanFrom === cleanTo) return;
+    if (_commTransTimer && typeof clearTimeout === "function") {
+      clearTimeout(_commTransTimer);
+      _commTransTimer = null;
+    }
+    const seq = (Number(ui._commTransSeq) || 0) + 1;
+    ui._commTransSeq = seq;
+    const folderList = getStudentCommFolders(ui);
+    const fromIdx = folderList.indexOf(cleanFrom);
+    const toIdx = folderList.indexOf(cleanTo);
+    ui.commTransition = {
+      seq,
+      appliedSeq: 0,
+      kind: kind || (cleanTo === "bids" ? "to-bids" : (cleanFrom === "bids" ? "to-chat" : "tab")),
+      fromTab: cleanFrom,
+      toTab: cleanTo,
+      fromIdx: fromIdx >= 0 ? fromIdx : null,
+      toIdx: toIdx >= 0 ? toIdx : null,
+      startedAt: Date.now()
+    };
+    if (typeof setTimeout === "function") {
+      _commTransTimer = setTimeout(() => {
+        _commTransTimer = null;
+        const curUi = getUi();
+        if (!curUi || !curUi.commTransition || curUi.commTransition.seq !== seq) return;
+        curUi.commTransition = null;
+        clearCommTransitionDom();
+      }, 420);
+    }
+  }
+
+  function renderAfterCommTransition(includePage) {
+    const ui = getUi();
+    const tr = ui && ui.commTransition;
+    const elapsed = tr && tr.startedAt ? (Date.now() - Number(tr.startedAt)) : -1;
+    if (tr && elapsed >= 0 && elapsed < 280 && typeof setTimeout === "function" && typeof requestAnimationFrame === "function") {
+      const seq = tr.seq;
+      setTimeout(() => {
+        const curUi = getUi();
+        if (curUi && curUi.commTransition && curUi.commTransition.seq !== seq && Date.now() - Number(curUi.commTransition.startedAt || 0) < 280) {
+          return;
+        }
+        triggerRender(includePage);
+      }, Math.max(20, 290 - elapsed));
+      return;
+    }
+    triggerRender(includePage);
   }
 
   function formatTimeShort(tsOrIso) {
@@ -1231,12 +1310,12 @@
           });
         }
       }
-      triggerRender(true);
+      renderAfterCommTransition(true);
       return ms.messagesByThread[threadId] || [];
     }).catch((err) => {
       ms.loading = false;
       ms.error = (err && err.message) || "Не удалось загрузить переписку";
-      triggerRender(true);
+      renderAfterCommTransition(true);
       return ms.messagesByThread[threadId] || [];
     });
   }
@@ -2389,7 +2468,8 @@
   }
 
   function renderLessonBarHTML(th, viewerRole) {
-    if (!th || th.isSupport) return "";
+    const ui = getUi();
+    if (!th || th.isSupport || (ui && ui.workspaceMode === "ai")) return "";
     const ms = ensureMessengerState();
     const meta = computeThreadLessonMeta(th, viewerRole);
     const stMkt = getMkt();
@@ -2456,6 +2536,8 @@
 
   function renderMessagesHTML(th, viewerRole, inputId, formAct, fileInputId) {
     const ms = ensureMessengerState();
+    const ui = getUi();
+    const isAiMode = Boolean(ui && ui.workspaceMode === "ai");
     const effFileId = fileInputId || "mc-files";
     const msgs = getThreadMessages(th.threadId);
     const isDirectChat = th.status === "direct" || !th.bookingId;
@@ -2463,6 +2545,22 @@
     const isAdmSup = Boolean(th && th.isAdminSupport);
     const bubblesHTML = msgs.length
       ? msgs.map((m) => {
+          if (isSup && !isAdmSup && m && m.id === "support-welcome") {
+            const supCardIco = `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 13v-1a8 8 0 0 1 16 0v1"/><path d="M4 13h2.5a1.5 1.5 0 0 1 1.5 1.5v3A1.5 1.5 0 0 1 6.5 19H5a1 1 0 0 1-1-1v-5Z"/><path d="M20 13h-2.5a1.5 1.5 0 0 0-1.5 1.5v3a1.5 1.5 0 0 0 1.5 1.5H19a1 1 0 0 0 1-1v-5Z"/><path d="M18 19a4 4 0 0 1-4 4h-2"/></svg>`;
+            return `<div class="mc-sup-welcome" role="note">
+              <div class="mc-sup-welcome-head">
+                <span class="mc-sup-welcome-ico" aria-hidden="true">${supCardIco}</span>
+                <div class="mc-sup-welcome-title">
+                  <b>Техподдержка Вектор</b>
+                  <span class="mc-sup-welcome-status"><i class="mc-sup-live-dot" aria-hidden="true"></i>На связи · отвечаем в чате и Telegram</span>
+                </div>
+              </div>
+              <div class="mc-sup-welcome-body">${esc(m.body)}</div>
+              <div class="mc-sup-welcome-foot">
+                <span>Можно прикрепить фото, скриншот или файл до 20 МБ</span>
+              </div>
+            </div>`;
+          }
           const isMe = isAdmSup
             ? String(m.senderRole || "") === "admin"
             : String(m.senderRole || "") === viewerRole;
@@ -2486,21 +2584,21 @@
         }).join("")
       : `<div class="mc-empty-thread">
           <b>${isAdmSup ? `Обращение ${esc(th.supportCode || "")} · ${esc(th.counterpartName || "Пользователь")}` : `Начните переписку с ${esc(th.counterpartName || "собеседником")}`}</b>
-          <span class="small muted">${isDirectChat
+          <span class="small muted">${(isDirectChat || isAiMode)
             ? "Напишите сообщение или прикрепите файл (фото или документ до 20 МБ)."
             : `Договоритесь о темах урока, прикрепите задание (фото или файл до 20 МБ)${viewerRole === "student" ? " или отправьте автонапоминание ниже" : " или выберите быстрый вопрос ниже"}.`}</span>
         </div>`;
 
     const hasMessages = msgs.length > 0 || Number(th.messageCount || 0) > 0;
     const hasUserSupportMsg = isSup && !isAdmSup && msgs.some((m) => m && m.senderRole === viewerRole);
-    const remindChipHTML = (viewerRole === "student" && !isSup)
+    const remindChipHTML = (viewerRole === "student" && !isSup && !isAiMode)
       ? `<button type="button" class="mc-quick-pill is-remind" data-a="mc-remind-lesson" data-thread-id="${esc(th.threadId)}"${ms.busy ? " disabled" : ""} title="Отправить напоминание в чат и уведомить преподавателя в мессенджерах через платформу">${icon("bell")}<span>Напомнить об уроке · уведомить</span></button>`
       : "";
     const quickChipsHTML = isAdmSup
       ? ""
       : (isSup
-        ? (hasUserSupportMsg ? "" : (viewerRole === "tutor" ? SUPPORT_QUICK_REPLIES_TUTOR : SUPPORT_QUICK_REPLIES_STUDENT).map(([lbl, fullTxt]) => `<button type="button" class="mc-quick-pill" data-a="mc-quick-reply" data-thread-id="${esc(th.threadId)}" data-text="${esc(fullTxt)}">${esc(lbl)}</button>`).join(""))
-        : ((hasMessages || isDirectChat)
+        ? (hasUserSupportMsg ? "" : (viewerRole === "tutor" ? SUPPORT_QUICK_REPLIES_TUTOR : (isAiMode ? SUPPORT_QUICK_REPLIES_AI : SUPPORT_QUICK_REPLIES_STUDENT)).map(([lbl, fullTxt]) => `<button type="button" class="mc-quick-pill" data-a="mc-quick-reply" data-thread-id="${esc(th.threadId)}" data-text="${esc(fullTxt)}">${esc(lbl)}</button>`).join(""))
+        : ((hasMessages || isDirectChat || isAiMode)
           ? ""
           : QUICK_REPLIES.map(([lbl, fullTxt]) => `<button type="button" class="mc-quick-pill" data-a="mc-quick-reply" data-thread-id="${esc(th.threadId)}" data-text="${esc(fullTxt)}">${esc(lbl)}</button>`).join("")));
     const quickHTML = (remindChipHTML || quickChipsHTML)
@@ -2530,11 +2628,20 @@
       ? `<div class="mc-notice-bar" role="status">${icon("check")}<span>${esc(ms.notice)}</span><button type="button" class="mc-notice-x" data-a="mc-notice-close" aria-label="Скрыть уведомление">${icon("x")}</button></div>`
       : "";
 
+    const tgArrowSvg = `<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7"/><path d="M9 7h8v8"/></svg>`;
     const tgSupportBarHTML = (isSup && !isAdmSup)
       ? `<div class="mc-tg-fast-bar">
-          <span class="mc-tg-fast-ico" aria-hidden="true">${(EGE.ui && EGE.ui.TELEGRAM_SVG) || ""}</span>
-          <span class="mc-tg-fast-copy">Ответ будет быстрее, если написать напрямую в Telegram</span>
-          <a class="mc-tg-fast-link" href="https://t.me/willagex" target="_blank" rel="noopener">@willagex</a>
+          <div class="mc-tg-fast-lead">
+            <span class="mc-tg-fast-ico" aria-hidden="true">${(EGE.ui && EGE.ui.TELEGRAM_SVG) || ""}</span>
+            <div class="mc-tg-fast-copy">
+              <b class="mc-tg-fast-title">Быстрее ответим в Telegram</b>
+              <span class="mc-tg-fast-sub">Если вопрос срочный — напишите напрямую</span>
+            </div>
+          </div>
+          <a class="mc-tg-fast-link" href="https://t.me/willagex" target="_blank" rel="noopener">
+            <span>@willagex</span>
+            ${tgArrowSvg}
+          </a>
         </div>`
       : "";
 
@@ -2558,6 +2665,7 @@
 
   function renderFloatingDockHTML() {
     const ui = getUi();
+    const isAiMode = Boolean(ui && ui.workspaceMode === "ai");
     const st = getStore();
     const ms = ensureMessengerState();
     const viewerRole = ui.role === "tutor" ? "tutor" : "student";
@@ -2579,10 +2687,12 @@
           <button type="button" class="icon-btn sm" data-a="mc-close" aria-label="Закрыть">${icon("x")}</button>
         </div>
         <div class="mc-guest-box">
-          <b>${viewerRole === "tutor" ? "Чаты с учениками" : "Чаты с преподавателями"}</b>
+          <b>${viewerRole === "tutor" ? "Чаты с учениками" : (isAiMode ? "Сообщения" : "Чаты с преподавателями")}</b>
           <p class="small ink2">${viewerRole === "tutor"
             ? "Войдите в аккаунт преподавателя, чтобы переписываться с учениками, согласовывать расписание и делиться ссылками на видеозвонки."
-            : "Войдите в аккаунт, чтобы переписываться с преподавателями, согласовывать расписание и получать ссылки на Яндекс Телемост."}</p>
+            : (isAiMode
+              ? "Войдите в аккаунт, чтобы переписываться в чатах и обращаться в техподдержку."
+              : "Войдите в аккаунт, чтобы переписываться с преподавателями, согласовывать расписание и получать ссылки на Яндекс Телемост.")}</p>
           <div class="row" style="gap:8px;flex-wrap:wrap;justify-content:center">
             <button type="button" class="btn sm" data-a="auth-modal-open">Войти в аккаунт</button>
             <button type="button" class="btn soft sm" data-a="mc-open-support">Написать в техподдержку</button>
@@ -2599,14 +2709,14 @@
         panelBody = `<div class="mc-panel-head">
             <div class="row" style="gap:6px;min-width:0;flex:1 1 auto">
               <button type="button" class="icon-btn sm" data-a="mc-back" aria-label="К списку диалогов">${icon("back")}</button>
-              ${(viewerRole === "student" && !activeTh.isSupport)
+              ${(viewerRole === "student" && !activeTh.isSupport && !isAiMode)
                 ? `<button type="button" class="mc-head-profile-btn" data-a="mc-open-bid-profile" data-booking-id="${esc(activeTh.bookingId || "")}" data-tutor-id="${esc(activeTh.tutorId || "")}" title="Открыть профиль в «Откликах»">
                 <b class="mc-head-title">${esc(activeTh.counterpartName || "Диалог")}</b>
                 <span class="mc-head-sub">${esc(activeTh.subjectName || "Занятие")}${stLabel ? ` · ${esc(stLabel)}` : ""}</span>
               </button>`
                 : `<div class="stack" style="gap:1px;min-width:0">
                 <b class="mc-head-title">${esc(activeTh.counterpartName || "Диалог")}</b>
-                <span class="mc-head-sub">${esc(activeTh.subjectName || "Занятие")}${stLabel ? ` · ${esc(stLabel)}` : ""}</span>
+                <span class="mc-head-sub">${isAiMode && !activeTh.isSupport ? esc(activeTh.subjectName || "Личный чат") : `${esc(activeTh.subjectName || "Занятие")}${stLabel ? ` · ${esc(stLabel)}` : ""}`}</span>
               </div>`}
             </div>
             <div class="row" style="gap:4px;flex:none">
@@ -2624,7 +2734,9 @@
             ? `<div class="mc-empty-box"><b class="small">Ничего не найдено</b><button type="button" class="btn ghost sm" data-a="mc-search-clear">Сбросить поиск</button></div>`
             : (viewerRole === "tutor"
               ? `<div class="mc-empty-box"><b>Диалогов пока нет</b><span class="small muted">Когда поступит заявка от ученика, чат появится здесь автоматически.</span><button type="button" class="btn sm" data-a="go" data-v="tutor-requests">Открыть «Заявки»</button></div>`
-              : `<div class="mc-empty-box"><b>Диалогов пока нет</b><span class="small muted">Выберите преподавателя в «Поиске» — чат появится здесь сразу после отклика.</span><button type="button" class="btn sm" data-a="go" data-v="market">Найти преподавателя</button></div>`));
+              : (isAiMode
+                ? `<div class="mc-empty-box"><b>Диалогов пока нет</b><span class="small muted">Здесь появятся ваши переписки и обращения в техподдержку.</span></div>`
+                : `<div class="mc-empty-box"><b>Диалогов пока нет</b><span class="small muted">Выберите преподавателя в «Поиске» — чат появится здесь сразу после отклика.</span><button type="button" class="btn sm" data-a="go" data-v="market">Найти преподавателя</button></div>`)));
         panelBody = `<div class="mc-panel-head">
             <div class="row" style="gap:8px">${icon("chat")}<b>Сообщения</b>${unreadTotal > 0 ? `<span class="chip notif num">${unreadTotal}</span>` : ""}</div>
             <div class="row" style="gap:4px">
@@ -2659,12 +2771,14 @@
 
   function renderCommPaneHTML(activeTh, filtered, viewerRole, opts) {
     opts = opts || {};
+    const ui = getUi();
+    const isAiMode = Boolean(ui && ui.workspaceMode === "ai");
     const ms = ensureMessengerState();
     const list = Array.isArray(filtered) ? filtered : [];
     const backAction = String(opts.backAction || "mc-back");
     const openAction = String(opts.openAction || "mc-open-thread");
     const mobileRailHTML = (!opts.hideMobileRail && list.length > 1)
-      ? `<div class="comm-mobile-rail" role="tablist" aria-label="${viewerRole === "tutor" ? "Быстрое переключение ученика" : "Быстрое переключение преподавателя"}">${list.map((th) => {
+      ? `<div class="comm-mobile-rail" role="tablist" aria-label="${viewerRole === "tutor" ? "Быстрое переключение ученика" : (isAiMode ? "Быстрое переключение диалога" : "Быстрое переключение преподавателя")}">${list.map((th) => {
           const isAct = activeTh && activeTh.threadId === th.threadId;
           const unreadCnt = Math.max(0, Number(th.unreadCount || 0));
           const chipAva = th.isSupport
@@ -2683,9 +2797,8 @@
 
     if (!activeTh) {
       if (opts.unreadOnly) {
-        const fromSide = viewerRole === "tutor" ? "от учеников" : "от преподавателей";
         return `<div class="comm-chat-pane is-empty">
-          <div class="empty"><b>Непрочитанных диалогов нет</b><span>Новые сообщения ${fromSide} появятся здесь автоматически.</span></div>
+          <div class="empty"><b>Непрочитанных диалогов нет</b><span>${isAiMode ? "Новые сообщения появятся здесь автоматически." : `Новые сообщения ${viewerRole === "tutor" ? "от учеников" : "от преподавателей"} появятся здесь автоматически.`}</span></div>
         </div>`;
       }
       if (opts.favOnly) {
@@ -2697,9 +2810,13 @@
         ? `<div class="comm-chat-pane is-empty">
             <div class="empty"><b>Выберите диалог слева</b><span>Здесь собраны переписки с учениками по заявкам и расписанию.</span><button type="button" class="btn sm" data-a="go" data-v="tutor-requests">Открыть «Заявки»</button></div>
           </div>`
-        : `<div class="comm-chat-pane is-empty">
-            <div class="empty"><b>Выберите диалог слева</b><span>Или отправьте новый отклик преподавателю в разделе «Поиск».</span><button type="button" class="btn sm" data-a="go" data-v="market">Найти преподавателя</button></div>
-          </div>`;
+        : (isAiMode
+          ? `<div class="comm-chat-pane is-empty">
+              <div class="empty"><b>Выберите диалог слева</b><span>Здесь доступны ваши переписки и чат техподдержки Вектор.</span></div>
+            </div>`
+          : `<div class="comm-chat-pane is-empty">
+              <div class="empty"><b>Выберите диалог слева</b><span>Или отправьте новый отклик преподавателю в разделе «Поиск».</span><button type="button" class="btn sm" data-a="go" data-v="market">Найти преподавателя</button></div>
+            </div>`);
     }
 
     const isSupActive = Boolean(activeTh.isSupport);
@@ -2708,7 +2825,7 @@
       _supportAutoLoadIds.add(activeTh.threadId);
       Promise.resolve().then(() => { loadThreadMessages(activeTh.threadId); });
     }
-    const statusChipHTML = (!isSupActive && activeTh.status && activeTh.status !== "direct" && STATUS_LABELS[activeTh.status])
+    const statusChipHTML = (!isSupActive && !isAiMode && activeTh.status && activeTh.status !== "direct" && STATUS_LABELS[activeTh.status])
       ? `<span class="chip" style="flex:none">${esc(STATUS_LABELS[activeTh.status])}</span>`
       : "";
     let favBtnHTML = "";
@@ -2730,8 +2847,11 @@
       const isFavTh = favIds.includes(activeTh.threadId);
       favBtnHTML = `<button type="button" class="tc-fav-btn tc-thread-fav-btn${isFavTh ? " is-fav" : ""}" data-a="mc-thread-fav-toggle" data-thread-id="${esc(activeTh.threadId)}" aria-pressed="${isFavTh}" aria-label="${isFavTh ? "Убрать диалог из избранного" : "Добавить диалог в избранное"}" title="${isFavTh ? "Убрать из избранного" : "В избранное"}">${isFavTh ? "★" : "☆"}</button>`;
     }
-    const rightActionsHTML = (statusChipHTML || favBtnHTML)
-      ? `<div class="tc-pane-head-actions">${statusChipHTML}${favBtnHTML}</div>`
+    const bidProfileBtnHTML = (viewerRole === "student" && !isSupActive && !isAiMode && (activeTh.bookingId || activeTh.tutorId))
+      ? `<button type="button" class="btn ghost sm comm-head-bid-btn" data-a="mc-open-bid-profile" data-booking-id="${esc(activeTh.bookingId || "")}" data-tutor-id="${esc(activeTh.tutorId || "")}" title="Открыть карточку отклика">${icon("cal")}<span>Отклик</span></button>`
+      : "";
+    const rightActionsHTML = (bidProfileBtnHTML || statusChipHTML || favBtnHTML)
+      ? `<div class="tc-pane-head-actions">${bidProfileBtnHTML}${statusChipHTML}${favBtnHTML}</div>`
       : "";
     const paneAvatarHTML = isSupActive
       ? `<span class="avatar is-support" aria-hidden="true">${SUPPORT_AVATAR_SVG}</span>`
@@ -2745,7 +2865,7 @@
       <div class="comm-pane-head">
         <div class="comm-pane-person">
           <button type="button" class="icon-btn sm comm-mobile-back" data-a="${esc(backAction)}" aria-label="К списку чатов">${icon("back")}</button>
-          ${(viewerRole === "student" && !isSupActive)
+          ${(viewerRole === "student" && !isSupActive && !isAiMode)
             ? `<button type="button" class="comm-head-profile-btn" data-a="mc-open-bid-profile" data-booking-id="${esc(activeTh.bookingId || "")}" data-tutor-id="${esc(activeTh.tutorId || "")}" title="Открыть профиль в «Откликах»">
             ${paneAvatarHTML}
             <span class="comm-head-profile-copy">
@@ -2756,7 +2876,7 @@
             : `${paneAvatarHTML}
           <div class="stack" style="gap:1px;min-width:0">
             <b class="mc-head-title">${paneTitleInnerHTML}</b>
-            <span class="mc-head-sub">${esc(activeTh.subjectName || "Занятие")}${activeTh.slotLabel ? ` · ${esc(activeTh.slotLabel)}` : ""}</span>
+            <span class="mc-head-sub">${isAiMode && !isSupActive ? esc(activeTh.subjectName || "Личный чат") : `${esc(activeTh.subjectName || "Занятие")}${activeTh.slotLabel ? ` · ${esc(activeTh.slotLabel)}` : ""}`}</span>
           </div>`}
         </div>
         ${rightActionsHTML}
@@ -2768,6 +2888,7 @@
   function renderCommWorkspaceHTML(opts) {
     opts = opts || {};
     const ui = getUi();
+    const isAiMode = Boolean(ui && ui.workspaceMode === "ai");
     const ms = ensureMessengerState();
     const viewerRole = ui.role === "tutor" ? "tutor" : "student";
     const threads = listThreads();
@@ -2818,12 +2939,14 @@
     const hasActive = Boolean(activeTh);
 
     const listEmptyHTML = opts.unreadOnly
-      ? `<div class="empty"><b>Нет непрочитанных</b><span>Все сообщения ${viewerRole === "tutor" ? "от учеников" : "от преподавателей"} уже прочитаны.</span></div>`
+      ? `<div class="empty"><b>Нет непрочитанных</b><span>${isAiMode ? "Все сообщения уже прочитаны." : `Все сообщения ${viewerRole === "tutor" ? "от учеников" : "от преподавателей"} уже прочитаны.`}</span></div>`
       : (favOnly
         ? `<div class="empty"><b>Избранных диалогов нет</b><span>Отметьте нужный диалог звёздочкой ☆ в шапке чата.</span></div>`
         : (viewerRole === "tutor"
           ? `<div class="empty"><b>Диалогов с учениками пока нет</b><span>Когда поступит заявка от ученика, чат появится здесь автоматически.</span><button type="button" class="btn sm" data-a="go" data-v="tutor-requests">Открыть «Заявки»</button></div>`
-          : `<div class="empty"><b>Диалогов не найдено</b><span>Отправьте отклик преподавателю в «Поиске», чтобы начать чат.</span><button type="button" class="btn sm" data-a="go" data-v="market">Открыть «Поиск»</button></div>`));
+          : (isAiMode
+            ? `<div class="empty"><b>Диалогов пока нет</b><span>Здесь появятся ваши переписки и обращения в техподдержку.</span></div>`
+            : `<div class="empty"><b>Диалогов не найдено</b><span>Отправьте отклик преподавателю в «Поиске», чтобы начать чат.</span><button type="button" class="btn sm" data-a="go" data-v="market">Открыть «Поиск»</button></div>`)));
 
     const listColHTML = `<div class="comm-chat-sidebar">
       <div class="mc-search-wrap">
@@ -2840,7 +2963,7 @@
     const gAttrs = commGridAttrs();
     const resizerHTML = renderCommResizerHTML();
 
-    return `<section class="card comm-chat-grid${gAttrs.compactCls}${hasActive ? " has-active-thread" : ""}" id="comm-chat-workspace"${gAttrs.styleAttr} aria-label="${viewerRole === "tutor" ? "Чаты с учениками" : "Чаты с преподавателями"}">${listColHTML}${resizerHTML}${paneColHTML}</section>${renderLightboxHTML(true)}`;
+    return `<section class="card comm-chat-grid${gAttrs.compactCls}${hasActive ? " has-active-thread" : ""}" id="comm-chat-workspace"${gAttrs.styleAttr} aria-label="${viewerRole === "tutor" ? "Чаты с учениками" : (isAiMode ? "Общение и чаты" : "Чаты с преподавателями")}">${listColHTML}${resizerHTML}${paneColHTML}</section>${renderLightboxHTML(true)}`;
   }
 
   function registerActions(ACTIONS) {
@@ -2918,6 +3041,11 @@
       const tutId = String(d.tutorId || "").trim();
       const ui = getUi();
       const isPageMode = d.mcMode === "page" || isMobileViewport();
+      const prevTab = ui.commTab || "chats";
+      const fromBidsToChat = isPageMode && ui.role !== "tutor" && prevTab === "bids";
+      if (fromBidsToChat) {
+        beginCommTransition("bids", "chats", "to-chat");
+      }
       if (isPageMode && ui.role !== "tutor") {
         ui.commTab = "chats";
       }
@@ -2932,6 +3060,14 @@
         } else if (ui.view !== "home") {
           _ctx.go("home");
         }
+      }
+      if (fromBidsToChat && typeof setTimeout === "function" && typeof document !== "undefined" && typeof requestAnimationFrame === "function") {
+        setTimeout(() => {
+          const inp = document.getElementById("comm-chat-input");
+          if (inp && typeof inp.focus === "function") {
+            try { inp.focus({ preventScroll: true }); } catch (e) { /* игнор */ }
+          }
+        }, 240);
       }
     };
     ACTIONS["mc-expand"] = () => {
@@ -2991,8 +3127,17 @@
       const ms = ensureMessengerState();
       clearBidHighlight();
       const rawTab = (el && el.dataset && el.dataset.tab) || "chats";
-      const validTabs = ["chats", "bids", "fav", "unread"];
-      ui.commTab = validTabs.includes(rawTab) ? rawTab : "chats";
+      const validTabs = ui.workspaceMode === "ai" ? ["chats", "fav", "unread"] : ["chats", "bids", "fav", "unread"];
+      const prevTab = ui.commTab || "chats";
+      const nextTab = validTabs.includes(rawTab) ? rawTab : "chats";
+      if (prevTab !== nextTab) {
+        beginCommTransition(
+          prevTab,
+          nextTab,
+          nextTab === "bids" ? "to-bids" : (prevTab === "bids" ? "to-chat" : "tab")
+        );
+      }
+      ui.commTab = nextTab;
       if (ui.commTab === "bids" && isMobileViewport()) {
         ui.activeBidId = "";
       }
@@ -3040,7 +3185,7 @@
     };
     ACTIONS["mc-open-bid-profile"] = (el) => {
       const ui = getUi();
-      if (ui.role === "tutor") return;
+      if (ui.role === "tutor" || ui.workspaceMode === "ai") return;
       const ms = ensureMessengerState();
       const d = (el && el.dataset) || {};
       const reqBookingId = String(d.bookingId || "").trim();
@@ -3053,6 +3198,10 @@
       const targetBookingId = match ? String(match.id) : reqBookingId;
       const targetTutorId = match ? String(match.tutorId || reqTutorId) : reqTutorId;
 
+      const prevTab = ui.commTab || "chats";
+      if (prevTab !== "bids") {
+        beginCommTransition(prevTab, "bids", "to-bids");
+      }
       clearBidHighlight();
       ms.open = false;
       ui.commTab = "bids";
@@ -3209,16 +3358,19 @@
     const action = opts.action || "";
     const attrName = opts.attrName || "data-v";
     const includeTitle = Boolean(opts.includeTitle);
+    const glideDelta = Number(opts.glideDelta) || 0;
     return `<nav class="tc-tg-rail" aria-label="Папки чатов">
       <div class="tc-tg-folders" role="tablist" aria-label="Фильтр папок">
         ${folders.map((f) => {
           const isAct = activeId === f.id;
+          const isGliding = isAct && glideDelta !== 0;
           const cnt = Math.max(0, Number(f.count || 0));
           const badgeHTML = cnt > 0
             ? `<span class="tc-tg-badge num${f.accent ? " is-accent" : ""}">${cnt > 99 ? "99+" : cnt}</span>`
             : "";
           const titleAttr = includeTitle ? ` title="${esc(f.label)}"` : "";
-          return `<button type="button" class="tc-tg-folder${isAct ? " is-active" : ""}" data-a="${esc(action)}" ${attrName}="${esc(f.id)}" role="tab" aria-selected="${isAct}"${titleAttr}>
+          const glideStyle = isGliding ? ` style="--tg-glide-delta:${glideDelta}"` : "";
+          return `<button type="button" class="tc-tg-folder${isAct ? " is-active" : ""}${isGliding ? " is-gliding" : ""}" data-a="${esc(action)}" ${attrName}="${esc(f.id)}" role="tab" aria-selected="${isAct}"${titleAttr}${glideStyle}>
             <span class="tc-tg-folder-ico" aria-hidden="true">${tgFolderIconSvg(f.ico)}${badgeHTML}</span>
             <span class="tc-tg-folder-lbl">${esc(f.label)}</span>
           </button>`;

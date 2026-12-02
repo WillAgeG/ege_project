@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hmac
 import json
+import os
 import secrets
 from typing import Any
 
@@ -26,14 +27,17 @@ from ..otp_delivery import OtpDeliveryService
 from ..pally import PallyClient
 from ..payouts import YooKassaPayoutsClient
 from ..tbank import TBankClient
+from ..teacher_agent.dsh_events import get_usd_rub_rate
 from ..teacher_agent.subscriptions import (
     PAID_PLAN_ORDER,
     SUBSCRIPTION_PLANS,
     get_plan,
+    list_model_prices_config,
     list_plan_limits_config,
 )
 from ..yookassa import YooKassaClient
 from .auth_docs import (
+    _cleanup_teacher_agent_owner,
     _get_otp_store,
     _normalize_phone_digits,
     claim_pending_phone_subscription,
@@ -167,6 +171,16 @@ class AdminPlanLimitPayload(BaseModel):
 
 class AdminPlanLimitResetPayload(BaseModel):
     planId: str | None = Field(default=None, max_length=24)
+
+
+class AdminModelPricePayload(BaseModel):
+    inputRub: float = Field(..., ge=0.0, le=100_000.0)
+    cacheReadRub: float = Field(..., ge=0.0, le=100_000.0)
+    outputRub: float = Field(..., ge=0.0, le=500_000.0)
+
+
+class AdminModelPriceResetPayload(BaseModel):
+    modelId: str | None = Field(default=None, max_length=96)
 
 
 def _architecture_layers() -> list[dict[str, Any]]:
@@ -1243,12 +1257,25 @@ def create_admin_router(settings: Settings) -> APIRouter:
             for u in ((adm_sess["user"] if adm_sess else None), cur)
             if u is not None and getattr(u, "id", None) is not None
         }
-        if int(user_id) in self_ids:
+        uid = int(user_id)
+        if uid in self_ids:
             raise HTTPException(
                 status_code=400,
                 detail={"code": "cannot_delete_self", "message": "Нельзя удалить собственный аккаунт администратора."},
             )
-        res = request.app.state.db.admin_delete_user(int(user_id))
+        db = request.app.state.db
+        target_user = db.get_user_by_id(uid) if hasattr(db, "get_user_by_id") else None
+        verified_phone_digits = (
+            _normalize_phone_digits(getattr(target_user, "phone", ""), "RU")
+            if (target_user is not None and getattr(target_user, "phone", "") and bool(getattr(target_user, "contact_verified", False)))
+            else ""
+        )
+        res = db.admin_delete_user(uid)
+        await _cleanup_teacher_agent_owner(
+            request,
+            user_id=uid,
+            verified_phone_digits=verified_phone_digits,
+        )
         return {"ok": True, **res}
 
     @router.get("/api/admin/blacklist")
@@ -1687,13 +1714,16 @@ def create_admin_router(settings: Settings) -> APIRouter:
         if kv is None:
             ta_store = getattr(request.app.state, "teacher_agent_store", None)
             if ta_store is not None:
+                vault_secret = (
+                    (os.environ.get("AI_KEY_VAULT_SECRET") or "").strip()
+                    or (os.environ.get("SESSION_SECRET") or "").strip()
+                    or str(getattr(settings, "session_secret", "") or "").strip()
+                    or str(getattr(settings, "admin_api_token", "") or "").strip()
+                    or str(getattr(settings, "database_url", "") or "").strip()
+                )
                 kv = AiKeyVault(
                     ta_store,
-                    secret=(
-                        getattr(settings, "session_secret", None)
-                        or getattr(settings, "admin_api_token", None)
-                        or ""
-                    ),
+                    secret=vault_secret,
                 )
                 request.app.state.ai_key_vault = kv
                 orch = getattr(request.app.state, "teacher_agent", None)
@@ -1807,7 +1837,18 @@ def create_admin_router(settings: Settings) -> APIRouter:
             if (ta_store is not None and hasattr(ta_store, "list_plan_limits"))
             else list_plan_limits_config()
         )
-        return {"ok": True, **payload, "planLimits": plan_limits}
+        model_prices = (
+            ta_store.list_model_prices(extra_models=payload.get("availableModels"))
+            if (ta_store is not None and hasattr(ta_store, "list_model_prices"))
+            else list_model_prices_config(extra_models=payload.get("availableModels"))
+        )
+        return {
+            "ok": True,
+            **payload,
+            "planLimits": plan_limits,
+            "modelPrices": model_prices,
+            "usdRubRate": get_usd_rub_rate(),
+        }
 
     @router.get("/api/admin/ai-keys")
     async def admin_ai_keys_list(
@@ -2036,7 +2077,12 @@ def create_admin_router(settings: Settings) -> APIRouter:
             if (ta_store is not None and hasattr(ta_store, "list_plan_limits"))
             else list_plan_limits_config()
         )
-        return {"ok": True, "items": items}
+        model_prices = (
+            ta_store.list_model_prices()
+            if (ta_store is not None and hasattr(ta_store, "list_model_prices"))
+            else list_model_prices_config()
+        )
+        return {"ok": True, "items": items, "modelPrices": model_prices, "usdRubRate": get_usd_rub_rate()}
 
     @router.post("/api/admin/plan-limits/reset")
     async def admin_plan_limits_reset(
@@ -2089,5 +2135,66 @@ def create_admin_router(settings: Settings) -> APIRouter:
             updated_by=_plan_limits_actor(request, auth_mode),
         )
         return {"ok": True, "item": item, "items": ta_store.list_plan_limits()}
+
+    @router.get("/api/admin/model-prices")
+    async def admin_model_prices_list(request: Request) -> dict[str, Any]:
+        _require_admin(request, settings)
+        ta_store = getattr(request.app.state, "teacher_agent_store", None)
+        items = (
+            ta_store.list_model_prices()
+            if (ta_store is not None and hasattr(ta_store, "list_model_prices"))
+            else list_model_prices_config()
+        )
+        return {"ok": True, "items": items, "usdRubRate": get_usd_rub_rate()}
+
+    @router.post("/api/admin/model-prices/reset")
+    async def admin_model_prices_reset(
+        request: Request,
+        payload: AdminModelPriceResetPayload | None = None,
+    ) -> dict[str, Any]:
+        _require_admin(request, settings)
+        ta_store = getattr(request.app.state, "teacher_agent_store", None)
+        if ta_store is None or not hasattr(ta_store, "reset_model_price"):
+            raise HTTPException(
+                status_code=503,
+                detail={"code": "store_unavailable", "message": "Хранилище прайса моделей не инициализировано."},
+            )
+        target = str((payload.modelId if payload is not None else None) or "").strip().lower() or "all"
+        try:
+            items = ta_store.reset_model_price(None if target == "all" else target)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "invalid_model_id", "message": str(exc)},
+            ) from exc
+        return {"ok": True, "items": items}
+
+    @router.post("/api/admin/model-prices/{model_id:path}")
+    async def admin_model_price_update(
+        model_id: str,
+        payload: AdminModelPricePayload,
+        request: Request,
+    ) -> dict[str, Any]:
+        auth_mode = _require_admin(request, settings)
+        ta_store = getattr(request.app.state, "teacher_agent_store", None)
+        if ta_store is None or not hasattr(ta_store, "upsert_model_price"):
+            raise HTTPException(
+                status_code=503,
+                detail={"code": "store_unavailable", "message": "Хранилище прайса моделей не инициализировано."},
+            )
+        try:
+            item = ta_store.upsert_model_price(
+                model_id,
+                input_rub=payload.inputRub,
+                cache_read_rub=payload.cacheReadRub,
+                output_rub=payload.outputRub,
+                updated_by=_plan_limits_actor(request, auth_mode),
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "invalid_model_id", "message": str(exc)},
+            ) from exc
+        return {"ok": True, "item": item, "items": ta_store.list_model_prices()}
 
     return router

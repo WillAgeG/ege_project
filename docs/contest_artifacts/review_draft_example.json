@@ -1,0 +1,50 @@
+{
+  "reply": "Подготовил редактируемый черновик отзыва (3/10 баллов, остаётся черновиком до вашего решения):\n- Два SQL-запроса: INNER JOIN и LEFT JOIN: 3/6 — AST (sqlparser-rs): найден INNER JOIN (enrollments), но запрос с LEFT JOIN отсутствует. Совет: Добавьте второй SQL-запрос с `LEFT JOIN`, чтобы сохранить записи левой таблицы без совпадений (например: `SELECT s.id, s.name, e.course_id FROM students s LEFT JOIN enrollments e ON e.student_id = s.id;`).\n- Сравнение результатов и пояснение: 0/4 — Пропущено сравнение результатов INNER JOIN и LEFT JOIN и объяснение появления NULL. Совет: Добавьте комментарий или текстовое пояснение: сравните число строк в результатах INNER JOIN и LEFT JOIN и поясните, почему для строк без совпадений появляются значения NULL.\nКритерии проверены по источнику: Методические указания по курсу «Базы данных» (Практика 4).",
+  "draft": {
+    "id": "drf-6e1cb71e",
+    "kind": "review",
+    "courseId": "db",
+    "groupName": "ИС-21",
+    "title": "Отзыв: Практика 4 (student_join.sql)",
+    "contentMd": "### Черновик отзыва по работе (`student_join.sql`)\nИсточник критериев: **Методические указания по курсу «Базы данных» (Практика 4)**\n\nПредлагаемая оценка (черновик): **3 / 10 баллов**\n\n#### Разбор по критериям\n- **Два SQL-запроса: INNER JOIN и LEFT JOIN** — 3/6 (Частично): AST (sqlparser-rs): найден INNER JOIN (enrollments), но запрос с LEFT JOIN отсутствует. Совет: Добавьте второй SQL-запрос с `LEFT JOIN`, чтобы сохранить записи левой таблицы без совпадений (например: `SELECT s.id, s.name, e.course_id FROM students s LEFT JOIN enrollments e ON e.student_id = s.id;`).\n- **Сравнение результатов и пояснение** — 0/4 (Пропущено): Пропущено сравнение результатов INNER JOIN и LEFT JOIN и объяснение появления NULL. Совет: Добавьте комментарий или текстовое пояснение: сравните число строк в результатах INNER JOIN и LEFT JOIN и поясните, почему для строк без совпадений появляются значения NULL.\n\n*Примечание: оценка и формулировки остаются черновиком до проверки и подтверждения преподавателем.*",
+    "plan": [],
+    "criteria": [
+      {
+        "criterion": "Два SQL-запроса: INNER JOIN и LEFT JOIN",
+        "maxPoints": 6,
+        "suggestedPoints": 3,
+        "status": "partial",
+        "evidence": "AST (sqlparser-rs): найден INNER JOIN (enrollments), но запрос с LEFT JOIN отсутствует.",
+        "advice": "Добавьте второй SQL-запрос с `LEFT JOIN`, чтобы сохранить записи левой таблицы без совпадений (например: `SELECT s.id, s.name, e.course_id FROM students s LEFT JOIN enrollments e ON e.student_id = s.id;`).",
+        "sourceRef": "Методические указания по курсу «Базы данных» (Практика 4)"
+      },
+      {
+        "criterion": "Сравнение результатов и пояснение",
+        "maxPoints": 4,
+        "suggestedPoints": 0,
+        "status": "missing",
+        "evidence": "Пропущено сравнение результатов INNER JOIN и LEFT JOIN и объяснение появления NULL.",
+        "advice": "Добавьте комментарий или текстовое пояснение: сравните число строк в результатах INNER JOIN и LEFT JOIN и поясните, почему для строк без совпадений появляются значения NULL.",
+        "sourceRef": "Методические указания по курсу «Базы данных» (Практика 4)"
+      }
+    ],
+    "proposals": [],
+    "sources": [
+      {
+        "docId": "db-manual-2026",
+        "docTitle": "Методические указания по курсу «Базы данных»",
+        "section": "Практика 4",
+        "title": "Практика 4 · SQL JOIN (INNER JOIN и LEFT JOIN)"
+      }
+    ],
+    "deadline": null,
+    "version": 1,
+    "contentHash": "99e12f87848d1b13127728f19804bd258399dcd67cde9b2475d36c472e1b87ea",
+    "previewToken": null,
+    "previewVersion": null,
+    "status": "draft",
+    "ownerId": "user-1",
+    "createdAt": "2026-12-01T17:05:38+00:00",
+    "updatedAt": "2026-12-01T17:05:38+00:00"
+  }
+}

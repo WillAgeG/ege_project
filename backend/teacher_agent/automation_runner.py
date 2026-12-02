@@ -598,6 +598,59 @@ class TeacherAgentAutomationRunner:
             return updated or cur
         return cur
 
+    async def cancel_owner_jobs(self, owner_id: str, *, wait_timeout: float = 2.0) -> int:
+        """Отменяет активные и поставленные в очередь фоновые задачи указанного владельца."""
+        clean_owner = str(owner_id or "").strip()
+        if not clean_owner:
+            return 0
+        running_jobs = self.store.list_background_jobs(clean_owner, status="running", limit=100)
+        queued_jobs = self.store.list_background_jobs(clean_owner, status="queued", limit=100)
+        active_jobs = running_jobs + queued_jobs
+
+        cancelled_tasks: list[asyncio.Task[Any]] = []
+        cancelled_count = 0
+        dsh_worker = getattr(self.orchestrator, "dsh_worker", None)
+
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+
+        seen_ids: set[str] = set()
+        for job in active_jobs:
+            jid = str(job.get("id") or "").strip()
+            if not jid or jid in seen_ids:
+                continue
+            seen_ids.add(jid)
+            with self._lock:
+                task = self._tasks.get(jid)
+            if task is not None and not task.done():
+                if running_loop is task.get_loop():
+                    task.cancel()
+                elif self._loop is not None and not self._loop.is_closed():
+                    self._loop.call_soon_threadsafe(task.cancel)
+                cancelled_tasks.append(task)
+                cancelled_count += 1
+            elif job.get("status") in ("queued", "running"):
+                cancelled_count += 1
+
+            sid = str(job.get("sessionId") or "").strip()
+            if dsh_worker is not None and sid and hasattr(dsh_worker, "cancel_turn"):
+                try:
+                    dsh_worker.cancel_turn(clean_owner, sid)
+                except Exception:
+                    pass
+
+        if cancelled_tasks:
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*cancelled_tasks, return_exceptions=True),
+                    timeout=max(0.1, float(wait_timeout)),
+                )
+            except (asyncio.TimeoutError, Exception):
+                pass
+        return cancelled_count
+
     # ── Триггер расписаний ─────────────────────────────────────────────────────
 
     async def trigger_schedule_now(

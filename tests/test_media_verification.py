@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 import io
+import json
 from pathlib import Path
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -515,3 +517,85 @@ def test_admin_api_client_verifications_workflow(tmp_path: Path, monkeypatch: py
             ops = cli.ops_status()
             assert ops["media"]["driver"] == "local"
             assert ops["media"]["filesCount"] >= 1
+
+
+def test_private_media_allows_multi_role_admin_and_admin_session_cookie(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("MEDIA_STORAGE", "local")
+    monkeypatch.setenv("MEDIA_LOCAL_DIR", str(tmp_path / "media"))
+    admin_secret = "adm-private-media-secret"
+    settings = replace(_make_settings(tmp_path, "priv_admin.db", admin_token=admin_secret), admin_allowed_phones=("79991112233",))
+    app = create_api_app(settings)
+
+    with (
+        TestClient(app) as c_tut,
+        TestClient(app) as c_multi,
+        TestClient(app) as c_adm,
+        TestClient(app) as c_cookie,
+    ):
+        assert (
+            c_tut.post(
+                "/api/auth/register",
+                json={"username": "tut_priv_1", "password": "secret123", "displayName": "Ольга П.", "role": "tutor"},
+            ).status_code
+            == 200
+        )
+        tid = c_tut.put(
+            "/api/tutor/profile",
+            json={
+                "name": "Ольга Павлова",
+                "subject": "rus",
+                "subjectName": "Русский язык",
+                "city": "Москва",
+                "timezone": "UTC+3",
+                "price": 1400,
+                "slots": {"1": ["16:00"]},
+            },
+        ).json()["tutor"]["id"]
+
+        r_up = c_tut.post(
+            "/api/tutor/verifications",
+            data={"doc_type": "diploma", "title": "Диплом МГУ", "tutor_id": tid},
+            files={"file": ("diploma.pdf", PDF_SAMPLE, "application/pdf")},
+        )
+        assert r_up.status_code == 200
+        asset_id = r_up.json()["verification"]["assetId"]
+
+        r_reg = c_multi.post(
+            "/api/auth/register",
+            json={"username": "stu_multi_adm", "password": "secret123", "displayName": "Мульти Админ"},
+        )
+        assert r_reg.status_code == 200
+        multi_uid = int(r_reg.json()["user"]["id"])
+        assert c_multi.get(f"/api/media/private/{asset_id}").status_code == 403
+
+        # Назначаем мульти-роль ['student', 'admin'] (is_admin=True при primary role)
+        r_role = c_adm.post(
+            f"/api/admin/users/{multi_uid}/role",
+            headers={"X-Admin-Token": admin_secret},
+            json={"roles": ["student", "admin"]},
+        )
+        assert r_role.status_code == 200
+        r_priv_multi = c_multi.get(f"/api/media/private/{asset_id}")
+        assert r_priv_multi.status_code == 200
+        assert r_priv_multi.content == PDF_SAMPLE
+
+        # Отдельная админ-сессия (только cookie pvm_admin_session, без pvm_session)
+        assert c_cookie.get(f"/api/media/private/{asset_id}").status_code == 401
+        admin_tok = "priv-media-adm-cookie-tok"
+        app.state.db.upsert_oauth_state_by_key(
+            admin_tok,
+            "admin_web_session",
+            json.dumps({"phoneDigits": "79991112233", "chatId": ""}),
+            "",
+            ttl_sec=settings.admin_session_ttl_sec,
+            role="tutor",
+            next_url="/admin",
+            link_user_id=multi_uid,
+        )
+        c_cookie.cookies.set(settings.admin_session_cookie, admin_tok)
+        r_priv_cookie = c_cookie.get(f"/api/media/private/{asset_id}")
+        assert r_priv_cookie.status_code == 200
+        assert r_priv_cookie.content == PDF_SAMPLE

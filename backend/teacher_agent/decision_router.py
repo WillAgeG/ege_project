@@ -11,8 +11,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from collections import OrderedDict
+from dataclasses import dataclass, field, replace
+import hashlib
 import re
+import threading
 import time
 from typing import Any
 
@@ -552,27 +555,43 @@ class GeminiDecisionRouter:
         self._http_transport = http_transport
         self.key_vault = key_vault
         self.key_pool = DecisionKeyPool(config.effective_gemini_keys)
-        self._sync_key_pool()
+        self._vault_sync_lock = threading.Lock()
+        self._last_vault_sync_at: float = 0.0
+        self._decision_cache_lock = threading.Lock()
+        self._decision_cache: OrderedDict[tuple[Any, ...], tuple[float, TurnDecision]] = OrderedDict()
+        self._decision_cache_ttl_sec: float = 60.0
+        self._decision_cache_max: int = 128
+        self._sync_key_pool(force=True)
 
-    def _sync_key_pool(self) -> None:
-        env_keys = list(self.config.effective_gemini_keys)
-        if self.key_vault is not None:
-            try:
-                from ..ai_key_vault import key_sha256
-
-                vault_keys, trashed_hashes = self.key_vault.get_decision_pool_snapshot()
-                filtered_env = [k for k in env_keys if key_sha256(k) not in trashed_hashes]
-                combined: list[str] = []
-                seen: set[str] = set()
-                for k in (*vault_keys, *filtered_env):
-                    if k and k not in seen:
-                        seen.add(k)
-                        combined.append(k)
-                self.key_pool.sync_keys(tuple(combined))
+    def _sync_key_pool(self, *, force: bool = False) -> None:
+        with self._vault_sync_lock:
+            now = time.monotonic()
+            if (
+                not force
+                and self._http_transport is None
+                and self.key_pool.keys
+                and (now - self._last_vault_sync_at) < 15.0
+            ):
                 return
-            except Exception:
-                pass
-        self.key_pool.sync_keys(tuple(env_keys))
+            self._last_vault_sync_at = now
+            env_keys = list(self.config.effective_gemini_keys)
+            if self.key_vault is not None:
+                try:
+                    from ..ai_key_vault import key_sha256
+
+                    vault_keys, trashed_hashes = self.key_vault.get_decision_pool_snapshot()
+                    filtered_env = [k for k in env_keys if key_sha256(k) not in trashed_hashes]
+                    combined: list[str] = []
+                    seen: set[str] = set()
+                    for k in (*vault_keys, *filtered_env):
+                        if k and k not in seen:
+                            seen.add(k)
+                            combined.append(k)
+                    self.key_pool.sync_keys(tuple(combined))
+                    return
+                except Exception:
+                    pass
+            self.key_pool.sync_keys(tuple(env_keys))
 
     def is_available(self) -> bool:
         self._sync_key_pool()
@@ -654,6 +673,31 @@ class GeminiDecisionRouter:
                 return cmd_dec
 
         if not force_local and self.is_available():
+            cache_key: tuple[Any, ...] | None = None
+            if self._http_transport is None:
+                att_hash = (
+                    hashlib.blake2b(str(attachment_text)[:1500].encode("utf-8"), digest_size=8).hexdigest()
+                    if has_files and attachment_text
+                    else ""
+                )
+                cache_key = (
+                    clean,
+                    agent_mode,
+                    has_files,
+                    att_hash,
+                    bool(has_gdrive),
+                    bool(has_github),
+                    bool(has_active_draft),
+                    str(selected_course or ""),
+                )
+                with self._decision_cache_lock:
+                    cached = self._decision_cache.get(cache_key)
+                    if cached is not None:
+                        ts, dec = cached
+                        if (time.monotonic() - ts) <= self._decision_cache_ttl_sec:
+                            self._decision_cache.move_to_end(cache_key)
+                            return replace(dec, duration_ms=0)
+                        self._decision_cache.pop(cache_key, None)
             live = await self._call_decisions_api(
                 message=clean,
                 agent_mode=agent_mode,
@@ -665,6 +709,12 @@ class GeminiDecisionRouter:
                 selected_course=selected_course,
             )
             if live is not None:
+                if cache_key is not None:
+                    with self._decision_cache_lock:
+                        self._decision_cache[cache_key] = (time.monotonic(), live)
+                        self._decision_cache.move_to_end(cache_key)
+                        while len(self._decision_cache) > self._decision_cache_max:
+                            self._decision_cache.popitem(last=False)
                 return live
 
         route = await fallback_route_fn()
@@ -732,7 +782,7 @@ class GeminiDecisionRouter:
                         pool="decision",
                     )
                     if res.get("trashed"):
-                        self._sync_key_pool()
+                        self._sync_key_pool(force=True)
             except Exception:
                 pass
 
@@ -741,7 +791,7 @@ class GeminiDecisionRouter:
             self.key_pool,
             url=_DECISIONS_URL,
             payload=payload,
-            timeout=httpx.Timeout(4.5, connect=2.5),
+            timeout=httpx.Timeout(2.2, connect=1.2),
             http_transport=self._http_transport,
             max_attempts=max(1, min(4, len(self.key_pool.keys))),
             on_key_result=_on_decision_key_result if self.key_vault is not None else None,

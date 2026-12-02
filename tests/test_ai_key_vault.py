@@ -496,3 +496,46 @@ def test_admin_ai_keys_http_endpoints_and_analytics_dedup(tmp_path: Path) -> Non
 
         r_del = client.delete(f"/api/admin/ai-keys/{free_id}", headers=headers)
         assert r_del.status_code == 404
+
+
+def test_probe_stored_key_transient_503_preserves_trash_and_pick_skips_corrupted(tmp_path: Path) -> None:
+    store = _make_store(tmp_path, "kv_reg_503")
+    vault = AiKeyVault(store, secret="test-vault-reg-secret")
+
+    res = asyncio.run(
+        vault.add_keys(
+            "sk-proj-BadRowCorrupted111122223333\nsk-proj-HealthySecondKey444455556666",
+            pool="paid",
+            models="gpt-6-astra",
+            probe=False,
+        )
+    )
+    assert res["added"] == 2
+    items = vault.list_keys(pool="paid")
+    id1, id2 = items[0]["id"], items[1]["id"]
+
+    # 1. Временный 503 при probe_stored_key НЕ должен воскрешать ключ из свалки
+    vault.trash_key(id1, reason="401 invalid")
+    transport_503 = httpx.MockTransport(
+        lambda request: httpx.Response(503, json={"error": {"message": "upstream overloaded"}})
+    )
+    probed = asyncio.run(vault.probe_stored_key(id1, http_transport=transport_503))
+    assert probed["probe"]["ok"] is False
+    assert probed["probe"]["shouldTrash"] is False
+    assert probed["item"]["status"] == "trash"
+    assert probed["item"]["trashReason"] == "401 invalid"
+    assert probed["item"]["trashedAt"]
+    assert probed["item"]["lastError"]
+
+    # 2. Восстановленный, но повреждённый (невалидный ciphertext) ключ не ломает pick_key_for_model
+    vault.restore_key(id1)
+    with store.transaction() as conn:
+        conn.execute(
+            "UPDATE ta_ai_key_vault SET key_encrypted = %s WHERE id = %s",
+            ("corrupted-ciphertext", id1),
+        )
+
+    picked_first = vault.pick_key_for_model("gpt-6-astra", pool="paid")
+    picked_second = vault.pick_key_for_model("gpt-6-astra", pool="paid")
+    assert picked_first is not None and picked_first["id"] == id2
+    assert picked_second is not None and picked_second["id"] == id2

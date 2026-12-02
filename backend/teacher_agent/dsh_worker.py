@@ -116,6 +116,7 @@ from .dsh_workspace import (
     _resolve_safe_stage_path,
     _session_slug,
     build_dsh_multimodal_input,
+    clear_owner_workspace,
     collect_created_workspace_files,
     session_paths,
     snapshot_workspace_files,
@@ -1715,6 +1716,50 @@ class DshSandboxWorker:
             return False
         shutil.rmtree(sess_root, ignore_errors=True)
         return True
+
+    def cleanup_owner(self, owner_id: str) -> dict[str, Any]:
+        """Отменяет незавершённые апрувы/вопросы, закрывает демонов и удаляет песочницу владельца."""
+        clean_owner = str(owner_id or "").strip()
+        if not clean_owner:
+            return {
+                "cancelledApprovals": 0,
+                "cancelledQuestions": 0,
+                "closedDaemons": 0,
+                "workspaceRemoved": False,
+            }
+
+        cancelled_approvals = 0
+        with self._approvals_lock:
+            for ap in self._pending_approvals.values():
+                if not ap.resolved and ap.owner_id == clean_owner:
+                    ap.outcome = "cancelled"
+                    ap.resolved = True
+                    ap.event.set()
+                    cancelled_approvals += 1
+
+        cancelled_questions = 0
+        with self._questions_lock:
+            for q in self._pending_questions.values():
+                if not q.resolved and q.owner_id == clean_owner:
+                    q.cancelled = True
+                    q.answers = []
+                    q.resolved = True
+                    q.event.set()
+                    cancelled_questions += 1
+
+        prefix = f"{_owner_slug(clean_owner)}:"
+        with self._pool_lock:
+            matching_keys = [k for k in self._daemons if k.startswith(prefix)]
+        for key in matching_keys:
+            self._drop_daemon(key)
+
+        workspace_removed = clear_owner_workspace(self.config.root_dir, clean_owner)
+        return {
+            "cancelledApprovals": cancelled_approvals,
+            "cancelledQuestions": cancelled_questions,
+            "closedDaemons": len(matching_keys),
+            "workspaceRemoved": workspace_removed,
+        }
 
     def stage_session_binary_files(
         self,

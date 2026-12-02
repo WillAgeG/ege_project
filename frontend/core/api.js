@@ -160,6 +160,9 @@
       logout() {
         return request("/api/auth/logout", { method: "POST" });
       },
+      logoutAll() {
+        return request("/api/auth/logout-all", { method: "POST" });
+      },
       telegramLogin(body) {
         return request("/api/auth/telegram/login", { method: "POST", body: body || {} });
       },

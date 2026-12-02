@@ -2,22 +2,31 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
+from contextlib import asynccontextmanager
 from datetime import date
 import io
 import mimetypes
 from pathlib import Path
+import random
 import re
 import shutil
 import time
 from typing import Any, Callable
 import uuid
 import wave
+import weakref
 
 import httpx
 
 from .. import fast_json as json
-from ..llm_gateway import GATEWAY_TELEMETRY, post_chat_completions_same_model
+from ..llm_gateway import (
+    GATEWAY_TELEMETRY,
+    RETRYABLE_HTTP_STATUSES,
+    _parse_retry_after_sec,
+    post_chat_completions_same_model,
+)
 
 from .activity_trace import build_mcp_tool_step
 from .config import ModelEndpointSpec, TeacherAgentConfig
@@ -105,6 +114,8 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
         self.config = config
         self._http_transport = http_transport
         self._llm_backoff_by_base: dict[str, float] = {}
+        self._shared_clients: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient]" = weakref.WeakKeyDictionary()
+        self._enable_mock_stream: bool = False
         self.dsh_worker = dsh_worker
         self.key_vault = key_vault
         self._use_semantic_router = (
@@ -284,18 +295,228 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
             vecs.append([float(v) for v in emb])
         return vecs
 
+    def _build_timeout(
+        self,
+        *,
+        read_sec: float | None = None,
+        connect_sec: float | None = None,
+    ) -> httpx.Timeout:
+        default_read = self.config.timeout_sec if self._http_transport is not None else min(15.0, self.config.timeout_sec)
+        default_conn = min(10.0, self.config.timeout_sec) if self._http_transport is not None else min(5.0, self.config.timeout_sec)
+        return httpx.Timeout(
+            float(default_read if read_sec is None else read_sec),
+            connect=float(default_conn if connect_sec is None else connect_sec),
+        )
+
     def _client_kwargs(self) -> dict[str, Any]:
-        read_lim = self.config.timeout_sec if self._http_transport is not None else min(15.0, self.config.timeout_sec)
-        conn_lim = min(10.0, self.config.timeout_sec) if self._http_transport is not None else min(5.0, self.config.timeout_sec)
-        kw: dict[str, Any] = {
-            "timeout": httpx.Timeout(
-                read_lim,
-                connect=conn_lim,
-            )
-        }
+        kw: dict[str, Any] = {"timeout": self._build_timeout()}
         if self._http_transport is not None:
             kw["transport"] = self._http_transport
         return kw
+
+    @asynccontextmanager
+    async def _client_session(self, timeout: httpx.Timeout | None = None):
+        eff_timeout = timeout or self._build_timeout()
+        if self._http_transport is not None:
+            async with httpx.AsyncClient(timeout=eff_timeout, transport=self._http_transport) as client:
+                yield client
+            return
+        loop = asyncio.get_running_loop()
+        client = self._shared_clients.get(loop)
+        if client is None or client.is_closed:
+            client = httpx.AsyncClient(
+                timeout=eff_timeout,
+                limits=httpx.Limits(max_connections=32, max_keepalive_connections=16, keepalive_expiry=60.0),
+            )
+            self._shared_clients[loop] = client
+        yield client
+
+    async def aclose(self) -> None:
+        """Закрывает пул переиспользуемых HTTP-клиентов оркестратора."""
+        clients = list(self._shared_clients.values())
+        self._shared_clients.clear()
+        for client in clients:
+            try:
+                if not client.is_closed:
+                    await client.aclose()
+            except Exception:
+                pass
+
+    async def _stream_chat_completions_turn(
+        self,
+        client: httpx.AsyncClient,
+        *,
+        url: str,
+        headers: dict[str, str],
+        payload: dict[str, Any],
+        max_retries: int,
+        timeout: httpx.Timeout,
+        allow_live_emit: bool,
+        need_refusal_guard: bool,
+        on_event: Callable[[dict[str, Any]], None] | None,
+    ) -> tuple[httpx.Response | None, dict[str, Any] | None, bool]:
+        """Выполняет потоковый запрос `/chat/completions` (`stream=True`) с ретраями и сбором tool_calls."""
+        model_name = str(payload.get("model") or "")
+        attempts = max(1, 1 + max(0, int(max_retries)))
+
+        for attempt in range(attempts):
+            GATEWAY_TELEMETRY.record_request(model_name)
+            content_parts: list[str] = []
+            tool_calls_by_idx: dict[int, dict[str, Any]] = {}
+            last_usage: dict[str, Any] | None = None
+            guard_buf = ""
+            guard_active = bool(need_refusal_guard)
+            emitted_thinking = False
+            emitted_answering = False
+            emitted_live = False
+            stream_err_msg = ""
+
+            def _emit_delta(txt: str) -> None:
+                nonlocal emitted_answering, emitted_live
+                if not txt or on_event is None:
+                    return
+                if not emitted_answering:
+                    emitted_answering = True
+                    try:
+                        on_event({"type": "status", "stage": "answering", "label": "Формирую ответ…"})
+                    except Exception:
+                        pass
+                try:
+                    on_event({"type": "delta", "text": txt})
+                    emitted_live = True
+                except Exception:
+                    pass
+
+            try:
+                async with client.stream("POST", url, headers=headers, json=payload, timeout=timeout) as resp:
+                    GATEWAY_TELEMETRY.record_response(resp.status_code, resp.headers)
+                    if resp.status_code >= 400:
+                        if resp.status_code in RETRYABLE_HTTP_STATUSES and attempt + 1 < attempts:
+                            await resp.aread()
+                            GATEWAY_TELEMETRY.record_retry()
+                            ra = _parse_retry_after_sec(resp.headers, cap_sec=2.0)
+                            delay = ra if ra is not None else (0.25 * (attempt + 1) + random.uniform(0.02, 0.12))
+                            await asyncio.sleep(delay)
+                            continue
+                        err_body = await resp.aread()
+                        return (
+                            httpx.Response(
+                                resp.status_code,
+                                headers=resp.headers,
+                                content=err_body,
+                                request=resp.request,
+                            ),
+                            None,
+                            False,
+                        )
+
+                    ct = str(resp.headers.get("content-type") or "").lower()
+                    if "application/json" in ct and "text/event-stream" not in ct:
+                        raw_body = await resp.aread()
+                        return (
+                            httpx.Response(
+                                resp.status_code,
+                                headers=resp.headers,
+                                content=raw_body,
+                                request=resp.request,
+                            ),
+                            None,
+                            False,
+                        )
+
+                    async for raw_line in resp.aiter_lines():
+                        if not raw_line or not raw_line.startswith("data:"):
+                            continue
+                        raw_data = raw_line[5:].strip()
+                        if not raw_data or raw_data == "[DONE]":
+                            if raw_data == "[DONE]":
+                                break
+                            continue
+                        try:
+                            ev = json.loads(raw_data)
+                        except json.JSONDecodeError:
+                            continue
+                        if not isinstance(ev, dict):
+                            continue
+                        if isinstance(ev.get("usage"), dict):
+                            last_usage = ev["usage"]
+                        if ev.get("error"):
+                            err_obj = ev["error"]
+                            stream_err_msg = str(
+                                err_obj.get("message") if isinstance(err_obj, dict) else err_obj
+                            ) or "stream_error"
+                            if not content_parts and not tool_calls_by_idx:
+                                break
+                        for ch in ev.get("choices") or []:
+                            if not isinstance(ch, dict):
+                                continue
+                            delta = ch.get("delta")
+                            if not isinstance(delta, dict):
+                                delta = ch.get("message") if isinstance(ch.get("message"), dict) else {}
+                            r_tok = delta.get("reasoning_content") or delta.get("reasoning") or delta.get("thinking")
+                            if r_tok and not emitted_thinking and on_event is not None:
+                                emitted_thinking = True
+                                try:
+                                    on_event({"type": "status", "stage": "thinking", "label": "Рассуждаю…"})
+                                except Exception:
+                                    pass
+                            for tc_d in delta.get("tool_calls") or []:
+                                if not isinstance(tc_d, dict):
+                                    continue
+                                idx = int(tc_d.get("index") or 0)
+                                slot = tool_calls_by_idx.setdefault(
+                                    idx,
+                                    {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+                                )
+                                if tc_d.get("id"):
+                                    slot["id"] = str(tc_d["id"])
+                                if tc_d.get("type"):
+                                    slot["type"] = str(tc_d["type"])
+                                fn_d = tc_d.get("function") or {}
+                                if isinstance(fn_d, dict):
+                                    if fn_d.get("name"):
+                                        slot["function"]["name"] += str(fn_d["name"])
+                                    if fn_d.get("arguments") is not None:
+                                        slot["function"]["arguments"] += str(fn_d["arguments"])
+                            txt = delta.get("content")
+                            if isinstance(txt, str) and txt:
+                                content_parts.append(txt)
+                                if allow_live_emit and not tool_calls_by_idx:
+                                    if guard_active:
+                                        guard_buf += txt
+                                        if len(guard_buf) >= 80:
+                                            guard_active = False
+                                            if not _is_canned_refusal(guard_buf):
+                                                _emit_delta(guard_buf)
+                                            guard_buf = ""
+                                    else:
+                                        _emit_delta(txt)
+            except (httpx.ConnectError, httpx.ReadError, httpx.RemoteProtocolError):
+                if attempt + 1 < attempts and not content_parts and not tool_calls_by_idx:
+                    GATEWAY_TELEMETRY.record_retry()
+                    await asyncio.sleep(0.25 * (attempt + 1) + random.uniform(0.02, 0.12))
+                    continue
+                raise
+
+            if stream_err_msg and not content_parts and not tool_calls_by_idx:
+                if attempt + 1 < attempts:
+                    GATEWAY_TELEMETRY.record_retry()
+                    await asyncio.sleep(0.25 * (attempt + 1) + random.uniform(0.02, 0.12))
+                    continue
+                raise httpx.ReadError(stream_err_msg)
+
+            if guard_active and guard_buf and allow_live_emit and not tool_calls_by_idx and not _is_canned_refusal(guard_buf):
+                _emit_delta(guard_buf)
+
+            msg_obj: dict[str, Any] = {
+                "role": "assistant",
+                "content": "".join(content_parts),
+            }
+            if tool_calls_by_idx:
+                msg_obj["tool_calls"] = [tool_calls_by_idx[k] for k in sorted(tool_calls_by_idx)]
+            return None, {"choices": [{"index": 0, "message": msg_obj}], "usage": last_usage or {}}, emitted_live
+
+        raise httpx.ReadError("Не удалось получить ответ от потокового шлюза.")
 
     async def check_usage(self) -> dict[str, Any]:
         """Проверяет квоту командного ключа GigaChat через GET /usage без утечки ключа."""
@@ -311,7 +532,7 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
             }
         headers = {"Authorization": f"Bearer {self.config.api_key}"}
         try:
-            async with httpx.AsyncClient(**self._client_kwargs()) as client:
+            async with self._client_session() as client:
                 resp = await client.get(f"{self.config.base_url}/usage", headers=headers)
             if resp.status_code != 200:
                 return {
@@ -701,7 +922,7 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
             }
         headers = {"Authorization": f"Bearer {self.config.api_key}"}
         try:
-            async with httpx.AsyncClient(**self._client_kwargs()) as client:
+            async with self._client_session() as client:
                 resp = await client.get(f"{self.config.base_url}/models", headers=headers)
             if resp.status_code != 200:
                 return {
@@ -758,6 +979,10 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
             "Authorization": f"Bearer {emb_key}",
             "Content-Type": "application/json",
         }
+        emb_timeout = self._build_timeout(
+            read_sec=self.config.timeout_sec if self._http_transport is not None else min(3.0, self.config.timeout_sec),
+            connect_sec=min(10.0, self.config.timeout_sec) if self._http_transport is not None else min(1.5, self.config.timeout_sec),
+        )
         async def _try_gemini_embeddings() -> dict[str, Any] | None:
             gem_key = self.config.gemini_api_key
             if not gem_key or "generativelanguage.googleapis.com" in emb_base:
@@ -768,7 +993,7 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
                 else "gemini-embedding-2"
             )
             try:
-                async with httpx.AsyncClient(**self._client_kwargs()) as client:
+                async with self._client_session(emb_timeout) as client:
                     g_resp = await client.post(
                         "https://generativelanguage.googleapis.com/v1beta/openai/embeddings",
                         headers={
@@ -776,6 +1001,7 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
                             "Content-Type": "application/json",
                         },
                         json={"model": gem_emb_model, "input": inputs},
+                        timeout=emb_timeout,
                     )
                 if g_resp.status_code != 200:
                     return None
@@ -792,11 +1018,12 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
                 return None
 
         try:
-            async with httpx.AsyncClient(**self._client_kwargs()) as client:
+            async with self._client_session(emb_timeout) as client:
                 resp = await client.post(
                     f"{emb_base}/embeddings",
                     headers=headers,
                     json={"model": used_model, "input": inputs},
+                    timeout=emb_timeout,
                 )
             if resp.status_code != 200:
                 gem_fb = await _try_gemini_embeddings()
@@ -930,8 +1157,15 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
                     llm_offline=True,
                     on_event=on_event,
                 )
+            use_fast_direct_chat = bool(
+                eff_mode == "chat"
+                and not attachment_images
+                and self.dsh_worker is not None
+                and getattr(self.dsh_worker, "_runner_fn", None) is None
+            )
             if (
-                self._http_transport is None
+                not use_fast_direct_chat
+                and self._http_transport is None
                 and not has_vault_key
                 and self.dsh_worker is not None
                 and self.dsh_worker.is_unified_ready(self.config, model_id)
@@ -1338,7 +1572,24 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
             except Exception:
                 pass
 
-        async with httpx.AsyncClient(**self._client_kwargs()) as client:
+        is_external_or_thinking = bool(eff_reasoning or (spec is not None and spec.provider != "gigachat"))
+        llm_read_sec = (
+            float(self.config.timeout_sec)
+            if self._http_transport is not None
+            else (
+                max(60.0, float(self.config.timeout_sec))
+                if is_external_or_thinking
+                else min(15.0, float(self.config.timeout_sec))
+            )
+        )
+        llm_timeout = self._build_timeout(read_sec=llm_read_sec)
+        can_stream_upstream = bool(
+            on_event is not None
+            and (self._http_transport is None or self._enable_mock_stream)
+        )
+        emitted_live_total = False
+
+        async with self._client_session(llm_timeout) as client:
             for loop_idx in range(6):
                 turn_tool_choice: Any = (
                     {"type": "function", "function": {"name": forced_tool}}
@@ -1358,49 +1609,98 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
                 if not is_pure_general_chat and tool_schemas:
                     payload["tools"] = tool_schemas
                     payload["tool_choice"] = turn_tool_choice
+
+                stream_data_obj: dict[str, Any] | None = None
+                resp: httpx.Response | None = None
+                is_gigachat_provider = spec is None or spec.provider == "gigachat"
+                will_auto_ground_now = bool(
+                    loop_idx == 0
+                    and _needs_auto_grounding(
+                        message,
+                        attachment_text,
+                        artifacts,
+                        active_draft_id=active_draft_id,
+                        agent_mode=agent_mode,
+                        session_memory=session_memory,
+                        route=route,
+                        has_images=has_images,
+                    )
+                )
+                allow_live_emit = bool(
+                    (is_pure_general_chat or loop_idx > 0 or not tool_schemas or not forced_tool)
+                    and not will_auto_ground_now
+                )
                 try:
                     for _vault_attempt in range(4):
-                        resp = await post_chat_completions_same_model(
-                            client,
-                            url=f"{llm_base}/chat/completions",
-                            headers=headers,
-                            payload=payload,
-                            max_retries=gw_retries,
-                            telemetry=GATEWAY_TELEMETRY,
-                        )
-                        if resp.status_code in (400, 422) and isinstance(turn_tool_choice, dict):
-                            payload["tool_choice"] = "auto"
-                            resp = await post_chat_completions_same_model(
-                                client,
-                                url=f"{llm_base}/chat/completions",
-                                headers=headers,
-                                payload=payload,
-                                max_retries=gw_retries,
-                                telemetry=GATEWAY_TELEMETRY,
-                            )
-                        if resp.status_code in (400, 422) and "reasoning_effort" in payload:
-                            payload.pop("reasoning_effort", None)
-                            resp = await post_chat_completions_same_model(
-                                client,
-                                url=f"{llm_base}/chat/completions",
-                                headers=headers,
-                                payload=payload,
-                                max_retries=gw_retries,
-                                telemetry=GATEWAY_TELEMETRY,
-                            )
-                        if resp.status_code in (400, 422) and has_images and "tools" in payload:
-                            payload.pop("tools", None)
-                            payload.pop("tool_choice", None)
-                            resp = await post_chat_completions_same_model(
-                                client,
-                                url=f"{llm_base}/chat/completions",
-                                headers=headers,
-                                payload=payload,
-                                max_retries=gw_retries,
-                                telemetry=GATEWAY_TELEMETRY,
-                            )
+                        stream_payload: dict[str, Any] | None = None
+                        if can_stream_upstream:
+                            stream_payload = {**payload, "stream": True}
+                            if not is_gigachat_provider:
+                                stream_payload["stream_options"] = {"include_usage": True}
 
-                        if active_vault_id is not None and self.key_vault is not None and resp.status_code in (401, 402, 403, 429):
+                        for _param_step in range(5):
+                            if can_stream_upstream and stream_payload is not None:
+                                s_resp, s_data, s_live = await self._stream_chat_completions_turn(
+                                    client,
+                                    url=f"{llm_base}/chat/completions",
+                                    headers=headers,
+                                    payload=stream_payload,
+                                    max_retries=gw_retries,
+                                    timeout=llm_timeout,
+                                    allow_live_emit=allow_live_emit,
+                                    need_refusal_guard=bool(is_gigachat_provider and loop_idx == 0 and not has_images),
+                                    on_event=on_event,
+                                )
+                                if s_data is not None:
+                                    stream_data_obj = s_data
+                                    resp = None
+                                    if s_live:
+                                        emitted_live_total = True
+                                    break
+                                resp = s_resp
+                                if resp is not None and resp.status_code in (400, 422):
+                                    if "stream_options" in stream_payload:
+                                        stream_payload.pop("stream_options", None)
+                                        continue
+                                    if isinstance(stream_payload.get("tool_choice"), dict):
+                                        stream_payload["tool_choice"] = "auto"
+                                        payload["tool_choice"] = "auto"
+                                        continue
+                                    if "reasoning_effort" in stream_payload:
+                                        stream_payload.pop("reasoning_effort", None)
+                                        payload.pop("reasoning_effort", None)
+                                        continue
+                                    if has_images and "tools" in stream_payload:
+                                        stream_payload.pop("tools", None)
+                                        stream_payload.pop("tool_choice", None)
+                                        payload.pop("tools", None)
+                                        payload.pop("tool_choice", None)
+                                        continue
+                                break
+                            else:
+                                resp = await post_chat_completions_same_model(
+                                    client,
+                                    url=f"{llm_base}/chat/completions",
+                                    headers=headers,
+                                    payload=payload,
+                                    max_retries=gw_retries,
+                                    timeout=llm_timeout,
+                                    telemetry=GATEWAY_TELEMETRY,
+                                )
+                                if resp.status_code in (400, 422):
+                                    if isinstance(payload.get("tool_choice"), dict):
+                                        payload["tool_choice"] = "auto"
+                                        continue
+                                    if "reasoning_effort" in payload:
+                                        payload.pop("reasoning_effort", None)
+                                        continue
+                                    if has_images and "tools" in payload:
+                                        payload.pop("tools", None)
+                                        payload.pop("tool_choice", None)
+                                        continue
+                                break
+
+                        if stream_data_obj is None and resp is not None and active_vault_id is not None and self.key_vault is not None and resp.status_code in (401, 402, 403, 429):
                             try:
                                 err_snip = resp.text[:400]
                             except Exception:
@@ -1441,7 +1741,7 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
                             trace_id=trace_id,
                             tool_name="gigachat_llm",
                             status="timeout_fallback",
-                            duration_ms=int(min(15.0, self.config.timeout_sec) * 1000),
+                            duration_ms=int(llm_read_sec * 1000),
                         )
                         fb = self._run_local_fallback(
                             message=message,
@@ -1532,50 +1832,52 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
                         **artifacts,
                     }
 
-                if resp.status_code == 429:
-                    self.tools.store.record_trace(
-                        owner_id=owner_id,
-                        request_id=request_id,
-                        trace_id=trace_id,
-                        tool_name="gigachat_llm",
-                        status="rate_limited",
-                        duration_ms=1,
-                    )
-                    _flush_turn_usage(loop_idx + 1, status="rate_limited", error_code="http_429")
-                    return {
-                        "ok": False,
-                        "mode": "gigachat",
-                        "requestId": request_id,
-                        "traceId": trace_id,
-                        "error": f"Превышен лимит запросов или квоты токенов {gateway_label} (429).",
-                        **artifacts,
-                    }
-                if resp.status_code != 200:
-                    status_tag = "auth_error" if resp.status_code in (401, 403) else "upstream_error"
-                    self.tools.store.record_trace(
-                        owner_id=owner_id,
-                        request_id=request_id,
-                        trace_id=trace_id,
-                        tool_name="gigachat_llm",
-                        status=status_tag,
-                        duration_ms=1,
-                    )
-                    _flush_turn_usage(loop_idx + 1, status="error", error_code=f"http_{resp.status_code}")
-                    return {
-                        "ok": False,
-                        "mode": "gigachat",
-                        "requestId": request_id,
-                        "traceId": trace_id,
-                        "error": f"Шлюз {gateway_label} вернул ошибку {resp.status_code}.",
-                        **artifacts,
-                    }
+                if stream_data_obj is None:
+                    assert resp is not None
+                    if resp.status_code == 429:
+                        self.tools.store.record_trace(
+                            owner_id=owner_id,
+                            request_id=request_id,
+                            trace_id=trace_id,
+                            tool_name="gigachat_llm",
+                            status="rate_limited",
+                            duration_ms=1,
+                        )
+                        _flush_turn_usage(loop_idx + 1, status="rate_limited", error_code="http_429")
+                        return {
+                            "ok": False,
+                            "mode": "gigachat",
+                            "requestId": request_id,
+                            "traceId": trace_id,
+                            "error": f"Превышен лимит запросов или квоты токенов {gateway_label} (429).",
+                            **artifacts,
+                        }
+                    if resp.status_code != 200:
+                        status_tag = "auth_error" if resp.status_code in (401, 403) else "upstream_error"
+                        self.tools.store.record_trace(
+                            owner_id=owner_id,
+                            request_id=request_id,
+                            trace_id=trace_id,
+                            tool_name="gigachat_llm",
+                            status=status_tag,
+                            duration_ms=1,
+                        )
+                        _flush_turn_usage(loop_idx + 1, status="error", error_code=f"http_{resp.status_code}")
+                        return {
+                            "ok": False,
+                            "mode": "gigachat",
+                            "requestId": request_id,
+                            "traceId": trace_id,
+                            "error": f"Шлюз {gateway_label} вернул ошибку {resp.status_code}.",
+                            **artifacts,
+                        }
 
                 if active_vault_id is not None and self.key_vault is not None:
                     try:
                         self.key_vault.record_success(active_vault_id)
                     except Exception:
                         pass
-                data = resp.json()
+                data = stream_data_obj if stream_data_obj is not None else resp.json()
                 _acc_raw_usage(data.get("usage"))
                 choice = (data.get("choices") or [{}])[0]
                 msg = choice.get("message") or {}
@@ -1669,6 +1971,7 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
                                         "temperature": 0.1,
                                         "max_tokens": 1600,
                                     },
+                                    timeout=llm_timeout,
                                 )
                                 if g_resp.status_code == 200:
                                     g_data = g_resp.json()
@@ -1716,6 +2019,7 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
                                     "temperature": 0.3,
                                     "max_tokens": 1600,
                                 },
+                                timeout=llm_timeout,
                             )
                             if r_resp.status_code == 200:
                                 r_data = r_resp.json()
@@ -1727,7 +2031,13 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
                         except httpx.HTTPError:
                             pass
                     reply = _clean_assistant_reply(reply, artifacts)
-                    if has_images and on_event is not None and reply:
+                    if stream_data_obj is not None and acc_usage["tot"] <= 0 and reply:
+                        est_in = max(1, sum(len(str(m.get("content") or "")) for m in messages) // 4)
+                        est_out = max(1, len(reply) // 4)
+                        acc_usage["inp"] = est_in
+                        acc_usage["out"] = est_out
+                        acc_usage["tot"] = est_in + est_out
+                    if has_images and not emitted_live_total and on_event is not None and reply:
                         try:
                             on_event({"type": "delta", "text": reply})
                         except Exception:

@@ -10,6 +10,9 @@ depends_on = None
 
 
 def upgrade() -> None:
+    bind = op.get_bind()
+    if bind.dialect.name != "postgresql":
+        return
     op.execute(
         "ALTER TABLE IF EXISTS oltp.tutors ADD COLUMN IF NOT EXISTS bumped_until TIMESTAMPTZ"
     )
@@ -38,6 +41,9 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    bind = op.get_bind()
+    if bind.dialect.name != "postgresql":
+        return
     op.execute(
         "UPDATE oltp.users SET role = 'student' WHERE role = 'ai-user'"
     )

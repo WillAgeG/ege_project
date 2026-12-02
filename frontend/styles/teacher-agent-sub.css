@@ -79,6 +79,15 @@
   box-sizing: border-box;
 }
 
+.ta-limits-bar.is-quota-exceeded {
+  background: color-mix(in srgb, var(--bad, #d92d20) 8%, var(--surface));
+  border-color: color-mix(in srgb, var(--bad, #d92d20) 28%, var(--line));
+}
+
+.ta-limits-bar.is-quota-exceeded .ta-limits-notice-ico {
+  color: var(--bad, #d92d20);
+}
+
 .ta-limits-bar-main {
   display: flex;
   align-items: center;
@@ -127,9 +136,10 @@
 }
 
 .ta-model-footer {
-  display: grid;
-  gap: 4px;
-  padding-top: 2px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-top: 0;
 }
 
 .ta-model-buy-btn {
@@ -139,41 +149,49 @@
   justify-content: space-between;
   gap: 10px;
   width: 100%;
-  min-height: 46px;
-  padding: 9px 11px;
-  border-radius: 12px;
-  border: 1px solid rgba(37, 99, 235, 0.28);
-  background: linear-gradient(135deg, #2563eb 0%, #1d4ed8 100%);
-  color: #ffffff;
+  min-height: 44px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--accent) 20%, transparent);
+  background: color-mix(in srgb, var(--accent) 9%, transparent);
+  color: var(--ink);
   font: inherit;
   font-size: 13px;
   font-weight: 600;
   text-align: left;
   cursor: pointer;
-  box-shadow: 0 2px 8px rgba(37, 99, 235, 0.18);
-  transition: border-color .14s ease, background .14s ease, box-shadow .14s ease, transform .12s ease;
+  box-shadow: none;
+  transition: border-color .14s ease, background .14s ease, color .14s ease;
 }
 
 .ta-model-buy-btn:hover {
-  box-shadow: 0 4px 12px rgba(37, 99, 235, 0.24);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 30%, transparent);
 }
 
 .ta-model-buy-btn.is-manage {
-  background: linear-gradient(135deg, rgba(37, 99, 235, 0.08) 0%, rgba(59, 130, 246, 0.03) 100%);
+  min-height: 44px;
+  padding: 7px 10px;
+  background: transparent;
   color: var(--ink);
-  border: 1px solid color-mix(in srgb, var(--accent) 22%, var(--line));
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+  border: 1px solid transparent;
+  box-shadow: none;
 }
 
 .ta-model-buy-btn.is-manage:hover {
-  background: linear-gradient(135deg, rgba(37, 99, 235, 0.12) 0%, rgba(59, 130, 246, 0.05) 100%);
-  border-color: color-mix(in srgb, var(--accent) 42%, var(--line));
-  box-shadow: 0 3px 10px rgba(37, 99, 235, 0.1);
+  background: var(--surface-2);
+  border-color: transparent;
+  box-shadow: none;
 }
 
 .ta-model-buy-btn.is-manage.is-expiring {
-  background: linear-gradient(135deg, rgba(245, 158, 11, 0.12) 0%, rgba(251, 191, 36, 0.04) 100%);
-  border-color: color-mix(in srgb, #f59e0b 38%, var(--line));
+  background: color-mix(in srgb, #f59e0b 9%, transparent);
+  border-color: color-mix(in srgb, #f59e0b 24%, transparent);
+}
+
+.ta-model-buy-btn.is-manage.is-expiring:hover {
+  background: color-mix(in srgb, #f59e0b 14%, transparent);
+  border-color: color-mix(in srgb, #f59e0b 34%, transparent);
 }
 
 .ta-model-sub-main {
@@ -185,31 +203,56 @@
 }
 
 .ta-model-sub-ico {
-  width: 28px;
-  height: 28px;
-  border-radius: 9px;
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
   display: inline-grid;
   place-items: center;
   flex: none;
-  background: rgba(255, 255, 255, 0.18);
-  color: #ffffff;
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent);
 }
 
-.ta-model-sub-ico svg {
+.ta-model-sub-ico svg,
+.ta-model-usage-ico svg {
   width: 15px;
   height: 15px;
   display: block;
 }
 
 .ta-model-buy-btn.is-manage .ta-model-sub-ico {
-  background: linear-gradient(135deg, #2563eb, #3b82f6);
-  color: #ffffff;
-  box-shadow: 0 2px 6px rgba(37, 99, 235, 0.25);
+  background: color-mix(in srgb, var(--accent) 11%, transparent);
+  color: var(--accent);
+  box-shadow: none;
 }
 
 .ta-model-buy-btn.is-manage.is-expiring .ta-model-sub-ico {
-  background: linear-gradient(135deg, #d97706, #f59e0b);
-  box-shadow: 0 2px 6px rgba(217, 119, 6, 0.25);
+  background: color-mix(in srgb, #f59e0b 16%, transparent);
+  color: #d97706;
+  box-shadow: none;
+}
+
+.ta-model-usage-ico {
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  background: var(--surface-2);
+  color: var(--ink-2);
+}
+
+.ta-model-usage-btn:hover .ta-model-usage-ico {
+  background: color-mix(in srgb, var(--ink) 7%, var(--surface-2));
+  color: var(--ink);
+}
+
+.ta-model-usage-title {
+  font-size: 13px;
+  font-weight: 560;
+  color: var(--ink);
+  white-space: nowrap;
 }
 
 .ta-model-sub-copy {
@@ -233,12 +276,7 @@
   font-weight: 500;
   line-height: 1.25;
   font-variant-numeric: tabular-nums;
-  opacity: 0.85;
-}
-
-.ta-model-buy-btn.is-manage .ta-model-sub-meta {
   color: var(--muted);
-  opacity: 1;
 }
 
 .ta-model-buy-btn.is-manage.is-expiring .ta-model-sub-meta {
@@ -246,40 +284,65 @@
   font-weight: 600;
 }
 
-.ta-model-buy-price {
+.ta-model-sub-act {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   flex: none;
-  font-size: 11.5px;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
-  padding: 4px 10px;
-  border-radius: 999px;
-  background: rgba(255, 255, 255, .18);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--accent);
   white-space: nowrap;
 }
 
-.ta-model-buy-btn.is-manage .ta-model-buy-price {
-  background: var(--surface);
-  color: var(--accent);
-  border: 1px solid color-mix(in srgb, var(--accent) 22%, var(--line));
+.ta-model-buy-price {
+  flex: none;
+  font-size: 11.5px;
   font-weight: 600;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
+  font-variant-numeric: tabular-nums;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #ffffff;
+  white-space: nowrap;
 }
 
 .ta-model-buy-btn.is-manage.is-expiring .ta-model-buy-price {
-  background: var(--accent);
+  background: #d97706;
   color: #ffffff;
-  border-color: var(--accent);
+}
+
+:root[data-theme="dark"] .ta-model-buy-btn:not(.is-manage) {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  border-color: rgba(96, 165, 250, 0.28);
+}
+
+:root[data-theme="dark"] .ta-model-buy-btn:not(.is-manage):hover {
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
 }
 
 :root[data-theme="dark"] .ta-model-buy-btn.is-manage {
-  background: linear-gradient(135deg, rgba(59, 130, 246, 0.16) 0%, rgba(37, 99, 235, 0.06) 100%);
-  border-color: rgba(96, 165, 250, 0.28);
+  background: transparent;
+  border-color: transparent;
 }
 
-:root[data-theme="dark"] .ta-model-buy-btn.is-manage .ta-model-buy-price {
-  background: rgba(15, 23, 42, 0.65);
+:root[data-theme="dark"] .ta-model-buy-btn.is-manage:hover {
+  background: rgba(255, 255, 255, 0.06);
+}
+
+:root[data-theme="dark"] .ta-model-buy-btn.is-manage .ta-model-sub-ico,
+:root[data-theme="dark"] .ta-model-buy-btn:not(.is-manage) .ta-model-sub-ico {
+  background: rgba(59, 130, 246, 0.18);
   color: #93c5fd;
-  border-color: rgba(96, 165, 250, 0.28);
+}
+
+:root[data-theme="dark"] .ta-model-sub-act {
+  color: #93c5fd;
+}
+
+:root[data-theme="dark"] .ta-model-usage-ico {
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--ink-2);
 }
 
 .ta-sub-backdrop {
@@ -297,17 +360,17 @@
 
 .ta-sub-modal {
   position: relative;
-  width: min(980px, 100%);
+  width: min(1020px, 100%);
   max-height: min(92dvh, 800px);
   overflow-y: auto;
   border-radius: 24px;
   background: var(--surface);
   border: 1px solid var(--line-strong, var(--line));
   box-shadow: 0 24px 64px rgba(15, 23, 42, .24);
-  padding: 28px;
+  padding: 26px 28px 24px;
   box-sizing: border-box;
   display: grid;
-  gap: 22px;
+  gap: 18px;
   color: var(--ink);
 }
 
@@ -370,6 +433,21 @@
   font-weight: 700;
 }
 
+.ta-sub-active-line {
+  margin: 2px 0 0;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--ink-2);
+}
+
+.ta-sub-error {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--bad, #d92d20);
+  font-weight: 600;
+}
+
 .ta-sub-close-btn {
   flex: 0 0 auto;
   display: inline-grid;
@@ -397,7 +475,7 @@
   align-items: stretch;
 }
 
-@media (max-width: 780px) {
+@media (max-width: 900px) {
   .ta-sub-grid {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -412,12 +490,18 @@
   }
 }
 
+@media (min-width: 901px) {
+  .ta-sub-tagline {
+    min-height: 38px;
+  }
+}
+
 .ta-sub-card {
   position: relative;
   display: flex;
   flex-direction: column;
-  gap: 14px;
-  padding: 22px;
+  gap: 12px;
+  padding: 20px;
   border-radius: 18px;
   background: var(--surface);
   border: 1px solid var(--line);
@@ -433,8 +517,9 @@
 }
 
 .ta-sub-card.is-current {
-  border-color: var(--confirm);
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--confirm) 30%, transparent);
+  border: 1.5px solid var(--confirm);
+  background: color-mix(in srgb, var(--confirm) 3.5%, var(--surface));
+  box-shadow: 0 10px 28px color-mix(in srgb, var(--confirm) 10%, transparent);
 }
 
 .ta-sub-card-top {
@@ -442,23 +527,30 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-height: 26px;
 }
 
 .ta-sub-card-name {
   font-size: 16.5px;
   font-weight: 700;
   color: var(--ink);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .ta-sub-card-badge {
-  padding: 3px 9px;
+  padding: 3px 8px;
   border-radius: 999px;
   font-size: 11px;
   font-weight: 700;
+  line-height: 1.25;
   background: var(--surface-2);
   color: var(--ink-2);
   border: 1px solid var(--line);
   white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .ta-sub-card.is-popular .ta-sub-card-badge {
@@ -476,6 +568,7 @@
 .ta-sub-price-row {
   display: flex;
   align-items: baseline;
+  flex-wrap: nowrap;
   gap: 6px;
 }
 
@@ -485,11 +578,13 @@
   line-height: 1.08;
   letter-spacing: -0.025em;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
   color: var(--ink);
 }
 
 .ta-sub-period {
   font-size: 13px;
+  white-space: nowrap;
   color: var(--muted);
 }
 
@@ -553,17 +648,25 @@
 }
 
 .ta-sub-buy-btn {
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
   width: 100%;
   min-height: 44px;
-  padding: 9px 14px;
+  padding: 10px 12px;
   margin-top: auto;
   border-radius: 12px;
   border: 1px solid var(--line-strong, var(--line));
   background: var(--surface-2);
   color: var(--ink);
   font: inherit;
-  font-size: 14px;
+  font-size: clamp(12.5px, 1.2vw, 13.5px);
   font-weight: 700;
+  line-height: 1.2;
+  text-align: center;
+  white-space: nowrap;
   font-variant-numeric: tabular-nums;
   cursor: pointer;
   transition: background .16s cubic-bezier(0.2, 0.8, 0.2, 1), border-color .16s cubic-bezier(0.2, 0.8, 0.2, 1), opacity .16s, transform .14s;
@@ -819,56 +922,12 @@
   box-shadow: 0 12px 30px rgba(0, 0, 0, .5);
 }
 
-.ta-sub-quota-strip {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px;
-}
-
-.ta-sub-quota-item {
-  display: grid;
-  gap: 2px;
-  padding: 8px 10px;
-  border-radius: 11px;
-  border: 1px solid var(--line);
-  background: var(--surface-2);
-  min-width: 0;
-}
-
-.ta-sub-quota-lbl {
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--muted);
-  line-height: 1.2;
-}
-
-.ta-sub-quota-val {
-  font-size: 13.5px;
-  font-weight: 700;
-  color: var(--ink);
-  line-height: 1.25;
-  white-space: nowrap;
-}
-
-.ta-sub-quota-note {
-  font-size: 11px;
-  color: var(--muted);
-  line-height: 1.25;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-:root[data-theme="dark"] .ta-sub-quota-item {
-  background: rgba(255, 255, 255, 0.035);
-}
-
 .ta-sub-tg-notice {
   display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  margin-top: 10px;
-  padding: 10px 12px;
+  align-items: center;
+  gap: 12px;
+  margin-top: 0;
+  padding: 12px 14px;
   border-radius: 12px;
   border: 1px solid color-mix(in srgb, #229ED9 34%, var(--line));
   background: color-mix(in srgb, #229ED9 10%, var(--surface-2));
@@ -877,10 +936,16 @@
   line-height: 1.4;
 }
 
+@media (max-width: 560px) {
+  .ta-sub-tg-notice {
+    align-items: flex-start;
+  }
+}
+
 .ta-sub-tg-ico {
-  width: 28px;
-  height: 28px;
-  border-radius: 8px;
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
   flex: none;
   display: inline-grid;
   place-items: center;
@@ -889,8 +954,8 @@
 }
 
 .ta-sub-tg-ico svg {
-  width: 15px;
-  height: 15px;
+  width: 16px;
+  height: 16px;
   display: block;
 }
 
@@ -913,11 +978,8 @@
 }
 
 .ta-sub-buy-btn.is-tg {
-  box-sizing: border-box;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 7px;
+  gap: 6px;
+  font-size: clamp(12px, 1.15vw, 13px);
   text-decoration: none;
   background: color-mix(in srgb, #229ED9 14%, var(--surface-2));
   border-color: color-mix(in srgb, #229ED9 38%, var(--line));

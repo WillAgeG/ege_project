@@ -81,6 +81,7 @@ from .ta_common import (
     _is_subscription_demo_allowed,
     _resolve_context,
     _safe_att_list,
+    _sanitize_public_turn_result,
     _translate_store_err,
     normalize_attachment_images,
 )
@@ -199,19 +200,9 @@ def _iter_word_chunks(text: str) -> tuple[list[str], float]:
     if not tokens:
         return [raw], 0.0
     n = len(tokens)
-    if n <= 45:
-        group = 1
-        delay = 0.024
-    elif n <= 160:
-        group = 2
-        delay = 0.020
-    else:
-        group = max(2, min(8, n // 90))
-        delay = 0.016
-    if os.environ.get("PYTEST_CURRENT_TEST") or "pytest" in sys.modules:
-        delay = 0.0
+    group = max(6, min(18, (n // 16) or 1))
     chunks = ["".join(tokens[i : i + group]) for i in range(0, n, group)]
-    return chunks, delay
+    return chunks, 0.0
 
 
 def _build_sse_response(
@@ -225,9 +216,17 @@ def _build_sse_response(
         q: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
         loop = asyncio.get_running_loop()
         collector = TurnActivityCollector()
+        streamed_parts: list[str] = []
 
         def push_ev(ev: dict[str, Any]) -> None:
             if not isinstance(ev, dict):
+                return
+            ev_type = str(ev.get("type") or "")
+            if ev_type == "delta":
+                try:
+                    loop.call_soon_threadsafe(q.put_nowait, ev)
+                except RuntimeError:
+                    pass
                 return
             auto_chk = collector.record_event(ev)
             try:
@@ -240,8 +239,21 @@ def _build_sse_response(
             except RuntimeError:
                 pass
 
+        def _render_sse_event(ev: dict[str, Any]) -> str | None:
+            ev_type = str(ev.get("type") or "")
+            if ev_type == "delta":
+                chunk = str(ev.get("text") or "")
+                if not chunk:
+                    return None
+                streamed_parts.append(chunk)
+                return _format_sse("delta", {"text": chunk})
+            if ev_type in {"status", "step", "checklist", "approval_request", "approval_resolved", "user_question", "user_question_resolved"}:
+                return _format_sse(ev_type, {**ev, "sessionId": sid})
+            return None
+
         yield _format_sse("status", {"sessionId": sid, "stage": "thinking", "label": "Думаю…"})
         turn_task = asyncio.create_task(run_turn(push_ev))
+        turn_task.add_done_callback(lambda _t: q.put_nowait({"type": "_wakeup"}))
         last_ping = time.monotonic()
         try:
             while not turn_task.done():
@@ -253,14 +265,13 @@ def _build_sse_response(
                         last_ping = now
                         yield ": ping\n\n"
                     continue
-                ev_type = str(ev.get("type") or "")
-                if ev_type in {"status", "step", "checklist", "approval_request", "approval_resolved", "user_question", "user_question_resolved"}:
-                    yield _format_sse(ev_type, {**ev, "sessionId": sid})
+                sse_frame = _render_sse_event(ev)
+                if sse_frame is not None:
+                    yield sse_frame
             while not q.empty():
-                ev = q.get_nowait()
-                ev_type = str(ev.get("type") or "")
-                if ev_type in {"status", "step", "checklist", "approval_request", "approval_resolved", "user_question", "user_question_resolved"}:
-                    yield _format_sse(ev_type, {**ev, "sessionId": sid})
+                sse_frame = _render_sse_event(q.get_nowait())
+                if sse_frame is not None:
+                    yield sse_frame
             res = await turn_task
             if isinstance(res, dict) and not res.get("activityTrace"):
                 trace = collector.finalize(ok=bool(res.get("ok", True)))
@@ -268,11 +279,15 @@ def _build_sse_response(
                     res["activityTrace"] = trace
             payload = finalize(res)
             reply_text = str(payload.get("reply") or payload.get("error") or "")
-            chunks, delay = _iter_word_chunks(reply_text)
-            for chunk in chunks:
-                yield _format_sse("delta", {"text": chunk})
-                if delay > 0:
-                    await asyncio.sleep(delay)
+            already_streamed = "".join(streamed_parts)
+            if not already_streamed:
+                chunks, _ = _iter_word_chunks(reply_text)
+                for chunk in chunks:
+                    yield _format_sse("delta", {"text": chunk})
+            elif reply_text.startswith(already_streamed):
+                tail = reply_text[len(already_streamed) :]
+                if tail:
+                    yield _format_sse("delta", {"text": tail})
             yield _format_sse("done", payload)
         except (asyncio.CancelledError, GeneratorExit):
             if on_cancel is not None:
@@ -516,7 +531,7 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
                     )
             except (LookupError, PermissionError, ValueError):
                 pass
-        return res
+        return _sanitize_public_turn_result(res)
 
     @router.post("/chat/upload")
     async def agent_chat_upload(
@@ -538,7 +553,7 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
         except UnicodeDecodeError:
             text = raw_bytes.decode("cp1251", errors="replace")
 
-        return await orch.handle_message(
+        res = await orch.handle_message(
             message=message,
             owner_id=owner_id,
             active_draft_id=active_draft_id.strip() or None,
@@ -548,6 +563,7 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
             agent_mode=mode,
             perm_mode=perm_mode,
         )
+        return _sanitize_public_turn_result(res)
 
     @router.get("/chat-sessions")
     async def list_chat_sessions(request: Request) -> dict[str, Any]:
@@ -652,7 +668,7 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
                     cost_rub=0.0,
                     duration_ms=int(res.get("durationMs") or 0),
                 )
-        return res
+        return _sanitize_public_turn_result(res)
 
     def _prepare_chat_turn(
         store: Any,
@@ -661,8 +677,9 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
         session_id: str,
         body: SessionMessageRequest,
     ) -> tuple[dict[str, Any], list[dict[str, str]], dict[str, Any] | None, str, list[dict[str, Any]]]:
-        if not body.forceLocal:
-            _assert_model_subscription_allowed(store, cfg, owner_id, body.model)
+        checked_model = str(body.model or "").strip()
+        if not body.forceLocal and checked_model:
+            _assert_model_subscription_allowed(store, cfg, owner_id, checked_model)
         try:
             norm_images = normalize_attachment_images(body.attachmentImages, body.attachments)
             if session_id == "new":
@@ -677,8 +694,9 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
                 if not sess:
                     raise LookupError(f"Чат «{session_id}» не найден.")
             sid = sess["id"]
-            if not body.forceLocal:
-                _assert_model_subscription_allowed(store, cfg, owner_id, body.model or sess.get("model"))
+            eff_check_model = str(body.model or sess.get("model") or "").strip()
+            if not body.forceLocal and eff_check_model and eff_check_model != checked_model:
+                _assert_model_subscription_allowed(store, cfg, owner_id, eff_check_model)
             existing = store.list_chat_messages(sid, owner_id=owner_id)
             history, session_mem = _build_session_history_and_memory(existing)
             user_text = str(body.message or "").strip() or (
@@ -792,7 +810,7 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
             store.update_chat_session(sid, owner_id=owner_id, model=body.model)
         updated_sess = store.get_chat_session(sid, owner_id=owner_id)
         msgs = store.list_chat_messages(sid, owner_id=owner_id)
-        return {**res, "session": updated_sess, "messages": msgs}
+        return {**_sanitize_public_turn_result(res), "session": updated_sess, "messages": msgs}
 
     @router.post("/chat-sessions/{session_id}/messages")
     async def post_chat_session_message(
@@ -1022,8 +1040,9 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
         session_id: str,
         body: SessionMessageRequest,
     ) -> tuple[dict[str, Any], str, dict[str, Any] | None, list[dict[str, str]], dict[str, Any] | None, str, str, list[dict[str, Any]]]:
-        if not body.forceLocal:
-            _assert_model_subscription_allowed(store, cfg, owner_id, body.model)
+        checked_model = str(body.model or "").strip()
+        if not body.forceLocal and checked_model:
+            _assert_model_subscription_allowed(store, cfg, owner_id, checked_model)
         try:
             norm_images = normalize_attachment_images(body.attachmentImages, body.attachments)
             req_proj_ctx = (
@@ -1054,8 +1073,9 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
                     else None
                 )
             sid = sess["id"]
-            if not body.forceLocal:
-                _assert_model_subscription_allowed(store, cfg, owner_id, body.model or sess.get("model"))
+            eff_check_model = str(body.model or sess.get("model") or "").strip()
+            if not body.forceLocal and eff_check_model and eff_check_model != checked_model:
+                _assert_model_subscription_allowed(store, cfg, owner_id, eff_check_model)
             eff_perm = body.permMode or sess.get("permMode") or "turbo"
             existing = store.list_work_messages(sid, owner_id=owner_id)
             history, session_mem = _build_session_history_and_memory(existing)
@@ -1182,7 +1202,7 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
             )
         updated_sess = _attach_workspace_files(store.get_work_session(sid, owner_id=owner_id), owner_id, worker)
         msgs = store.list_work_messages(sid, owner_id=owner_id)
-        return {**res, "session": updated_sess, "messages": msgs}
+        return {**_sanitize_public_turn_result(res), "session": updated_sess, "messages": msgs}
 
     @router.post("/work-sessions/{session_id}/messages")
     async def post_work_session_message(
@@ -1333,6 +1353,20 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
                 attachment_filename=fname,
                 project_context=proj_ctx,
             )
+            dw = res.get("dshWorker") or {}
+            if isinstance(res.get("usage"), dict) and int(res["usage"].get("totalTokens") or 0) > 0:
+                store.record_usage_log(
+                    owner_id=owner_id,
+                    session_id=sid,
+                    request_id=f"dsh-{sid[:12]}",
+                    agent_mode="work",
+                    provider=str(dw.get("provider") or ""),
+                    model=str(dw.get("model") or "deepseek-harness"),
+                    usage=res["usage"],
+                    cost_usd=float(res.get("costUsd") or 0.0),
+                    cost_rub=float(res.get("costRub") or 0.0),
+                    duration_ms=int(dw.get("durationMs") or 0),
+                )
         else:
             res = await orch.handle_message(
                 message=message,
@@ -1367,7 +1401,7 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
             status=next_status,
         )
         return {
-            **res,
+            **_sanitize_public_turn_result(res),
             "session": _attach_workspace_files(
                 store.get_work_session(sid, owner_id=owner_id), owner_id, _dsh_worker(request, settings)
             ),
@@ -1457,7 +1491,7 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
                     cost_rub=0.0,
                     duration_ms=int(res.get("durationMs") or 0),
                 )
-        return res
+        return _sanitize_public_turn_result(res)
 
     @router.post("/work-sessions/{session_id}/rewind")
     async def rewind_work_session_route(

@@ -31,6 +31,7 @@ from ..teacher_agent import (
     handle_mcp_jsonrpc,
     list_mcp_tools,
     list_paid_plans_public,
+    public_quota_summary,
     run_system_rag_search,
     send_announcement_to_group_chat,
 )
@@ -44,6 +45,7 @@ from ..teacher_agent.remote_sources import (
     refresh_gdrive_access_token_if_needed,
 )
 from .auth_docs import RateLimiter, client_ip, current_user, public_base_url, sanitize_next_url
+from .telegram import send_telegram_to_user
 from .ta_common import (
     AppendSessionEntryRequest,
     ApplyCourseProposalRequest,
@@ -87,6 +89,186 @@ from .ta_common import (
     normalize_attachment_images,
 )
 
+
+
+def _extract_user_id_from_owner(owner_id: str | None) -> int | None:
+    raw = str(owner_id or "").strip()
+    if not raw.startswith("user-"):
+        return None
+    try:
+        uid = int(raw[5:])
+    except ValueError:
+        return None
+    return uid if uid > 0 else None
+
+
+async def reconcile_subscription_order(
+    ta_store: Any,
+    order_id: str,
+    *,
+    payments_cfg: Any | None = None,
+    tbank: TBankClient | None = None,
+    yookassa: YooKassaClient | None = None,
+    pally: PallyClient | None = None,
+    db: Any | None = None,
+    realtime: Any | None = None,
+    telegram: Any | None = None,
+) -> dict[str, Any]:
+    """Сверяет статус заказа подписки ИИ с платёжным провайдером и идемпотентно активирует подписку."""
+    order = ta_store.get_subscription_order(order_id)
+    if not order:
+        return {"order": None, "subscription": None, "activatedNow": False, "changed": False}
+    if order.get("status") != "pending" or not order.get("providerPaymentId"):
+        return {"order": order, "subscription": None, "activatedNow": False, "changed": False}
+
+    prov = str(order.get("provider") or "").strip().lower()
+    sub: dict[str, Any] | None = None
+    activated_now = False
+    changed = False
+
+    if (
+        prov == "tbank"
+        and tbank is not None
+        and not getattr(tbank, "is_local_mock", False)
+        and (payments_cfg is None or bool(getattr(payments_cfg, "tbank_configured", False)))
+    ):
+        remote = await tbank.get_state(str(order["providerPaymentId"]))
+        amt_kopecks = int(remote.get("amountKopecks") or 0)
+        remote_status = str(remote.get("status") or "pending").strip().lower()
+        expected_kopecks = int(order["amountRub"]) * 100
+        if (amt_kopecks > 0 and amt_kopecks < expected_kopecks) or (
+            remote_status == "succeeded" and expected_kopecks > 0 and amt_kopecks <= 0
+        ):
+            order = ta_store.mark_subscription_order_canceled(order["orderId"], reason="amount_mismatch") or order
+            changed = True
+        elif remote_status == "succeeded":
+            done = ta_store.complete_subscription_order_succeeded(
+                order["orderId"],
+                provider_payment_id=str(remote.get("id") or order["providerPaymentId"]),
+            )
+            order = done.get("order") or order
+            sub = done.get("subscription")
+            activated_now = bool(done.get("activatedNow"))
+            changed = activated_now
+        elif remote_status == "canceled":
+            order = (
+                ta_store.mark_subscription_order_canceled(
+                    order["orderId"],
+                    reason=str(remote.get("rawStatus") or "canceled").lower(),
+                )
+                or order
+            )
+            changed = True
+
+    elif (
+        prov == "yookassa"
+        and yookassa is not None
+        and (payments_cfg is None or bool(getattr(payments_cfg, "yookassa_configured", False)))
+    ):
+        remote = await yookassa.get_payment(str(order["providerPaymentId"]))
+        remote_status = str(remote.get("status") or "pending").strip().lower()
+        remote_paid = bool(remote.get("paid"))
+        amt_obj = remote.get("amount") if isinstance(remote.get("amount"), dict) else {}
+        try:
+            parsed_amt = float(amt_obj.get("value") or 0)
+        except (TypeError, ValueError):
+            parsed_amt = 0.0
+        currency = str(amt_obj.get("currency") or "RUB").upper()
+        if (
+            currency != "RUB"
+            or (parsed_amt > 0 and parsed_amt + 0.01 < float(order["amountRub"]))
+            or (remote_status == "succeeded" and remote_paid and float(order["amountRub"]) > 0 and parsed_amt <= 0)
+        ):
+            order = ta_store.mark_subscription_order_canceled(order["orderId"], reason="amount_mismatch") or order
+            changed = True
+        elif remote_status == "succeeded" and remote_paid:
+            done = ta_store.complete_subscription_order_succeeded(
+                order["orderId"],
+                provider_payment_id=str(remote.get("id") or order["providerPaymentId"]),
+            )
+            order = done.get("order") or order
+            sub = done.get("subscription")
+            activated_now = bool(done.get("activatedNow"))
+            changed = activated_now
+        elif remote_status == "canceled":
+            order = ta_store.mark_subscription_order_canceled(order["orderId"], reason="canceled") or order
+            changed = True
+
+    elif (
+        prov == "pally"
+        and pally is not None
+        and (payments_cfg is None or bool(getattr(payments_cfg, "pally_configured", False)))
+    ):
+        remote = await pally.get_bill_status(str(order["providerPaymentId"]))
+        remote_status = str(remote.get("status") or "pending").strip().lower()
+        currency = str(remote.get("currency") or "RUB").upper()
+        try:
+            parsed_amt = float(remote.get("amount") or 0)
+        except (TypeError, ValueError):
+            parsed_amt = 0.0
+        if (
+            currency != "RUB"
+            or (parsed_amt > 0 and parsed_amt + 0.01 < float(order["amountRub"]))
+            or (remote_status == "succeeded" and float(order["amountRub"]) > 0 and parsed_amt <= 0)
+        ):
+            order = ta_store.mark_subscription_order_canceled(order["orderId"], reason="amount_mismatch") or order
+            changed = True
+        elif remote_status == "succeeded":
+            done = ta_store.complete_subscription_order_succeeded(
+                order["orderId"],
+                provider_payment_id=str(remote.get("id") or order["providerPaymentId"]),
+            )
+            order = done.get("order") or order
+            sub = done.get("subscription")
+            activated_now = bool(done.get("activatedNow"))
+            changed = activated_now
+        elif remote_status == "canceled":
+            order = (
+                ta_store.mark_subscription_order_canceled(
+                    order["orderId"],
+                    reason=str(remote.get("rawStatus") or "canceled").lower(),
+                )
+                or order
+            )
+            changed = True
+
+    if activated_now:
+        uid = _extract_user_id_from_owner(order.get("ownerId"))
+        plan_obj = get_plan(str(order.get("planId") or "start"))
+        plan_name = str(plan_obj.get("name") or order.get("planId") or "Подписка")
+        if realtime is not None and db is not None and uid:
+            try:
+                realtime.publish(
+                    db,
+                    channel="all",
+                    event_type="payments.subscription.succeeded",
+                    title="Подписка ИИ активирована",
+                    message=f"«{plan_name}» · {int(order.get('amountRub') or 0)} ₽",
+                    payload={
+                        "userId": uid,
+                        "orderId": order["orderId"],
+                        "planId": order["planId"],
+                        "amountRub": int(order.get("amountRub") or 0),
+                    },
+                )
+            except Exception:
+                pass
+        if telegram is not None and db is not None and uid:
+            try:
+                tg_text = (
+                    f"✨ <b>Подписка «Вектор ИИ · {plan_name}» активирована</b>\n"
+                    f"Сумма: <b>{int(order.get('amountRub') or 0)} ₽</b>"
+                )
+                await send_telegram_to_user(db, telegram, uid, tg_text)
+            except Exception:
+                pass
+
+    return {
+        "order": order,
+        "subscription": sub,
+        "activatedNow": activated_now,
+        "changed": changed,
+    }
 
 
 def register_dsh_billing_routes(router: APIRouter, settings: Settings) -> None:
@@ -235,6 +417,19 @@ def register_dsh_billing_routes(router: APIRouter, settings: Settings) -> None:
             "recent": store.list_usage_logs(owner_id, limit=20),
         }
 
+    def _strip_usage_costs(summary: dict[str, Any] | None) -> dict[str, Any]:
+        if not isinstance(summary, dict):
+            return {}
+        out = {k: v for k, v in summary.items() if k not in {"costUsd", "costRub"}}
+        raw_by_model = out.get("byModel")
+        if isinstance(raw_by_model, list):
+            out["byModel"] = [
+                {mk: mv for mk, mv in row.items() if mk not in {"costUsd", "costRub"}}
+                for row in raw_by_model
+                if isinstance(row, dict)
+            ]
+        return out
+
     @router.get("/usage")
     async def get_usage(
         request: Request,
@@ -250,7 +445,16 @@ def register_dsh_billing_routes(router: APIRouter, settings: Settings) -> None:
         tot = store.summarize_usage(owner_id)
         sub = store.get_subscription(owner_id)
         overrides = store.get_plan_limits_overrides() if hasattr(store, "get_plan_limits_overrides") else None
-        quota = build_quota_summary(sub["planId"], w5, w7, overrides=overrides)
+        model_prices = store.get_model_prices_overrides() if hasattr(store, "get_model_prices_overrides") else None
+        quota = public_quota_summary(
+            build_quota_summary(
+                sub["planId"],
+                w5,
+                w7,
+                overrides=overrides,
+                model_prices=model_prices,
+            )
+        )
         spec = cfg.resolve_model_spec(model)
         ctx_win = int(getattr(spec, "context_window", 128_000) or 128_000) if spec is not None else 128_000
         clean_sid = str(sessionId or "").strip()
@@ -273,9 +477,9 @@ def register_dsh_billing_routes(router: APIRouter, settings: Settings) -> None:
         if used_tokens > 0 and used_pct == 0:
             used_pct = 1
         base_usage["dshUsage"] = {
-            "window5h": w5,
-            "window7d": w7,
-            "total": tot,
+            "window5h": _strip_usage_costs(w5),
+            "window7d": _strip_usage_costs(w7),
+            "total": _strip_usage_costs(tot),
         }
         base_usage["subscription"] = sub
         base_usage["quota"] = quota
@@ -293,10 +497,22 @@ def register_dsh_billing_routes(router: APIRouter, settings: Settings) -> None:
         dsh_ready = bool((worker.status() or {}).get("ready"))
         sub = store.get_subscription(owner_id)
         overrides = store.get_plan_limits_overrides() if hasattr(store, "get_plan_limits_overrides") else None
+        model_prices = store.get_model_prices_overrides() if hasattr(store, "get_model_prices_overrides") else None
         w5 = store.summarize_usage(owner_id, window_hours=5.0)
         w7 = store.summarize_usage(owner_id, window_hours=168.0)
-        quota = build_quota_summary(sub["planId"], w5, w7, overrides=overrides)
-        avail = decorate_available_models(cfg.available_models_public(dsh_ready=dsh_ready), sub["planId"])
+        quota = public_quota_summary(
+            build_quota_summary(
+                sub["planId"],
+                w5,
+                w7,
+                overrides=overrides,
+                model_prices=model_prices,
+            )
+        )
+        avail = decorate_available_models(
+            cfg.available_models_public(dsh_ready=dsh_ready),
+            sub["planId"],
+        )
         plans = list_paid_plans_public(sub["planId"], avail, overrides=overrides)
         return {
             "subscription": {**sub, "quota": quota},
@@ -337,7 +553,7 @@ def register_dsh_billing_routes(router: APIRouter, settings: Settings) -> None:
         if raw_plan == "free":
             raise HTTPException(
                 status_code=400,
-                detail="Переход на тариф «Старт» происходит автоматически после окончания оплаченного периода.",
+                detail="Переход на тариф «Бесплатный» происходит автоматически после окончания оплаченного периода.",
             )
 
         pay_cfg = getattr(settings, "payments", None)
@@ -534,112 +750,44 @@ def register_dsh_billing_routes(router: APIRouter, settings: Settings) -> None:
 
         activated_now = False
         pay_cfg = getattr(settings, "payments", None)
-        if (
-            order.get("status") == "pending"
-            and order.get("provider") == "tbank"
-            and order.get("providerPaymentId")
-            and pay_cfg is not None
-            and pay_cfg.tbank_configured
-        ):
-            tbank = getattr(request.app.state, "tbank", None)
-            if tbank is None:
-                tbank = TBankClient(
+        if order.get("status") == "pending" and order.get("providerPaymentId") and pay_cfg is not None:
+            prov = str(order.get("provider") or "").strip().lower()
+            tbank_cli = getattr(request.app.state, "tbank", None)
+            yk_cli = getattr(request.app.state, "yookassa", None)
+            pl_cli = getattr(request.app.state, "pally", None)
+            if prov == "tbank" and bool(getattr(pay_cfg, "tbank_configured", False)) and tbank_cli is None:
+                tbank_cli = TBankClient(
                     pay_cfg,
                     http_getter=lambda: getattr(request.app.state, "http", None),
                 )
-                request.app.state.tbank = tbank
-            if not tbank.is_local_mock:
-                remote = await tbank.get_state(str(order["providerPaymentId"]))
-                amt_kopecks = int(remote.get("amountKopecks") or 0)
-                if amt_kopecks > 0 and amt_kopecks < int(order["amountRub"]) * 100:
-                    order = store.mark_subscription_order_canceled(order["orderId"], reason="amount_mismatch") or order
-                elif remote.get("status") == "succeeded":
-                    done = store.complete_subscription_order_succeeded(
-                        order["orderId"],
-                        provider_payment_id=str(remote.get("id") or order["providerPaymentId"]),
-                    )
-                    order = done["order"] or order
-                    activated_now = bool(done.get("activatedNow"))
-                elif remote.get("status") == "canceled":
-                    order = (
-                        store.mark_subscription_order_canceled(
-                            order["orderId"],
-                            reason=str(remote.get("rawStatus") or "canceled").lower(),
-                        )
-                        or order
-                    )
-        elif (
-            order.get("status") == "pending"
-            and order.get("provider") == "yookassa"
-            and order.get("providerPaymentId")
-            and pay_cfg is not None
-            and pay_cfg.yookassa_configured
-        ):
-            yk = getattr(request.app.state, "yookassa", None)
-            if yk is None:
-                yk = YooKassaClient(
+                request.app.state.tbank = tbank_cli
+            elif prov == "yookassa" and bool(getattr(pay_cfg, "yookassa_configured", False)) and yk_cli is None:
+                yk_cli = YooKassaClient(
                     pay_cfg,
                     http_getter=lambda: getattr(request.app.state, "http", None),
                 )
-                request.app.state.yookassa = yk
-            remote = await yk.get_payment(str(order["providerPaymentId"]))
-            remote_status = str(remote.get("status") or "pending").strip().lower()
-            amt_obj = remote.get("amount") if isinstance(remote.get("amount"), dict) else {}
-            try:
-                parsed_amt = float(amt_obj.get("value") or 0)
-            except (TypeError, ValueError):
-                parsed_amt = 0.0
-            currency = str(amt_obj.get("currency") or "RUB").upper()
-            if currency != "RUB" or (parsed_amt > 0 and parsed_amt + 0.01 < float(order["amountRub"])):
-                order = store.mark_subscription_order_canceled(order["orderId"], reason="amount_mismatch") or order
-            elif remote_status == "succeeded" and bool(remote.get("paid")):
-                done = store.complete_subscription_order_succeeded(
-                    order["orderId"],
-                    provider_payment_id=str(remote.get("id") or order["providerPaymentId"]),
-                )
-                order = done["order"] or order
-                activated_now = bool(done.get("activatedNow"))
-            elif remote_status == "canceled":
-                order = store.mark_subscription_order_canceled(order["orderId"], reason="canceled") or order
-        elif (
-            order.get("status") == "pending"
-            and order.get("provider") == "pally"
-            and order.get("providerPaymentId")
-            and pay_cfg is not None
-            and pay_cfg.pally_configured
-        ):
-            pally = getattr(request.app.state, "pally", None)
-            if pally is None:
-                pally = PallyClient(
+                request.app.state.yookassa = yk_cli
+            elif prov == "pally" and bool(getattr(pay_cfg, "pally_configured", False)) and pl_cli is None:
+                pl_cli = PallyClient(
                     pay_cfg,
                     payouts_cfg=getattr(settings, "payouts", None),
                     http_getter=lambda: getattr(request.app.state, "http", None),
                 )
-                request.app.state.pally = pally
-            remote = await pally.get_bill_status(str(order["providerPaymentId"]))
-            remote_status = str(remote.get("status") or "pending").strip().lower()
-            currency = str(remote.get("currency") or "RUB").upper()
-            try:
-                parsed_amt = float(remote.get("amount") or 0)
-            except (TypeError, ValueError):
-                parsed_amt = 0.0
-            if currency != "RUB" or (parsed_amt > 0 and parsed_amt + 0.01 < float(order["amountRub"])):
-                order = store.mark_subscription_order_canceled(order["orderId"], reason="amount_mismatch") or order
-            elif remote_status == "succeeded":
-                done = store.complete_subscription_order_succeeded(
-                    order["orderId"],
-                    provider_payment_id=str(remote.get("id") or order["providerPaymentId"]),
-                )
-                order = done["order"] or order
-                activated_now = bool(done.get("activatedNow"))
-            elif remote_status == "canceled":
-                order = (
-                    store.mark_subscription_order_canceled(
-                        order["orderId"],
-                        reason=str(remote.get("rawStatus") or "canceled").lower(),
-                    )
-                    or order
-                )
+                request.app.state.pally = pl_cli
+
+            rec = await reconcile_subscription_order(
+                store,
+                order["orderId"],
+                payments_cfg=pay_cfg,
+                tbank=tbank_cli,
+                yookassa=yk_cli,
+                pally=pl_cli,
+                db=getattr(request.app.state, "db", None),
+                realtime=getattr(request.app.state, "realtime", None),
+                telegram=getattr(request.app.state, "telegram", None),
+            )
+            order = rec.get("order") or order
+            activated_now = bool(rec.get("activatedNow"))
 
         snap = _subscription_snapshot(request, store, cfg, owner_id)
         return {

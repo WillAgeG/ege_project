@@ -771,6 +771,7 @@
             <tr>
               <th>Пользователь</th>
               <th>Тариф ИИ</th>
+              <th>Баланс (5ч / 7д)</th>
               <th>Вызовы</th>
               <th>Токены</th>
               <th>Расход ИИ</th>
@@ -785,12 +786,30 @@
               const margin = Number(u.marginRub) || 0;
               const marginUsd = margin / (Number(d.usdRubRate) || 95);
               const marginCls = margin > 0 ? "is-good" : (margin < 0 ? "is-bad" : "is-muted");
+              const q = u.quota || null;
+              let balHTML = `<span class="small muted">—</span>`;
+              if (q) {
+                const lim5 = Number(q.limit5hRub) || 0;
+                const lim7 = Number(q.limit7dRub) || 0;
+                const has5 = Boolean(q.has5hLimit) && lim5 > 0;
+                if (!has5 && lim7 <= 0) {
+                  balHTML = `<span class="small muted">Безлимит</span>`;
+                } else {
+                  const pctStyle = (pct) => (pct <= 0 ? ' style="color:var(--bad);font-weight:700"' : (pct <= 15 ? ' style="color:var(--warn, #d97706);font-weight:700"' : ""));
+                  const p5 = q.remaining5hPct != null ? Number(q.remaining5hPct) : 100;
+                  const p7 = q.remaining7dPct != null ? Number(q.remaining7dPct) : 100;
+                  const l5 = has5 ? `<div class="small num"${pctStyle(p5)}>5ч: ${esc(formatRubVal(q.used5hRub))} / ${esc(formatRubVal(lim5))} ₽ (${p5}%)</div>` : "";
+                  const l7 = lim7 > 0 ? `<div class="small muted num"${pctStyle(p7)}>7д: ${esc(formatRubVal(q.used7dRub))} / ${esc(formatRubVal(lim7))} ₽ (${p7}%)</div>` : "";
+                  balHTML = `<div class="stack" style="gap:2px">${l5}${l7}</div>`;
+                }
+              }
               return `<tr>
                 <td>
                   <b>${esc(u.displayName || u.ownerId)}</b>
                   <div class="small muted">${esc(u.phone || (u.username ? "@" + u.username : u.ownerId))}</div>
                 </td>
                 <td><span class="adm-plan-pill is-${esc(u.planId || "free")}">${esc(u.planName || "Бесплатный")}</span>${u.planPriceRub ? `<div class="small muted num">${Number(u.planPriceRub).toLocaleString("ru-RU")} ₽</div>` : ""}</td>
+                <td>${balHTML}</td>
                 <td class="num"><b>${Number(u.calls || 0).toLocaleString("ru-RU")}</b></td>
                 <td class="num"><b>${esc(fmtCompactNum(u.totalTokens))}</b><div class="small muted">кэш ${u.cacheHitPct || 0}%</div></td>
                 <td class="num"><b>${esc(fmtMoney(u.costUsd, u.costRub, currency))}</b></td>
@@ -819,11 +838,6 @@
     return items.find((it) => it && it.planId === planId) || null;
   }
 
-  function tokensToMillionsNum(tokens) {
-    const tok = Math.max(0, Number(tokens) || 0);
-    return Math.round((tok / 1e6) * 1000) / 1000;
-  }
-
   function formatMillions(tokens) {
     const tok = Math.max(0, Math.round(Number(tokens) || 0));
     if (tok <= 0) return "0M";
@@ -831,12 +845,40 @@
     return `${m}M`;
   }
 
-  function parseMillionsToTokens(rawVal) {
+  function fmtQuotaCap(tokens) {
+    const t = Math.max(0, Math.round(Number(tokens) || 0));
+    return t >= 1e6 ? formatMillions(t) : fmtCompactNum(t);
+  }
+
+  function formatRubVal(v) {
+    const num = Math.max(0, Math.round((Number(v) || 0) * 10000) / 10000);
+    const s = Number.isInteger(num) ? String(num) : String(num).replace(/(\.\d*?[1-9])0+$/, "$1").replace(/\.0+$/, "");
+    const parts = s.split(".");
+    parts[0] = parts[0].replace(/\B(?=(\d{3})+(?!\d))/g, " ");
+    return parts.length > 1 ? `${parts[0]}.${parts[1]}` : parts[0];
+  }
+
+  function formatRubInput(v) {
+    const num = Math.max(0, Math.round((Number(v) || 0) * 10000) / 10000);
+    return Number.isInteger(num) ? String(num) : String(num).replace(/(\.\d*?[1-9])0+$/, "$1").replace(/\.0+$/, "");
+  }
+
+  function parseRubInput(rawVal, maxVal, allowEmptyZero) {
     const cleaned = String(rawVal == null ? "" : rawVal).trim().replace(",", ".");
-    if (!cleaned) return 0;
-    const m = Number(cleaned);
-    if (!Number.isFinite(m) || m < 0) return NaN;
-    return Math.round(m * 1e6);
+    if (!cleaned) return allowEmptyZero ? 0 : NaN;
+    const val = Number(cleaned);
+    const cap = Number.isFinite(Number(maxVal)) ? Number(maxVal) : 10_000_000;
+    if (!Number.isFinite(val) || val < 0 || val > cap) return NaN;
+    return Math.round(val * 10000) / 10000;
+  }
+
+  function blendedRubPer1M(inRub, crRub, outRub) {
+    const inR = Math.max(0, Number(inRub) || 0);
+    const crR = Math.max(0, Number(crRub) || 0);
+    const outR = Math.max(0, Number(outRub) || 0);
+    const mix = 0.8 * inR + 0.2 * outR;
+    if (mix > 0) return mix;
+    return crR > 0 ? crR : Math.max(inR, outR);
   }
 
   function buildMergedPlanLimitRow(item, draftsMap) {
@@ -844,48 +886,149 @@
     return {
       planId: item.planId,
       has5hLimit: d && d.has5hLimit !== undefined ? !!d.has5hLimit : !!item.has5hLimit,
-      limit5hM: d && d.limit5hM !== undefined ? d.limit5hM : String(tokensToMillionsNum(item.limit5hTokens)),
-      limit7dM: d && d.limit7dM !== undefined ? d.limit7dM : String(tokensToMillionsNum(item.limit7dTokens)),
+      limit5hRub: d && d.limit5hRub !== undefined ? d.limit5hRub : formatRubInput(item.limit5hRub),
+      limit7dRub: d && d.limit7dRub !== undefined ? d.limit7dRub : formatRubInput(item.limit7dRub),
     };
   }
 
   function isPlanLimitDirty(item, cur) {
     if (!item || !cur) return false;
-    const tok5 = parseMillionsToTokens(cur.limit5hM);
-    const tok7 = parseMillionsToTokens(cur.limit7dM);
+    const r5 = parseRubInput(cur.limit5hRub, 1_000_000, true);
+    const r7 = parseRubInput(cur.limit7dRub, 10_000_000, true);
+    const srv5 = Math.round((Number(item.limit5hRub) || 0) * 100) / 100;
+    const srv7 = Math.round((Number(item.limit7dRub) || 0) * 100) / 100;
     return (
       Boolean(cur.has5hLimit) !== Boolean(item.has5hLimit)
-      || !Number.isFinite(tok5)
-      || tok5 !== Math.round(Number(item.limit5hTokens) || 0)
-      || !Number.isFinite(tok7)
-      || tok7 !== Math.round(Number(item.limit7dTokens) || 0)
+      || !Number.isFinite(r5)
+      || Math.abs(Math.round(r5 * 100) / 100 - srv5) > 1e-6
+      || !Number.isFinite(r7)
+      || Math.abs(Math.round(r7 * 100) / 100 - srv7) > 1e-6
     );
   }
 
-  function formatLimitTokenHint(millionsVal, enabled) {
+  function formatLimitRubHint(rubVal, enabled, opusBlended) {
     if (!enabled) return "Без 5ч лимита";
-    const tok = parseMillionsToTokens(millionsVal);
-    if (!Number.isFinite(tok) || tok <= 0) return "Без лимита (0)";
-    const rawEst = Math.round(tok / 0.325);
-    return `${formatMillions(tok)} (≈ ${formatMillions(rawEst)} с кэшем)`;
+    const rub = parseRubInput(rubVal, 10_000_000, true);
+    if (!Number.isFinite(rub) || rub <= 0) return "Без лимита (0 ₽)";
+    const rate = Number.isFinite(Number(opusBlended)) && Number(opusBlended) > 0 ? Number(opusBlended) : 684;
+    const opusTok = Math.round((rub / rate) * 1_000_000);
+    return `${formatRubVal(rub)} ₽ (≈ ${fmtQuotaCap(opusTok)} смеш. Opus 5.5)`;
+  }
+
+  function safeModelDomId(modelId) {
+    return String(modelId == null ? "" : modelId).replace(/[^a-z0-9_-]+/gi, "_");
+  }
+
+  function ensureModelPriceDrafts(state) {
+    if (!state.drafts) state.drafts = {};
+    if (!state.drafts.modelPrices) state.drafts.modelPrices = {};
+    return state.drafts.modelPrices;
+  }
+
+  function getModelPriceServerRow(state, modelId) {
+    const items = (state && state.data && state.data.aiAnalytics && Array.isArray(state.data.aiAnalytics.modelPrices))
+      ? state.data.aiAnalytics.modelPrices
+      : [];
+    return items.find((it) => it && it.modelId === modelId) || null;
+  }
+
+  function buildMergedModelPriceRow(item, draftsMap) {
+    const d = (draftsMap && item && draftsMap[item.modelId]) || null;
+    return {
+      modelId: item.modelId,
+      inputRub: d && d.inputRub !== undefined ? d.inputRub : formatRubInput(item.inputRub),
+      cacheReadRub: d && d.cacheReadRub !== undefined ? d.cacheReadRub : formatRubInput(item.cacheReadRub),
+      outputRub: d && d.outputRub !== undefined ? d.outputRub : formatRubInput(item.outputRub),
+    };
+  }
+
+  function isModelPriceDirty(item, cur) {
+    if (!item || !cur) return false;
+    const inR = parseRubInput(cur.inputRub, 100_000, false);
+    const crR = parseRubInput(cur.cacheReadRub, 100_000, false);
+    const outR = parseRubInput(cur.outputRub, 500_000, false);
+    if (![inR, crR, outR].every((n) => Number.isFinite(n))) return true;
+    const sIn = Math.round((Number(item.inputRub) || 0) * 10000) / 10000;
+    const sCr = Math.round((Number(item.cacheReadRub) || 0) * 10000) / 10000;
+    const sOut = Math.round((Number(item.outputRub) || 0) * 10000) / 10000;
+    return Math.abs(inR - sIn) > 1e-6 || Math.abs(crR - sCr) > 1e-6 || Math.abs(outR - sOut) > 1e-6;
+  }
+
+  function getProLimitsContext(state) {
+    const d = (state && state.data && state.data.aiAnalytics) || null;
+    const planItems = Array.isArray(d && d.planLimits) ? d.planLimits : [];
+    const draftsMap = (state && state.drafts && state.drafts.planLimits) || {};
+    const proItem = planItems.find((it) => it && it.planId === "pro") || null;
+    let proLimit5hRub = 400;
+    let proLimit7dRub = 2300;
+    if (proItem) {
+      const merged = buildMergedPlanLimitRow(proItem, draftsMap);
+      const r5 = parseRubInput(merged.limit5hRub, 1_000_000, true);
+      const r7 = parseRubInput(merged.limit7dRub, 10_000_000, true);
+      proLimit5hRub = merged.has5hLimit && Number.isFinite(r5) ? r5 : 0;
+      proLimit7dRub = Number.isFinite(r7) ? r7 : 0;
+    }
+    const priceItems = Array.isArray(d && d.modelPrices) ? d.modelPrices : [];
+    const mpDrafts = (state && state.drafts && state.drafts.modelPrices) || {};
+    const opusRow = priceItems.find((it) => it && it.modelId === "claude-opus-5-5") || null;
+    let opusBlended = 684;
+    if (opusRow) {
+      const mergedOp = buildMergedModelPriceRow(opusRow, mpDrafts);
+      const inR = parseRubInput(mergedOp.inputRub, 100_000, false);
+      const crR = parseRubInput(mergedOp.cacheReadRub, 100_000, false);
+      const outR = parseRubInput(mergedOp.outputRub, 500_000, false);
+      if (Number.isFinite(inR) && Number.isFinite(crR) && Number.isFinite(outR)) {
+        const b = blendedRubPer1M(inR, crR, outR);
+        if (b > 0) opusBlended = b;
+      }
+    }
+    return { proLimit5hRub, proLimit7dRub, opusBlended };
+  }
+
+  function formatProCapacityHint(inVal, crVal, outVal, proLimit5hRub, proLimit7dRub) {
+    const inR = parseRubInput(inVal, 100_000, false);
+    const crR = parseRubInput(crVal, 100_000, false);
+    const outR = parseRubInput(outVal, 500_000, false);
+    if (![inR, crR, outR].every((n) => Number.isFinite(n))) return "Укажите цены ≥ 0";
+    if (inR <= 0 && crR <= 0 && outR <= 0) return "Безлимит (0 ₽ · не тратит баланс)";
+    const blended = blendedRubPer1M(inR, crR, outR);
+    if (blended <= 0) return "Безлимит (0 ₽)";
+    const cap7 = proLimit7dRub > 0 ? Math.round((proLimit7dRub / blended) * 1_000_000) : 0;
+    const cap5 = proLimit5hRub > 0 ? Math.round((proLimit5hRub / blended) * 1_000_000) : 0;
+    const p7 = cap7 > 0 ? `${fmtQuotaCap(cap7)} / 7д` : "без 7д";
+    const p5 = cap5 > 0 ? ` · ${fmtQuotaCap(cap5)} / 5ч` : "";
+    return `${p7}${p5}`;
   }
 
   function renderLimitsSubtab(d, state) {
     const items = Array.isArray(d && d.planLimits) ? d.planLimits : [];
     const draftsMap = ensurePlanLimitDrafts(state);
     const anyCustom = items.some((it) => Boolean(it && it.isCustom));
+    const priceItems = Array.isArray(d && d.modelPrices) ? d.modelPrices : [];
+    const mpDrafts = ensureModelPriceDrafts(state);
+    const anyCustomPrice = priceItems.some((it) => Boolean(it && it.isCustom));
+    const usdRubRate = Number((d && d.usdRubRate) || 95);
+    const { proLimit5hRub, proLimit7dRub, opusBlended } = getProLimitsContext(state);
+    const opusSrv = priceItems.find((it) => it && it.modelId === "claude-opus-5-5") || null;
+    const opusMerged = opusSrv ? buildMergedModelPriceRow(opusSrv, mpDrafts) : null;
+    const opusInNum = opusMerged ? parseRubInput(opusMerged.inputRub, 100_000, false) : NaN;
+    const opusCrNum = opusMerged ? parseRubInput(opusMerged.cacheReadRub, 100_000, false) : NaN;
+    const opusOutNum = opusMerged ? parseRubInput(opusMerged.outputRub, 500_000, false) : NaN;
+    const opusInDisp = formatRubVal(Number.isFinite(opusInNum) ? opusInNum : 380);
+    const opusCrDisp = formatRubVal(Number.isFinite(opusCrNum) ? opusCrNum : 19);
+    const opusOutDisp = formatRubVal(Number.isFinite(opusOutNum) ? opusOutNum : 1900);
 
     const headerCard = `<div class="adm-section-card adm-lim-head-card">
       <div class="row between" style="gap:12px;flex-wrap:wrap;align-items:flex-start">
         <div class="stack" style="gap:6px;flex:1 1 440px">
-          <h2 class="h3" style="margin:0">Лимиты токенов и квот по тарифам</h2>
-          <div class="small muted">Настройка 5-часовых и недельных квот в миллионах токенов (M). На бесплатном тарифе работает только GigaChat 3; значение <b>0</b> отключает лимит.</div>
+          <h2 class="h3" style="margin:0">Внутренний бюджет тарифов и прайс API</h2>
+          <div class="small muted">Бюджет задаётся во внутренней валюте (₽) на основе единого прайса API (курс ${esc(formatRubVal(usdRubRate))} ₽/$). Конечные пользователи видят только проценты остатка и таймер сброса — внутренний баланс полностью скрыт.</div>
         </div>
-        <button type="button" class="btn ghost sm" data-a="adm-ai-plan-limit-reset-all"${anyCustom ? "" : " disabled"}>Сбросить все к рекомендуемым</button>
+        <button type="button" class="btn ghost sm" data-a="adm-ai-plan-limit-reset-all"${anyCustom ? "" : " disabled"}>Сбросить все бюджеты</button>
       </div>
       <div class="adm-lim-formula">
-        <div><b>Единица настройки — миллионы токенов (M):</b> <span class="num">например 0.8M = 800 000 токенов, 14M = 14 000 000 токенов</span></div>
-        <div class="small muted">Повторное чтение кэша промптов и инструментов DeepSeek Harness учитывает автоматически, без ручной настройки кэша и потолка по ₽.</div>
+        <div><b>Формула расхода:</b> <span class="num">расход ₽ = ((input + cacheWrite) × вход + cacheRead × кэш + output × выход) / 1M</span></div>
+        <div class="small muted" id="adm-lim-opus-formula">Эталон: Claude Opus 5.5 (${esc(opusInDisp)} / ${esc(opusCrDisp)} / ${esc(opusOutDisp)} ₽ за 1M) · расход в квотах на 100% сходится с аналитикой «По пользователям».</div>
       </div>
     </div>`;
 
@@ -900,8 +1043,8 @@
             <tr>
               <th>Тариф</th>
               <th>5ч окно</th>
-              <th>Токены / 5 ч (млн)</th>
-              <th>Токены / 7 дн (млн)</th>
+              <th>Бюджет / 5 ч (₽)</th>
+              <th>Бюджет / 7 дн (₽)</th>
               <th class="adm-col-actions">Действия</th>
             </tr>
           </thead>
@@ -910,12 +1053,12 @@
               const pid = it.planId;
               const cur = buildMergedPlanLimitRow(it, draftsMap);
               const dirty = isPlanLimitDirty(it, cur);
-              const tok5Hint = formatLimitTokenHint(cur.limit5hM, cur.has5hLimit);
-              const tok7Hint = formatLimitTokenHint(cur.limit7dM, true);
+              const rub5Hint = formatLimitRubHint(cur.limit5hRub, cur.has5hLimit, opusBlended);
+              const rub7Hint = formatLimitRubHint(cur.limit7dRub, true, opusBlended);
               const def = it.defaults || {};
-              const recLine = Number(def.limit7dTokens || 0) === 0
+              const recLine = Number(def.limit7dRub || 0) === 0
                 ? "Только GigaChat 3 · безлимит"
-                : `реком.: ${formatMillions(def.limit7dTokens || 0)}/7д`;
+                : `реком.: ${formatRubVal(def.limit7dRub || 0)} ₽/7д`;
               return `<tr>
                 <td>
                   <div class="adm-lim-plan-cell">
@@ -936,19 +1079,19 @@
                 <td>
                   <div class="adm-lim-field">
                     <div class="adm-lim-inp-wrap">
-                      <input type="number" min="0" max="5000" step="any" class="adm-lim-inp has-unit num" data-adm-input="ai-plan-limit-tok5" data-id="${esc(pid)}" value="${esc(cur.limit5hM)}"${cur.has5hLimit ? "" : " disabled"} aria-label="Токены за 5 часов в млн для ${esc(it.name)}">
-                      <span class="adm-lim-unit" aria-hidden="true">M</span>
+                      <input type="number" min="0" max="1000000" step="any" class="adm-lim-inp has-unit num" data-adm-input="ai-plan-limit-rub5" data-id="${esc(pid)}" value="${esc(cur.limit5hRub)}"${cur.has5hLimit ? "" : " disabled"} aria-label="Бюджет за 5 часов в рублях для ${esc(it.name)}">
+                      <span class="adm-lim-unit" aria-hidden="true">₽</span>
                     </div>
-                    <div class="adm-lim-hint num" id="adm-lim-hint-tok5-${esc(pid)}">${esc(tok5Hint)}</div>
+                    <div class="adm-lim-hint num" id="adm-lim-hint-rub5-${esc(pid)}">${esc(rub5Hint)}</div>
                   </div>
                 </td>
                 <td>
                   <div class="adm-lim-field">
                     <div class="adm-lim-inp-wrap">
-                      <input type="number" min="0" max="50000" step="any" class="adm-lim-inp has-unit num" data-adm-input="ai-plan-limit-tok7" data-id="${esc(pid)}" value="${esc(cur.limit7dM)}" aria-label="Токены за 7 дней в млн для ${esc(it.name)}">
-                      <span class="adm-lim-unit" aria-hidden="true">M</span>
+                      <input type="number" min="0" max="10000000" step="any" class="adm-lim-inp has-unit num" data-adm-input="ai-plan-limit-rub7" data-id="${esc(pid)}" value="${esc(cur.limit7dRub)}" aria-label="Бюджет за 7 дней в рублях для ${esc(it.name)}">
+                      <span class="adm-lim-unit" aria-hidden="true">₽</span>
                     </div>
-                    <div class="adm-lim-hint num" id="adm-lim-hint-tok7-${esc(pid)}">${esc(tok7Hint)}</div>
+                    <div class="adm-lim-hint num" id="adm-lim-hint-rub7-${esc(pid)}">${esc(rub7Hint)}</div>
                   </div>
                 </td>
                 <td class="adm-col-actions">
@@ -964,32 +1107,119 @@
       </div>
     </div>`;
 
+    const pricesCard = priceItems.length ? `<div class="adm-section-card adm-mw-head-card">
+      <div class="row between" style="gap:12px;flex-wrap:wrap;align-items:flex-start">
+        <div class="stack" style="gap:4px;flex:1 1 440px">
+          <h3 class="h4" style="margin:0">Прайс API по моделям (₽ за 1M токенов)</h3>
+          <div class="small muted">Единая цена для квот пользователей и отчётов админки (курс ${esc(formatRubVal(usdRubRate))} ₽/$). Столбец «Запас на «Про»» показывает ориентировочный объём при миксе 80% input / 20% output.</div>
+        </div>
+        <button type="button" class="btn ghost sm" data-a="adm-ai-model-price-reset-all"${anyCustomPrice ? "" : " disabled"}>Сбросить весь прайс</button>
+      </div>
+    </div>
+    <div class="adm-table-card">
+      <div class="adm-table-wrap">
+        <table class="adm-users-table adm-limits-table adm-prices-table">
+          <thead>
+            <tr>
+              <th>Модель</th>
+              <th>Доступ</th>
+              <th>Вход (₽/1M)</th>
+              <th>Кэш (₽/1M)</th>
+              <th>Выход (₽/1M)</th>
+              <th>Запас на «Про»</th>
+              <th class="adm-col-actions">Действия</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${priceItems.map((mp) => {
+              const mid = mp.modelId;
+              const safeId = safeModelDomId(mid);
+              const curP = buildMergedModelPriceRow(mp, mpDrafts);
+              const dirty = isModelPriceDirty(mp, curP);
+              const capHint = formatProCapacityHint(curP.inputRub, curP.cacheReadRub, curP.outputRub, proLimit5hRub, proLimit7dRub);
+              const reqPid = mp.requiredPlan || "start";
+              return `<tr>
+                <td>
+                  <div class="adm-mw-model-cell">
+                    <div class="adm-plan-head">
+                      <b>${esc(mp.name || mid)}</b>
+                      ${mp.isCustom ? `<span class="adm-lim-custom-pill">Изменён</span>` : ""}
+                    </div>
+                    <div class="small muted num">${esc(mp.provider || "")}${mp.provider ? " · " : ""}${esc(mid)}</div>
+                  </div>
+                </td>
+                <td>
+                  <span class="adm-plan-pill is-${esc(reqPid)}"><i class="adm-plan-dot" aria-hidden="true"></i>${esc(mp.requiredPlanName || "Старт")}</span>
+                </td>
+                <td>
+                  <div class="adm-lim-field">
+                    <div class="adm-lim-inp-wrap is-price">
+                      <input type="number" min="0" max="100000" step="any" class="adm-lim-inp has-unit num" data-adm-input="ai-model-price-in" data-id="${esc(mid)}" value="${esc(curP.inputRub)}" aria-label="Цена входа за 1M для ${esc(mp.name || mid)}">
+                      <span class="adm-lim-unit" aria-hidden="true">₽</span>
+                    </div>
+                    <div class="adm-lim-hint num">по умолч. ${esc(formatRubVal(mp.defaultInputRub))}</div>
+                  </div>
+                </td>
+                <td>
+                  <div class="adm-lim-field">
+                    <div class="adm-lim-inp-wrap is-price">
+                      <input type="number" min="0" max="100000" step="any" class="adm-lim-inp has-unit num" data-adm-input="ai-model-price-cache" data-id="${esc(mid)}" value="${esc(curP.cacheReadRub)}" aria-label="Цена чтения кэша за 1M для ${esc(mp.name || mid)}">
+                      <span class="adm-lim-unit" aria-hidden="true">₽</span>
+                    </div>
+                    <div class="adm-lim-hint num">по умолч. ${esc(formatRubVal(mp.defaultCacheReadRub))}</div>
+                  </div>
+                </td>
+                <td>
+                  <div class="adm-lim-field">
+                    <div class="adm-lim-inp-wrap is-price">
+                      <input type="number" min="0" max="500000" step="any" class="adm-lim-inp has-unit num" data-adm-input="ai-model-price-out" data-id="${esc(mid)}" value="${esc(curP.outputRub)}" aria-label="Цена выхода за 1M для ${esc(mp.name || mid)}">
+                      <span class="adm-lim-unit" aria-hidden="true">₽</span>
+                    </div>
+                    <div class="adm-lim-hint num">по умолч. ${esc(formatRubVal(mp.defaultOutputRub))}</div>
+                  </div>
+                </td>
+                <td>
+                  <div class="adm-mw-cap num" id="adm-mp-cap-${esc(safeId)}">${esc(capHint)}</div>
+                </td>
+                <td class="adm-col-actions">
+                  <div class="adm-tbl-actions">
+                    <button type="button" id="adm-mp-save-${esc(safeId)}" class="adm-tbl-btn${dirty ? " is-primary" : " is-subtle"}" data-a="adm-ai-model-price-save" data-id="${esc(mid)}">Сохранить</button>
+                    ${(mp.isCustom || dirty) ? `<button type="button" class="adm-tbl-btn is-ghost-quiet" data-a="adm-ai-model-price-reset" data-id="${esc(mid)}">Сброс</button>` : ""}
+                  </div>
+                </td>
+              </tr>`;
+            }).join("")}
+          </tbody>
+        </table>
+      </div>
+    </div>` : "";
+
     const benchCard = `<div class="adm-section-card adm-lim-bench-card">
       <div class="row between" style="gap:8px;flex-wrap:wrap">
-        <h3 class="h4" style="margin:0">Ориентиры по тарифам (в миллионах токенов)</h3>
-        <span class="small muted">Кэш промптов обрабатывается автоматически на стороне DeepSeek Harness</span>
+        <h3 class="h4" style="margin:0">Ориентиры по виртуальному бюджету тарифов (1 : 5 : 25)</h3>
+        <span class="small muted">Единая рублёвая экономика под реальные цены API и 20$-ориентир на Claude Opus 5.5</span>
       </div>
       <div class="adm-lim-bench-grid">
         <div class="adm-lim-bench-item">
-          <div class="adm-lim-bench-top"><b>Бесплатный · 0 ₽</b><span class="num muted">Без лимита (0)</span></div>
-          <div class="small muted">Открыт только бесплатный <b>GigaChat 3</b>. По умолчанию безлимит (0), но при необходимости можно задать порог в млн.</div>
+          <div class="adm-lim-bench-top"><b>Бесплатный · 0 ₽</b><span class="num muted">Безлимит (0 ₽)</span></div>
+          <div class="small muted">Открыт бесплатный <b>GigaChat 3 (0 ₽/1M)</b> — не расходует внутренний бюджет платных тарифов.</div>
         </div>
         <div class="adm-lim-bench-item">
-          <div class="adm-lim-bench-top"><b>Старт · 490 ₽ (1×)</b><span class="num muted">0.65M / 5ч · 2.6M / 7д</span></div>
-          <div class="small muted">Стартовая квота для 11 моделей (≈ 2M / 5ч и ≈ 8M / 7д с кэшем).</div>
+          <div class="adm-lim-bench-top"><b>Старт · 490 ₽ (1×)</b><span class="num muted">80 ₽ / 5ч · 460 ₽ / 7д</span></div>
+          <div class="small muted">Например: ~673K смеш. <b>Opus 5.5</b> или ~1.35M <b>Sonnet 5.5</b> за 7д без учёта кэша.</div>
         </div>
         <div class="adm-lim-bench-item">
-          <div class="adm-lim-bench-top"><b>Про · 1 990 ₽ (5×)</b><span class="num muted">3.25M / 5ч · 13M / 7д</span></div>
-          <div class="small muted">В 5× больше «Старта» и открыты все модели (≈ 10M / 5ч и ≈ 40M / 7д с кэшем).</div>
+          <div class="adm-lim-bench-top"><b>Про · 1 990 ₽ (5×)</b><span class="num muted">400 ₽ / 5ч · 2 300 ₽ / 7д</span></div>
+          <div class="small muted">Опорный тариф: ~3.36M смеш. <b>Opus 5.5</b>, ~6.73M <b>Sonnet 5.5</b>, ~1.68M <b>Fable 5.2</b> за 7д.</div>
         </div>
         <div class="adm-lim-bench-item">
-          <div class="adm-lim-bench-top"><b>Максимум · 9 900 ₽ (25×)</b><span class="num muted">Без 5ч · 65M / 7д</span></div>
-          <div class="small muted">В 5× больше «Про» и без 5-часового окна (≈ 200M / 7д с кэшем).</div>
+          <div class="adm-lim-bench-top"><b>Максимум · 9 900 ₽ (25×)</b><span class="num muted">Без 5ч · 11 500 ₽ / 7д</span></div>
+          <div class="small muted">В 5× больше «Про» и без 5-часового окна: ~16.8M смеш. <b>Opus 5.5</b> или ~33.6M <b>Sonnet 5.5</b> за 7д.</div>
         </div>
       </div>
     </div>`;
 
-    return `${headerCard}${tableCard}${benchCard}`;
+    return `${headerCard}${tableCard}${pricesCard}${benchCard}`;
   }
 
   function render(opts) {
@@ -1139,7 +1369,7 @@
           <span class="small muted num">EWMA тренд: ${esc(ewmaDailyStr)}/день · за окно ${db.spanDays || 1} дн.</span>
         </div>
         <div class="adm-kv-list">
-          <div class="adm-kv-row"><span class="adm-kv-key">Сегодня (${todayStr})</span><span class="adm-kv-val num">${esc(todayStr)} (${vsAvgSign}${db.todayVsAvgPct || 0}% к ср.)</span></div>
+          <div class="adm-kv-row"><span class="adm-kv-key">Сегодня</span><span class="adm-kv-val num">${esc(todayStr)} (${vsAvgSign}${db.todayVsAvgPct || 0}% к ср.)</span></div>
           <div class="adm-kv-row"><span class="adm-kv-key">Вызовов / токенов в день</span><span class="adm-kv-val num">${db.avgDailyCalls || 0} вызовов · ${esc(fmtCompactNum(db.avgDailyTokens || 0))} ток.</span></div>
           <div class="adm-kv-row"><span class="adm-kv-key">Экономия кэшем промптов</span><span class="adm-kv-val num" style="color:var(--confirm)">${esc(cacheSavedStr)} (${s.cacheHitPct || 0}%)</span></div>
         </div>
@@ -1360,6 +1590,7 @@
         (res) => {
           const pr = (res && res.probe) || {};
           if (pr.shouldTrash) return `Ключ не прошёл проверку и отправлен в свалку: ${pr.reason || "ошибка"}`;
+          if (pr.ok === false) return `Временная ошибка проверки: ${pr.reason || "сервис недоступен"}`;
           return "Ключ проверен и активен ✓";
         }
       );
@@ -1400,24 +1631,24 @@
       if (!srv) return;
       const draftsMap = ensurePlanLimitDrafts(state);
       const cur = buildMergedPlanLimitRow(srv, draftsMap);
-      const tok5 = parseMillionsToTokens(cur.limit5hM);
-      const tok7 = parseMillionsToTokens(cur.limit7dM);
-      if (![tok5, tok7].every((n) => Number.isFinite(n) && n >= 0)) {
-        if (deps.toast) deps.toast("Укажите корректные неотрицательные значения в миллионах.", { tone: "bad" });
+      const rub5 = parseRubInput(cur.limit5hRub, 1_000_000, true);
+      const rub7 = parseRubInput(cur.limit7dRub, 10_000_000, true);
+      if (![rub5, rub7].every((n) => Number.isFinite(n) && n >= 0)) {
+        if (deps.toast) deps.toast("Укажите корректный неотрицательный бюджет в рублях.", { tone: "bad" });
         return;
       }
       try {
         const res = await api.setPlanLimit(planId, {
           has5hLimit: !!cur.has5hLimit,
-          limit5hTokens: tok5,
-          limit7dTokens: tok7
+          limit5hRub: Math.round(rub5 * 100) / 100,
+          limit7dRub: Math.round(rub7 * 100) / 100
         });
         if (res && Array.isArray(res.items)) {
           state.data.aiAnalytics = state.data.aiAnalytics || {};
           state.data.aiAnalytics.planLimits = res.items;
         }
         delete draftsMap[planId];
-        if (deps.toast) deps.toast(`Лимиты тарифа «${srv.name || planId}» сохранены`);
+        if (deps.toast) deps.toast(`Бюджет тарифа «${srv.name || planId}» сохранён`);
         if (deps.scheduleRender) deps.scheduleRender();
       } catch (e) {
         if (deps.toast && deps.errText) deps.toast(deps.errText(e), { tone: "bad" });
@@ -1442,7 +1673,7 @@
           state.data.aiAnalytics.planLimits = res.items;
         }
         delete draftsMap[planId];
-        if (deps.toast) deps.toast(`Лимиты тарифа «${(srv && srv.name) || planId}» сброшены к рекомендуемым`);
+        if (deps.toast) deps.toast(`Бюджет тарифа «${(srv && srv.name) || planId}» сброшен к рекомендуемому`);
         if (deps.scheduleRender) deps.scheduleRender();
       } catch (e) {
         if (deps.toast && deps.errText) deps.toast(deps.errText(e), { tone: "bad" });
@@ -1457,8 +1688,84 @@
           state.data.aiAnalytics = state.data.aiAnalytics || {};
           state.data.aiAnalytics.planLimits = res.items;
         }
+        state.drafts = state.drafts || {};
         state.drafts.planLimits = {};
-        if (deps.toast) deps.toast("Все лимиты тарифов сброшены к рекомендуемым");
+        if (deps.toast) deps.toast("Бюджеты всех тарифов сброшены к рекомендуемым");
+        if (deps.scheduleRender) deps.scheduleRender();
+      } catch (e) {
+        if (deps.toast && deps.errText) deps.toast(deps.errText(e), { tone: "bad" });
+      }
+    };
+    ACTIONS["adm-ai-model-price-save"] = async (el) => {
+      const modelId = String((el && el.dataset && el.dataset.id) || "").trim().toLowerCase();
+      if (!modelId) return;
+      const api = deps && typeof deps.apiAdmin === "function" ? deps.apiAdmin() : (EGE.api && EGE.api.admin);
+      if (!api || typeof api.setModelPrice !== "function") return;
+      const srv = getModelPriceServerRow(state, modelId);
+      if (!srv) return;
+      const mpDrafts = ensureModelPriceDrafts(state);
+      const curP = buildMergedModelPriceRow(srv, mpDrafts);
+      const inR = parseRubInput(curP.inputRub, 100_000, false);
+      const crR = parseRubInput(curP.cacheReadRub, 100_000, false);
+      const outR = parseRubInput(curP.outputRub, 500_000, false);
+      if (![inR, crR, outR].every((n) => Number.isFinite(n))) {
+        if (deps.toast) deps.toast("Укажите корректные цены модели в ₽ за 1M токенов.", { tone: "bad" });
+        return;
+      }
+      try {
+        const res = await api.setModelPrice(modelId, {
+          inputRub: inR,
+          cacheReadRub: crR,
+          outputRub: outR
+        });
+        if (res && Array.isArray(res.items)) {
+          state.data.aiAnalytics = state.data.aiAnalytics || {};
+          state.data.aiAnalytics.modelPrices = res.items;
+        }
+        delete mpDrafts[modelId];
+        if (deps.toast) deps.toast(`Прайс «${srv.name || modelId}» сохранён (${formatRubVal(inR)} / ${formatRubVal(crR)} / ${formatRubVal(outR)} ₽)`);
+        if (deps.scheduleRender) deps.scheduleRender();
+      } catch (e) {
+        if (deps.toast && deps.errText) deps.toast(deps.errText(e), { tone: "bad" });
+      }
+    };
+    ACTIONS["adm-ai-model-price-reset"] = async (el) => {
+      const modelId = String((el && el.dataset && el.dataset.id) || "").trim().toLowerCase();
+      if (!modelId) return;
+      const mpDrafts = ensureModelPriceDrafts(state);
+      const srv = getModelPriceServerRow(state, modelId);
+      if (srv && !srv.isCustom) {
+        delete mpDrafts[modelId];
+        if (deps.scheduleRender) deps.scheduleRender();
+        return;
+      }
+      const api = deps && typeof deps.apiAdmin === "function" ? deps.apiAdmin() : (EGE.api && EGE.api.admin);
+      if (!api || typeof api.resetModelPrices !== "function") return;
+      try {
+        const res = await api.resetModelPrices(modelId);
+        if (res && Array.isArray(res.items)) {
+          state.data.aiAnalytics = state.data.aiAnalytics || {};
+          state.data.aiAnalytics.modelPrices = res.items;
+        }
+        delete mpDrafts[modelId];
+        if (deps.toast) deps.toast(`Прайс «${(srv && srv.name) || modelId}» сброшен к умолчанию`);
+        if (deps.scheduleRender) deps.scheduleRender();
+      } catch (e) {
+        if (deps.toast && deps.errText) deps.toast(deps.errText(e), { tone: "bad" });
+      }
+    };
+    ACTIONS["adm-ai-model-price-reset-all"] = async () => {
+      const api = deps && typeof deps.apiAdmin === "function" ? deps.apiAdmin() : (EGE.api && EGE.api.admin);
+      if (!api || typeof api.resetModelPrices !== "function") return;
+      try {
+        const res = await api.resetModelPrices("all");
+        if (res && Array.isArray(res.items)) {
+          state.data.aiAnalytics = state.data.aiAnalytics || {};
+          state.data.aiAnalytics.modelPrices = res.items;
+        }
+        state.drafts = state.drafts || {};
+        state.drafts.modelPrices = {};
+        if (deps.toast) deps.toast("Прайс всех моделей сброшен к базовым значениям");
         if (deps.scheduleRender) deps.scheduleRender();
       } catch (e) {
         if (deps.toast && deps.errText) deps.toast(deps.errText(e), { tone: "bad" });
@@ -1532,29 +1839,100 @@
     if (!el || !el.dataset) return false;
     const kind = el.dataset.admInput;
     if (!kind) return false;
+    if (kind === "ai-model-price-in" || kind === "ai-model-price-cache" || kind === "ai-model-price-out") {
+      const modelId = String(el.dataset.id || "").trim().toLowerCase();
+      if (!modelId) return false;
+      const srv = getModelPriceServerRow(state, modelId);
+      if (!srv) return false;
+      const mpDrafts = ensureModelPriceDrafts(state);
+      const curP = buildMergedModelPriceRow(srv, mpDrafts);
+      const rawVal = String(el.value || "");
+      if (kind === "ai-model-price-in") curP.inputRub = rawVal;
+      else if (kind === "ai-model-price-cache") curP.cacheReadRub = rawVal;
+      else curP.outputRub = rawVal;
+      mpDrafts[modelId] = curP;
+
+      const safeId = safeModelDomId(modelId);
+      const doc = root.document;
+      if (doc && typeof doc.getElementById === "function") {
+        const { proLimit5hRub, proLimit7dRub, opusBlended } = getProLimitsContext(state);
+        const capEl = doc.getElementById(`adm-mp-cap-${safeId}`);
+        if (capEl) {
+          capEl.textContent = formatProCapacityHint(
+            curP.inputRub,
+            curP.cacheReadRub,
+            curP.outputRub,
+            proLimit5hRub,
+            proLimit7dRub
+          );
+        }
+        const saveBtn = doc.getElementById(`adm-mp-save-${safeId}`);
+        if (saveBtn && saveBtn.classList) {
+          const dirty = isModelPriceDirty(srv, curP);
+          saveBtn.classList.toggle("is-primary", dirty);
+          saveBtn.classList.toggle("is-subtle", !dirty);
+        }
+        if (modelId === "claude-opus-5-5") {
+          const planItems = (state && state.data && state.data.aiAnalytics && Array.isArray(state.data.aiAnalytics.planLimits))
+            ? state.data.aiAnalytics.planLimits
+            : [];
+          const draftsMap = ensurePlanLimitDrafts(state);
+          planItems.forEach((pit) => {
+            if (!pit || !pit.planId) return;
+            const curLim = buildMergedPlanLimitRow(pit, draftsMap);
+            const h5 = doc.getElementById(`adm-lim-hint-rub5-${pit.planId}`);
+            if (h5) h5.textContent = formatLimitRubHint(curLim.limit5hRub, curLim.has5hLimit, opusBlended);
+            const h7 = doc.getElementById(`adm-lim-hint-rub7-${pit.planId}`);
+            if (h7) h7.textContent = formatLimitRubHint(curLim.limit7dRub, true, opusBlended);
+          });
+        }
+      }
+      return true;
+    }
     if (kind.startsWith("ai-plan-limit-")) {
       const planId = String(el.dataset.id || "").trim().toLowerCase();
       if (!planId) return false;
       const srv = getPlanLimitServerRow(state, planId);
       if (!srv) return false;
       const draftsMap = ensurePlanLimitDrafts(state);
-      const cur = draftsMap[planId] || buildMergedPlanLimitRow(srv, draftsMap);
+      const cur = buildMergedPlanLimitRow(srv, draftsMap);
       const rawVal = String(el.value || "");
-      if (kind === "ai-plan-limit-tok5") cur.limit5hM = rawVal;
-      else if (kind === "ai-plan-limit-tok7") cur.limit7dM = rawVal;
+      if (kind === "ai-plan-limit-rub5") cur.limit5hRub = rawVal;
+      else if (kind === "ai-plan-limit-rub7") cur.limit7dRub = rawVal;
       draftsMap[planId] = cur;
 
       const doc = root.document;
       if (doc && typeof doc.getElementById === "function") {
-        const h5 = doc.getElementById(`adm-lim-hint-tok5-${planId}`);
-        if (h5) h5.textContent = formatLimitTokenHint(cur.limit5hM, cur.has5hLimit);
-        const h7 = doc.getElementById(`adm-lim-hint-tok7-${planId}`);
-        if (h7) h7.textContent = formatLimitTokenHint(cur.limit7dM, true);
+        const { proLimit5hRub, proLimit7dRub, opusBlended } = getProLimitsContext(state);
+        const h5 = doc.getElementById(`adm-lim-hint-rub5-${planId}`);
+        if (h5) h5.textContent = formatLimitRubHint(cur.limit5hRub, cur.has5hLimit, opusBlended);
+        const h7 = doc.getElementById(`adm-lim-hint-rub7-${planId}`);
+        if (h7) h7.textContent = formatLimitRubHint(cur.limit7dRub, true, opusBlended);
         const saveBtn = doc.getElementById(`adm-lim-save-${planId}`);
         if (saveBtn && saveBtn.classList) {
           const dirty = isPlanLimitDirty(srv, cur);
           saveBtn.classList.toggle("is-primary", dirty);
           saveBtn.classList.toggle("is-subtle", !dirty);
+        }
+        if (planId === "pro") {
+          const priceItems = (state && state.data && state.data.aiAnalytics && Array.isArray(state.data.aiAnalytics.modelPrices))
+            ? state.data.aiAnalytics.modelPrices
+            : [];
+          const mpDrafts = ensureModelPriceDrafts(state);
+          priceItems.forEach((mp) => {
+            if (!mp || !mp.modelId) return;
+            const curP = buildMergedModelPriceRow(mp, mpDrafts);
+            const capEl = doc.getElementById(`adm-mp-cap-${safeModelDomId(mp.modelId)}`);
+            if (capEl) {
+              capEl.textContent = formatProCapacityHint(
+                curP.inputRub,
+                curP.cacheReadRub,
+                curP.outputRub,
+                proLimit5hRub,
+                proLimit7dRub
+              );
+            }
+          });
         }
       }
       return true;

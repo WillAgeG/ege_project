@@ -50,6 +50,21 @@ def session_paths(
     return sess_root, dsh_home, workspace, tmp_dir
 
 
+def clear_owner_workspace(root_dir: Path, owner_id: str) -> bool:
+    """Полностью удаляет песочницу DeepSeek Harness указанного владельца с диска."""
+    clean_owner = str(owner_id or "").strip()
+    if not clean_owner:
+        return False
+    root_res = root_dir.resolve()
+    owner_root = (root_res / "owners" / _owner_slug(clean_owner)).resolve()
+    if not owner_root.is_relative_to(root_res) or owner_root == root_res:
+        return False
+    if not owner_root.exists():
+        return False
+    shutil.rmtree(owner_root, ignore_errors=True)
+    return True
+
+
 def _has_persisted_dsh_session(dsh_home: Path, session_slug: str) -> bool:
     """Проверяет, есть ли на диске сохранённые файлы сессии DeepSeek Harness."""
     sessions_root = dsh_home / "sessions"

@@ -1514,6 +1514,9 @@
       remoteOauth: (payload.remoteOauth && typeof payload.remoteOauth === "object") ? payload.remoteOauth : { google: false, github: false }
     };
     state.subscription = payload.subscription || state.subscription || null;
+    if (payload.subscription && payload.subscription.quota && typeof payload.subscription.quota === "object") {
+      state.usage = Object.assign({}, state.usage || {}, { quota: payload.subscription.quota });
+    }
     if (payload.automationsSummary && typeof payload.automationsSummary === "object") {
       if (!state.automations || typeof state.automations !== "object") {
         state.automations = { schedules: [], jobs: [], summary: {} };
@@ -1681,23 +1684,37 @@
     if (_subOrderReturnChecked || typeof URLSearchParams !== "function" || !root.location || !root.location.search) return;
     const sp = new URLSearchParams(root.location.search);
     const subOrderId = String(sp.get("sub_order") || "").trim();
-    if (!subOrderId) return;
+    const subRenew = String(sp.get("sub_renew") || "").trim().toLowerCase();
+    if (!subOrderId && !subRenew) return;
     _subOrderReturnChecked = true;
     const payStatus = String(sp.get("pay_status") || "").trim().toLowerCase();
     sp.delete("sub_order");
     sp.delete("pay_status");
+    sp.delete("sub_renew");
     const q = sp.toString();
     try {
       if (root.history && typeof root.history.replaceState === "function") {
         root.history.replaceState(null, "", (root.location.pathname || "/") + (q ? "?" + q : "") + (root.location.hash || ""));
       }
     } catch (e) { /* игнор */ }
-    if (payStatus === "fail") {
-      notify("Оплата подписки отменена.");
+    if (subOrderId) {
+      if (payStatus === "fail") {
+        notify("Оплата подписки отменена.");
+        return;
+      }
+      if (typeof TA.checkSubQrOrder === "function") {
+        TA.checkSubQrOrder(subOrderId);
+      }
       return;
     }
-    if (typeof TA.checkSubQrOrder === "function") {
-      TA.checkSubQrOrder(subOrderId);
+    if (subRenew) {
+      state.subModalOpen = true;
+      state.subError = "";
+      state.subQr = null;
+      if (subRenew === "start" || subRenew === "pro" || subRenew === "ultra") {
+        state.subHighlightPlan = subRenew;
+      }
+      renderApp();
     }
   }
 

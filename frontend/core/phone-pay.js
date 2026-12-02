@@ -329,16 +329,17 @@
     const st = getMkt();
     const TDATA = getTDATA();
     const isTutorDep = bm.mode === "tutor";
+    const isAiMode = !isTutorDep && Boolean(ui && ui.workspaceMode === "ai");
     const tcMod = EGE.views && EGE.views.tutorCabinet;
     const tutorSummary = isTutorDep && tcMod && typeof tcMod.getWalletSummary === "function"
       ? tcMod.getWalletSummary()
       : { availableRub: 0, escrowRub: 0 };
     const trialRub = (TDATA && TDATA.TRIAL_PRICE != null) ? Number(TDATA.TRIAL_PRICE) : 490;
-    const minTopup = isTutorDep ? 100 : (st.initialPaid ? 100 : trialRub);
+    const minTopup = (isTutorDep || isAiMode) ? 100 : (st.initialPaid ? 100 : trialRub);
     const cards = savedCardsForMarket(st);
     const method = (bm.method === "card" && cards.length) ? "card" : "sbp";
     const activeCardId = bm.selectedCardId || (cards[0] && cards[0].id) || "";
-    const customVal = bm.customAmount != null ? String(bm.customAmount) : String(isTutorDep ? 1000 : minTopup);
+    const customVal = bm.customAmount != null ? String(bm.customAmount) : String((isTutorDep || isAiMode) ? 1000 : minTopup);
     const meta = calcBalanceTopupMeta(customVal, method, bm.mode);
     const stObj = getStore();
     const u = (stObj && stObj.user) || {};
@@ -400,7 +401,9 @@
     );
     const chipVals = isTutorDep
       ? [500, 1000, 3000, 5000]
-      : (st.initialPaid ? [500, 1000, 1500, 3000] : [trialRub, 1000, 2150, 4590]);
+      : (isAiMode
+        ? [500, 1000, 1990, 5000]
+        : (st.initialPaid ? [500, 1000, 1500, 3000] : [trialRub, 1000, 2150, 4590]));
     if (meta.amt >= minTopup && !chipVals.includes(meta.amt)) chipVals.unshift(meta.amt);
     const sbpMark = (EGE.ui && typeof EGE.ui.sbpLogoSVG === "function")
       ? EGE.ui.sbpLogoSVG(28)
@@ -436,7 +439,7 @@
           <div class="bal-flat-sec">
             <span class="small muted">Доступный баланс</span>
             <strong class="bal-flat-amount num">${displayAvail.toLocaleString("ru-RU")} ₽</strong>
-            ${(isTutorDep || displayFrozen > 0) ? `<span class="bal-flat-copy num">В резерве: ${displayFrozen.toLocaleString("ru-RU")} ₽</span>` : ""}
+            ${(isTutorDep || (!isAiMode && displayFrozen > 0)) ? `<span class="bal-flat-copy num">В резерве: ${displayFrozen.toLocaleString("ru-RU")} ₽</span>` : ""}
             ${bm.reason ? `<span class="bal-flat-need">${esc(bm.reason)}</span>` : ""}
             ${(!isTutorDep && stObj && stObj.backend && stObj.user && ((Number(st.balance) || 0) > 0 || bm.refundOpen || (Array.isArray(bm.refunds) && bm.refunds.length)))
               ? `<div class="bal-refund-bar"><button type="button" class="btn ghost small bal-refund-toggle" data-a="bal-refund-toggle">${bm.refundOpen ? "Скрыть возврат на карту / СБП" : "↩️ Вернуть остаток на карту / СБП"}</button></div>`
@@ -508,8 +511,8 @@
               ${qr.error ? `<div class="small" style="color:var(--bad);font-weight:600">${esc(qr.error)}</div>` : ""}
             </div>`;
           })() : `<div class="bal-flat-sec">
-            <b class="small">${isTutorDep ? "Как работает пополнение счёта" : "Как работает оплата и защита счёта"}</b>
-            <p class="bal-flat-copy">${isTutorDep
+            <b class="small">${(isTutorDep || isAiMode) ? "Как работает пополнение счёта" : "Как работает оплата и защита счёта"}</b>
+            <p class="bal-flat-copy">${(isTutorDep || isAiMode)
               ? "Пополните счёт по СБП без комиссии (0%) или картой РФ (+3%). Средства сразу зачисляются на доступный баланс."
               : "Деньги хранятся на защищённом счёте и переводятся преподавателю только после проведения урока. Контакты в WhatsApp, Telegram и MAX открываются сразу после отправки заявки."}</p>
           </div>
@@ -540,13 +543,13 @@
           </div>
           <form class="stack" style="gap:10px" data-f="bal-custom">
             <div class="stack" style="gap:8px">
-              <label for="bal-custom-amount" class="label">${isTutorDep ? "Сумма пополнения (от 100 ₽)" : `Сумма зачисления (${st.initialPaid ? "от 100 ₽" : `первый платёж от ${trialRub} ₽`})`}</label>
+              <label for="bal-custom-amount" class="label">${(isTutorDep || isAiMode) ? "Сумма пополнения (от 100 ₽)" : `Сумма зачисления (${st.initialPaid ? "от 100 ₽" : `первый платёж от ${trialRub} ₽`})`}</label>
               <div class="chip-rail">
                 ${chipVals.map((v) => `<button type="button" class="chip-btn${meta.amt === v ? " is-on" : ""}" data-a="bal-chip" data-v="${v}">${v.toLocaleString("ru-RU")} ₽</button>`).join("")}
               </div>
             </div>
             <div class="bal-amount-box">
-              <input class="bal-amount-inp num" id="bal-custom-amount" name="amount" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="6" value="${esc(customVal)}" placeholder="${(isTutorDep || st.initialPaid) ? "От 100" : `От ${trialRub}`}">
+              <input class="bal-amount-inp num" id="bal-custom-amount" name="amount" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="6" value="${esc(customVal)}" placeholder="${(isTutorDep || isAiMode || st.initialPaid) ? "От 100" : `От ${trialRub}`}">
               <span class="bal-amount-cur">₽</span>
             </div>
             <div class="bal-fee-line" id="bal-fee-line">${esc(meta.feeText)}</div>
@@ -1330,7 +1333,7 @@
         let fallbackUsed = false;
         const req = getBackendReq();
         const store = getStore();
-        if (store.backend && !store.user && typeof req === "function") {
+        if (store.backend && typeof req === "function") {
           try {
             const res = await req("/api/auth/phone/send", {
               method: "POST",
@@ -1381,7 +1384,7 @@
         let fallbackUsed = false;
         const req = getBackendReq();
         const store = getStore();
-        if (store.backend && !store.user && typeof req === "function") {
+        if (store.backend && typeof req === "function") {
           try {
             const res = await req("/api/auth/phone/send", {
               method: "POST",

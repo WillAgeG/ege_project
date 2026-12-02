@@ -7,6 +7,8 @@ from collections import deque
 import hashlib
 import hmac
 import ipaddress
+import logging
+from pathlib import Path
 import re
 import secrets
 import threading
@@ -26,6 +28,86 @@ from ..ai import AIError, complete_ai_json, stream_ai_text
 from ..config import Settings
 from ..otp_delivery import OtpDeliveryService
 from databases.common import User, hash_token
+
+logger = logging.getLogger("vektor.auth")
+
+
+async def _cleanup_teacher_agent_owner(
+    request: Request,
+    *,
+    user_id: int,
+    verified_phone_digits: str = "",
+) -> dict[str, Any]:
+    """Полностью удаляет данные, фоновые задачи, файлы и песочницу `teacher_agent` для user_id."""
+    owner_id = f"user-{int(user_id)}"
+    ta_store = getattr(request.app.state, "teacher_agent_store", None)
+    if ta_store is None:
+        return {"cleaned": False, "skipped": True, "removedFiles": 0}
+
+    ta_runner = getattr(request.app.state, "ta_automation_runner", None)
+    dsh_worker = getattr(request.app.state, "dsh_worker", None)
+    ta_cfg = getattr(request.app.state, "teacher_agent_config", None)
+
+    if ta_runner is not None and hasattr(ta_runner, "cancel_owner_jobs"):
+        try:
+            await ta_runner.cancel_owner_jobs(owner_id)
+        except Exception:
+            logger.exception("Failed to cancel teacher_agent jobs for %s", owner_id)
+
+    if dsh_worker is not None and hasattr(dsh_worker, "cleanup_owner"):
+        try:
+            dsh_worker.cleanup_owner(owner_id)
+        except Exception:
+            logger.exception("Failed to cleanup dsh_worker state for %s", owner_id)
+
+    db_ok = True
+    removed_paths: list[str] = []
+    try:
+        removed_paths = ta_store.clear_owner_data(
+            owner_id,
+            include_account_data=True,
+            user_id=int(user_id),
+            phone_digits=verified_phone_digits or None,
+        )
+    except Exception:
+        db_ok = False
+        removed_paths = []
+        logger.exception("Failed to clear teacher_agent DB data for %s", owner_id)
+
+    allowed_roots: list[Path] = []
+    data_dir = getattr(ta_store, "data_dir", None)
+    if data_dir is not None:
+        allowed_roots.append(Path(data_dir).resolve())
+    if ta_cfg is not None and getattr(ta_cfg, "presentations_dir", None) is not None:
+        allowed_roots.append(Path(ta_cfg.presentations_dir).resolve())
+    if dsh_worker is not None and getattr(getattr(dsh_worker, "config", None), "root_dir", None) is not None:
+        allowed_roots.append(Path(dsh_worker.config.root_dir).resolve())
+
+    removed_files = 0
+    for raw_fp in removed_paths:
+        try:
+            p = Path(str(raw_fp))
+            if p.is_symlink():
+                continue
+            p_res = p.resolve()
+            if not any(p_res.is_relative_to(root) for root in allowed_roots):
+                continue
+            if p_res.is_file():
+                p_res.unlink(missing_ok=True)
+                removed_files += 1
+        except OSError:
+            continue
+
+    if data_dir is not None:
+        try:
+            from ..teacher_agent.chunk_uploads import ChunkUploadManager
+
+            up_stats = ChunkUploadManager(Path(data_dir) / "course_files").clear_owner_uploads(owner_id)
+            removed_files += int(up_stats.get("filesRemoved") or 0)
+        except Exception:
+            logger.exception("Failed to clear uploaded course files for %s", owner_id)
+
+    return {"cleaned": db_ok, "removedFiles": removed_files}
 
 
 class RateLimiter:
@@ -788,9 +870,25 @@ def create_auth_docs_router(settings: Settings) -> APIRouter:
             settings.auth_rate_window_sec,
         )
         user = require_user(request, settings, allow_unverified_phone=True)
-        summary = request.app.state.db.delete_user_account(user.id)
+        uid = int(user.id)
+        verified_phone_digits = (
+            _normalize_phone_digits(getattr(user, "phone", ""), "RU")
+            if (getattr(user, "phone", "") and bool(getattr(user, "contact_verified", False)))
+            else ""
+        )
+        summary = request.app.state.db.delete_user_account(uid)
+        ta_cleanup = await _cleanup_teacher_agent_owner(
+            request,
+            user_id=uid,
+            verified_phone_digits=verified_phone_digits,
+        )
         clear_session_cookie(response, request, settings)
-        return {"ok": True, **summary}
+        return {
+            "ok": True,
+            **summary,
+            "teacherAgentDeleted": bool(ta_cleanup.get("cleaned", False)),
+            "teacherAgentRemovedFiles": int(ta_cleanup.get("removedFiles", 0)),
+        }
 
     @router.post("/api/auth/phone/send")
     async def phone_send(payload: PhoneOtpSendPayload, request: Request) -> dict[str, Any]:
@@ -944,6 +1042,7 @@ def create_auth_docs_router(settings: Settings) -> APIRouter:
         cur = current_user(request, settings)
         db = request.app.state.db
         if cur is not None:
+            _check_not_blacklisted(db, user_id=int(cur.id), phone_digits=digits)
             user = db.mark_phone_verified(
                 cur.id,
                 clean_phone,
@@ -951,7 +1050,6 @@ def create_auth_docs_router(settings: Settings) -> APIRouter:
                 phone_country=payload.country,
                 channel=resolved_channel,
             )
-            _check_not_blacklisted(db, user_id=int(user.id), phone_digits=digits)
             claim_pending_phone_subscription(request, int(user.id), digits)
             return {
                 "user": serialize_user(user, db),
@@ -1078,6 +1176,18 @@ def create_auth_docs_router(settings: Settings) -> APIRouter:
         request.app.state.db.delete_session(request.cookies.get(settings.session_cookie))
         clear_session_cookie(response, request, settings)
         return {"ok": True}
+
+    @router.post("/api/auth/logout-all")
+    async def logout_all(request: Request, response: Response) -> dict[str, Any]:
+        request.app.state.limiter.check(
+            f"auth:{client_ip(request)}",
+            settings.auth_rate_limit,
+            settings.auth_rate_window_sec,
+        )
+        user = require_user(request, settings, allow_unverified_phone=True)
+        revoked = request.app.state.db.delete_user_sessions(int(user.id))
+        clear_session_cookie(response, request, settings)
+        return {"ok": True, "revokedSessions": int(revoked)}
 
     @router.get("/api/auth/google/start")
     async def google_start(

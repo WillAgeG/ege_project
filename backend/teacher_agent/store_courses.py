@@ -225,6 +225,12 @@ class _StoreCoursesMixin:
                 (course_id,),
             ).fetchall()
             removed_paths = [str(r["file_path"]) for r in pres_rows if r["file_path"]]
+            conn.execute(
+                "UPDATE ta_work_sessions SET active_draft_id = NULL WHERE active_draft_id IN (SELECT id FROM ta_drafts WHERE course_id = %s)",
+                (course_id,),
+            )
+            for ref_tbl in ("ta_work_sessions", "ta_work_projects", "ta_chat_sessions", "ta_pdf_documents"):
+                conn.execute(f"UPDATE {ref_tbl} SET course_id = NULL WHERE course_id = %s", (course_id,))
             for tbl in (
                 "ta_group_messages",
                 "ta_presentations",

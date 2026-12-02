@@ -385,7 +385,7 @@ class TeacherAgentStore(
                 access_token TEXT NOT NULL DEFAULT '',
                 refresh_token TEXT NOT NULL DEFAULT '',
                 scope TEXT NOT NULL DEFAULT '',
-                expires_at INTEGER NOT NULL DEFAULT 0,
+                expires_at BIGINT NOT NULL DEFAULT 0,
                 updated_at TEXT NOT NULL,
                 PRIMARY KEY (owner_id, provider)
             )
@@ -510,6 +510,18 @@ class TeacherAgentStore(
             )
             """,
             """
+            CREATE TABLE IF NOT EXISTS ta_subscription_reminders_sent (
+                owner_id TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                kind TEXT NOT NULL CHECK (kind IN ('3d', '24h', 'expired')),
+                channel TEXT NOT NULL DEFAULT 'telegram',
+                chat_id TEXT NOT NULL DEFAULT '',
+                plan_id TEXT NOT NULL DEFAULT '',
+                sent_at TEXT NOT NULL,
+                PRIMARY KEY (owner_id, expires_at, kind, channel)
+            )
+            """,
+            """
             CREATE TABLE IF NOT EXISTS ta_ai_key_vault (
                 id TEXT PRIMARY KEY,
                 pool TEXT NOT NULL DEFAULT 'paid' CHECK (pool IN ('free', 'paid', 'decision')),
@@ -545,7 +557,7 @@ class TeacherAgentStore(
                 note TEXT NOT NULL DEFAULT '',
                 added_by TEXT NOT NULL DEFAULT 'admin',
                 status TEXT NOT NULL DEFAULT 'pending',
-                claimed_by_user_id INTEGER,
+                claimed_by_user_id BIGINT,
                 claimed_at TEXT,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
@@ -560,6 +572,16 @@ class TeacherAgentStore(
                 limit_5h_rub DOUBLE PRECISION NOT NULL DEFAULT 0.0,
                 limit_7d_rub DOUBLE PRECISION NOT NULL DEFAULT 0.0,
                 cache_read_weight DOUBLE PRECISION NOT NULL DEFAULT 0.10,
+                updated_by TEXT NOT NULL DEFAULT 'admin',
+                updated_at TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS ta_model_prices (
+                model_id TEXT PRIMARY KEY,
+                input_rub DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+                cache_read_rub DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+                output_rub DOUBLE PRECISION NOT NULL DEFAULT 0.0,
                 updated_by TEXT NOT NULL DEFAULT 'admin',
                 updated_at TEXT NOT NULL
             )
@@ -638,6 +660,8 @@ class TeacherAgentStore(
             "CREATE INDEX IF NOT EXISTS idx_ta_work_messages_session ON ta_work_messages(session_id, created_at ASC, id ASC)",
             "CREATE INDEX IF NOT EXISTS idx_ta_hw_sub_owner ON ta_hw_submissions(owner_id, status, submitted_at DESC)",
             "CREATE INDEX IF NOT EXISTS idx_ta_sub_orders_provider_pid ON ta_subscription_orders(provider_payment_id)",
+            "CREATE INDEX IF NOT EXISTS idx_ta_sub_orders_status_created ON ta_subscription_orders(status, created_at ASC)",
+            "CREATE INDEX IF NOT EXISTS idx_ta_subscriptions_plan_expires ON ta_subscriptions(plan_id, expires_at)",
             "CREATE INDEX IF NOT EXISTS idx_ta_phone_subs_status ON ta_phone_subscriptions(status, updated_at)",
         )
         with self.transaction() as conn:
@@ -678,6 +702,20 @@ class TeacherAgentStore(
             self._ensure_column("ta_publish_previews", "published_result_json", "TEXT NOT NULL DEFAULT ''", conn=conn)
             self._ensure_column("ta_usage_logs", "status", "TEXT NOT NULL DEFAULT 'ok'", conn=conn)
             self._ensure_column("ta_usage_logs", "error_code", "TEXT NOT NULL DEFAULT ''", conn=conn)
+            for col_tbl, col_name in (
+                ("ta_phone_subscriptions", "claimed_by_user_id"),
+                ("ta_remote_connections", "expires_at"),
+            ):
+                col_meta = conn.execute(
+                    """
+                    SELECT data_type
+                    FROM information_schema.columns
+                    WHERE table_schema = %s AND table_name = %s AND column_name = %s
+                    """,
+                    (self.schema, col_tbl, col_name),
+                ).fetchone()
+                if col_meta and str(col_meta["data_type"]).lower() == "integer":
+                    conn.execute(f"ALTER TABLE {col_tbl} ALTER COLUMN {col_name} TYPE BIGINT")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_ta_usage_created_model ON ta_usage_logs(created_at DESC, model)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_ta_traces_owner ON ta_trace_logs(owner_id, created_at)")
             conn.execute(
@@ -784,6 +822,11 @@ class TeacherAgentStore(
         """Очищает все таблицы стенда перед повторным засевом."""
         with self.transaction() as conn:
             for tbl in (
+                "ta_background_jobs",
+                "ta_scheduled_tasks",
+                "ta_publish_previews",
+                "ta_generated_files",
+                "ta_pdf_documents",
                 "ta_chat_messages",
                 "ta_chat_sessions",
                 "ta_work_messages",
@@ -804,13 +847,38 @@ class TeacherAgentStore(
             with self._lock:
                 self._code_registry.clear()
 
-    def clear_owner_data(self, owner_id: str) -> list[str]:
-        """Очищает данные только указанного владельца, возвращая пути удалённых презентаций."""
+    def clear_owner_data(
+        self,
+        owner_id: str,
+        *,
+        include_account_data: bool = False,
+        user_id: int | None = None,
+        phone_digits: str | None = None,
+    ) -> list[str]:
+        """Очищает данные указанного владельца, возвращая пути удалённых локальных файлов.
+
+        При ``include_account_data=False`` (сброс демо-стенда) сохраняются OAuth-подключения,
+        логи расхода, подписки и заказы. При ``include_account_data=True`` (удаление аккаунта
+        по 152-ФЗ) удаляются абсолютно все персональные записи владельца в схеме.
+        """
+        clean_owner = str(owner_id or "").strip()
+        if not clean_owner:
+            return []
+
         removed_paths: list[str] = []
+        seen_paths: set[str] = set()
+
+        def _collect_paths(rows: list[dict[str, Any]]) -> None:
+            for row in rows:
+                fp = str(row.get("file_path") or "").strip()
+                if fp and fp not in seen_paths:
+                    seen_paths.add(fp)
+                    removed_paths.append(fp)
+
         with self.transaction() as conn:
             course_rows = conn.execute(
                 "SELECT id FROM ta_courses WHERE owner_id = %s",
-                (owner_id,),
+                (clean_owner,),
             ).fetchall()
             course_ids = [r["id"] for r in course_rows]
             if course_ids:
@@ -819,27 +887,75 @@ class TeacherAgentStore(
                     f"SELECT file_path FROM ta_presentations WHERE course_id IN ({ph})",
                     course_ids,
                 ).fetchall()
-                removed_paths = [str(r["file_path"]) for r in pres_rows if r["file_path"]]
+                _collect_paths(pres_rows)
                 for tbl in ("ta_group_messages", "ta_presentations", "ta_materials", "ta_schedule"):
                     conn.execute(f"DELETE FROM {tbl} WHERE course_id IN ({ph})", course_ids)
+
+            pdf_rows = conn.execute(
+                "SELECT file_path FROM ta_pdf_documents WHERE owner_id = %s",
+                (clean_owner,),
+            ).fetchall()
+            _collect_paths(pdf_rows)
+
+            gen_rows = conn.execute(
+                "SELECT file_path FROM ta_generated_files WHERE owner_id = %s",
+                (clean_owner,),
+            ).fetchall()
+            _collect_paths(gen_rows)
+
+            conn.execute("DELETE FROM ta_pdf_documents WHERE owner_id = %s", (clean_owner,))
+            conn.execute("DELETE FROM ta_generated_files WHERE owner_id = %s", (clean_owner,))
+            conn.execute("DELETE FROM ta_background_jobs WHERE owner_id = %s", (clean_owner,))
+            conn.execute("DELETE FROM ta_scheduled_tasks WHERE owner_id = %s", (clean_owner,))
             conn.execute(
                 "DELETE FROM ta_chat_messages WHERE session_id IN (SELECT id FROM ta_chat_sessions WHERE owner_id = %s)",
-                (owner_id,),
+                (clean_owner,),
             )
-            conn.execute("DELETE FROM ta_chat_sessions WHERE owner_id = %s", (owner_id,))
+            conn.execute("DELETE FROM ta_chat_sessions WHERE owner_id = %s", (clean_owner,))
             conn.execute(
                 "DELETE FROM ta_work_messages WHERE session_id IN (SELECT id FROM ta_work_sessions WHERE owner_id = %s)",
-                (owner_id,),
+                (clean_owner,),
             )
-            conn.execute("DELETE FROM ta_work_sessions WHERE owner_id = %s", (owner_id,))
-            conn.execute("DELETE FROM ta_work_projects WHERE owner_id = %s", (owner_id,))
-            conn.execute("DELETE FROM ta_hw_submissions WHERE owner_id = %s", (owner_id,))
-            conn.execute("DELETE FROM ta_trace_logs WHERE owner_id = %s", (owner_id,))
-            conn.execute("DELETE FROM ta_publications WHERE owner_id = %s", (owner_id,))
-            conn.execute("DELETE FROM ta_publish_previews WHERE owner_id = %s", (owner_id,))
-            conn.execute("DELETE FROM ta_drafts WHERE owner_id = %s", (owner_id,))
-            conn.execute("DELETE FROM ta_courses WHERE owner_id = %s", (owner_id,))
-            if owner_id == "demo-teacher":
+            conn.execute("DELETE FROM ta_work_sessions WHERE owner_id = %s", (clean_owner,))
+            conn.execute("DELETE FROM ta_work_projects WHERE owner_id = %s", (clean_owner,))
+            conn.execute("DELETE FROM ta_hw_submissions WHERE owner_id = %s", (clean_owner,))
+            conn.execute("DELETE FROM ta_trace_logs WHERE owner_id = %s", (clean_owner,))
+            conn.execute("DELETE FROM ta_publications WHERE owner_id = %s", (clean_owner,))
+            conn.execute("DELETE FROM ta_publish_previews WHERE owner_id = %s", (clean_owner,))
+            conn.execute("DELETE FROM ta_drafts WHERE owner_id = %s", (clean_owner,))
+            conn.execute("DELETE FROM ta_courses WHERE owner_id = %s", (clean_owner,))
+            conn.execute(
+                "DELETE FROM ta_stand_state WHERE key IN (%s, %s)",
+                (f"schedule_outage:{clean_owner}", f"stand_now_iso:{clean_owner}"),
+            )
+
+            if include_account_data:
+                conn.execute("DELETE FROM ta_remote_connections WHERE owner_id = %s", (clean_owner,))
+                conn.execute("DELETE FROM ta_usage_logs WHERE owner_id = %s", (clean_owner,))
+                conn.execute("DELETE FROM ta_subscriptions WHERE owner_id = %s", (clean_owner,))
+                conn.execute("DELETE FROM ta_subscription_orders WHERE owner_id = %s", (clean_owner,))
+                conn.execute("DELETE FROM ta_subscription_reminders_sent WHERE owner_id = %s", (clean_owner,))
+                if user_id is not None and int(user_id) > 0:
+                    conn.execute(
+                        "DELETE FROM ta_phone_subscriptions WHERE claimed_by_user_id = %s",
+                        (int(user_id),),
+                    )
+                if phone_digits:
+                    clean_digits = re.sub(r"\D+", "", str(phone_digits))
+                    if 7 <= len(clean_digits) <= 15:
+                        conn.execute(
+                            "DELETE FROM ta_phone_subscriptions WHERE phone_digits = %s",
+                            (clean_digits,),
+                        )
+                escaped_owner = (
+                    clean_owner.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                )
+                conn.execute(
+                    r"DELETE FROM ta_stand_state WHERE key LIKE %s ESCAPE '\'",
+                    (f"%:{escaped_owner}",),
+                )
+
+            if clean_owner == "demo-teacher":
                 conn.execute(
                     "DELETE FROM ta_stand_state WHERE key IN ('schedule_outage', 'pdf_conflict_enabled', 'prompt_injection_enabled', 'stand_now_iso', 'seeded_v1')"
                 )

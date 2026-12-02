@@ -566,7 +566,10 @@ def create_payouts_router(settings: Settings) -> APIRouter:
         details = db.get_payout_dispatch_details(payout_id)
         if not details:
             raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Выплата не найдена."})
-        is_admin = str(getattr(user, "role", "") or "").lower() == "admin"
+        is_admin = bool(
+            str(getattr(user, "role", "") or "").lower() == "admin"
+            or getattr(user, "is_admin", False)
+        )
         owner_uid = details.get("tutorUserId")
         if owner_uid is not None and int(owner_uid) != int(user.id) and not is_admin:
             raise HTTPException(status_code=403, detail={"code": "forbidden", "message": "Нет доступа к чужой выплате."})

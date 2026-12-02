@@ -18,6 +18,7 @@ from .. import fast_json as json
 from .activity_trace import build_mcp_tool_step
 from .config import TeacherAgentConfig
 from .course_advisor import (
+    _forbids_schedule_card,
     _infer_schedule_period,
     detect_command_intent,
     extract_group_from_query,
@@ -623,11 +624,18 @@ def _needs_auto_grounding(
     is_ws_file_req = _is_workspace_file_request(message)
     if gen_files and not (_is_pdf_export_query(message) and not has_pdf_artifact):
         return False
+    called_tools = set(artifacts.get("toolsCalled") or [])
+    sched_tool_called = bool(called_tools & {"get_schedule", "show_schedule_card"})
+    forbid_sched_ui = _forbids_schedule_card(message)
     if route is not None and route.zone == "high":
         if route.intent == "smalltalk" and not attachment_text and not _is_pdf_export_query(message):
             return False
-        if route.intent == "schedule" and artifacts.get("scheduleCard") is None:
-            return True
+        if route.intent == "schedule":
+            if forbid_sched_ui or getattr(route, "tool", None) == "get_schedule":
+                if not sched_tool_called:
+                    return True
+            elif artifacts.get("scheduleCard") is None:
+                return True
         if route.intent == "search_course" and not artifacts.get("toolsCalled") and not is_ws_file_req:
             return True
         if route.intent == "announcement" and artifacts.get("announcementProposal") is None:
@@ -640,7 +648,11 @@ def _needs_auto_grounding(
             return not bool(artifacts.get("readOnlyBlocked"))
         if route.intent == "review_submission" and artifacts.get("draft") is None and not artifacts.get("readOnlyBlocked"):
             return True
-    if select_mcp_tool_for_query(message, agent_mode=agent_mode, has_files=bool(attachment_text)).get("tool") in {"get_schedule", "show_schedule_card"} and artifacts.get("scheduleCard") is None:
+    sel_tool = select_mcp_tool_for_query(message, agent_mode=agent_mode, has_files=bool(attachment_text)).get("tool")
+    if sel_tool == "get_schedule":
+        if not sched_tool_called:
+            return True
+    elif sel_tool == "show_schedule_card" and artifacts.get("scheduleCard") is None:
         return True
     if agent_mode == "chat":
         read_markers = (

@@ -55,6 +55,7 @@
     TA.ensureTaDropListeners();
     TA.ensureRailDragReorderListeners();
     const _ctx = getCtx();
+    const isAiMode = () => Boolean(TA.isAiWorkspaceMode && TA.isAiWorkspaceMode());
     ACTIONS["ta-main-mode"] = (el) => {
       switchMainMode(el.dataset.mode === "work" ? "work" : "chat");
       renderApp();
@@ -152,8 +153,9 @@
       renderApp();
     };
     ACTIONS["ta-ctx-env-pick"] = async (el) => {
-      const mode = (el && el.dataset && el.dataset.mode) || "courses";
-      const cleanMode = (mode === "remote" || mode === "computer") ? mode : "courses";
+      const defMode = isAiMode() ? "remote" : "courses";
+      const mode = (el && el.dataset && el.dataset.mode) || defMode;
+      const cleanMode = (mode === "remote" || mode === "computer") ? mode : defMode;
       state.workEnvMode = cleanMode;
       state.ctxEnvMenuOpen = cleanMode === "computer";
       const activeProj = state.activeProjectId
@@ -209,7 +211,7 @@
       state.projectFormOpen = true;
       state.editingProjectId = "";
       state.projectForm = TA.defaultProjectFormState(
-        (state.workEnvMode === "remote" || state.workEnvMode === "computer") ? state.workEnvMode : "courses"
+        (state.workEnvMode === "remote" || state.workEnvMode === "computer") ? state.workEnvMode : (isAiMode() ? "remote" : "courses")
       );
       if (typeof window !== "undefined" && window.innerWidth < 960) state.mobileRailOpen = true;
       else state.railCollapsed = false;
@@ -356,7 +358,7 @@
       } else {
         state.projectFormOpen = true;
         state.editingProjectId = "";
-        state.projectForm = TA.defaultProjectFormState("courses");
+        state.projectForm = TA.defaultProjectFormState(isAiMode() ? "remote" : "courses");
       }
       renderApp();
     };
@@ -365,7 +367,7 @@
       state.projCourseSearch = "";
       state.projectFormOpen = false;
       state.editingProjectId = "";
-      state.projectForm = TA.defaultProjectFormState("courses");
+      state.projectForm = TA.defaultProjectFormState(isAiMode() ? "remote" : "courses");
       renderApp();
     };
     ACTIONS["ta-proj-course-toggle"] = () => {
@@ -390,9 +392,10 @@
       renderApp();
     };
     ACTIONS["ta-proj-source-mode"] = (el) => {
-      const mode = (el && el.dataset && el.dataset.mode) || "courses";
-      const pf = TA.ensureProjectFormState("courses");
-      pf.sourceMode = (mode === "remote" || mode === "computer") ? mode : "courses";
+      const defMode = isAiMode() ? "remote" : "courses";
+      const mode = (el && el.dataset && el.dataset.mode) || defMode;
+      const pf = TA.ensureProjectFormState(defMode);
+      pf.sourceMode = (mode === "remote" || mode === "computer") ? mode : defMode;
       state.projCourseMenuOpen = false;
       state.projCourseSearch = "";
       renderApp();
@@ -2403,8 +2406,9 @@
       const q = (sel) => (form && typeof form.querySelector === "function" ? form.querySelector(sel) : null);
       const tEl = q("#ta-proj-title-inp");
       const cEl = q("#ta-proj-course-sel");
+      const defMode = (TA.isAiWorkspaceMode && TA.isAiWorkspaceMode()) ? "remote" : "courses";
       const rawTitle = (tEl && typeof tEl.value === "string") ? tEl.value : (pf.title || "");
-      const srcMode = (pf.sourceMode === "remote" || pf.sourceMode === "computer") ? pf.sourceMode : "courses";
+      const srcMode = (pf.sourceMode === "remote" || pf.sourceMode === "computer") ? pf.sourceMode : defMode;
       const rawCourse = srcMode === "courses"
         ? ((cEl && typeof cEl.value === "string") ? cEl.value : (pf.courseId || ""))
         : "";
@@ -2442,7 +2446,7 @@
         state.editingProjectId = "";
         state.projCourseMenuOpen = false;
         state.projCourseSearch = "";
-        state.projectForm = TA.defaultProjectFormState("courses");
+        state.projectForm = TA.defaultProjectFormState(defMode);
         if (!isEdit) {
           state.activeWorkSessionId = "";
           state.workMessages = [];

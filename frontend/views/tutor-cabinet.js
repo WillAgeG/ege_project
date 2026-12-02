@@ -579,8 +579,9 @@
           <input type="file" id="tc-photo-file" accept="image/*" data-tc-photo="1" hidden>
           <button type="button" class="btn ${st.accountEditOpen ? "ghost" : ""} sm stu-edit-acc-btn" data-a="tc-account-edit" aria-expanded="${st.accountEditOpen ? "true" : "false"}">${icon("sliders")}<span>${st.accountEditOpen ? "Свернуть" : "Редактировать"}</span></button>
           ${heroPhoto ? `<button type="button" class="btn ghost sm" data-a="tc-photo-clear">Удалить фото</button>` : ""}
-          ${authed ? `<button type="button" class="btn ghost sm stu-hero-logout-btn tc-prof-logout-btn" data-a="auth-logout">${icon("logout")}<span>Выйти</span></button>` : ""}
+          ${authed ? `<div class="stu-hero-logout-group"><button type="button" class="btn ghost sm stu-hero-logout-btn tc-prof-logout-btn" data-a="auth-logout">${icon("logout")}<span>Выйти</span></button><button type="button" class="btn ghost sm stu-hero-logout-all-btn tc-prof-logout-all-btn" id="tc-logout-all-btn" data-a="auth-logout-all-ask"${ctxUi.logoutAllBusy ? " disabled" : ""}><span>Выйти на всех устройствах</span></button></div>` : ""}
         </div>
+        ${authed && ctxUi.confirm && ctxUi.confirm.kind === "logout-all" ? `<div class="confirm" id="tc-logout-all-confirm"><b>Выйти из аккаунта на всех устройствах?</b><span class="small">Все активные сессии в других браузерах и на телефонах будут завершены — понадобится войти заново.</span><div class="row"><button type="button" class="btn danger sm" data-a="auth-logout-all-do"${ctxUi.logoutAllBusy ? " disabled" : ""}>${ctxUi.logoutAllBusy ? "Выходим…" : "Выйти везде"}</button><button type="button" class="btn ghost sm" data-a="confirm-cancel">Отмена</button></div></div>` : ""}
         ${st.accountEditOpen ? `<div class="stu-acc-edit-form" id="tc-account-edit-form">
           <fieldset class="stu-notch-field">
             <legend><label for="tc-hh-name">Имя и фамилия</label></legend>

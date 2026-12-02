@@ -375,11 +375,12 @@
   function viewProfile() {
     const prof = profile();
     const isTutor = ui.role === "tutor";
+    const isAiUser = !isTutor && ui.workspaceMode === "ai";
     const authed = typeof isUserAuthenticated === "function" ? isUserAuthenticated() : Boolean(store.user);
     const isDemo = false;
-    const showSetupNotif = typeof needsPrepSetup === "function"
+    const showSetupNotif = !isAiUser && (typeof needsPrepSetup === "function"
       ? needsPrepSetup()
-      : Boolean(!isTutor && store.ready && (!prof.exists || prof.prepSetupPending) && store.error !== "readonly" && (!store.backend || store.user));
+      : Boolean(!isTutor && store.ready && (!prof.exists || prof.prepSetupPending) && store.error !== "readonly" && (!store.backend || store.user)));
     const setupNotifHTML = showSetupNotif
       ? `<section class="card profile-setup-notif${ui.prepSetupOpen ? " is-open" : ""}" id="profile-setup-notif" aria-label="Настройка подготовки">
           <div class="profile-setup-bar">
@@ -401,7 +402,7 @@
     const tcAcc = (isTutor && EGE._tutorCab && typeof EGE._tutorCab.tState === "function")
       ? (EGE._tutorCab.tState().account || null)
       : null;
-    const displayName = String(draft("pf.name", (tcAcc && tcAcc.name) || prof.name || defaultName()) || (isTutor ? "Преподаватель" : "Ученик"));
+    const displayName = String(draft("pf.name", (tcAcc && tcAcc.name) || prof.name || defaultName()) || (isTutor ? "Преподаватель" : (isAiUser ? "ИИ-пользователь" : "Ученик")));
     const curPhoto = (tcAcc && tcAcc.hasPhoto !== false && tcAcc.photo)
       ? tcAcc.photo
       : (prof.photo || (store.user && store.user.avatarUrl) || "");
@@ -447,11 +448,14 @@
       : `<span class="stu-profile-avatar is-fallback" aria-hidden="true">${esc(initials(displayName || "У"))}</span>`;
     const roleChip = isTutor
       ? `<span class="chip gold">Преподаватель</span>`
-      : `<span class="chip accent">${isDemo ? "Демо-ученик" : "Ученик"}</span>`;
-    const heroSubParts = [curGrade, curCity].filter(Boolean);
+      : (isAiUser
+        ? `<span class="chip pro">ИИ-пользователь</span>`
+        : `<span class="chip accent">${isDemo ? "Демо-ученик" : "Ученик"}</span>`);
+    const heroSubParts = isAiUser ? [curCity].filter(Boolean) : [curGrade, curCity].filter(Boolean);
     const heroSub = heroSubParts.length
       ? heroSubParts.join(" · ")
-      : ((vc && vc.value) ? `Контакт: ${vc.value}` : "Добавьте фото и данные для преподавателей");
+      : ((vc && vc.value) ? `Контакт: ${vc.value}` : (isAiUser ? "Рабочее пространство ИИ-моделей и общения" : "Добавьте фото и данные для преподавателей"));
+    const cf = ui.confirm;
     const heroCardHTML = `<section class="card stu-hero-card" aria-label="Карточка профиля">
       <div class="stu-hero-top">
         <label class="stu-avatar-trigger" for="pf-photo-file" title="${prof.photo ? "Изменить фото" : "Добавить фото"}">
@@ -472,15 +476,16 @@
         <input type="file" id="pf-photo-file" accept="image/*" hidden>
         <button type="button" class="btn ${ui.pfAccountEditOpen ? "ghost" : ""} sm stu-edit-acc-btn" data-a="pf-account-edit" aria-expanded="${ui.pfAccountEditOpen ? "true" : "false"}">${icon("sliders")}<span>${ui.pfAccountEditOpen ? "Свернуть" : "Редактировать"}</span></button>
         ${curPhoto ? `<button type="button" class="btn ghost sm" data-a="pf-photo-clear">Удалить фото</button>` : ""}
-        ${authed ? `<button type="button" class="btn ghost sm stu-hero-logout-btn" data-a="auth-logout">${icon("logout")}<span>Выйти</span></button>` : ""}
+        ${authed ? `<div class="stu-hero-logout-group"><button type="button" class="btn ghost sm stu-hero-logout-btn" data-a="auth-logout">${icon("logout")}<span>Выйти</span></button>${store.backend ? `<button type="button" class="btn ghost sm stu-hero-logout-all-btn" id="pf-logout-all-btn" data-a="auth-logout-all-ask"${ui.logoutAllBusy ? " disabled" : ""}><span>Выйти на всех устройствах</span></button>` : ""}</div>` : ""}
       </div>
+      ${authed && cf && cf.kind === "logout-all" ? `<div class="confirm" id="pf-logout-all-confirm"><b>Выйти из аккаунта на всех устройствах?</b><span class="small">Все активные сессии в других браузерах и на телефонах будут завершены — понадобится войти заново.</span><div class="row"><button type="button" class="btn danger sm" data-a="auth-logout-all-do"${ui.logoutAllBusy ? " disabled" : ""}>${ui.logoutAllBusy ? "Выходим…" : "Выйти везде"}</button><button type="button" class="btn ghost sm" data-a="confirm-cancel">Отмена</button></div></div>` : ""}
       ${ui.pfAccountEditOpen ? `<form class="stu-acc-edit-form" id="pf-account-edit-form" data-f="pf-account-edit">
         <fieldset class="stu-notch-field">
           <legend><label for="pf-name">Имя и фамилия</label></legend>
           <input class="stu-notch-input" id="pf-name" name="name" data-d="pf.name" value="${esc(displayName)}" maxlength="48" required placeholder="Как к тебе обращаться">
         </fieldset>
         <div class="stu-pf-pair">
-          ${!isTutor ? `<fieldset class="stu-notch-field is-select">
+          ${!isTutor && !isAiUser ? `<fieldset class="stu-notch-field is-select">
             <legend>Класс или цель</legend>
             ${typeof hhSelectHTML === "function"
               ? hhSelectHTML({
@@ -497,7 +502,7 @@
               ${GRADE_OPTIONS.map((opt) => `<option value="${esc(opt)}"${curGrade === opt ? " selected" : ""}>${esc(opt || "Не указано")}</option>`).join("")}
             </select>
           </fieldset>` : ""}
-          <fieldset class="stu-notch-field is-select"${isTutor ? ' style="grid-column:1 / -1"' : ""}>
+          <fieldset class="stu-notch-field is-select"${(isTutor || isAiUser) ? ' style="grid-column:1 / -1"' : ""}>
             <legend>Город</legend>
             ${typeof hhSelectHTML === "function"
               ? hhSelectHTML({
@@ -536,7 +541,7 @@
             <input class="stu-notch-input" id="pf-acc-vk" name="vk" value="${esc(accVk)}" maxlength="64" placeholder="vk.com/username">
           </fieldset>` : ""}
         </div>
-        ${!isTutor ? `<fieldset class="stu-notch-field is-textarea">
+        ${!isTutor && !isAiUser ? `<fieldset class="stu-notch-field is-textarea">
           <legend><label for="pf-goal">О себе и цели подготовки</label></legend>
           <textarea class="stu-notch-textarea" id="pf-goal" name="goal" rows="2" maxlength="200" data-d="pf.goal" placeholder="Например: ЕГЭ по профилю и физике на 85+, удобны занятия вечером">${esc(curGoal)}</textarea>
         </fieldset>
