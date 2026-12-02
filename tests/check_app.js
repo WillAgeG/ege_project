@@ -793,7 +793,7 @@
       "expected passwordless phone registration with Google and Telegram options"
     );
     assert(regHtml.includes("Код приглашения"), "expected invite code field on register tab");
-    assert(regHtml.includes("Перенести текущий прогресс"), "expected local migration checkbox");
+    assert(!regHtml.includes("Перенести текущий прогресс") && !regHtml.includes('id="auth-migrate"'), "expected local migration checkbox removed");
 
     // Выбираем Telegram и проверяем маску телефона +7 (914) 210-05-11
     env2.emitDoc("click", {
@@ -5445,13 +5445,18 @@
       await flushMicrotasks(2);
     }
 
-    // Проверка CSS правил: 4-иконочная сетка .tabbar (grid-auto-flow: column), скругление .btn-msg и капсульная обводка .tc-bar-col
+    // Проверка CSS правил: 4-иконочная сетка .tabbar (grid-auto-flow: column), скрытие .tabbar при body.is-kb-open, скругление .btn-msg и капсульная обводка .tc-bar-col
     const baseCss = readFileText("ux-ui/styles/base.css");
     const mktCss = readFileText("frontend/styles/marketplace.css");
+    const taCss = readFileText("frontend/styles/teacher-agent.css");
     assert(
       baseCss.includes("--r-pill: 999px;") &&
       baseCss.includes("grid-auto-flow: column") &&
       !baseCss.includes("repeat(5, minmax(0, 1fr))") &&
+      baseCss.includes("body.is-kb-open .tabbar") &&
+      mktCss.includes("body.is-kb-open .shell:has(#comm-chat-workspace, #tc-comm-groups, #tc-tg-shell) > .tabbar") &&
+      taCss.includes("body.is-kb-open .shell:has(#ta-workspace) > .tabbar") &&
+      taCss.includes("#ta-workspace .ta-ag-composer") &&
       /\.btn-msg\s*\{[^}]*border-radius:\s*999px;/.test(baseCss) &&
       !mktCss.includes(".tc-bar-col.is-active .tc-bar-track::after") &&
       /\.tc-bar-col\.is-active\s*\{[^}]*border-color:\s*var\(--accent\)/.test(mktCss) &&
@@ -6332,6 +6337,34 @@
       globalThis.document.body.classList.contains("is-side-compact") === false,
       "expected Home on #side-resizer to restore default width and clear is-side-compact"
     );
+    const prevActiveForKb = globalThis.document.activeElement;
+    envSiteTut.emitDoc("focusin", { target: { tagName: "INPUT", type: "checkbox", disabled: false, readOnly: false } });
+    assert(
+      globalThis.document.body.classList.contains("is-kb-open") === false,
+      "expected focusing a checkbox not to toggle body.is-kb-open"
+    );
+    const mockTaEl = { tagName: "TEXTAREA", disabled: false, readOnly: false };
+    globalThis.document.activeElement = mockTaEl;
+    envSiteTut.emitDoc("focusin", { target: mockTaEl });
+    assert(
+      globalThis.document.body.classList.contains("is-kb-open") === true,
+      "expected focusing a textarea to toggle body.is-kb-open"
+    );
+    globalThis.document.activeElement = prevActiveForKb;
+    envSiteTut.emitDoc("focusout", { target: mockTaEl });
+    if (typeof setTimeout !== "function") {
+      assert(
+        globalThis.document.body.classList.contains("is-kb-open") === false,
+        "expected focusout from textarea without active text input to clear body.is-kb-open"
+      );
+    } else {
+      clickAction(envSiteTut, { a: "go", v: "profile" });
+      await flushMicrotasks(2);
+      assert(
+        globalThis.document.body.classList.contains("is-kb-open") === false,
+        "expected navigating views after blur to cancel pending timer and clear body.is-kb-open"
+      );
+    }
 
     // 11. Проверка баннера cookies, модалки настроек, 152-ФЗ в профиле и согласия при оплате
     const envLegal = installGlobals({ host: { backend: true, site: "student" }, fetch: mkAuthedFetch() });
@@ -14900,8 +14933,10 @@
         "expected authenticated /admin side-foot to include static user badge (no profile link), balance widget, and admin logout"
       );
       assert(
-        envAdmAuthed.elements.get("top-profile").hidden === true,
-        "expected /admin mobile #top-profile button to be hidden"
+        envAdmAuthed.elements.get("top-profile").hidden === true &&
+        envAdmAuthed.elements.get("top-balance-slot").hidden === true &&
+        envAdmAuthed.elements.get("top-balance-slot").innerHTML === "",
+        "expected /admin mobile #top-profile and #top-balance-slot to be hidden (clean admin topbar)"
       );
       assert(
         admMainHtml.includes("Сводка платформы") && admMainHtml.includes("184") && admMainHtml.includes("adm-kpi-card"),
@@ -14921,9 +14956,19 @@
 
       clickAction(envAdmAuthed, { a: "go", v: "admin-users" });
       await flushMicrotasks(10);
+      const admUsersTabbarHtml = envAdmAuthed.elements.get("tabbar").innerHTML;
+      assert(
+        admUsersTabbarHtml.includes('data-v="admin-users" aria-current="page"') &&
+        !admUsersTabbarHtml.includes('data-a="mobile-more-toggle" aria-current="page"'),
+        "expected /admin mobile tabbar to highlight Люди without false-highlighting Ещё on admin-users"
+      );
       let admUsersHtml = envAdmAuthed.elements.get("main").innerHTML;
       assert(
         admUsersHtml.includes("adm-users-table") &&
+        admUsersHtml.includes('data-label="Пользователь"') &&
+        admUsersHtml.includes('data-label="Подписка ИИ"') &&
+        admUsersHtml.includes('data-label="Баланс и статус"') &&
+        admUsersHtml.includes('data-a="adm-phone-sub-toggle"') &&
         admUsersHtml.includes("Фильтры") &&
         admUsersHtml.includes("Анна ИИ") &&
         admUsersHtml.includes("+7 (914) 000-22-33") &&
@@ -14952,7 +14997,20 @@
         admUsersHtml.includes("В топе до 10.12.2026") &&
         admUsersHtml.includes("2") &&
         admUsersHtml.includes("500"),
-        "expected /admin Пользователи tab to render multi-role toggles, verification & timed top controls, AI subscription selector, real wallet balance, and actions"
+        "expected /admin Пользователи tab to render multi-role toggles, verification & timed top controls, AI subscription selector, real wallet balance, mobile card data-labels, and actions"
+      );
+
+      clickAction(envAdmAuthed, { a: "adm-phone-sub-toggle" });
+      await flushMicrotasks(2);
+      assert(
+        envAdmAuthed.elements.get("main").innerHTML.includes("adm-phone-sub-card is-collapsed"),
+        "expected adm-phone-sub-toggle to collapse pre-grant form card"
+      );
+      clickAction(envAdmAuthed, { a: "adm-phone-sub-toggle" });
+      await flushMicrotasks(2);
+      assert(
+        !envAdmAuthed.elements.get("main").innerHTML.includes("adm-phone-sub-card is-collapsed"),
+        "expected second adm-phone-sub-toggle click to expand pre-grant form card"
       );
 
       clickAction(envAdmAuthed, { a: "adm-users-filters-toggle" });
@@ -14972,16 +15030,18 @@
       await flushMicrotasks(8);
       assert(
         envAdmAuthed.elements.get("main").innerHTML.includes("adm-users-table") &&
+        envAdmAuthed.elements.get("main").innerHTML.includes('data-label="Номер телефона"') &&
         envAdmAuthed.elements.get("main").innerHTML.includes("Владелец"),
-        "expected Белый список tab to render as a table"
+        "expected Белый список tab to render as a table with mobile card labels"
       );
 
       clickAction(envAdmAuthed, { a: "adm-subtab", tab: "admin-users", v: "blacklist" });
       await flushMicrotasks(8);
       assert(
         envAdmAuthed.elements.get("main").innerHTML.includes("adm-users-table") &&
+        envAdmAuthed.elements.get("main").innerHTML.includes('data-label="Телефон / Пользователь"') &&
         envAdmAuthed.elements.get("main").innerHTML.includes("Спамер"),
-        "expected Чёрный список tab to render as a table"
+        "expected Чёрный список tab to render as a table with mobile card labels"
       );
 
       clickAction(envAdmAuthed, { a: "go", v: "admin-system" });
@@ -15043,13 +15103,38 @@
         admAiHtml.includes("Распределение расхода и квот"),
         "expected /admin admin-ai dashboard to render KPI cards, daily burn, smart 2/3 keys capacity, and stacked chart"
       );
+      clickAction(envAdmAuthed, { a: "adm-ai-pick-model", model: "claude-sonnet-5-5" });
+      await flushMicrotasks(1);
+      const admAiPickingHtml = envAdmAuthed.elements.get("main").innerHTML;
+      assert(
+        !admAiPickingHtml.includes("Загружаем данные") &&
+        admAiPickingHtml.includes("Распределение расхода и квот") &&
+        admAiPickingHtml.includes('adm-ai-legend-item is-picked" data-a="adm-ai-pick-model" data-model="claude-sonnet-5-5" aria-pressed="true"'),
+        "expected clicking chart legend model to keep dashboard mounted (no height collapse / scroll reset) and highlight picked legend item"
+      );
+      await flushMicrotasks(8);
+      clickAction(envAdmAuthed, { a: "adm-ai-window", v: "7d" });
+      await flushMicrotasks(1);
+      assert(
+        !envAdmAuthed.elements.get("main").innerHTML.includes("Загружаем данные") &&
+        envAdmAuthed.elements.get("main").innerHTML.includes("Распределение расхода и квот"),
+        "expected switching aiWindow to keep dashboard mounted while reloading"
+      );
+      await flushMicrotasks(8);
+      clickAction(envAdmAuthed, { a: "adm-ai-pick-model", model: "claude-sonnet-5-5" });
+      await flushMicrotasks(8);
+      assert(
+        !envAdmAuthed.elements.get("main").innerHTML.includes("adm-ai-legend-item is-picked"),
+        "expected second click on picked legend model to reset model filter back to all"
+      );
       clickAction(envAdmAuthed, { a: "adm-ai-dist-chart", v: "area" });
       clickAction(envAdmAuthed, { a: "adm-ai-bottom-tab", v: "rank" });
       await flushMicrotasks(4);
       admAiHtml = envAdmAuthed.elements.get("main").innerHTML;
       assert(
-        admAiHtml.includes("64.2") || admAiHtml.includes("58.0 t/s"),
-        "expected admin-ai bottom ranking tab and area chart toggle to render model throughput metrics"
+        (admAiHtml.includes("64.2") || admAiHtml.includes("58.0 t/s")) &&
+        admAiHtml.includes('data-label="Модель"'),
+        "expected admin-ai bottom ranking tab and area chart toggle to render model throughput metrics with mobile card labels"
       );
       clickAction(envAdmAuthed, { a: "adm-subtab", tab: "admin-ai", v: "keys" });
       await flushMicrotasks(4);
@@ -15061,6 +15146,7 @@
         admAiKeysHtml.includes("Умное добавление API-ключей") &&
         admAiKeysHtml.includes("adm-ai-keys-add") &&
         admAiKeysHtml.includes("Реестр ключей и каналов оркестратора") &&
+        admAiKeysHtml.includes('data-label="Канал / Ключ"') &&
         admAiKeysHtml.includes("claude-main") &&
         admAiKeysHtml.includes("gem-relay-1") &&
         admAiKeysHtml.includes("Оценка по аналогам") &&
@@ -15073,6 +15159,7 @@
       const admAiUsersHtml = envAdmAuthed.elements.get("main").innerHTML;
       assert(
         admAiUsersHtml.includes("Анна ИИ") &&
+        admAiUsersHtml.includes('data-label="Пользователь"') &&
         admAiUsersHtml.includes("Баланс (5ч / 7д)") &&
         admAiUsersHtml.includes("190 / 400 ₽ (52%)") &&
         admAiUsersHtml.includes("Маржа (тариф − ИИ)"),
@@ -15084,6 +15171,7 @@
       assert(
         admAiLimitsHtml.includes("Внутренний бюджет тарифов и прайс API") &&
         admAiLimitsHtml.includes("Прайс API по моделям") &&
+        admAiLimitsHtml.includes('data-label="Тариф"') &&
         admAiLimitsHtml.includes("Claude Opus 5.5") &&
         admAiLimitsHtml.includes("Claude Fable 5.2") &&
         admAiLimitsHtml.includes("3.36M / 7д") &&
@@ -15091,6 +15179,20 @@
         admAiLimitsHtml.includes("1.68M / 7д") &&
         !admAiLimitsHtml.includes("Вес моделей"),
         "expected admin-ai Limits subtab to render virtual ruble budgets, API model price table, and blended Pro capacity hints"
+      );
+      const admCssText = readFileText("frontend/styles/admin.css");
+      assert(
+        admCssText.includes("body[data-admin=\"1\"] .topbar") &&
+        admCssText.includes("body[data-admin=\"1\"][data-auth=\"1\"] .main") &&
+        admCssText.includes(":root[data-theme=\"dark\"] .adm-auth-shell") &&
+        admCssText.includes(".adm-inline-select") &&
+        admCssText.includes("background-image: url(\"data:image/svg+xml") &&
+        admCssText.includes(".adm-subtabs") &&
+        admCssText.includes("flex-wrap: nowrap") &&
+        admCssText.includes(".adm-users-table td::before") &&
+        admCssText.includes(".adm-ai-legend-item.is-picked") &&
+        admCssText.includes(".adm-wrap.is-refreshing"),
+        "expected admin.css to define mobile topbar cleanup, custom select chevron, single-row horizontal subtabs, mobile card tables, and chart legend/refresh states"
       );
     }
 

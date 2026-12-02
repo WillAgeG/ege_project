@@ -1176,7 +1176,6 @@
       <button type="button" data-a="ta-main-mode" data-mode="work" aria-pressed="${state.mainMode === "work"}">Работа${workBadgeCount > 0 ? ` (${workBadgeCount})` : ""}</button>
     </div>`;
     const modeSegHTML = buildModeSegHTML("ta-mode-seg", "ta-mode-seg");
-    const mobileModeSegHTML = buildModeSegHTML("ta-mode-seg-mobile", "ta-mode-seg ta-mode-seg-mobile");
     const inlineModeSegHTML = buildModeSegHTML("", "ta-mode-seg ta-mode-seg-inline");
 
     const modelsList = typeof getAvailableModels === "function" ? getAvailableModels() : AI_MODELS;
@@ -1613,8 +1612,8 @@
     </div>`;
 
     const topNavHTML = standalone
-      ? `<div class="ta-top-row"><button type="button" class="btn ghost sm ta-back-cab-btn" data-a="go" data-v="cabinet">← В кабинет</button>${mobileModeSegHTML}</div>`
-      : mobileModeSegHTML;
+      ? `<div class="ta-top-row"><button type="button" class="btn ghost sm ta-back-cab-btn" data-a="go" data-v="cabinet">← В кабинет</button></div>`
+      : "";
 
     const workStatusLabel = activeSessObj
       ? (activeSessObj.status === "awaiting_approval"
@@ -1634,7 +1633,7 @@
 
     const sessionBarHTML = `<div class="ta-session-bar">
       <div class="ta-session-bar-left">
-        <button type="button" class="ta-rail-toggle-btn${railIsOpen ? " is-open" : ""}" id="ta-rail-toggle" data-a="ta-rail-toggle" aria-expanded="${railIsOpen}" title="${isWorkMode ? "Показать или скрыть проекты" : "Показать или скрыть чаты"}">
+        <button type="button" class="ta-rail-toggle-btn${railIsOpen ? " is-open" : ""}" id="ta-rail-toggle" data-a="ta-rail-toggle" aria-expanded="${railIsOpen}" aria-label="${esc(railToggleLabel)}" title="${isWorkMode ? "Показать или скрыть проекты" : "Показать или скрыть чаты"}">
           ${railToggleSvg}
           <span class="ta-rail-toggle-label">${railToggleLabel}</span>
         </button>

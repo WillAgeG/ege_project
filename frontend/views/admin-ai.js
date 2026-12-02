@@ -79,7 +79,7 @@
     const step = Math.ceil((n - 1) / (cap - 1));
     const out = [0];
     for (let i = step; i < n - 1; i += step) {
-      if (n - 1 - i >= Math.max(1, Math.ceil(step * 0.45))) out.push(i);
+      if (n - 1 - i >= Math.max(1, Math.ceil(step * 0.85))) out.push(i);
     }
     out.push(n - 1);
     return out;
@@ -275,6 +275,15 @@
     return `<span class="adm-ai-badge ${pair[1]}">${esc(pair[0])}</span>`;
   }
 
+  function renderChartLegendHTML(modelList, selectedModel) {
+    const sel = String(selectedModel || "all");
+    if (!modelList || !modelList.length) return "";
+    return `<div class="adm-ai-legend">${modelList.map((m) => {
+      const picked = sel === m.id;
+      return `<button type="button" class="adm-ai-legend-item${picked ? " is-picked" : ""}" data-a="adm-ai-pick-model" data-model="${esc(m.id)}" aria-pressed="${picked ? "true" : "false"}"><i style="background:${esc(m.color)}"></i><span>${esc(m.id)}</span></button>`;
+    }).join("")}</div>`;
+  }
+
   function renderStackedDistChart(ts, models, opts) {
     const buckets = Array.isArray(ts && ts.buckets) ? ts.buckets : [];
     const modelList = Array.isArray(models) ? models : [];
@@ -283,6 +292,7 @@
     const metric = opts.metric === "tokens" ? "tokens" : "cost";
     const cur = opts.currency === "usd" ? "usd" : "rub";
     const chartType = opts.chartType === "area" ? "area" : "bar";
+    const selectedModel = String(opts.selectedModel || "all");
     const activeIdx = Number.isInteger(opts.activeIdx) && opts.activeIdx >= 0 && opts.activeIdx < buckets.length
       ? opts.activeIdx
       : -1;
@@ -397,9 +407,7 @@
         }).join("")
       : "";
 
-    const legendHTML = modelList.length
-      ? `<div class="adm-ai-legend">${modelList.map((m) => `<button type="button" class="adm-ai-legend-item" data-a="adm-ai-pick-model" data-model="${esc(m.id)}"><i style="background:${esc(m.color)}"></i><span>${esc(m.id)}</span></button>`).join("")}</div>`
-      : "";
+    const legendHTML = renderChartLegendHTML(modelList, selectedModel);
 
     return `<div class="adm-ai-svg-wrap">
       <svg class="adm-ai-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Распределение расхода и токенов ИИ">
@@ -416,7 +424,7 @@
     </div>` : ""}`;
   }
 
-  function renderMultiLineTrendSVG(ts, models, activeIdx) {
+  function renderMultiLineTrendSVG(ts, models, activeIdx, selectedModel) {
     const buckets = Array.isArray(ts && ts.buckets) ? ts.buckets : [];
     const modelList = Array.isArray(models) ? models.slice(0, 12) : [];
     if (!buckets.length) return `<div class="adm-empty"><b>Данных для тренда пока нет</b></div>`;
@@ -480,9 +488,7 @@
       </g>`;
     }).join("");
 
-    const legendHTML = modelList.length
-      ? `<div class="adm-ai-legend">${modelList.map((m) => `<button type="button" class="adm-ai-legend-item" data-a="adm-ai-pick-model" data-model="${esc(m.id)}"><i style="background:${esc(m.color)}"></i><span>${esc(m.id)}</span></button>`).join("")}</div>`
-      : "";
+    const legendHTML = renderChartLegendHTML(modelList, selectedModel);
 
     return `<div class="adm-ai-svg-wrap">
       <svg class="adm-ai-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Тренд вызовов моделей по времени">
@@ -677,23 +683,23 @@
                       </div>`
                     : `<span class="small muted">Конфиг</span>`;
                   return `<tr>
-                    <td><b>${esc(s.name)}</b><div class="small muted">${esc(s.sourceLabel || s.source)} · ${esc(s.providerLabel || s.provider || "—")}${s.keyMasked ? ` · <code>${esc(s.keyMasked)}</code>` : ""}</div></td>
-                    <td>${poolBadge(s.pool, s.poolLabel)}</td>
-                    <td>${modelsArr.length
+                    <td class="adm-cell-primary" data-label="Канал / Ключ"><b>${esc(s.name)}</b><div class="small muted">${esc(s.sourceLabel || s.source)} · ${esc(s.providerLabel || s.provider || "—")}${s.keyMasked ? ` · <code>${esc(s.keyMasked)}</code>` : ""}</div></td>
+                    <td data-label="Пул">${poolBadge(s.pool, s.poolLabel)}</td>
+                    <td class="adm-cell-block" data-label="Модели">${modelsArr.length
                       ? `<div class="adm-ai-tags">${modelsArr.slice(0, 6).map((m) => `<span class="adm-ai-tag">${esc(m)}</span>`).join("")}${modelsArr.length > 6 ? `<span class="adm-ai-tag">+${modelsArr.length - 6}</span>` : ""}</div>`
                       : `<span class="small muted">Любая модель пула</span>`}</td>
-                    <td>${keyStateBadge(s.state)}</td>
-                    <td>${quotaModeBadge(s.quotaMode)}</td>
-                    <td class="num"><b>${esc(remVal)}</b><div class="small muted">Потрачено: ${esc(usedStr)}</div></td>
-                    <td>
+                    <td data-label="Состояние">${keyStateBadge(s.state)}</td>
+                    <td data-label="Режим квоты">${quotaModeBadge(s.quotaMode)}</td>
+                    <td class="num" data-label="Остаток / Использовано"><b>${esc(remVal)}</b><div class="small muted">Потрачено: ${esc(usedStr)}</div></td>
+                    <td data-label="Здоровье">
                       <div class="adm-ai-health-cell">
                         <div class="adm-ai-meter"><i class="${barCls}" style="width:${hp}%"></i></div>
                         <span class="small num">${hp}%</span>
                       </div>
                       <div class="small muted num">${s.responseTimeMs ? Math.round(s.responseTimeMs) + " мс" : "—"} · 429: ${s.rateLimited || 0}</div>
                     </td>
-                    <td><span class="small">${esc(s.explanation || "—")}</span></td>
-                    <td>${actionsCell}</td>
+                    <td class="adm-cell-block" data-label="Анализ алгоритма"><span class="small">${esc(s.explanation || "—")}</span></td>
+                    <td class="adm-col-actions" data-label="Действия">${actionsCell}</td>
                   </tr>`;
                 }).join("")}
               </tbody>
@@ -734,12 +740,12 @@
                       </div>`
                     : `<span class="small muted">Конфиг .env / New-API</span>`;
                   return `<tr>
-                    <td><b>${esc(u.keyMasked || u.label || u.id)}</b><div class="small muted">${esc(u.label || u.providerLabel || "—")}${u.sourceLabel ? ` · ${esc(u.sourceLabel)}` : ""}</div></td>
-                    <td>${poolBadge(u.pool, u.poolLabel)}</td>
-                    <td><span class="small" style="color:var(--bad)">${esc(u.reason || "Квота исчерпана")}</span></td>
-                    <td class="num"><span class="small">${Number(u.requests || 0)} (усп. ${Number(u.successCount || 0)})</span></td>
-                    <td class="small muted num">${esc(formatDateTimeShort(u.trashedAt))}</td>
-                    <td>${acts}</td>
+                    <td class="adm-cell-primary" data-label="Ключ / Источник"><b>${esc(u.keyMasked || u.label || u.id)}</b><div class="small muted">${esc(u.label || u.providerLabel || "—")}${u.sourceLabel ? ` · ${esc(u.sourceLabel)}` : ""}</div></td>
+                    <td data-label="Пул">${poolBadge(u.pool, u.poolLabel)}</td>
+                    <td class="adm-cell-block" data-label="Причина"><span class="small" style="color:var(--bad)">${esc(u.reason || "Квота исчерпана")}</span></td>
+                    <td class="num" data-label="Запросы"><span class="small">${Number(u.requests || 0)} (усп. ${Number(u.successCount || 0)})</span></td>
+                    <td class="small muted num" data-label="Дата">${esc(formatDateTimeShort(u.trashedAt))}</td>
+                    <td class="adm-col-actions" data-label="Действия">${acts}</td>
                   </tr>`;
                 }).join("")}
               </tbody>
@@ -804,19 +810,19 @@
                 }
               }
               return `<tr>
-                <td>
+                <td class="adm-cell-primary" data-label="Пользователь">
                   <b>${esc(u.displayName || u.ownerId)}</b>
                   <div class="small muted">${esc(u.phone || (u.username ? "@" + u.username : u.ownerId))}</div>
                 </td>
-                <td><span class="adm-plan-pill is-${esc(u.planId || "free")}">${esc(u.planName || "Бесплатный")}</span>${u.planPriceRub ? `<div class="small muted num">${Number(u.planPriceRub).toLocaleString("ru-RU")} ₽</div>` : ""}</td>
-                <td>${balHTML}</td>
-                <td class="num"><b>${Number(u.calls || 0).toLocaleString("ru-RU")}</b></td>
-                <td class="num"><b>${esc(fmtCompactNum(u.totalTokens))}</b><div class="small muted">кэш ${u.cacheHitPct || 0}%</div></td>
-                <td class="num"><b>${esc(fmtMoney(u.costUsd, u.costRub, currency))}</b></td>
-                <td class="num">${esc(fmtMoney((Number(u.avgDailyCostRub) || 0) / (Number(d.usdRubRate) || 95), u.avgDailyCostRub, currency))}/д</td>
-                <td class="num"><span class="adm-ai-badge ${marginCls}">${margin > 0 ? "+" : ""}${esc(fmtMoney(marginUsd, margin, currency))}</span></td>
-                <td><code>${esc(u.topModel || "—")}</code></td>
-                <td class="small muted num">${esc(formatDateTimeShort(u.lastActiveAt))}</td>
+                <td data-label="Тариф ИИ"><span class="adm-plan-pill is-${esc(u.planId || "free")}">${esc(u.planName || "Бесплатный")}</span>${u.planPriceRub ? `<div class="small muted num">${Number(u.planPriceRub).toLocaleString("ru-RU")} ₽</div>` : ""}</td>
+                <td data-label="Баланс (5ч / 7д)">${balHTML}</td>
+                <td class="num" data-label="Вызовы"><b>${Number(u.calls || 0).toLocaleString("ru-RU")}</b></td>
+                <td class="num" data-label="Токены"><b>${esc(fmtCompactNum(u.totalTokens))}</b><div class="small muted">кэш ${u.cacheHitPct || 0}%</div></td>
+                <td class="num" data-label="Расход ИИ"><b>${esc(fmtMoney(u.costUsd, u.costRub, currency))}</b></td>
+                <td class="num" data-label="В день">${esc(fmtMoney((Number(u.avgDailyCostRub) || 0) / (Number(d.usdRubRate) || 95), u.avgDailyCostRub, currency))}/д</td>
+                <td class="num" data-label="Маржа (тариф − ИИ)"><span class="adm-ai-badge ${marginCls}">${margin > 0 ? "+" : ""}${esc(fmtMoney(marginUsd, margin, currency))}</span></td>
+                <td data-label="Топ модель"><code>${esc(u.topModel || "—")}</code></td>
+                <td class="small muted num" data-label="Последний вызов">${esc(formatDateTimeShort(u.lastActiveAt))}</td>
               </tr>`;
             }).join("")}
           </tbody>
@@ -1060,7 +1066,7 @@
                 ? "Только GigaChat 3 · безлимит"
                 : `реком.: ${formatRubVal(def.limit7dRub || 0)} ₽/7д`;
               return `<tr>
-                <td>
+                <td class="adm-cell-primary" data-label="Тариф">
                   <div class="adm-lim-plan-cell">
                     <div class="adm-plan-head">
                       <span class="adm-plan-pill is-${esc(pid)}"><i class="adm-plan-dot" aria-hidden="true"></i>${esc(it.name)}</span>
@@ -1070,13 +1076,13 @@
                     <div class="small muted num">${esc(it.priceFormatted || "0 ₽")} · ${esc(recLine)}</div>
                   </div>
                 </td>
-                <td>
+                <td data-label="5ч окно">
                   <label class="adm-lim-check" title="Включить скользящее 5-часовое окно">
                     <input type="checkbox" data-adm-change="ai-plan-limit-has5h" data-id="${esc(pid)}"${cur.has5hLimit ? " checked" : ""}>
                     <span>${cur.has5hLimit ? "Вкл." : "Выкл."}</span>
                   </label>
                 </td>
-                <td>
+                <td class="adm-cell-block adm-cell-input" data-label="Бюджет / 5 ч (₽)">
                   <div class="adm-lim-field">
                     <div class="adm-lim-inp-wrap">
                       <input type="number" min="0" max="1000000" step="any" class="adm-lim-inp has-unit num" data-adm-input="ai-plan-limit-rub5" data-id="${esc(pid)}" value="${esc(cur.limit5hRub)}"${cur.has5hLimit ? "" : " disabled"} aria-label="Бюджет за 5 часов в рублях для ${esc(it.name)}">
@@ -1085,7 +1091,7 @@
                     <div class="adm-lim-hint num" id="adm-lim-hint-rub5-${esc(pid)}">${esc(rub5Hint)}</div>
                   </div>
                 </td>
-                <td>
+                <td class="adm-cell-block adm-cell-input" data-label="Бюджет / 7 дн (₽)">
                   <div class="adm-lim-field">
                     <div class="adm-lim-inp-wrap">
                       <input type="number" min="0" max="10000000" step="any" class="adm-lim-inp has-unit num" data-adm-input="ai-plan-limit-rub7" data-id="${esc(pid)}" value="${esc(cur.limit7dRub)}" aria-label="Бюджет за 7 дней в рублях для ${esc(it.name)}">
@@ -1094,7 +1100,7 @@
                     <div class="adm-lim-hint num" id="adm-lim-hint-rub7-${esc(pid)}">${esc(rub7Hint)}</div>
                   </div>
                 </td>
-                <td class="adm-col-actions">
+                <td class="adm-col-actions" data-label="Действия">
                   <div class="adm-tbl-actions">
                     <button type="button" id="adm-lim-save-${esc(pid)}" class="adm-tbl-btn${dirty ? " is-primary" : " is-subtle"}" data-a="adm-ai-plan-limit-save" data-id="${esc(pid)}">Сохранить</button>
                     ${(it.isCustom || dirty) ? `<button type="button" class="adm-tbl-btn is-ghost-quiet" data-a="adm-ai-plan-limit-reset" data-id="${esc(pid)}">Сброс</button>` : ""}
@@ -1139,7 +1145,7 @@
               const capHint = formatProCapacityHint(curP.inputRub, curP.cacheReadRub, curP.outputRub, proLimit5hRub, proLimit7dRub);
               const reqPid = mp.requiredPlan || "start";
               return `<tr>
-                <td>
+                <td class="adm-cell-primary" data-label="Модель">
                   <div class="adm-mw-model-cell">
                     <div class="adm-plan-head">
                       <b>${esc(mp.name || mid)}</b>
@@ -1148,10 +1154,10 @@
                     <div class="small muted num">${esc(mp.provider || "")}${mp.provider ? " · " : ""}${esc(mid)}</div>
                   </div>
                 </td>
-                <td>
+                <td data-label="Доступ">
                   <span class="adm-plan-pill is-${esc(reqPid)}"><i class="adm-plan-dot" aria-hidden="true"></i>${esc(mp.requiredPlanName || "Старт")}</span>
                 </td>
-                <td>
+                <td class="adm-cell-block adm-cell-input" data-label="Вход (₽/1M)">
                   <div class="adm-lim-field">
                     <div class="adm-lim-inp-wrap is-price">
                       <input type="number" min="0" max="100000" step="any" class="adm-lim-inp has-unit num" data-adm-input="ai-model-price-in" data-id="${esc(mid)}" value="${esc(curP.inputRub)}" aria-label="Цена входа за 1M для ${esc(mp.name || mid)}">
@@ -1160,7 +1166,7 @@
                     <div class="adm-lim-hint num">по умолч. ${esc(formatRubVal(mp.defaultInputRub))}</div>
                   </div>
                 </td>
-                <td>
+                <td class="adm-cell-block adm-cell-input" data-label="Кэш (₽/1M)">
                   <div class="adm-lim-field">
                     <div class="adm-lim-inp-wrap is-price">
                       <input type="number" min="0" max="100000" step="any" class="adm-lim-inp has-unit num" data-adm-input="ai-model-price-cache" data-id="${esc(mid)}" value="${esc(curP.cacheReadRub)}" aria-label="Цена чтения кэша за 1M для ${esc(mp.name || mid)}">
@@ -1169,7 +1175,7 @@
                     <div class="adm-lim-hint num">по умолч. ${esc(formatRubVal(mp.defaultCacheReadRub))}</div>
                   </div>
                 </td>
-                <td>
+                <td class="adm-cell-block adm-cell-input" data-label="Выход (₽/1M)">
                   <div class="adm-lim-field">
                     <div class="adm-lim-inp-wrap is-price">
                       <input type="number" min="0" max="500000" step="any" class="adm-lim-inp has-unit num" data-adm-input="ai-model-price-out" data-id="${esc(mid)}" value="${esc(curP.outputRub)}" aria-label="Цена выхода за 1M для ${esc(mp.name || mid)}">
@@ -1178,10 +1184,10 @@
                     <div class="adm-lim-hint num">по умолч. ${esc(formatRubVal(mp.defaultOutputRub))}</div>
                   </div>
                 </td>
-                <td>
+                <td data-label="Запас на «Про»">
                   <div class="adm-mw-cap num" id="adm-mp-cap-${esc(safeId)}">${esc(capHint)}</div>
                 </td>
-                <td class="adm-col-actions">
+                <td class="adm-col-actions" data-label="Действия">
                   <div class="adm-tbl-actions">
                     <button type="button" id="adm-mp-save-${esc(safeId)}" class="adm-tbl-btn${dirty ? " is-primary" : " is-subtle"}" data-a="adm-ai-model-price-save" data-id="${esc(mid)}">Сохранить</button>
                     ${(mp.isCustom || dirty) ? `<button type="button" class="adm-tbl-btn is-ghost-quiet" data-a="adm-ai-model-price-reset" data-id="${esc(mid)}">Сброс</button>` : ""}
@@ -1237,6 +1243,8 @@
     const curMod = f.aiModel || "all";
     const curCur = f.aiCurrency === "usd" ? "usd" : "rub";
     const d = state.data && state.data.aiAnalytics;
+    const isRefreshing = Boolean(state && state.loading && state.loading.aiAnalytics);
+    const wrapCls = isRefreshing ? "adm-wrap is-refreshing" : "adm-wrap";
     const availModels = (d && Array.isArray(d.availableModels)) ? d.availableModels : [];
     const sub = (state.subTabs && state.subTabs["admin-ai"]) || "calls";
 
@@ -1261,13 +1269,13 @@
     }
 
     if (sub === "keys") {
-      return `<div class="adm-wrap">${head}${tabs}${controlsHTML}${renderKeysSubtab(d, curCur, opts.fmtRub, state)}</div>`;
+      return `<div class="${wrapCls}">${head}${tabs}${controlsHTML}${renderKeysSubtab(d, curCur, opts.fmtRub, state)}</div>`;
     }
     if (sub === "users") {
-      return `<div class="adm-wrap">${head}${tabs}${controlsHTML}${renderUsersSubtab(d, curCur)}</div>`;
+      return `<div class="${wrapCls}">${head}${tabs}${controlsHTML}${renderUsersSubtab(d, curCur)}</div>`;
     }
     if (sub === "limits") {
-      return `<div class="adm-wrap">${head}${tabs}${renderLimitsSubtab(d, state)}</div>`;
+      return `<div class="${wrapCls}">${head}${tabs}${renderLimitsSubtab(d, state)}</div>`;
     }
 
     const s = d.summary || {};
@@ -1425,7 +1433,8 @@
         metric: distMetric,
         currency: curCur,
         chartType: distChartType,
-        activeIdx: Number.isInteger(f.aiActiveBucket) ? f.aiActiveBucket : -1
+        activeIdx: Number.isInteger(f.aiActiveBucket) ? f.aiActiveBucket : -1,
+        selectedModel: curMod
       })}
     </div>`;
 
@@ -1467,23 +1476,23 @@
               </thead>
               <tbody>
                 ${perfModels.map((pm) => `<tr>
-                  <td><span class="adm-ai-dot" style="background:${esc(pm.color)}"></span><b>${esc(pm.model)}</b></td>
-                  <td class="num">${pm.calls.toLocaleString("ru-RU")}</td>
-                  <td class="num">${pm.sharePct}%</td>
-                  <td class="num">${esc(fmtCompactNum(pm.totalTokens))}</td>
-                  <td class="num"><b>${esc(fmtMoney(pm.costUsd, pm.costRub, curCur))}</b></td>
-                  <td class="num">${esc(fmtMoney(pm.avgDailyCostUsd, pm.avgDailyCostRub, curCur))}/д</td>
-                  <td class="num"><span class="adm-ai-badge ${pm.successRatePct >= 97 ? "is-good" : "is-warn"}">${Number(pm.successRatePct || 0).toFixed(1)}%</span></td>
-                  <td class="num">${Number(pm.avgLatencySec || 0).toFixed(2)}с</td>
-                  <td class="num">${Number(pm.throughputTps || 0).toFixed(1)} t/s</td>
-                  <td class="num">${pm.keysTotal > 0 ? `<span class="adm-ai-badge ${pm.lowStock ? "is-warn" : "is-good"}">${pm.keysAvailable}/${pm.keysTotal}</span>` : `<span class="small muted">—</span>`}</td>
+                  <td class="adm-cell-primary" data-label="Модель"><span class="adm-ai-dot" style="background:${esc(pm.color)}"></span><b>${esc(pm.model)}</b></td>
+                  <td class="num" data-label="Вызовы">${pm.calls.toLocaleString("ru-RU")}</td>
+                  <td class="num" data-label="Доля">${pm.sharePct}%</td>
+                  <td class="num" data-label="Токены">${esc(fmtCompactNum(pm.totalTokens))}</td>
+                  <td class="num" data-label="Расход"><b>${esc(fmtMoney(pm.costUsd, pm.costRub, curCur))}</b></td>
+                  <td class="num" data-label="В день">${esc(fmtMoney(pm.avgDailyCostUsd, pm.avgDailyCostRub, curCur))}/д</td>
+                  <td class="num" data-label="Успех"><span class="adm-ai-badge ${pm.successRatePct >= 97 ? "is-good" : "is-warn"}">${Number(pm.successRatePct || 0).toFixed(1)}%</span></td>
+                  <td class="num" data-label="Задержка">${Number(pm.avgLatencySec || 0).toFixed(2)}с</td>
+                  <td class="num" data-label="Скорость">${Number(pm.throughputTps || 0).toFixed(1)} t/s</td>
+                  <td class="num" data-label="Ключи">${pm.keysTotal > 0 ? `<span class="adm-ai-badge ${pm.lowStock ? "is-warn" : "is-good"}">${pm.keysAvailable}/${pm.keysTotal}</span>` : `<span class="small muted">—</span>`}</td>
                 </tr>`).join("")}
               </tbody>
             </table>
           </div>`
         : `<div class="adm-empty"><b>Рейтинг моделей пуст</b></div>`;
     } else {
-      bottomBody = renderMultiLineTrendSVG(ts, ts.models, Number.isInteger(f.aiActiveBucket) ? f.aiActiveBucket : -1);
+      bottomBody = renderMultiLineTrendSVG(ts, ts.models, Number.isInteger(f.aiActiveBucket) ? f.aiActiveBucket : -1, curMod);
     }
 
     const bottomCardHTML = `<div class="adm-ai-chart-card">
@@ -1501,7 +1510,7 @@
       ${bottomBody}
     </div>`;
 
-    return `<div class="adm-wrap">${head}${tabs}${controlsHTML}${kpiHTML}${healthHTML}${burnAndKeysHTML}${distCardHTML}${bottomCardHTML}</div>`;
+    return `<div class="${wrapCls}">${head}${tabs}${controlsHTML}${kpiHTML}${healthHTML}${burnAndKeysHTML}${distCardHTML}${bottomCardHTML}</div>`;
   }
 
   function registerActions(ACTIONS, state, deps) {
@@ -1510,7 +1519,6 @@
       const val = (el && el.dataset && el.dataset.v) || "24h";
       state.filters.aiWindow = val;
       state.filters.aiActiveBucket = -1;
-      state.data.aiAnalytics = null;
       deps.loadTabData("admin-ai", true);
       deps.scheduleRender();
     };
@@ -1544,7 +1552,6 @@
       if (!m) return;
       state.filters.aiModel = state.filters.aiModel === m ? "all" : m;
       state.filters.aiActiveBucket = -1;
-      state.data.aiAnalytics = null;
       deps.loadTabData("admin-ai", true);
       deps.scheduleRender();
     };
@@ -1824,7 +1831,6 @@
           const dups = Number((res && res.duplicates) || 0);
           deps.toast(`Добавлено: ${added}${dead ? `, в свалку: ${dead}` : ""}${dups ? `, дублей: ${dups}` : ""}`);
         }
-        if (state && state.data) state.data.aiAnalytics = null;
         if (deps.loadTabData) deps.loadTabData("admin-ai", true);
       } catch (e) {
         if (deps && deps.toast && deps.errText) deps.toast(deps.errText(e), { tone: "bad" });

@@ -3645,17 +3645,23 @@ body:has(#ta-workspace) .mini-chat-dock {
     border-top: 1px solid var(--line);
     background: var(--surface);
   }
+  body.is-kb-open .shell:has(#ta-workspace) > .tabbar {
+    display: none;
+  }
+  body.is-kb-open #ta-workspace.ta-shell {
+    padding-bottom: max(6px, env(safe-area-inset-bottom, 0px));
+  }
   .ta-shell {
     padding: 12px;
     padding-bottom: calc(96px + env(safe-area-inset-bottom, 0px));
   }
   #ta-workspace.ta-shell {
-    padding: 8px 12px 10px;
-    gap: 8px;
+    padding: 6px 10px 8px;
+    gap: 6px;
     height: 100%;
     min-height: 0;
   }
-  #ta-workspace .ta-mode-seg {
+  #ta-workspace .ta-mode-seg:not(.ta-mode-seg-inline) {
     margin: 0;
     width: 100%;
   }
@@ -3690,6 +3696,91 @@ body:has(#ta-workspace) .mini-chat-dock {
     min-height: 180px;
     max-height: 34vh;
   }
+  #ta-workspace .ta-ag-composer {
+    gap: 4px;
+    padding: 8px 10px 7px 12px;
+    border-radius: 18px;
+    box-shadow: 0 2px 10px rgba(15, 23, 42, .05);
+  }
+  :root[data-theme="dark"] #ta-workspace .ta-ag-composer {
+    box-shadow: 0 4px 16px rgba(0, 0, 0, .35);
+  }
+  #ta-workspace .ta-ag-input,
+  #ta-workspace .ta-input-mirror {
+    min-height: 24px;
+    padding: 1px 2px;
+    font-size: 16px;
+    line-height: 1.35;
+  }
+  #ta-workspace .ta-ag-input,
+  #ta-workspace .ta-input-stage.has-interim {
+    max-height: 140px;
+  }
+  #ta-workspace .ta-ag-bar {
+    padding-top: 0;
+    gap: 4px;
+  }
+  #ta-workspace .ta-ag-bar-left {
+    gap: 2px;
+    padding: 0;
+  }
+  #ta-workspace .ta-ag-bar-right {
+    gap: 4px;
+  }
+  #ta-workspace .ta-ag-icon-btn {
+    width: 28px;
+    height: 28px;
+  }
+  #ta-workspace .ta-ag-icon-btn svg {
+    width: 16px;
+    height: 16px;
+  }
+  #ta-workspace .ta-ag-icon-btn.is-listening,
+  #ta-workspace .ta-ag-icon-btn.is-busy {
+    width: 30px;
+    height: 30px;
+  }
+  #ta-workspace .ta-ag-model-btn {
+    height: 28px;
+    padding: 0 7px;
+    gap: 4px;
+    font-size: 12.5px;
+  }
+  #ta-workspace .ta-ag-mode-btn {
+    height: 28px;
+    padding: 0 7px;
+    gap: 4px;
+    font-size: 12px;
+  }
+  #ta-workspace .ta-ag-send-btn,
+  #ta-workspace .ta-ag-stop-btn {
+    width: 30px;
+    height: 30px;
+  }
+  #ta-workspace .ta-ag-send-btn svg {
+    width: 15px;
+    height: 15px;
+  }
+  #ta-workspace .ta-ag-stop-sq {
+    width: 10px;
+    height: 10px;
+  }
+  #ta-workspace .ta-ag-files-row {
+    gap: 6px;
+    margin: -2px -10px 2px;
+    padding: 4px 10px 7px;
+  }
+  #ta-workspace .ta-ag-thumb-item {
+    width: 42px;
+    height: 42px;
+    border-radius: 9px;
+  }
+  #ta-workspace .ta-ag-file-card {
+    height: 42px;
+    border-radius: 9px;
+    padding: 0 10px 0 8px;
+    gap: 7px;
+  }
 }
 
 @media (max-width: 560px) {
@@ -3699,8 +3790,8 @@ body:has(#ta-workspace) .mini-chat-dock {
     gap: 10px;
   }
   #ta-workspace.ta-shell {
-    padding: 8px 10px 10px;
-    gap: 8px;
+    padding: 6px 10px 8px;
+    gap: 6px;
   }
   .ta-head {
     padding: 12px;

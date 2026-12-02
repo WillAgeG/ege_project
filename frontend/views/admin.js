@@ -184,6 +184,7 @@
       "admin-ai": "calls"
     },
     usersFiltersOpen: false,
+    phoneSubCollapsed: false,
     filters: {
       disputeStatus: "all",
       requestStatus: "all",
@@ -207,6 +208,7 @@
       searchQ: ""
     },
     loading: {},
+    fetchSeq: {},
     errors: {},
     data: {
       overview: null,
@@ -599,24 +601,30 @@
 
   async function fetchKey(key, fn, force) {
     if (!state.authenticated) return;
-    if (state.loading[key]) return;
+    if (!force && state.loading[key]) return;
     if (!force && state.data[key] !== null) return;
+    state.fetchSeq = state.fetchSeq || {};
+    const seq = (state.fetchSeq[key] = (state.fetchSeq[key] || 0) + 1);
     state.loading[key] = true;
     state.errors[key] = "";
     scheduleRender();
     try {
       const res = await fn();
+      if (state.fetchSeq[key] !== seq) return;
       state.data[key] = res;
       state.errors[key] = "";
     } catch (e) {
+      if (state.fetchSeq[key] !== seq) return;
       if (e && (e.status === 401 || e.status === 403)) {
         state.errors[key] = errText(e);
       } else {
         state.errors[key] = errText(e);
       }
     } finally {
-      state.loading[key] = false;
-      scheduleRender();
+      if (state.fetchSeq[key] === seq) {
+        state.loading[key] = false;
+        scheduleRender();
+      }
     }
   }
 
@@ -1494,11 +1502,11 @@
                 </thead>
                 <tbody>
                   ${items.map((it) => `<tr>
-                    <td><b class="num">${esc(it.phone || ("+" + it.phoneDigits))}</b></td>
-                    <td>${it.label ? `<span class="chip">${esc(it.label)}</span>` : `<span class="small muted">—</span>`}</td>
-                    <td class="small muted">${esc(it.addedBy || "system")}</td>
-                    <td class="num small muted">${fmtDate(it.createdAt)}</td>
-                    <td class="adm-col-actions">
+                    <td class="adm-cell-primary" data-label="Номер телефона"><b class="num">${esc(it.phone || ("+" + it.phoneDigits))}</b></td>
+                    <td data-label="Метка">${it.label ? `<span class="chip">${esc(it.label)}</span>` : `<span class="small muted">—</span>`}</td>
+                    <td class="small muted" data-label="Добавил">${esc(it.addedBy || "system")}</td>
+                    <td class="num small muted" data-label="Дата">${fmtDate(it.createdAt)}</td>
+                    <td class="adm-col-actions" data-label="Действия">
                       <div class="adm-tbl-actions">
                         <button type="button" class="adm-tbl-btn is-danger-quiet" data-a="adm-whitelist-remove" data-id="${esc(it.phoneDigits)}">${icon("trash")}<span>Удалить</span></button>
                       </div>
@@ -1552,16 +1560,16 @@
                 </thead>
                 <tbody>
                   ${filteredBl.map((it) => `<tr>
-                    <td>
+                    <td class="adm-cell-primary" data-label="Телефон / Пользователь">
                       <div class="adm-user-contact-cell">
                         ${it.phone ? `<b class="num">${esc(it.phone)}</b>` : ""}
                         ${(it.displayName || it.userId) ? `<span class="small muted">${esc(it.displayName || ("ID #" + it.userId))}${it.username ? ` (<code>${esc(it.username)}</code>)` : ""}</span>` : ""}
                       </div>
                     </td>
-                    <td>${it.reason ? esc(it.reason) : `<span class="small muted">Не указана</span>`}</td>
-                    <td class="small muted">${esc(it.addedBy || "admin")}</td>
-                    <td class="num small muted">${fmtDate(it.createdAt)}</td>
-                    <td class="adm-col-actions">
+                    <td data-label="Причина">${it.reason ? esc(it.reason) : `<span class="small muted">Не указана</span>`}</td>
+                    <td class="small muted" data-label="Добавил">${esc(it.addedBy || "admin")}</td>
+                    <td class="num small muted" data-label="Дата">${fmtDate(it.createdAt)}</td>
+                    <td class="adm-col-actions" data-label="Действия">
                       <div class="adm-tbl-actions">
                         <button type="button" class="adm-tbl-btn is-ghost-quiet" data-a="adm-blacklist-remove" data-id="${esc(it.id)}">Разблокировать</button>
                       </div>
@@ -1585,20 +1593,27 @@
       : [];
     const pendingPhoneSubs = phoneSubData.filter((it) => it && it.status === "pending");
     const draftPlan = state.drafts.phoneSubPlan || "pro";
-    const phoneSubCardHTML = `<form class="adm-section-card adm-phone-sub-card" data-f="adm-phone-sub-add">
-      <div class="stack" style="gap:3px">
+    const collapsed = !!state.phoneSubCollapsed;
+    const phoneSubCardHTML = `<form class="adm-section-card adm-phone-sub-card${collapsed ? " is-collapsed" : ""}" data-f="adm-phone-sub-add">
+      <div class="adm-card-toggle-head">
         <h2 class="h3" style="margin:0">Выдать подписку по номеру телефона (на 1 месяц)</h2>
-        <span class="small muted">Если пользователь ещё не зарегистрирован — тариф активируется автоматически на 30 дней сразу после регистрации по этому номеру. Если аккаунт уже есть — подписка применится сразу.</span>
+        <button type="button" class="adm-collapse-btn" data-a="adm-phone-sub-toggle" aria-expanded="${collapsed ? "false" : "true"}" aria-label="${collapsed ? "Развернуть форму предвыдачи подписки" : "Свернуть форму предвыдачи подписки"}">
+          <span>${collapsed ? "Открыть" : "Свернуть"}</span>
+          <svg viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.5 6 8l3.5-3.5"/></svg>
+        </button>
       </div>
-      <div class="adm-inline-form adm-phone-sub-form">
-        ${adminPhoneInputHTML("adm-phone-sub", "adm-phone-sub-inp", "Номер телефона для подписки")}
-        <select name="planId" class="adm-inline-select" data-adm-change="phone-sub-plan" aria-label="Уровень подписки">
-          <option value="start"${draftPlan === "start" ? " selected" : ""}>Старт · 490 ₽ / 1 мес</option>
-          <option value="pro"${draftPlan === "pro" ? " selected" : ""}>Про · 1 990 ₽ / 1 мес</option>
-          <option value="ultra"${draftPlan === "ultra" ? " selected" : ""}>Максимум · 9 900 ₽ / 1 мес</option>
-        </select>
-        <input type="text" name="note" class="adm-search-inp" data-adm-input="phone-sub-note" value="${esc(state.drafts.phoneSubNote || "")}" placeholder="Комментарий / имя (опционально)" aria-label="Комментарий к предвыданной подписке">
-        <button type="submit" class="btn sm adm-form-submit-btn">+ Выдать на 1 мес</button>
+      <div class="adm-phone-sub-body">
+        <span class="small muted">Если пользователь ещё не зарегистрирован — тариф активируется автоматически на 30 дней сразу после регистрации по этому номеру. Если аккаунт уже есть — подписка применится сразу.</span>
+        <div class="adm-inline-form adm-phone-sub-form">
+          ${adminPhoneInputHTML("adm-phone-sub", "adm-phone-sub-inp", "Номер телефона для подписки")}
+          <select name="planId" class="adm-inline-select" data-adm-change="phone-sub-plan" aria-label="Уровень подписки">
+            <option value="start"${draftPlan === "start" ? " selected" : ""}>Старт · 490 ₽ / 1 мес</option>
+            <option value="pro"${draftPlan === "pro" ? " selected" : ""}>Про · 1 990 ₽ / 1 мес</option>
+            <option value="ultra"${draftPlan === "ultra" ? " selected" : ""}>Максимум · 9 900 ₽ / 1 мес</option>
+          </select>
+          <input type="text" name="note" class="adm-search-inp" data-adm-input="phone-sub-note" value="${esc(state.drafts.phoneSubNote || "")}" placeholder="Комментарий / имя (опционально)" aria-label="Комментарий к предвыданной подписке">
+          <button type="submit" class="btn sm adm-form-submit-btn">+ Выдать на 1 мес</button>
+        </div>
       </div>
     </form>`;
 
@@ -1628,12 +1643,12 @@
                     ? `<span class="chip accent">Ожидает регистрации</span>`
                     : `<span class="chip">Активирована${ps.claimedByUserId ? ` · #${esc(ps.claimedByUserId)}` : ""}${claimedDate ? ` · ${esc(claimedDate)}` : ""}</span>`;
                   return `<tr>
-                    <td><b class="num adm-phone-val">${esc(ps.phone || ("+" + ps.phoneDigits))}</b></td>
-                    <td><span class="adm-plan-pill is-${esc(ps.planId)}"><i class="adm-plan-dot" aria-hidden="true"></i>${esc(ps.planName || ps.planId)}</span></td>
-                    <td class="num small">${esc(ps.durationDays || 30)} дн.</td>
-                    <td>${statusHtml}</td>
-                    <td class="small muted">${ps.note ? esc(ps.note) : "—"}</td>
-                    <td class="adm-col-actions">
+                    <td class="adm-cell-primary" data-label="Телефон"><b class="num adm-phone-val">${esc(ps.phone || ("+" + ps.phoneDigits))}</b></td>
+                    <td data-label="Тариф"><span class="adm-plan-pill is-${esc(ps.planId)}"><i class="adm-plan-dot" aria-hidden="true"></i>${esc(ps.planName || ps.planId)}</span></td>
+                    <td class="num small adm-nowrap" data-label="Срок">${esc(ps.durationDays || 30)} дн.</td>
+                    <td data-label="Статус">${statusHtml}</td>
+                    <td class="small muted" data-label="Комментарий">${ps.note ? esc(ps.note) : "—"}</td>
+                    <td class="adm-col-actions" data-label="Действия">
                       <div class="adm-tbl-actions">
                         ${isPend ? `<button type="button" class="adm-tbl-btn is-accent-soft" data-a="adm-phone-sub-extend" data-id="${esc(ps.phoneDigits)}" data-plan="${esc(ps.planId)}" title="Добавить ещё +30 дней к ожидающей подписке">+1 мес</button>` : ""}
                         <button type="button" class="adm-tbl-btn is-danger-quiet" data-a="adm-phone-sub-remove" data-id="${esc(ps.phoneDigits)}">${icon("trash")}<span>Удалить</span></button>
@@ -1818,7 +1833,7 @@
                     ? `<span class="adm-status-group"><span class="adm-top-pill is-on" title="${u.bumpedUntil ? "В топе до " + esc(fmtDate(u.bumpedUntil)) : "В топе"}">В топе${topUntilStr ? ` до ${esc(topUntilStr)}` : ""}</span><button type="button" class="adm-tbl-link" data-a="adm-user-top-open" data-id="${esc(u.id)}" data-name="${esc(uLabel)}" data-until="${esc(u.bumpedUntil || "")}">Срок</button><span class="adm-dot-sep" aria-hidden="true">·</span><button type="button" class="adm-tbl-link is-muted" data-a="adm-user-top-clear" data-id="${esc(u.id)}">Убрать из топа</button></span>`
                     : `<button type="button" class="adm-tbl-btn is-outline-accent" data-a="adm-user-top-open" data-id="${esc(u.id)}" data-name="${esc(uLabel)}" data-until="">Поднять в топ</button>`;
                   return `<tr class="${u.blacklisted ? "is-blacklisted-row" : ""}">
-                    <td>
+                    <td class="adm-cell-primary adm-cell-ident" data-label="Пользователь">
                       <div class="adm-user-ident">
                         <span class="adm-user-avatar ${avatarTone}" aria-hidden="true">${esc(avatarChar)}</span>
                         <div class="adm-user-ident-body">
@@ -1835,14 +1850,14 @@
                         </div>
                       </div>
                     </td>
-                    <td>
+                    <td class="adm-cell-block adm-cell-contacts" data-label="Контакты">
                       <div class="adm-user-contact-cell">
                         ${phoneHtml}
                         ${emailHtml}
                         ${linkedRowHtml}
                       </div>
                     </td>
-                    <td>
+                    <td class="adm-cell-block adm-cell-roles" data-label="Роли">
                       <div class="adm-roles-cell">
                         <div class="adm-roles-toggle-wrap" role="group" aria-label="Роли пользователя ${esc(uLabel)}">
                           ${ALL_ROLES.map((r) => {
@@ -1854,7 +1869,7 @@
                         ${rolesDirty ? `<button type="button" class="adm-tbl-btn is-primary adm-roles-save-btn" data-a="adm-user-role-apply" data-id="${esc(u.id)}">Сохранить</button>` : ""}
                       </div>
                     </td>
-                    <td>
+                    <td class="adm-cell-block adm-cell-plan" data-label="Подписка ИИ">
                       <div class="adm-plan-cell">
                         <div class="adm-plan-head">
                           <span class="adm-plan-pill is-${esc(uPlanId)}"><i class="adm-plan-dot" aria-hidden="true"></i>${esc(planLabel)}</span>
@@ -1869,7 +1884,7 @@
                         </div>
                       </div>
                     </td>
-                    <td>
+                    <td class="adm-cell-block adm-cell-balance" data-label="Баланс и статус">
                       <div class="adm-bal-status-cell">
                         <div class="adm-bal-strip">
                           <div class="adm-bal-num-col">
@@ -1884,7 +1899,7 @@
                         </div>
                       </div>
                     </td>
-                    <td class="adm-col-actions">
+                    <td class="adm-col-actions" data-label="Действия">
                       <div class="adm-tbl-actions">
                         ${u.blacklisted
                           ? `<button type="button" class="adm-tbl-btn is-ghost-quiet" data-a="adm-blacklist-remove" data-id="${esc(u.blacklistId || u.phoneDigits || u.id)}">Из ЧС</button>`
@@ -2275,14 +2290,16 @@
       const msg = typeof okMsg === "function" ? okMsg(res) : okMsg;
       if (msg) toast(msg);
       if (reloadTab) {
-        if (reloadTab === "admin-disputes") { state.data.disputes = null; state.data.requests = null; }
-        else if (reloadTab === "admin-tutors") { state.data.tutors = null; state.data.verifications = null; state.data.applications = null; }
-        else if (reloadTab === "admin-finance") { state.data.payouts = null; state.data.payments = null; state.data.refunds = null; state.data.npdReceipts = null; }
-        else if (reloadTab === "admin-feedback") { state.data.feedback = null; }
-        else if (reloadTab === "admin-users") { state.data.users = null; state.data.phoneSubscriptions = null; state.data.verifications = null; state.data.applications = null; state.data.whitelist = null; state.data.blacklist = null; state.drafts.userRoles = {}; state.drafts.userPlan = {}; state.drafts.userRole = {}; state.drafts.scopedPhone = {}; state.drafts.phoneSubNote = ""; state.drafts.wlLabel = ""; state.drafts.blReason = ""; }
-        else if (reloadTab === "admin-system") { state.data.ops = null; state.data.scheduler = null; state.data.snapshots = null; state.data.outbox = null; }
-        else if (reloadTab === "admin-ai") { state.data.aiAnalytics = null; }
-        state.data.overview = null;
+        const keepActive = new Set(activeKeysForTab(reloadTab));
+        const clearInactive = (keys) => keys.forEach((k) => { if (!keepActive.has(k)) state.data[k] = null; });
+        if (reloadTab === "admin-disputes") { clearInactive(["disputes", "requests"]); }
+        else if (reloadTab === "admin-tutors") { clearInactive(["tutors", "verifications", "applications"]); }
+        else if (reloadTab === "admin-finance") { clearInactive(["payouts", "payments", "refunds", "npdReceipts"]); }
+        else if (reloadTab === "admin-feedback") { clearInactive(["feedback"]); }
+        else if (reloadTab === "admin-users") { clearInactive(["users", "phoneSubscriptions", "verifications", "applications", "whitelist", "blacklist"]); state.drafts.userRoles = {}; state.drafts.userPlan = {}; state.drafts.userRole = {}; state.drafts.scopedPhone = {}; state.drafts.phoneSubNote = ""; state.drafts.wlLabel = ""; state.drafts.blReason = ""; }
+        else if (reloadTab === "admin-system") { clearInactive(["ops", "scheduler", "snapshots", "outbox"]); }
+        else if (reloadTab === "admin-ai") { clearInactive(["aiAnalytics"]); }
+        if (reloadTab !== "admin-overview") state.data.overview = null;
         loadTabData(reloadTab, true);
         if (reloadTab !== "admin-overview") fetchKey("overview", () => apiAdmin().overview(), true);
       }
@@ -2645,6 +2662,10 @@
       if (!digits) return;
       runAction(() => apiAdmin().removeWhitelist(digits), "admin-users", "Номер удалён из белого списка");
     };
+    ACTIONS["adm-phone-sub-toggle"] = () => {
+      state.phoneSubCollapsed = !state.phoneSubCollapsed;
+      scheduleRender();
+    };
     ACTIONS["adm-phone-sub-extend"] = (el) => {
       const digits = el && el.dataset && el.dataset.id;
       const planId = (el && el.dataset && el.dataset.plan) || "pro";
@@ -2919,7 +2940,6 @@
     if (kind === "ai-model") {
       state.filters.aiModel = el.value || "all";
       state.filters.aiActiveBucket = -1;
-      state.data.aiAnalytics = null;
       loadTabData("admin-ai", true);
       scheduleRender();
       return true;

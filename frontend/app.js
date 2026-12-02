@@ -1656,6 +1656,73 @@
       }
     } catch (e) { /* игнор */ }
   }
+  function isTextInputEl(el) {
+    if (!el || el.disabled || el.readOnly) return false;
+    if (el.isContentEditable === true) return true;
+    const tag = String(el.tagName || "").toUpperCase();
+    if (tag === "TEXTAREA") return true;
+    if (tag === "INPUT") {
+      const type = String(el.type || "text").toLowerCase();
+      return !["checkbox", "radio", "button", "submit", "reset", "file", "range", "color", "hidden", "image"].includes(type);
+    }
+    return false;
+  }
+  let kbBlurTimer = null;
+  let kbVvActive = false;
+  let kbVvPeakH = 0;
+  let kbLastW = 0;
+  function clearKbBlurTimer() {
+    if (kbBlurTimer && typeof clearTimeout === "function") clearTimeout(kbBlurTimer);
+    kbBlurTimer = null;
+  }
+  function setKbOpen(on) {
+    try {
+      if (typeof document !== "undefined" && document.body && document.body.classList && typeof document.body.classList.toggle === "function") {
+        document.body.classList.toggle("is-kb-open", !!on);
+      }
+    } catch (e) { /* игнор */ }
+  }
+  function syncKbOpenFromFocus() {
+    kbBlurTimer = null;
+    const active = typeof document !== "undefined" ? document.activeElement : null;
+    setKbOpen(isTextInputEl(active));
+  }
+  function scheduleKbBlurSync() {
+    clearKbBlurTimer();
+    if (typeof setTimeout === "function") kbBlurTimer = setTimeout(syncKbOpenFromFocus, 180);
+    else syncKbOpenFromFocus();
+  }
+  try {
+    if (typeof window !== "undefined" && window.visualViewport && typeof window.visualViewport.addEventListener === "function") {
+      window.visualViewport.addEventListener("resize", () => {
+        const vv = window.visualViewport;
+        if (!vv || Number(vv.scale || 1) > 1.05) return;
+        const curW = Number(window.innerWidth) || 0;
+        const curH = Number(window.innerHeight) || 0;
+        const vvH = Number(vv.height) || 0;
+        if (Math.abs(curW - kbLastW) > 40) {
+          kbLastW = curW;
+          kbVvPeakH = Math.max(curH, vvH);
+          kbVvActive = false;
+        }
+        if (!kbVvActive) kbVvPeakH = Math.max(kbVvPeakH, curH, vvH);
+        const baseH = Math.max(curH, kbVvPeakH);
+        const diff = baseH - vvH;
+        const active = typeof document !== "undefined" ? document.activeElement : null;
+        if (diff > 130 && isTextInputEl(active)) {
+          kbVvActive = true;
+          clearKbBlurTimer();
+          setKbOpen(true);
+        } else if (kbVvActive && diff < 80) {
+          kbVvActive = false;
+          if (isTextInputEl(active) && typeof active.blur === "function") {
+            try { active.blur(); } catch (e) { /* игнор */ }
+          }
+          setKbOpen(false);
+        }
+      });
+    }
+  } catch (e) { /* игнор */ }
   const SIDE_WIDTH_LS = "vektor-ege:side-width";
   const SIDE_WIDTH_DEFAULT = 256;
   const SIDE_WIDTH_MIN = 204;
@@ -2256,6 +2323,8 @@
     }
     try {
       if (document.body && document.body.dataset) {
+        if (IS_ADMIN_SITE) document.body.dataset.admin = "1";
+        else delete document.body.dataset.admin;
         if (ui.view === "brandbook" && HOST_SITE === "brandbook") document.body.dataset.brandbook = "1";
         else delete document.body.dataset.brandbook;
         if (ui.view === "landing" || (ui.view === "fees" && !(HOST_SITE === "tutor" || ui.role === "tutor"))) {
@@ -2271,7 +2340,7 @@
     const savedScrollLefts = [];
     const savedScrollTops = [];
     if (main && typeof main.querySelectorAll === "function") {
-      [".cal-days", ".bb-days-rail", ".chip-rail.swipe"].forEach((sel) => {
+      [".cal-days", ".bb-days-rail", ".chip-rail.swipe", ".adm-subtabs", ".adm-filter-pills", ".adm-ai-seg"].forEach((sel) => {
         main.querySelectorAll(sel).forEach((rail, idx) => {
           if (rail && rail.scrollLeft) savedScrollLefts.push([sel, idx, rail.scrollLeft]);
         });
@@ -2358,10 +2427,40 @@
       ui.focusNext = null;
       if (el) el.focus({ preventScroll: true });
     }
+    if (typeof document !== "undefined" && document.body && document.body.classList && document.body.classList.contains("is-kb-open")) {
+      const curActive = document.activeElement;
+      if (isTextInputEl(curActive)) {
+        clearKbBlurTimer();
+        setKbOpen(true);
+      } else if (!sameView) {
+        clearKbBlurTimer();
+        kbVvActive = false;
+        setKbOpen(false);
+      } else {
+        scheduleKbBlurSync();
+      }
+    }
     if (savedScrollLefts.length && main && typeof main.querySelectorAll === "function") {
       savedScrollLefts.forEach(([sel, idx, val]) => {
         const rails = main.querySelectorAll(sel);
         if (rails && rails[idx]) rails[idx].scrollLeft = val;
+      });
+    }
+    if (IS_ADMIN_SITE && main && typeof main.querySelectorAll === "function") {
+      main.querySelectorAll(".adm-subtabs").forEach((rail) => {
+        const activeBtn = rail && typeof rail.querySelector === "function"
+          ? rail.querySelector('.adm-subtab[aria-pressed="true"]')
+          : null;
+        if (!activeBtn || !rail.clientWidth || rail.scrollWidth <= rail.clientWidth) return;
+        const left = activeBtn.offsetLeft || 0;
+        const width = activeBtn.offsetWidth || 0;
+        const curLeft = rail.scrollLeft || 0;
+        const viewW = rail.clientWidth;
+        if (left < curLeft + 8) {
+          rail.scrollLeft = Math.max(0, left - 8);
+        } else if (left + width > curLeft + viewW - 8) {
+          rail.scrollLeft = Math.max(0, left + width - viewW + 8);
+        }
       });
     }
     if (sameView && savedScrollTops.length && main && typeof main.querySelectorAll === "function") {
@@ -3372,7 +3471,7 @@
       const topMark = topLockup.querySelector(".brand-mark");
       const topName = topLockup.querySelector(".brand-name");
       if (topMark) topMark.outerHTML = typeof EGE.ui.brandMarkHTML === "function" ? EGE.ui.brandMarkHTML() : BRAND_MARK_HTML;
-      if (topName) topName.innerHTML = BRAND_WORDMARK_HTML;
+      if (topName) topName.innerHTML = BRAND_WORDMARK_HTML + (IS_ADMIN_SITE ? '<span class="adm-top-badge">Админ</span>' : "");
       topLockup.dataset.logoReady = "1";
     }
     const topLogout = $("#top-logout");
@@ -3407,7 +3506,10 @@
     syncNotifBell(false);
     const topBalSlot = $("#top-balance-slot");
     if (topBalSlot) {
-      if (isTutor && tcMod && typeof tcMod.mobileTopWidgetHTML === "function") {
+      if (IS_ADMIN_SITE) {
+        topBalSlot.hidden = true;
+        topBalSlot.innerHTML = "";
+      } else if (isTutor && tcMod && typeof tcMod.mobileTopWidgetHTML === "function") {
         topBalSlot.hidden = false;
         topBalSlot.innerHTML = tcMod.mobileTopWidgetHTML();
       } else if (isTutor) {
@@ -3423,17 +3525,17 @@
       tutorDock.hidden = true;
       tutorDock.innerHTML = "";
     }
-    const inAdminMore = ["admin-ai", "admin-finance", "admin-users", "admin-system"].includes(ui.view) || (ui.view === "cabinet" && (tcTab === "comm" || inTutorCalTab));
+    const inAdminMore = ["admin-ai", "admin-finance", "admin-system"].includes(ui.view) || (ui.view === "cabinet" && (tcTab === "comm" || inTutorCalTab));
     const inTutorMore = ui.view === "tutor-homework" || ui.view === "tutor-courses" || ui.view === "market" || (inTutorCalTab && tcSubView === "list");
     const showTutorMorePage = (isTutor || IS_ADMIN_SITE) && ui.mobileTabPage === 1;
     const mobileNav = IS_ADMIN_SITE
       ? (showTutorMorePage
         ? [
             ["mobile-more-back", "Назад", "back", false, 0],
-            ["admin-ai", "ИИ-аналит.", "spark", ui.view === "admin-ai", 0],
+            ["admin-ai", "ИИ-стат.", "spark", ui.view === "admin-ai", 0],
             ["admin-finance", "Выплаты", "wallet", ui.view === "admin-finance", admBadges.finance || 0],
-            ["tutor-comm", "Общение", "chat", ui.view === "cabinet" && tcTab === "comm", adminCommBadge],
-            ["tutor-calendar", "Календарь", "cal", inTutorCalTab && tcSubView !== "list", 0],
+            ["tutor-comm", "Чаты", "chat", ui.view === "cabinet" && tcTab === "comm", adminCommBadge],
+            ["tutor-calendar", "Календ.", "cal", inTutorCalTab && tcSubView !== "list", 0],
             ["admin-system", "Система", "sliders", ui.view === "admin-system", 0]
           ]
         : [
@@ -3964,7 +4066,6 @@
           ? "Код подтверждения (4 цифры) придёт в обычном SMS на этот номер — работает без мессенджеров."
           : "Код подтверждения (4 цифры) придёт в ваш WhatsApp (или по SMS, если WhatsApp недоступен) — без логина и пароля.")}</p>
       ${store.inviteRequired ? `<fieldset class="stu-notch-field"><legend><label for="auth-invite">Код приглашения</label></legend><input class="stu-notch-input" id="auth-invite" name="invite" type="text" autocomplete="off" maxlength="64" required data-d="auth.invite" value="${esc(draft("auth.invite", ""))}"></fieldset>` : ""}
-      ${hasLocalProgress() ? `<label class="auth-migrate-row"><input type="checkbox" class="check" id="auth-migrate" name="migrate" checked><span class="small">Перенести текущий прогресс из этого браузера в аккаунт</span></label>` : ""}
       ${a.error ? `<div class="notice">${esc(a.error)}</div>` : ""}
       <div class="auth-actions-row">
         <button class="btn" type="submit"${a.busy ? " disabled" : ""}>${a.busy ? "Отправляем…" : (ch === "sms" ? "Получить код по SMS" : (isTgBotOnly ? "Подтвердить номер в Telegram" : `Получить код в ${chName}`))}</button>
@@ -5434,7 +5535,7 @@
       ui.drafts["auth.phoneCountry"] = parsed.country.code;
       const inviteCode = val("invite", "auth.invite").trim();
       const migEl = form && form.elements ? form.elements.migrate : null;
-      const doMigrate = !!(migEl && migEl.checked);
+      const doMigrate = Boolean(hasLocalProgress() && (!migEl || migEl.checked));
       if (!parsed.valid) {
         a.error = `Введи корректный номер телефона (${parsed.country.name}) для получения кода в ${chName}.`;
         if (ui.authModal) renderModal();
@@ -6466,6 +6567,13 @@
   });
   document.addEventListener("focusin", (e) => {
     _pp().handlePhoneScopeFocus(e && e.target);
+    if (isTextInputEl(e && e.target)) {
+      clearKbBlurTimer();
+      setKbOpen(true);
+    }
+  });
+  document.addEventListener("focusout", (e) => {
+    if (isTextInputEl(e && e.target)) scheduleKbBlurSync();
   });
   document.addEventListener("input", (e) => {
     const el = e.target;

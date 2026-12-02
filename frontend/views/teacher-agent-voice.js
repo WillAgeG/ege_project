@@ -87,7 +87,9 @@
   }
 
   const TA_CHAT_INPUT_MIN_H = 44;
+  const TA_CHAT_INPUT_MIN_H_MOBILE = 24;
   const TA_CHAT_INPUT_MAX_H = 240;
+  const TA_CHAT_INPUT_MAX_H_MOBILE = 140;
 
   function syncChatInputHeight(el) {
     const ta = el || (typeof document !== "undefined" && typeof document.getElementById === "function"
@@ -102,9 +104,13 @@
       ta.style.overflowY = "hidden";
       return;
     }
+    const isMob = typeof window !== "undefined" && Number(window.innerWidth) > 0 && window.innerWidth <= 899;
+    const minH = isMob ? TA_CHAT_INPUT_MIN_H_MOBILE : TA_CHAT_INPUT_MIN_H;
     const maxH = (typeof window !== "undefined" && Number(window.innerHeight) > 0)
-      ? Math.min(TA_CHAT_INPUT_MAX_H, Math.max(140, Math.floor(window.innerHeight * 0.34)))
-      : TA_CHAT_INPUT_MAX_H;
+      ? (isMob
+        ? Math.min(TA_CHAT_INPUT_MAX_H_MOBILE, Math.max(96, Math.floor(window.innerHeight * 0.24)))
+        : Math.min(TA_CHAT_INPUT_MAX_H, Math.max(140, Math.floor(window.innerHeight * 0.34))))
+      : (isMob ? TA_CHAT_INPUT_MAX_H_MOBILE : TA_CHAT_INPUT_MAX_H);
     const prevScrollTop = Number(ta.scrollTop) || 0;
     ta.style.height = "0px";
     const rawH = Number(ta.scrollHeight) || 0;
@@ -113,7 +119,7 @@
       ta.style.overflowY = "hidden";
       return;
     }
-    const nextH = Math.max(TA_CHAT_INPUT_MIN_H, Math.min(rawH, maxH));
+    const nextH = Math.max(minH, Math.min(rawH, maxH));
     ta.style.height = `${nextH}px`;
     ta.style.overflowY = rawH > maxH ? "auto" : "hidden";
     if (rawH > maxH && prevScrollTop > 0) ta.scrollTop = prevScrollTop;

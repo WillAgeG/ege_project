@@ -9068,6 +9068,9 @@ body.is-comm-resizing .comm-chat-resizer {
     position: static;
     flex: none;
   }
+  body.is-kb-open .shell:has(#comm-chat-workspace, #tc-comm-groups, #tc-tg-shell) > .tabbar {
+    display: none;
+  }
   .main:has(#comm-chat-workspace, #tc-comm-groups, #tc-tg-shell) > .page > .head {
     padding: 10px 14px 8px;
     gap: 2px;
@@ -11402,4 +11405,29 @@ a.tc-gcal-pop-qbtn {
   background: var(--surface);
   border-color: var(--line);
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.28);
+}
+
+.mkt-empty-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+  width: 100%;
+  margin-top: 4px;
+}
+
+@media (max-width: 560px) {
+  .mkt-empty-actions {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+  .mkt-empty-actions .btn {
+    width: 100%;
+    min-height: 40px;
+    justify-content: center;
+    text-align: center;
+    white-space: normal;
+  }
 }

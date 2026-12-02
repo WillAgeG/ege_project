@@ -1956,7 +1956,7 @@
         ? `<div class="empty">
             <b>Всем подходящим преподавателям вы уже отправили предложение</b>
             <span>Следите за статусами откликов на «Главной» или расширьте параметры поиска.</span>
-            <div class="row" style="gap:8px;flex-wrap:wrap;justify-content:center">
+            <div class="mkt-empty-actions">
               <button type="button" class="btn sm" data-a="go" data-v="home">Открыть «Главную»</button>
               <button type="button" class="btn soft sm" data-a="mkt-reset">Сбросить фильтры</button>
             </div>
@@ -1970,7 +1970,7 @@
             ? `<div class="empty" id="mkt-prod-empty">
                 <b>Анкет преподавателей пока нет</b>
                 <span>Оставьте заявку «Ищу преподавателя» — мы подберём специалиста под ваш бюджет, или подайте анкету репетитора.</span>
-                <div class="row" style="gap:8px;flex-wrap:wrap;justify-content:center">
+                <div class="mkt-empty-actions">
                   <button type="button" class="btn sm" data-a="go-student-lead">Оставить заявку «Ищу преподавателя»</button>
                   <button type="button" class="btn soft sm" data-a="go" data-v="landing">Стать репетитором</button>
                 </div>
@@ -1983,7 +1983,7 @@
                   return `<div class="empty">
                     <b>По направлению «${esc(activeSubjObj.short)}» оркестратор ещё подбирает преподавателей</b>
                     <span>Оставьте заявку — система найдёт специалиста в базах и пришлёт вам отклики с вашей ценой.</span>
-                    <div class="row" style="gap:8px;flex-wrap:wrap;justify-content:center">
+                    <div class="mkt-empty-actions">
                       <button type="button" class="btn sm" data-a="mkt-lead-for-subj" data-v="${esc(activeSubjObj.id)}">Оставить заявку «Ищу преподавателя»</button>
                       <button type="button" class="btn soft sm" data-a="mkt-reset">Сбросить фильтры</button>
                     </div>

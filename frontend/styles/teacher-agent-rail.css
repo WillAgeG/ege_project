@@ -217,9 +217,6 @@ body.is-ta-rail-resizing {
 }
 
 @media (min-width: 960px) {
-  #ta-workspace .ta-mode-seg-mobile {
-    display: none !important;
-  }
   .ta-workspace-body.is-collapsed {
     grid-template-columns: 0px minmax(0, 1fr);
   }
@@ -2079,8 +2076,27 @@ body.is-ta-rail-resizing {
   .ta-rail-mode-head {
     display: none;
   }
-  .ta-mode-seg-inline {
-    display: none !important;
+  #ta-workspace .ta-session-bar-left {
+    gap: 6px;
+    min-width: 0;
+  }
+  #ta-workspace .ta-session-bar-left .ta-mode-seg-inline {
+    display: grid;
+    width: auto;
+    min-width: 0;
+    flex: none;
+    padding: 2px;
+    gap: 2px;
+    border-radius: 10px;
+  }
+  #ta-workspace .ta-session-bar-left .ta-mode-seg-inline button {
+    min-height: 24px;
+    height: 24px;
+    padding: 0 11px;
+    border-radius: 8px;
+    font-size: 12.5px;
+    line-height: 1;
+    white-space: nowrap;
   }
   .ta-workspace-body {
     grid-template-columns: minmax(0, 1fr);
@@ -2126,8 +2142,8 @@ body.is-ta-rail-resizing {
 
 @media (max-width: 899px) {
   #ta-workspace.ta-shell {
-    padding: 8px 12px 10px;
-    gap: 8px;
+    padding: 6px 10px 8px;
+    gap: 6px;
   }
   .ta-workspace-body {
     border: 0;
@@ -2140,13 +2156,23 @@ body.is-ta-rail-resizing {
   }
   .ta-open-chat > .ta-session-bar {
     height: auto;
-    min-height: 34px;
+    min-height: 32px;
     padding: 0 0 6px;
+    gap: 6px;
     border-bottom: 0;
   }
   .ta-rail-toggle-btn {
+    height: 30px;
+    border-radius: 9px;
     border-color: var(--line);
     background: var(--surface);
+  }
+  #ta-workspace .ta-session-bar-right .ta-res-toggle-btn,
+  #ta-workspace .ta-session-bar-right .ta-auto-toggle-btn {
+    height: 30px;
+    min-width: 30px;
+    justify-content: center;
+    border-radius: 9px;
   }
   .ta-open-chat > .ta-session-bar .ta-session-trigger {
     border-color: var(--line);
@@ -2161,11 +2187,30 @@ body.is-ta-rail-resizing {
   }
   #ta-workspace .ta-workspace-body .ta-ag-composer-wrap {
     max-width: none;
-    padding: 4px 0 0;
+    padding: 2px 0 0;
   }
   .ta-course-pill-row {
     max-width: none;
     padding: 2px 0 6px;
+  }
+  #ta-workspace .ta-ag-composer-shell {
+    padding: 3px;
+    border-radius: 20px;
+  }
+  #ta-workspace .ta-ag-composer-shell .ta-ag-composer,
+  :root[data-theme="dark"] #ta-workspace .ta-ag-composer-shell .ta-ag-composer {
+    border-radius: 17px;
+    box-shadow: none;
+  }
+  #ta-workspace .ta-ctx-bar {
+    padding: 2px 8px 4px;
+    min-height: 26px;
+    gap: 3px 6px;
+  }
+  #ta-workspace .ta-ctx-pill {
+    height: 24px;
+    padding: 0 6px;
+    font-size: 12px;
   }
 }
 
@@ -2246,5 +2291,24 @@ body.is-ta-rail-resizing {
 :root[data-theme="dark"] .ta-proj-empty-add:hover {
   background: var(--surface-2);
   color: var(--ink);
+}
+
+@media (max-width: 480px) {
+  #ta-workspace .ta-rail-toggle-btn {
+    width: 30px;
+    min-width: 30px;
+    padding: 0;
+    justify-content: center;
+  }
+  #ta-workspace .ta-rail-toggle-label {
+    display: none;
+  }
+}
+
+@media (max-width: 360px) {
+  #ta-workspace .ta-session-bar-left .ta-mode-seg-inline button {
+    padding: 0 8px;
+    font-size: 12px;
+  }
 }
 
