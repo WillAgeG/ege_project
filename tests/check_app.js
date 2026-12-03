@@ -18566,6 +18566,118 @@
         !taMainHtml.includes("javascript:alert(1)"),
         "expected non-http(s) source url to be rejected from external anchor href"
       );
+
+      // Pending PDF / DOCX cards render extraction status & summary badges inside .ta-ag-file-card
+      uxTaState.pendingFiles = [
+        {
+          id: "att-pdf-1",
+          name: "report.pdf",
+          kind: "file",
+          extracting: false,
+          extracted: true,
+          extractError: "",
+          metaSummary: "PDF · 4 стр.",
+          text: "Текст отчёта"
+        },
+        {
+          id: "att-docx-2",
+          name: "plan.docx",
+          kind: "file",
+          extracting: true,
+          extracted: false,
+          extractError: "",
+          metaSummary: "",
+          text: ""
+        }
+      ];
+      globalThis.EGE._ta.renderApp();
+      await flushMicrotasks(2);
+      const taDocHtml = envUxTa.elements.get("main").innerHTML;
+      assert(
+        taDocHtml.includes("ta-ag-file-card") &&
+        taDocHtml.includes("ta-ag-file-status") &&
+        taDocHtml.includes("PDF · 4 стр.") &&
+        taDocHtml.includes("Читаю…") &&
+        taDocHtml.includes("is-loading"),
+        "expected pending PDF and DOCX attachment cards to show extracted summary and loading status"
+      );
+      uxTaState.pendingFiles = [];
+      const railSrc = readFileText("frontend/views/teacher-agent-rail.js");
+      assert(
+        railSrc.includes('id="ta-proj-files-inp"') &&
+        railSrc.includes(".pdf,.docx,") &&
+        railSrc.includes(".xlsx"),
+        "expected project file picker #ta-proj-files-inp to accept PDF, DOCX, and XLSX documents"
+      );
+
+      // Проверка UI модалки «Память ИИ» (mem0ai · teacher-agent-memory.js)
+      const idxHtmlMem = readFileText("frontend/index.html");
+      assert(
+        idxHtmlMem.includes("styles/teacher-agent-memory.css") &&
+        idxHtmlMem.includes("views/teacher-agent-memory.js"),
+        "expected teacher-agent-memory CSS and JS included in frontend/index.html"
+      );
+      const taMemApi = globalThis.EGE._ta;
+      assert(
+        typeof taMemApi.renderMemoryTriggerBtnHTML === "function" &&
+        typeof taMemApi.renderMemoryModalHTML === "function" &&
+        typeof taMemApi.registerMemoryActions === "function",
+        "expected teacher-agent-memory helpers registered on EGE._ta"
+      );
+      uxTaState.memoryLoaded = true;
+      uxTaState.memoryEnabled = true;
+      uxTaState.memoryCustomInstructions = "Отвечай кратко и структурно.";
+      uxTaState.memoryInstructionsDraft = "Отвечай кратко и структурно.";
+      uxTaState.memoryItems = [
+        { id: "m-1", memory: "Преподаёт физику в 11 классе", createdAt: "2026-12-03T10:00:00Z", updatedAt: "2026-12-03T10:00:00Z" }
+      ];
+      uxTaState.memoryCount = 1;
+      uxTaState.memoryModalOpen = true;
+      taMemApi.renderApp();
+      await flushMicrotasks(2);
+      const memOpenHtml = envUxTa.elements.get("main").innerHTML;
+      assert(
+        memOpenHtml.includes('id="ta-memory-toggle"') &&
+        memOpenHtml.includes('id="ta-memory-modal"') &&
+        memOpenHtml.includes("Память ИИ") &&
+        memOpenHtml.includes('id="ta-mem-enabled-switch"') &&
+        memOpenHtml.includes("Персональные инструкции") &&
+        memOpenHtml.includes("Преподаёт физику в 11 классе"),
+        "expected Memory modal and trigger button to render toggle, custom instructions, and saved mem0 facts"
+      );
+      envUxTa.emitDoc("keydown", { key: "Escape", preventDefault() {} });
+      await flushMicrotasks(2);
+      assert(uxTaState.memoryModalOpen === false, "expected Escape to close Memory modal");
+
+      // Проверка рендера сгенерированного графика PNG (vl-convert render_chart) внутри ответа чата
+      uxTaState.chatMessages.push({
+        id: "msg-chart-test",
+        role: "assistant",
+        content: "Построил график динамики баллов.",
+        uiBlocks: [
+          {
+            type: "generated_file",
+            data: {
+              id: "chart-abc12345",
+              title: "Динамика баллов",
+              filename: "dinamika_ballov.png",
+              ext: "png",
+              sizeBytes: 48200,
+              downloadUrl: "/api/teacher-agent/files/chart-abc12345/download"
+            }
+          }
+        ]
+      });
+      taMemApi.renderApp();
+      await flushMicrotasks(2);
+      const chartMsgHtml = envUxTa.elements.get("main").innerHTML;
+      assert(
+        chartMsgHtml.includes('class="ta-gen-media-link"') &&
+        chartMsgHtml.includes('class="ta-gen-media-img"') &&
+        chartMsgHtml.includes("/api/teacher-agent/files/chart-abc12345/download") &&
+        chartMsgHtml.includes("inline=1"),
+        "expected rendered PNG chart generated_file block to render clickable inline image link"
+      );
     }
 
     out("APP_SMOKE_TESTS_OK");

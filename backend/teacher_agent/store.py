@@ -22,6 +22,7 @@ from .store_artifacts import _StoreArtifactsMixin
 from .store_automations import _StoreAutomationsMixin
 from .store_courses import _StoreCoursesMixin
 from .store_homework_usage import _StoreHomeworkUsageMixin
+from .store_memory import _StoreMemoryMixin
 from .store_notifications import _StoreNotificationsMixin
 from .store_publishing import _StorePublishingMixin
 from .store_sessions import _StoreSessionsMixin
@@ -46,6 +47,7 @@ class TeacherAgentStore(
     _StoreArtifactsMixin,
     _StoreSessionsMixin,
     _StoreHomeworkUsageMixin,
+    _StoreMemoryMixin,
     _StoreNotificationsMixin,
     _StoreAutomationsMixin,
 ):
@@ -742,6 +744,29 @@ class TeacherAgentStore(
                 updated_at TEXT NOT NULL
             )
             """,
+            """
+            CREATE TABLE IF NOT EXISTS ta_mem0_vectors (
+                id TEXT PRIMARY KEY,
+                collection_name TEXT NOT NULL DEFAULT 'ta_memories',
+                user_id TEXT NOT NULL DEFAULT '',
+                agent_id TEXT NOT NULL DEFAULT '',
+                run_id TEXT NOT NULL DEFAULT '',
+                memory_text TEXT NOT NULL DEFAULT '',
+                embedding DOUBLE PRECISION[],
+                payload_json TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS ta_user_memory_settings (
+                owner_id TEXT PRIMARY KEY,
+                memory_enabled INTEGER NOT NULL DEFAULT 1,
+                custom_instructions TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_ta_mem0_vectors_user ON ta_mem0_vectors(collection_name, user_id, updated_at DESC)",
             "CREATE INDEX IF NOT EXISTS idx_ta_sched_tasks_owner ON ta_scheduled_tasks(owner_id, active DESC, updated_at DESC)",
             "CREATE INDEX IF NOT EXISTS idx_ta_sched_tasks_due ON ta_scheduled_tasks(active, next_run_at)",
             "CREATE INDEX IF NOT EXISTS idx_ta_bg_jobs_owner ON ta_background_jobs(owner_id, status, created_at DESC)",

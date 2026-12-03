@@ -34,6 +34,11 @@ from ..teacher_agent import (
     send_announcement_to_group_chat,
 )
 from ..teacher_agent.activity_trace import TurnActivityCollector
+from ..teacher_agent.doc_extract import (
+    MAX_DOCUMENT_UPLOAD_BYTES,
+    extract_document_bytes,
+    is_binary_document_filename,
+)
 from ..teacher_agent.remote_sources import (
     RemoteSourceError,
     gdrive_import_source,
@@ -551,6 +556,56 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
                 pass
         return _sanitize_public_turn_result(res)
 
+    async def _read_uploaded_attachment_text(file: UploadFile) -> str:
+        fname = file.filename or "submission.sql"
+        if is_binary_document_filename(fname):
+            raw_bytes = await file.read(MAX_DOCUMENT_UPLOAD_BYTES + 1)
+            if len(raw_bytes) > MAX_DOCUMENT_UPLOAD_BYTES:
+                raise HTTPException(status_code=413, detail="Файл слишком большой (максимум 20 МБ).")
+            res = await asyncio.to_thread(
+                extract_document_bytes,
+                raw_bytes,
+                fname,
+                content_type=file.content_type,
+            )
+            if not res.get("ok"):
+                raise HTTPException(
+                    status_code=422,
+                    detail=str(res.get("error") or "Не удалось извлечь текст из документа."),
+                )
+            return str(res.get("text") or "")
+        raw_bytes = await file.read(262_145)
+        if len(raw_bytes) > 262_144:
+            raise HTTPException(status_code=413, detail="Файл слишком большой (максимум 256 КБ).")
+        try:
+            return raw_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            return raw_bytes.decode("cp1251", errors="replace")
+
+    @router.post("/attachments/extract")
+    async def extract_attachment_document(
+        request: Request,
+        file: UploadFile = File(...),
+    ) -> dict[str, Any]:
+        owner_id, _, _ = _resolve_context(request, settings)
+        _check_ta_rate_limit(request, owner_id, bucket="chat")
+        raw_bytes = await file.read(MAX_DOCUMENT_UPLOAD_BYTES + 1)
+        if len(raw_bytes) > MAX_DOCUMENT_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="Файл слишком большой (максимум 20 МБ).")
+        fname = file.filename or "document"
+        res = await asyncio.to_thread(
+            extract_document_bytes,
+            raw_bytes,
+            fname,
+            content_type=file.content_type,
+        )
+        if not res.get("ok"):
+            raise HTTPException(
+                status_code=422,
+                detail=str(res.get("error") or "Не удалось извлечь текст из документа."),
+            )
+        return res
+
     @router.post("/chat/upload")
     async def agent_chat_upload(
         request: Request,
@@ -567,13 +622,7 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
         eff_upload_model, _, _ = _resolve_and_assert_turn_model(
             request, store, cfg, owner_id, None
         )
-        raw_bytes = await file.read(262_145)
-        if len(raw_bytes) > 262_144:
-            raise HTTPException(status_code=413, detail="Файл слишком большой (максимум 256 КБ).")
-        try:
-            text = raw_bytes.decode("utf-8")
-        except UnicodeDecodeError:
-            text = raw_bytes.decode("cp1251", errors="replace")
+        text = await _read_uploaded_attachment_text(file)
 
         release_slot = _acquire_ta_inflight(request, owner_id, bucket="chat")
         try:
@@ -1375,13 +1424,7 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
             eff_model, fallback_from, _ = _resolve_and_assert_turn_model(
                 request, store, cfg, owner_id, model
             )
-            raw_bytes = await file.read(262_145)
-            if len(raw_bytes) > 262_144:
-                raise HTTPException(status_code=413, detail="Файл слишком большой (максимум 256 КБ).")
-            try:
-                text = raw_bytes.decode("utf-8")
-            except UnicodeDecodeError:
-                text = raw_bytes.decode("cp1251", errors="replace")
+            text = await _read_uploaded_attachment_text(file)
 
             fname = file.filename or "submission.sql"
             try:

@@ -34,6 +34,7 @@ VEKTOR_MCP_TOOL_NAMES = frozenset({
     "prepare_publish_preview",
     "export_presentation",
     "export_pdf",
+    "render_chart",
     "review_submission",
     "gdrive_list_files",
     "gdrive_read_file",
@@ -570,6 +571,19 @@ def build_mcp_tool_step(
         if status == "done" and page_cnt:
             step["summary"] = f"{page_cnt} стр."
         step["label"] = "Собираю PDF…"
+    elif clean_name == "render_chart":
+        step["kind"] = "write"
+        step["title"] = "График"
+        ch = res.get("chart") if isinstance(res.get("chart"), dict) else None
+        ch_title = str((ch or {}).get("title") or a.get("title") or "график").strip()
+        ch_fname = str((ch or {}).get("filename") or a.get("filename") or "").strip()
+        ch_ext = str((ch or {}).get("ext") or a.get("format") or "png").strip().lower()
+        step["file"] = _rel_display_path(ch_fname) if ch_fname else ""
+        step["ext"] = ch_ext if ch_ext in {"png", "svg"} else "png"
+        step["target"] = ch_title[:90]
+        if status == "done" and res.get("ok"):
+            step["summary"] = step["ext"].upper()
+        step["label"] = "Строю график…"
     elif clean_name in {"create_scheduled_task", "list_scheduled_tasks", "update_scheduled_task"}:
         sched = res.get("schedule") if isinstance(res.get("schedule"), dict) else {}
         step["kind"] = "mcp" if clean_name == "list_scheduled_tasks" else "write"

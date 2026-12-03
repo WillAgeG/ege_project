@@ -1225,7 +1225,7 @@
               } else if (viewUrl && isAudio) {
                 mediaHTML = `<audio class="ta-gen-media-audio" controls preload="metadata" src="${esc(viewUrl)}"></audio>`;
               } else if (viewUrl && isImage) {
-                mediaHTML = `<img class="ta-gen-media-img" src="${esc(viewUrl)}" alt="${esc(fname)}">`;
+                mediaHTML = `<a class="ta-gen-media-link" href="${esc(viewUrl)}" target="_blank" rel="noopener" title="Открыть изображение в полном размере"><img class="ta-gen-media-img" loading="lazy" src="${esc(viewUrl)}" alt="${esc(fname)}"></a>`;
               }
               const officeMeta = isOfficePreview ? _extractDocPreviewMeta("file", gf, rawUrl) : null;
               const officePreviewHTML = officeMeta
@@ -1767,9 +1767,18 @@
             </div>`;
           }
           const fm = fileAttachBadgeMeta(att.name);
-          return `<div class="ta-ag-file-card" title="${esc(att.name)}">
+          const statusTxt = att.extracting
+            ? "Читаю…"
+            : (att.extractError ? "Ошибка" : (att.metaSummary || ""));
+          const statusCls = att.extracting
+            ? " is-loading"
+            : (att.extractError ? " is-error" : "");
+          return `<div class="ta-ag-file-card${att.extractError ? " is-error" : ""}" title="${esc(att.extractError ? `${att.name}: ${att.extractError}` : att.name)}">
             <span class="ta-ag-file-ext ${fm.cls}" aria-hidden="true">${esc(fm.extLabel)}</span>
-            <span class="ta-ag-file-name">${esc(fm.baseName)}</span>
+            <span class="ta-ag-file-meta">
+              <span class="ta-ag-file-name">${esc(fm.baseName)}</span>
+              ${statusTxt ? `<span class="ta-ag-file-status${statusCls}">${esc(statusTxt)}</span>` : ""}
+            </span>
             <button type="button" class="ta-ag-thumb-x" data-a="ta-clear-file" data-idx="${idx}" aria-label="Убрать файл">${thumbCloseSvg}</button>
           </div>`;
         }).join("")}</div>`
@@ -2010,6 +2019,7 @@
         ${inlineModeSegHTML}`}
       </div>
       <div class="ta-session-bar-right">
+        ${typeof TA.renderMemoryTriggerBtnHTML === "function" ? TA.renderMemoryTriggerBtnHTML() : ""}
         ${typeof TA.renderFilesTriggerBtnHTML === "function" ? TA.renderFilesTriggerBtnHTML() : ""}
         ${isWorkMode && typeof TA.renderResTriggerBtnHTML === "function" ? TA.renderResTriggerBtnHTML() : ""}
         ${isWorkMode && typeof TA.renderAutoTriggerBtnHTML === "function" ? TA.renderAutoTriggerBtnHTML() : ""}
@@ -2262,6 +2272,7 @@
       ${isWorkMode && typeof TA.renderAutoModalHTML === "function" ? TA.renderAutoModalHTML() : ""}
       ${isWorkMode && typeof TA.renderResModalHTML === "function" ? TA.renderResModalHTML() : ""}
       ${typeof TA.renderFilesModalHTML === "function" ? TA.renderFilesModalHTML() : ""}
+      ${typeof TA.renderMemoryModalHTML === "function" ? TA.renderMemoryModalHTML() : ""}
       ${renderDocLightboxHTML()}
     </section>`;
   }
@@ -2847,6 +2858,14 @@
     if (readyWaiters.length) {
       await Promise.all(readyWaiters.map((p) => p.catch(() => null)));
     }
+    const imgFilesEarly = pendingList.filter((a) => a && a.kind === "image");
+    const docFilesEarly = pendingList.filter((a) => a && a.kind !== "image" && !a.extractError);
+    if (!clean && !imgFilesEarly.length && !docFilesEarly.length && pendingList.some((a) => a && a.extractError)) {
+      const firstErr = pendingList.find((a) => a && a.extractError);
+      notify(`${firstErr.name}: ${firstErr.extractError}`);
+      renderApp();
+      return;
+    }
     const hasExplicitTarget = Boolean(extra && extra._targetMode);
     const turnMode = (extra && extra._targetMode)
       ? (extra._targetMode === "work" ? "work" : "chat")
@@ -2874,7 +2893,11 @@
     }
     const shown = clean || (pendingList[0].kind === "image"
       ? `Фото: ${pendingList.map((a) => a.name).join(", ")}`
-      : `Проверь работу ${pendingList[0].name}`);
+      : (docFilesEarly.length === 1 && /\.sql$/i.test(String(docFilesEarly[0].name || ""))
+        ? `Проверь работу ${docFilesEarly[0].name}`
+        : (docFilesEarly.length > 1
+          ? `Проанализируй документы: ${docFilesEarly.map((a) => a.name).join(", ")}`
+          : `Проанализируй документ ${(docFilesEarly[0] || pendingList[0]).name}`)));
     const viewingTurnTarget = (
       activeSessionMode() === turnMode &&
       (sid === "new" ? !curModeSid : curModeSid === sid)
@@ -2908,12 +2931,26 @@
     }
     const md = activeModelDisplay();
     const modelLabel = `${md.name}${md.sub ? " · " + md.sub : ""}`;
-    const textFile = pendingList.find((a) => a.kind !== "image")
-      || ((extra && extra.useLastAttachment && state.lastSentAttachment)
-        ? { name: state.lastSentAttachment.name, kind: "file", text: state.lastSentAttachment.text }
-        : null);
+    let textFile = null;
+    if (docFilesEarly.length === 1) {
+      textFile = docFilesEarly[0];
+    } else if (docFilesEarly.length > 1) {
+      const combinedText = docFilesEarly
+        .map((f) => `=== Документ: ${f.name} ===\n${String(f.text || "").trim()}`)
+        .join("\n\n")
+        .slice(0, 190000);
+      textFile = {
+        name: docFilesEarly.map((f) => f.name).join(", ").slice(0, 250),
+        kind: "file",
+        text: combinedText,
+        extracted: true,
+        rawFile: null
+      };
+    } else if (extra && extra.useLastAttachment && state.lastSentAttachment) {
+      textFile = { name: state.lastSentAttachment.name, kind: "file", text: state.lastSentAttachment.text };
+    }
     if (textFile && textFile.text) {
-      state.lastSentAttachment = { name: textFile.name || "submission.sql", text: textFile.text };
+      state.lastSentAttachment = { name: textFile.name || "document.txt", text: textFile.text };
     } else if (!(extra && extra.skipUserBubble)) {
       state.lastSentAttachment = null;
     }
@@ -3121,8 +3158,17 @@
     const modelsCat = typeof getAvailableModels === "function" ? getAvailableModels() : AI_MODELS;
     const curModelObj = modelsCat.find((m) => m && m.id === state.selectedModel) || null;
     const wireEffort = curModelObj && curModelObj.hasThinking ? effortToWire(getModelEffort(curModelObj)) : "";
+    const useLegacyWorkUpload = Boolean(
+      isWork &&
+      textFile &&
+      textFile.rawFile &&
+      !textFile.extracted &&
+      !textFile.text &&
+      !attachmentImages.length &&
+      typeof FormData !== "undefined"
+    );
     const canStreamTurn = Boolean(
-      !(isWork && textFile && textFile.rawFile && !attachmentImages.length && typeof FormData !== "undefined") &&
+      !useLegacyWorkUpload &&
       typeof fetch === "function" &&
       typeof TextDecoder !== "undefined" &&
       typeof ReadableStream !== "undefined"
@@ -3323,7 +3369,7 @@
         if (isViewingTurn(turn)) patchStreamBubbleDom(false, false);
       };
       if (isWork) {
-        if (textFile && textFile.rawFile && !attachmentImages.length && typeof FormData !== "undefined") {
+        if (useLegacyWorkUpload) {
           const fd = new FormData();
           fd.append("message", shown);
           if (state.selectedCourse) fd.append("selected_course", state.selectedCourse);
@@ -4092,6 +4138,7 @@
     if (typeof TA.handleAutoInput === "function" && TA.handleAutoInput(key, val, id, ds)) return;
     if (typeof TA.handleResInput === "function" && TA.handleResInput(key, val, id, ds)) return;
     if (typeof TA.handleFilesInput === "function" && TA.handleFilesInput(key, val, id, ds)) return;
+    if (typeof TA.handleMemoryInput === "function" && TA.handleMemoryInput(key, val, id, ds)) return;
     if (TA.handleCourseBuilderInput(key, val, id, ds)) return;
     if (key === "nlCourse") state.newLesson.courseId = val;
     else if (key === "nlGroup") state.newLesson.groupName = val;
@@ -4162,6 +4209,23 @@
     });
   }
 
+  function isExtractableDocFile(fname) {
+    return /\.(pdf|docx?|xlsx?|xlsm|pptx?|odt|ods|odp|rtf|epub|html?|xml|eml)$/i.test(String(fname || ""));
+  }
+
+  function isUnsupportedBinaryFile(fname) {
+    return /\.(exe|dmg|pkg|msi|dll|so|dylib|bin|iso|zip|rar|7z|tar|gz|bz2|xz|mp4|mov|avi|mkv|webm|mp3|wav|ogg|flac|m4a)$/i.test(String(fname || ""));
+  }
+
+  async function extractDocumentOnServer(file) {
+    if (typeof FormData === "undefined" || typeof fetch !== "function") {
+      throw new Error("Загрузка документов недоступна в этой среде.");
+    }
+    const fd = new FormData();
+    fd.append("file", file, String((file && file.name) || "document"));
+    return apiCall("/api/teacher-agent/attachments/extract", { method: "POST", body: fd });
+  }
+
   function onFilesChange(fileList) {
     const arr = Array.from(fileList || []).filter(Boolean);
     if (!arr.length) return;
@@ -4170,20 +4234,45 @@
       const fname = String(file.name || "");
       const ftype = String(file.type || "");
       const isImg = ftype.indexOf("image/") === 0 || /\.(png|jpe?g|webp|gif|heic)$/i.test(fname);
-      const isBinaryDoc = !isImg && /\.(pdf|docx?|pptx?|xlsx?|zip|rar|7z|mp3|mp4|wav|ogg|webm|exe|dmg)$/i.test(fname);
+      if (!isImg && isUnsupportedBinaryFile(fname)) {
+        notify(`Формат файла «${fname}» пока не поддерживается для анализа.`);
+        return;
+      }
+      const isDoc = !isImg && isExtractableDocFile(fname);
       const item = {
         id: `att-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
-        name: fname || (isImg ? "photo.png" : "submission.sql"),
+        name: fname || (isImg ? "photo.png" : "document.txt"),
         kind: isImg ? "image" : "file",
         mimeType: ftype,
         dataUrl: "",
         rawFile: file,
         text: "",
+        extracting: isDoc,
+        extracted: false,
+        extractError: "",
+        metaSummary: "",
         _readyPromise: null
       };
       state.pendingFiles.push(item);
       if (!isImg) state.pendingFile = item;
-      if (typeof FileReader !== "undefined" && !isBinaryDoc) {
+      if (isDoc) {
+        item._readyPromise = extractDocumentOnServer(file).then((res) => {
+          item.text = String((res && res.text) || "");
+          item.extracted = true;
+          item.extracting = false;
+          item.extractError = "";
+          item.metaSummary = String((res && res.summary) || "");
+          renderApp();
+          return item.text;
+        }).catch((err) => {
+          item.extracting = false;
+          item.extracted = false;
+          item.extractError = String((err && err.message) || "Не удалось прочитать файл");
+          notify(`${item.name}: ${item.extractError}`);
+          renderApp();
+          return null;
+        });
+      } else if (typeof FileReader !== "undefined") {
         item._readyPromise = new Promise((resolve) => {
           try {
             const reader = new FileReader();
@@ -4229,10 +4318,27 @@
     arr.slice(0, 15).forEach((file) => {
       if (pf.files.length >= 15) return;
       const cleanName = String(file.name || "notes.txt").replace(/.*[\\/]/, "").trim().slice(0, 120) || "notes.txt";
+      if (isUnsupportedBinaryFile(cleanName)) {
+        notify(`Формат файла «${cleanName}» пока не поддерживается для проекта.`);
+        return;
+      }
       if (pf.files.some((f) => f && f.name === cleanName)) return;
-      const item = { name: cleanName, size: Number(file.size || 0), content: "", existing: false };
+      const isDoc = isExtractableDocFile(cleanName);
+      const item = { name: cleanName, size: Number(file.size || 0), content: "", existing: false, extracting: isDoc };
       pf.files.push(item);
-      if (typeof FileReader !== "undefined") {
+      if (isDoc) {
+        extractDocumentOnServer(file).then((res) => {
+          item.content = String((res && res.text) || "").slice(0, 65536);
+          item.size = item.content.length;
+          item.extracting = false;
+          renderApp();
+        }).catch((err) => {
+          const idxRemove = pf.files.indexOf(item);
+          if (idxRemove >= 0) pf.files.splice(idxRemove, 1);
+          notify(`${cleanName}: ${String((err && err.message) || "Не удалось извлечь текст")}`);
+          renderApp();
+        });
+      } else if (typeof FileReader !== "undefined") {
         try {
           const reader = new FileReader();
           reader.onload = () => {
@@ -4274,6 +4380,15 @@
       if (typeof TA.closeFilesModal === "function") TA.closeFilesModal();
       else {
         state.filesModalOpen = false;
+        renderApp();
+      }
+      return true;
+    }
+    if (state.memoryModalOpen && e.key === "Escape") {
+      if (typeof e.preventDefault === "function") e.preventDefault();
+      if (typeof TA.closeMemoryModal === "function") TA.closeMemoryModal();
+      else {
+        state.memoryModalOpen = false;
         renderApp();
       }
       return true;
@@ -4450,6 +4565,7 @@
     if (typeof TA.registerAutoActions === "function") TA.registerAutoActions(ACTIONS, null);
     if (typeof TA.registerResActions === "function") TA.registerResActions(ACTIONS);
     if (typeof TA.registerFilesActions === "function") TA.registerFilesActions(ACTIONS);
+    if (typeof TA.registerMemoryActions === "function") TA.registerMemoryActions(ACTIONS);
   }
 
   function registerForms(FORMS) {

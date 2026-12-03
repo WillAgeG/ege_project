@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from .. import fast_json as json
 from ..config import load_google_oauth_config
 
+from .chart_render import render_vegalite_chart
 from .config import TeacherAgentConfig
 from .course_advisor import (
     build_announcement_proposal,
@@ -2006,6 +2007,120 @@ class TeacherAgentTools:
 
         return self._traced(owner_id=owner_id, tool_name="export_pdf", request_id=request_id, trace_id=trace_id, fn=_run)
 
+    def render_chart(
+        self,
+        *,
+        owner_id: str,
+        title: str = "График",
+        spec: dict[str, Any] | None = None,
+        chart_type: str | None = None,
+        data: list[dict[str, Any]] | None = None,
+        x_field: str | None = None,
+        y_field: str | None = None,
+        series_field: str | None = None,
+        x_title: str | None = None,
+        y_title: str | None = None,
+        fmt: str = "png",
+        width: int | None = None,
+        height: int | None = None,
+        filename: str | None = None,
+        session_id: str | None = None,
+        request_id: str = "local",
+        trace_id: str = "local",
+    ) -> dict[str, Any]:
+        def _run() -> tuple[dict[str, Any], str, list[str]]:
+            try:
+                rendered = render_vegalite_chart(
+                    title=title,
+                    spec=spec,
+                    chart_type=chart_type,
+                    data=data,
+                    x_field=x_field,
+                    y_field=y_field,
+                    series_field=series_field,
+                    x_title=x_title,
+                    y_title=y_title,
+                    fmt=fmt,
+                    width=width,
+                    height=height,
+                    filename=filename,
+                )
+            except (ValueError, RuntimeError) as exc:
+                return ({"ok": False, "error": str(exc)}, "error", [])
+
+            file_id = f"chart-{uuid.uuid4().hex[:8]}"
+            out_fname = str(rendered["filename"])
+            out_ext = str(rendered["ext"])
+            out_mime = str(rendered["mimeType"])
+            out_bytes = bytes(rendered["bytes"])
+            clean_title = str(rendered["title"])
+
+            gen_dir = self.config.data_dir / "generated_files"
+            gen_dir.mkdir(parents=True, exist_ok=True)
+            fpath = gen_dir / f"{file_id}-{out_fname}"
+            fpath.write_bytes(out_bytes)
+
+            stored_meta: dict[str, Any] = {
+                "filePath": str(fpath),
+                "s3Bucket": "",
+                "s3Key": "",
+                "storageDriver": "local",
+                "sizeBytes": len(out_bytes),
+            }
+            if self.artifact_storage is not None:
+                stored_meta = self.artifact_storage.store_file_sync(
+                    owner_id=owner_id,
+                    kind="files",
+                    item_id=file_id,
+                    filename=out_fname,
+                    local_path=fpath,
+                    content_type=out_mime,
+                )
+
+            retention_days = int(getattr(self.config, "artifacts_retention_days", 30) or 30)
+            saved = self.store.save_generated_file(
+                file_id=file_id,
+                owner_id=owner_id,
+                session_id=session_id,
+                title=clean_title,
+                filename=out_fname,
+                ext=out_ext,
+                mime_type=out_mime,
+                file_path=stored_meta["filePath"],
+                size_bytes=int(stored_meta.get("sizeBytes") or len(out_bytes)),
+                s3_bucket=str(stored_meta.get("s3Bucket") or ""),
+                s3_key=str(stored_meta.get("s3Key") or ""),
+                storage_driver=str(stored_meta.get("storageDriver") or "local"),
+                retention_days=retention_days,
+            )
+            public_file = {
+                k: v for k, v in saved.items()
+                if k not in {"filePath", "s3Bucket", "s3Key"}
+            }
+            public_file["engine"] = "vl-convert-rust"
+            chart_meta = {
+                "id": saved["id"],
+                "title": clean_title,
+                "filename": out_fname,
+                "ext": out_ext,
+                "width": int(rendered.get("width") or 680),
+                "height": int(rendered.get("height") or 380),
+                "sizeBytes": int(public_file.get("sizeBytes") or len(out_bytes)),
+                "downloadUrl": public_file["downloadUrl"],
+                "engine": "vl-convert-rust",
+            }
+            return (
+                {
+                    "ok": True,
+                    "generatedFiles": [public_file],
+                    "chart": chart_meta,
+                },
+                "ok",
+                [f"chart:{saved['id']}"],
+            )
+
+        return self._traced(owner_id=owner_id, tool_name="render_chart", request_id=request_id, trace_id=trace_id, fn=_run)
+
     def review_submission(
         self,
         *,
@@ -2382,6 +2497,28 @@ class TeacherAgentTools:
                 module_id=args.get("module_id"),
                 scope_type=args.get("scope_type"),
                 include_answers=bool(args.get("include_answers")),
+                request_id=request_id,
+                trace_id=trace_id,
+            )
+        if name == "render_chart":
+            raw_w = args.get("width")
+            raw_h = args.get("height")
+            return self.render_chart(
+                owner_id=owner_id,
+                title=str(args.get("title") or "График"),
+                spec=args.get("spec") if isinstance(args.get("spec"), dict) else None,
+                chart_type=str(args.get("chart_type") or "") or None,
+                data=args.get("data") if isinstance(args.get("data"), list) else None,
+                x_field=str(args.get("x_field") or "") or None,
+                y_field=str(args.get("y_field") or "") or None,
+                series_field=str(args.get("series_field") or "") or None,
+                x_title=str(args.get("x_title") or "") or None,
+                y_title=str(args.get("y_title") or "") or None,
+                fmt=str(args.get("format") or args.get("fmt") or "png"),
+                width=int(raw_w) if isinstance(raw_w, (int, float)) else None,
+                height=int(raw_h) if isinstance(raw_h, (int, float)) else None,
+                filename=str(args.get("filename") or "") or None,
+                session_id=str(args.get("_session_id") or "") or None,
                 request_id=request_id,
                 trace_id=trace_id,
             )

@@ -18,4 +18,7 @@ sqloxide>=0.60,<1
 opendal>=0.47,<1
 primp>=2.0,<3
 ddgs>=9.0,<10
+kreuzberg>=4.10,<5
+mem0ai>=2.2,<3
+vl-convert-python>=1.9,<2
 deepseek-harness-sdk==0.2.2rc2

@@ -115,7 +115,7 @@ class ChatRequest(BaseModel):
     history: list[dict[str, Any]] = Field(default_factory=list)
     activeDraftId: str | None = None
     selectedCourse: str | None = None
-    attachmentText: str | None = Field(default=None, max_length=25000)
+    attachmentText: str | None = Field(default=None, max_length=200000)
     attachmentFilename: str | None = Field(default=None, max_length=255)
     attachmentImages: list[dict[str, Any]] = Field(default_factory=list)
     forceLocal: bool = False
@@ -236,7 +236,7 @@ class SessionMessageRequest(BaseModel):
     reasoningEffort: str | None = Field(default=None, max_length=24)
     selectedCourse: str | None = None
     activeDraftId: str | None = None
-    attachmentText: str | None = Field(default=None, max_length=25000)
+    attachmentText: str | None = Field(default=None, max_length=200000)
     attachmentFilename: str | None = Field(default=None, max_length=255)
     attachmentImages: list[dict[str, Any]] = Field(default_factory=list)
     forceLocal: bool = False
@@ -847,6 +847,11 @@ def _build_state_payload(
         ],
         "artifactsCount": store.count_user_artifacts(owner_id)["all"] if hasattr(store, "count_user_artifacts") else 0,
         "artifactsRetentionDays": int(getattr(cfg, "artifacts_retention_days", 30) or 30),
+        "memorySummary": (
+            store.get_user_memory_summary(owner_id)
+            if hasattr(store, "get_user_memory_summary")
+            else {"enabled": True, "count": 0, "hasInstructions": False}
+        ),
         "groupMessages": store.list_group_messages(owner_id=owner_id),
         "traces": store.list_traces(limit=50, owner_id=owner_id),
         "pendingHomeworkCount": store.count_pending_hw_submissions(owner_id),

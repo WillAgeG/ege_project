@@ -1214,13 +1214,28 @@ body:has(#ta-workspace) .mini-chat-dock {
   width: 100%;
 }
 
+.ta-gen-media-link {
+  display: inline-block;
+  max-width: 100%;
+  line-height: 0;
+  border-radius: 14px;
+}
+
 .ta-gen-media-img {
   max-width: 100%;
-  max-height: 340px;
+  max-height: 440px;
   border-radius: 14px;
+  background: #ffffff;
   border: 1px solid color-mix(in srgb, var(--line) 88%, transparent);
-  box-shadow: 0 2px 10px rgba(15, 23, 42, .06);
+  box-shadow: 0 2px 12px rgba(15, 23, 42, .08);
   object-fit: contain;
+  cursor: zoom-in;
+  transition: transform .16s ease, box-shadow .16s ease;
+}
+
+.ta-gen-media-link:hover .ta-gen-media-img {
+  transform: translateY(-1px);
+  box-shadow: 0 6px 20px rgba(15, 23, 42, .14);
 }
 
 .ta-chat-form {
@@ -1649,6 +1664,17 @@ body:has(#ta-workspace) .mini-chat-dock {
 .ta-ag-file-ext.is-media { background: #9333ea; }
 .ta-ag-file-ext.is-plain { background: #4b5563; }
 
+.ta-ag-file-card.is-error {
+  border-color: color-mix(in srgb, #dc2626 55%, var(--line));
+}
+
+.ta-ag-file-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 1px;
+}
+
 .ta-ag-file-name {
   min-width: 0;
   font-size: 13px;
@@ -1658,6 +1684,25 @@ body:has(#ta-workspace) .mini-chat-dock {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.ta-ag-file-status {
+  min-width: 0;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.2;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ta-ag-file-status.is-loading {
+  color: var(--brand, #2563eb);
+}
+
+.ta-ag-file-status.is-error {
+  color: #dc2626;
 }
 
 .ta-ag-thumb-x {

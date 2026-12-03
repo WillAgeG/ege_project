@@ -27,6 +27,7 @@ from .course_advisor import (
     is_publish_assignment_query,
     select_mcp_tool_for_query,
 )
+from .doc_extract import is_homework_review_attachment
 from .dsh_worker import normalize_reasoning_effort
 from .semantic_router import RouteDecision, VectorSemanticRouter
 from .temporal import format_date_ru, resolve_temporal_expressions
@@ -590,8 +591,14 @@ def _needs_auto_grounding(
     session_memory: dict[str, Any] | None = None,
     route: RouteDecision | None = None,
     has_images: bool = False,
+    attachment_filename: str | None = None,
 ) -> bool:
     low = (message or "").lower()
+    is_hw_att = bool(
+        attachment_text
+        and is_homework_review_attachment(message, attachment_text, attachment_filename)
+    )
+    has_general_doc = bool(attachment_text and not is_hw_att)
     pending_pub = session_memory.get("pendingPublishOffer") if isinstance(session_memory, dict) else None
     if isinstance(pending_pub, dict) and _is_affirmative_create_reply(message) and artifacts.get("courseProposal") is None:
         return True
@@ -608,12 +615,14 @@ def _needs_auto_grounding(
     if gen_files and not (_is_pdf_export_query(message) and not has_pdf_artifact):
         return False
     called_tools = set(artifacts.get("toolsCalled") or [])
-    if route is not None and route.intent == "web_search":
+    if route is not None and route.intent in {"web_search", "chart_render"}:
+        return False
+    if has_general_doc and route is not None and route.intent == "smalltalk" and not _is_pdf_export_query(message):
         return False
     sched_tool_called = bool(called_tools & {"get_schedule", "show_schedule_card"})
     forbid_sched_ui = _forbids_schedule_card(message)
     if route is not None and route.zone == "high":
-        if route.intent == "smalltalk" and not attachment_text and not _is_pdf_export_query(message):
+        if route.intent == "smalltalk" and not is_hw_att and not _is_pdf_export_query(message):
             return False
         if route.intent == "schedule":
             if forbid_sched_ui or getattr(route, "tool", None) == "get_schedule":
@@ -633,7 +642,7 @@ def _needs_auto_grounding(
             return not bool(artifacts.get("readOnlyBlocked"))
         if route.intent == "review_submission" and artifacts.get("draft") is None and not artifacts.get("readOnlyBlocked"):
             return True
-    sel_tool = select_mcp_tool_for_query(message, agent_mode=agent_mode, has_files=bool(attachment_text)).get("tool")
+    sel_tool = select_mcp_tool_for_query(message, agent_mode=agent_mode, has_files=is_hw_att).get("tool")
     if sel_tool == "get_schedule":
         if not sched_tool_called:
             return True
@@ -656,8 +665,8 @@ def _needs_auto_grounding(
             return True
         if _is_pdf_export_query(message) and not has_pdf_artifact:
             return True
-        if attachment_text or any(k in low for k in ("план и задание", "подготовь и опубликуй", "план занятия", "опубликуй", "задай срок")):
-            if attachment_text:
+        if is_hw_att or any(k in low for k in ("план и задание", "подготовь и опубликуй", "план занятия", "опубликуй", "задай срок")):
+            if is_hw_att:
                 return artifacts.get("reviewCard") is None and artifacts.get("draft") is None
             if is_publish_assignment_query(message, active_draft_id=active_draft_id):
                 return artifacts.get("publishProposal") is None and artifacts.get("preview") is None
@@ -668,9 +677,9 @@ def _needs_auto_grounding(
     if is_announcement_query(message) and artifacts.get("announcementProposal") is None:
         return True
     if not artifacts.get("toolsCalled"):
-        if attachment_text or (not is_ws_file_req and any(m in low for m in _GROUNDING_MARKERS)):
+        if is_hw_att or (not is_ws_file_req and any(m in low for m in _GROUNDING_MARKERS)):
             return True
-    if attachment_text and artifacts.get("draft") is None:
+    if is_hw_att and artifacts.get("draft") is None:
         return True
     if any(k in low for k in ("слайд", "pptx", "презентац")) and not has_pptx_artifact:
         return True

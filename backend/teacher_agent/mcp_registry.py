@@ -793,6 +793,62 @@ MCP_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
             "uiSurface": None,
         },
     },
+    {
+        "name": "render_chart",
+        "title": "Построение графика (PNG/SVG)",
+        "description": (
+            "Строит и рендерит чёткий график или диаграмму в PNG (по умолчанию) или SVG на Rust-движке Vega-Lite "
+            "и автоматически отображает картинку в ответе + сохраняет в «Мои файлы». "
+            "Можно передать либо полную спецификацию Vega-Lite v5 в `spec` (с inline-данными в `data.values`, без внешних URL), "
+            "либо упрощённые поля `chart_type` (`bar`, `line`, `area`, `scatter`, `pie`, `donut`) и `data`."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "title": {
+                    "type": "string",
+                    "description": "Заголовок графика (на русском или языке пользователя).",
+                },
+                "spec": {
+                    "type": "object",
+                    "description": (
+                        "Полная спецификация Vega-Lite v5 с inline `data.values` (внешние `data.url` запрещены). "
+                        "Используй для сложных многослойных, группированных или кастомных графиков."
+                    ),
+                },
+                "chart_type": {
+                    "type": "string",
+                    "enum": ["bar", "line", "area", "scatter", "pie", "donut"],
+                    "description": "Тип графика в упрощённом режиме (если не передан `spec`).",
+                },
+                "data": {
+                    "type": "array",
+                    "items": {"type": "object"},
+                    "description": "Массив объектов данных для упрощённого режима, например [{\"Месяц\": \"Янв\", \"Продажи\": 120}].",
+                },
+                "x_field": {"type": "string", "description": "Имя поля для оси X (или категорий для pie/donut)."},
+                "y_field": {"type": "string", "description": "Имя поля для оси Y (или значений для pie/donut)."},
+                "series_field": {"type": "string", "description": "Опциональное поле группировки серий/цвета."},
+                "x_title": {"type": "string", "description": "Подпись оси X (опционально)."},
+                "y_title": {"type": "string", "description": "Подпись оси Y (опционально)."},
+                "format": {
+                    "type": "string",
+                    "enum": ["png", "svg"],
+                    "description": "Формат файла: 'png' (по умолчанию, 2x Retina) или 'svg'.",
+                },
+                "width": {"type": "integer", "description": "Ширина графика в пикселях (240–1400, по умолчанию 680)."},
+                "height": {"type": "integer", "description": "Высота графика в пикселях (180–1000, по умолчанию 380)."},
+                "filename": {"type": "string", "description": "Желаемое имя файла (опционально)."},
+            },
+            "required": ["title"],
+        },
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "category": "chart",
+            "uiSurface": "generated_file",
+        },
+    },
 )
 
 READ_ONLY_TOOL_NAMES: frozenset[str] = frozenset(
