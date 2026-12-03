@@ -451,6 +451,7 @@ class MediaConfig:
     s3_secret_access_key: str | None = None
     s3_bucket_avatars: str = "avatars-public"
     s3_bucket_diplomas: str = "diplomas-private"
+    s3_bucket_artifacts: str = "diplomas-private"
     s3_public_base_url: str | None = None
     max_avatar_bytes: int = 5 * 1024 * 1024
     max_diploma_bytes: int = 10 * 1024 * 1024
@@ -474,6 +475,8 @@ def load_media_config() -> MediaConfig:
     raw_storage = os.environ.get("MEDIA_STORAGE", "auto").strip().lower()
     storage = raw_storage if raw_storage in ("auto", "local", "s3") else "auto"
     raw_dir = os.environ.get("MEDIA_LOCAL_DIR", "").strip()
+    s3_bucket_diplomas = os.environ.get("S3_BUCKET_DIPLOMAS", "diplomas-private").strip() or "diplomas-private"
+    s3_bucket_artifacts = os.environ.get("S3_BUCKET_ARTIFACTS", "").strip() or s3_bucket_diplomas
     return MediaConfig(
         storage=storage,
         local_dir=Path(raw_dir) if raw_dir else None,
@@ -482,7 +485,8 @@ def load_media_config() -> MediaConfig:
         s3_access_key_id=os.environ.get("S3_ACCESS_KEY_ID", "").strip() or None,
         s3_secret_access_key=os.environ.get("S3_SECRET_ACCESS_KEY", "").strip() or None,
         s3_bucket_avatars=os.environ.get("S3_BUCKET_AVATARS", "avatars-public").strip() or "avatars-public",
-        s3_bucket_diplomas=os.environ.get("S3_BUCKET_DIPLOMAS", "diplomas-private").strip() or "diplomas-private",
+        s3_bucket_diplomas=s3_bucket_diplomas,
+        s3_bucket_artifacts=s3_bucket_artifacts,
         s3_public_base_url=os.environ.get("S3_PUBLIC_BASE_URL", "").strip().rstrip("/") or None,
         max_avatar_bytes=max(65536, _int_env("MEDIA_MAX_AVATAR_BYTES", 5 * 1024 * 1024)),
         max_diploma_bytes=max(65536, _int_env("MEDIA_MAX_DIPLOMA_BYTES", 10 * 1024 * 1024)),

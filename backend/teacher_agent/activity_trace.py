@@ -417,6 +417,23 @@ def build_mcp_tool_step(
         t_short = str((res.get("timeShort") if isinstance(res, dict) else None) or "").strip()
         if status == "done" and t_short:
             step["summary"] = t_short
+    elif clean_name == "web_search":
+        q = str(a.get("query") or "поиск в сети").strip()
+        step["kind"] = "search"
+        step["title"] = "Поиск в сети"
+        step["target"] = q[:90]
+        step["label"] = "Ищу в интернете…"
+        results = res.get("results")
+        if status == "done" and isinstance(results, list):
+            step["summary"] = f"{len(results)} ист."
+    elif clean_name == "web_fetch":
+        fetch_url = str(res.get("domain") or a.get("url") or "веб-страница").strip()
+        step["kind"] = "read"
+        step["title"] = "Веб-источник"
+        step["target"] = fetch_url[:90]
+        step["label"] = "Читаю веб-страницу…"
+        if status == "done" and res.get("ok"):
+            step["summary"] = "прочитано"
     elif clean_name in {"get_schedule", "show_schedule_card"}:
         grp = str(a.get("group") or "").strip()
         dfrom = str(a.get("date_from") or "").strip()

@@ -548,6 +548,7 @@ class OpenDALObjectStorage:
             "buckets": {
                 "avatars": self.cfg.s3_bucket_avatars,
                 "diplomas": self.cfg.s3_bucket_diplomas,
+                "artifacts": self.cfg.s3_bucket_artifacts,
             },
             "publicBaseUrl": self.cfg.s3_public_base_url,
             "avatarWebp": {

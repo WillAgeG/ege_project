@@ -102,10 +102,24 @@ def _compact_tool_result_for_llm(raw_res: Any) -> dict[str, Any]:
     if len(encoded) <= _MAX_MCP_TOOL_JSON_CHARS:
         return compact
 
-    # Вторая ступень сжатия для очень крупных ответов (например RAG/курс целиком)
+    # Вторая ступень сжатия для очень крупных ответов (например RAG/курс целиком или длинная веб-страница)
     for key in ("matches", "chunks", "items", "courses"):
         if isinstance(compact.get(key), list) and len(compact[key]) > 4:
             compact[key] = compact[key][:4]
+    if isinstance(compact.get("results"), list):
+        trimmed_results: list[Any] = []
+        for r in compact["results"][:5]:
+            if isinstance(r, dict):
+                rc = dict(r)
+                if isinstance(rc.get("snippet"), str) and len(rc["snippet"]) > 500:
+                    rc["snippet"] = rc["snippet"][:500] + "…"
+                trimmed_results.append(rc)
+            else:
+                trimmed_results.append(r)
+        compact["results"] = trimmed_results
+    if isinstance(compact.get("content"), str) and len(compact["content"]) > 8500:
+        compact["content"] = compact["content"][:8500] + "…"
+        compact["truncated"] = True
     encoded2 = json.dumps(compact, ensure_ascii=False)
     if len(encoded2) <= _MAX_MCP_TOOL_JSON_CHARS:
         return compact

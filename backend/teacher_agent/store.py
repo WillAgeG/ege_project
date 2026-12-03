@@ -17,6 +17,7 @@ from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
 from ..config import ROOT_DIR
+from .artifact_storage import DEFAULT_ARTIFACTS_RETENTION_DAYS, compute_expires_at
 from .store_artifacts import _StoreArtifactsMixin
 from .store_automations import _StoreAutomationsMixin
 from .store_courses import _StoreCoursesMixin
@@ -251,9 +252,15 @@ class TeacherAgentStore(
                 topic TEXT NOT NULL,
                 filename TEXT NOT NULL,
                 file_path TEXT NOT NULL,
+                size_bytes BIGINT NOT NULL DEFAULT 0,
+                s3_bucket TEXT NOT NULL DEFAULT '',
+                s3_key TEXT NOT NULL DEFAULT '',
+                storage_driver TEXT NOT NULL DEFAULT 'local',
                 slides_json TEXT NOT NULL DEFAULT '[]',
                 sources_json TEXT NOT NULL DEFAULT '[]',
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL DEFAULT '',
+                expired_at TEXT NOT NULL DEFAULT ''
             )
             """,
             """
@@ -267,8 +274,13 @@ class TeacherAgentStore(
                 file_path TEXT NOT NULL,
                 page_count INTEGER NOT NULL DEFAULT 1,
                 size_bytes INTEGER NOT NULL DEFAULT 0,
+                s3_bucket TEXT NOT NULL DEFAULT '',
+                s3_key TEXT NOT NULL DEFAULT '',
+                storage_driver TEXT NOT NULL DEFAULT 'local',
                 sources_json TEXT NOT NULL DEFAULT '[]',
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL DEFAULT '',
+                expired_at TEXT NOT NULL DEFAULT ''
             )
             """,
             "CREATE INDEX IF NOT EXISTS idx_ta_pdf_docs_owner ON ta_pdf_documents(owner_id, created_at DESC)",
@@ -298,7 +310,12 @@ class TeacherAgentStore(
                 mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
                 file_path TEXT NOT NULL,
                 size_bytes INTEGER NOT NULL DEFAULT 0,
-                created_at TEXT NOT NULL
+                s3_bucket TEXT NOT NULL DEFAULT '',
+                s3_key TEXT NOT NULL DEFAULT '',
+                storage_driver TEXT NOT NULL DEFAULT 'local',
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL DEFAULT '',
+                expired_at TEXT NOT NULL DEFAULT ''
             )
             """,
             "CREATE INDEX IF NOT EXISTS idx_ta_gen_files_owner ON ta_generated_files(owner_id, created_at DESC)",
@@ -797,6 +814,35 @@ class TeacherAgentStore(
             self._ensure_column("ta_plan_limits", "weekly_usage_pct", "DOUBLE PRECISION", conn=conn)
             self._ensure_column("ta_plan_limits", "window_5h_pct", "DOUBLE PRECISION", conn=conn)
             self._ensure_column("ta_plan_limits", "use_percent_mode", "INTEGER NOT NULL DEFAULT 0", conn=conn)
+            self._ensure_column("ta_presentations", "size_bytes", "BIGINT NOT NULL DEFAULT 0", conn=conn)
+            for tbl in ("ta_presentations", "ta_pdf_documents", "ta_generated_files"):
+                self._ensure_column(tbl, "s3_bucket", "TEXT NOT NULL DEFAULT ''", conn=conn)
+                self._ensure_column(tbl, "s3_key", "TEXT NOT NULL DEFAULT ''", conn=conn)
+                self._ensure_column(tbl, "storage_driver", "TEXT NOT NULL DEFAULT 'local'", conn=conn)
+                self._ensure_column(tbl, "expires_at", "TEXT NOT NULL DEFAULT ''", conn=conn)
+                self._ensure_column(tbl, "expired_at", "TEXT NOT NULL DEFAULT ''", conn=conn)
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_ta_presentations_expires "
+                "ON ta_presentations(expires_at) WHERE expires_at != '' AND expired_at = ''"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_ta_pdf_docs_expires "
+                "ON ta_pdf_documents(expires_at) WHERE expires_at != '' AND expired_at = ''"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_ta_gen_files_expires "
+                "ON ta_generated_files(expires_at) WHERE expires_at != '' AND expired_at = ''"
+            )
+            for tbl in ("ta_presentations", "ta_pdf_documents", "ta_generated_files"):
+                legacy_rows = conn.execute(
+                    f"SELECT id, created_at FROM {tbl} WHERE expires_at = '' OR expires_at IS NULL"
+                ).fetchall()
+                for lrow in legacy_rows:
+                    exp_iso = compute_expires_at(lrow.get("created_at"), DEFAULT_ARTIFACTS_RETENTION_DAYS)
+                    conn.execute(
+                        f"UPDATE {tbl} SET expires_at = %s WHERE id = %s",
+                        (exp_iso, lrow["id"]),
+                    )
             self._ensure_column("ta_pricing_settings", "rate_mode", "TEXT NOT NULL DEFAULT 'cbr'", conn=conn)
             self._ensure_column("ta_pricing_settings", "cbr_usd_rub_rate", "DOUBLE PRECISION", conn=conn)
             self._ensure_column("ta_pricing_settings", "cbr_rate_date", "TEXT NOT NULL DEFAULT ''", conn=conn)
@@ -1075,6 +1121,45 @@ class TeacherAgentStore(
                 )
             self._reload_code_registry_locked(conn=conn)
         return removed_paths
+
+    def collect_owner_artifact_refs(self, owner_id: str) -> list[dict[str, Any]]:
+        """Возвращает ссылки на бинарные файлы/S3-объекты пользователя перед удалением аккаунта."""
+        clean_owner = str(owner_id or "").strip()
+        if not clean_owner:
+            return []
+        refs: list[dict[str, Any]] = []
+        with self.connection() as conn:
+            pres_rows = conn.execute(
+                """
+                SELECT p.id, p.s3_bucket, p.s3_key, p.file_path
+                FROM ta_presentations p
+                JOIN ta_courses c ON c.id = p.course_id
+                WHERE c.owner_id = %s
+                """,
+                (clean_owner,),
+            ).fetchall()
+            for r in pres_rows:
+                refs.append({
+                    "kind": "presentation",
+                    "id": r["id"],
+                    "s3Bucket": str(r.get("s3_bucket") or ""),
+                    "s3Key": str(r.get("s3_key") or ""),
+                    "filePath": str(r.get("file_path") or ""),
+                })
+            for kind, tbl in (("pdf", "ta_pdf_documents"), ("file", "ta_generated_files")):
+                rows = conn.execute(
+                    f"SELECT id, s3_bucket, s3_key, file_path FROM {tbl} WHERE owner_id = %s",
+                    (clean_owner,),
+                ).fetchall()
+                for r in rows:
+                    refs.append({
+                        "kind": kind,
+                        "id": r["id"],
+                        "s3Bucket": str(r.get("s3_bucket") or ""),
+                        "s3Key": str(r.get("s3_key") or ""),
+                        "filePath": str(r.get("file_path") or ""),
+                    })
+        return refs
 
     def claim_initial_seed(self) -> bool:
         """Атомарно резервирует право первичного засева демо-стенда для мультиворкерного запуска."""

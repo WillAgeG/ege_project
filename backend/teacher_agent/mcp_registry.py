@@ -731,6 +731,68 @@ MCP_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
             "uiSurface": None,
         },
     },
+    {
+        "name": "web_search",
+        "title": "Поиск в интернете",
+        "description": (
+            "Ищет актуальную информацию в открытом интернете (новости, обновления игр и ПО, "
+            "патчноуты, курсы валют, погода, свежие события, документация) и возвращает список "
+            "релевантных результатов с URL и фрагментами текста. Для чтения полного текста статьи "
+            "по найденной ссылке дополнительно используй `web_fetch`."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Поисковый запрос на русском или английском языке."},
+                "topic": {
+                    "type": "string",
+                    "enum": ["general", "news"],
+                    "description": "Тип поиска: 'news' для свежих новостей/обновлений, иначе 'general'.",
+                },
+                "time_range": {
+                    "type": "string",
+                    "enum": ["day", "week", "month", "year"],
+                    "description": "Ограничение давности результатов (необязательно).",
+                },
+                "max_results": {
+                    "type": "integer",
+                    "description": "Количество результатов (1–8, по умолчанию 5).",
+                },
+            },
+            "required": ["query"],
+        },
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "category": "web_search",
+            "uiSurface": None,
+        },
+    },
+    {
+        "name": "web_fetch",
+        "title": "Чтение веб-страницы",
+        "description": (
+            "Загружает публичную HTTP/HTTPS-страницу по точному URL и извлекает очищенный читаемый текст "
+            "(заголовок и содержимое статьи/документации без HTML-навигации и скриптов)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "Полный публичный URL вида https://..."},
+                "max_chars": {
+                    "type": "integer",
+                    "description": "Максимум символов текста страницы (1000–10500, по умолчанию 9000).",
+                },
+            },
+            "required": ["url"],
+        },
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "category": "web_search",
+            "uiSurface": None,
+        },
+    },
 )
 
 READ_ONLY_TOOL_NAMES: frozenset[str] = frozenset(

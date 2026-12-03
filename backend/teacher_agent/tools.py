@@ -43,6 +43,7 @@ from .remote_sources import (
 from .sql_review import analyze_submission
 from .store import TeacherAgentStore
 from .temporal import classify_horizon, format_date_ru
+from .web_search import HybridWebSearchClient
 
 # ВАЖНО (защита от prompt injection, Сценарий 8 ТЗ):
 # В схеме инструментов для LLM намеренно ОТСУТСТВУЮТ confirm_publish / apply_course_proposal!
@@ -60,6 +61,8 @@ class TeacherAgentTools:
         self.config = config
         self._remote_http_transport: Any = None
         self.automation_runner: Any = None
+        self.artifact_storage: Any = None
+        self.web_search_client = HybridWebSearchClient(config)
 
     def attach_automation_runner(self, runner: Any) -> None:
         """Привязывает серверный раннер расписаний и фоновых задач."""
@@ -234,6 +237,68 @@ class TeacherAgentTools:
         return self._traced(
             owner_id=owner_id,
             tool_name="get_current_time",
+            request_id=request_id,
+            trace_id=trace_id,
+            fn=_run,
+        )
+
+    def web_search(
+        self,
+        *,
+        owner_id: str = "demo-teacher",
+        query: str,
+        topic: str = "general",
+        time_range: str | None = None,
+        max_results: int = 5,
+        request_id: str = "req-web",
+        trace_id: str = "tr-web",
+    ) -> dict[str, Any]:
+        """Ищет актуальную информацию в открытом интернете через гибридный клиент поиска."""
+        def _run() -> tuple[dict[str, Any], str, list[str]]:
+            res = self.web_search_client.search(
+                query,
+                topic=topic,
+                time_range=time_range,
+                max_results=max_results,
+            )
+            refs = [
+                str(s.get("url") or "").strip()
+                for s in (res.get("sources") or [])
+                if isinstance(s, dict) and s.get("url")
+            ][:6]
+            return res, ("ok" if res.get("ok") else "error"), refs
+
+        return self._traced(
+            owner_id=owner_id,
+            tool_name="web_search",
+            request_id=request_id,
+            trace_id=trace_id,
+            fn=_run,
+        )
+
+    def web_fetch(
+        self,
+        *,
+        owner_id: str = "demo-teacher",
+        url: str,
+        max_chars: int = 9000,
+        request_id: str = "req-web",
+        trace_id: str = "tr-web",
+    ) -> dict[str, Any]:
+        """Загружает публичную веб-страницу и извлекает очищенный текст (с SSRF-защитой)."""
+        def _run() -> tuple[dict[str, Any], str, list[str]]:
+            res = self.web_search_client.fetch(url, max_chars=max_chars)
+            refs = [
+                str(s.get("url") or "").strip()
+                for s in (res.get("sources") or [])
+                if isinstance(s, dict) and s.get("url")
+            ][:2]
+            status = "blocked" if res.get("blockedBySsrfPolicy") else ("ok" if res.get("ok") else "error")
+            return res, status, refs
+
+        return self._traced(
+            owner_id=owner_id,
+            tool_name="web_fetch",
             request_id=request_id,
             trace_id=trace_id,
             fn=_run,
@@ -1508,6 +1573,13 @@ class TeacherAgentTools:
             if not mat_list and extra_requirements:
                 mat_list = [dict(r) for r in extra_requirements if isinstance(r, dict) and not r.get("isInjectionDoc")]
 
+            def _sanitize_pres(item: dict[str, Any]) -> dict[str, Any]:
+                if self.artifact_storage is None:
+                    return item
+                return {k: v for k, v in item.items() if k not in {"filePath", "s3Bucket", "s3Key"}}
+
+            retention_days = int(getattr(self.config, "artifacts_retention_days", 30) or 30)
+
             if not draft_id and not slides_spec and len(clean_tids) >= 2 and course.get("templateSteps"):
                 mods = extract_course_hierarchy(course.get("templateSteps") or [])
                 tid_set = set(clean_tids)
@@ -1532,6 +1604,8 @@ class TeacherAgentTools:
                         topics=matched_topics,
                         materials=mat_list,
                         persist=True,
+                        artifact_storage=self.artifact_storage,
+                        retention_days=retention_days,
                     )
                     pres["courseId"] = cid
                     pres["courseTitle"] = course["title"]
@@ -1539,7 +1613,7 @@ class TeacherAgentTools:
                     pres["topic"] = pres.get("title") or deck_title_topic
                     refs = [f"{s['docId']}#{s['section']}" for s in (pres.get("sources") or []) if isinstance(s, dict)]
                     refs.append(f"presentation:{pres['presentationId']}")
-                    return ({"ok": True, "presentation": pres}, "ok", refs)
+                    return ({"ok": True, "presentation": _sanitize_pres(pres)}, "ok", refs)
 
             if not draft_id and not slides_spec and isinstance(topics_plan, list) and topics_plan:
                 plan_topics: list[dict[str, Any]] = []
@@ -1564,6 +1638,8 @@ class TeacherAgentTools:
                         topics=plan_topics,
                         materials=mat_list,
                         persist=True,
+                        artifact_storage=self.artifact_storage,
+                        retention_days=retention_days,
                     )
                     pres["courseId"] = cid
                     pres["courseTitle"] = course["title"]
@@ -1571,7 +1647,7 @@ class TeacherAgentTools:
                     pres["topic"] = pres.get("title") or deck_title_topic
                     refs = [f"{s['docId']}#{s['section']}" for s in (pres.get("sources") or []) if isinstance(s, dict)]
                     refs.append(f"presentation:{pres['presentationId']}")
-                    return ({"ok": True, "presentation": pres}, "ok", refs)
+                    return ({"ok": True, "presentation": _sanitize_pres(pres)}, "ok", refs)
 
             if not draft_id and not slides_spec and eff_scope in {"topic", "module"} and course.get("templateSteps"):
                 mods = extract_course_hierarchy(course.get("templateSteps") or [])
@@ -1593,6 +1669,8 @@ class TeacherAgentTools:
                         topics=list(target_mod.get("topics") or []),
                         materials=mat_list,
                         persist=True,
+                        artifact_storage=self.artifact_storage,
+                        retention_days=retention_days,
                     )
                     section_lbl = f"Модуль {target_mod.get('number') or 1} · {target_mod.get('title') or ''}".strip()
                     pres["courseId"] = cid
@@ -1611,7 +1689,7 @@ class TeacherAgentTools:
                     refs = [f"{s['docId']}#{s['section']}" for s in (pres.get("sources") or []) if isinstance(s, dict)]
                     refs.append(f"presentation:{pres['presentationId']}")
                     return (
-                        {"ok": True, "presentation": pres},
+                        {"ok": True, "presentation": _sanitize_pres(pres)},
                         "ok",
                         refs,
                     )
@@ -1657,6 +1735,8 @@ class TeacherAgentTools:
                             topics=[found_topic],
                             materials=mat_list,
                             persist=True,
+                            artifact_storage=self.artifact_storage,
+                            retention_days=retention_days,
                         )
                         section_lbl = str(found_topic.get("title") or topic or "Тема курса")
                         pres["courseId"] = cid
@@ -1675,7 +1755,7 @@ class TeacherAgentTools:
                         refs = [f"{s['docId']}#{s['section']}" for s in (pres.get("sources") or []) if isinstance(s, dict)]
                         refs.append(f"presentation:{pres['presentationId']}")
                         return (
-                            {"ok": True, "presentation": pres},
+                            {"ok": True, "presentation": _sanitize_pres(pres)},
                             "ok",
                             refs,
                         )
@@ -1694,12 +1774,14 @@ class TeacherAgentTools:
                 materials=mat_list,
                 draft=draft,
                 slides_spec=slides_spec,
+                artifact_storage=self.artifact_storage,
+                retention_days=retention_days,
             )
             pres["courseId"] = cid
             pres["courseTitle"] = course["title"]
             refs = [f"{s['docId']}#{s['section']}" for s in pres["sources"]]
             refs.append(f"presentation:{pres['presentationId']}")
-            return ({"ok": True, "presentation": pres}, "ok", refs)
+            return ({"ok": True, "presentation": _sanitize_pres(pres)}, "ok", refs)
 
         return self._traced(owner_id=owner_id, tool_name="export_presentation", request_id=request_id, trace_id=trace_id, fn=_run)
 
@@ -1877,6 +1959,25 @@ class TeacherAgentTools:
                 doc_title = str(pdf_res.get("title") or clean_title)
                 doc_sub = str(pdf_res.get("subtitle") or clean_sub)
 
+            size_bytes = int(pdf_res.get("sizeBytes") or (fpath.stat().st_size if fpath.is_file() else 0))
+            stored_meta: dict[str, Any] = {
+                "filePath": str(fpath),
+                "s3Bucket": "",
+                "s3Key": "",
+                "storageDriver": "local",
+                "sizeBytes": size_bytes,
+            }
+            if self.artifact_storage is not None:
+                stored_meta = self.artifact_storage.store_file_sync(
+                    owner_id=owner_id,
+                    kind="pdfs",
+                    item_id=pdf_id,
+                    filename=out_fname,
+                    local_path=fpath,
+                    content_type="application/pdf",
+                )
+
+            retention_days = int(getattr(self.config, "artifacts_retention_days", 30) or 30)
             saved = self.store.save_pdf_document(
                 pdf_id=pdf_id,
                 owner_id=owner_id,
@@ -1884,12 +1985,19 @@ class TeacherAgentTools:
                 title=doc_title,
                 subtitle=doc_sub,
                 filename=out_fname,
-                file_path=fpath,
+                file_path=stored_meta["filePath"],
                 page_count=int(pdf_res.get("pageCount") or 1),
-                size_bytes=int(pdf_res.get("sizeBytes") or 0),
+                size_bytes=int(stored_meta.get("sizeBytes") or size_bytes),
+                s3_bucket=str(stored_meta.get("s3Bucket") or ""),
+                s3_key=str(stored_meta.get("s3Key") or ""),
+                storage_driver=str(stored_meta.get("storageDriver") or "local"),
+                retention_days=retention_days,
                 sources=sources,
             )
-            public_doc = {k: v for k, v in saved.items() if k != "filePath"}
+            public_doc = {
+                k: v for k, v in saved.items()
+                if k not in {"filePath", "s3Bucket", "s3Key"}
+            }
             public_doc["engine"] = str(pdf_res.get("engine") or "typst-rust")
             if course_title:
                 public_doc["courseTitle"] = course_title
@@ -2085,6 +2193,34 @@ class TeacherAgentTools:
         if name == "get_current_time":
             return self.get_current_time(
                 owner_id=owner_id,
+                request_id=request_id,
+                trace_id=trace_id,
+            )
+
+        if name == "web_search":
+            try:
+                max_res_val = int(args.get("max_results") or 5)
+            except (TypeError, ValueError):
+                max_res_val = 5
+            return self.web_search(
+                owner_id=owner_id,
+                query=str(args.get("query") or ""),
+                topic=str(args.get("topic") or "general"),
+                time_range=str(args.get("time_range") or "").strip() or None,
+                max_results=max_res_val,
+                request_id=request_id,
+                trace_id=trace_id,
+            )
+
+        if name == "web_fetch":
+            try:
+                max_chars_val = int(args.get("max_chars") or 9000)
+            except (TypeError, ValueError):
+                max_chars_val = 9000
+            return self.web_fetch(
+                owner_id=owner_id,
+                url=str(args.get("url") or ""),
+                max_chars=max_chars_val,
                 request_id=request_id,
                 trace_id=trace_id,
             )

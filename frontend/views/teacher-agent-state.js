@@ -506,6 +506,8 @@
     drafts: [],
     publications: [],
     presentations: [],
+    artifactsCount: 0,
+    artifactsRetentionDays: 30,
     groupMessages: [
       { id: "m1", courseId: "db", groupName: "ИС-21", senderRole: "student", senderName: "Староста ИС-21 (демо)", body: "Здравствуйте! Подскажите требования и срок сдачи Практики 4 по SQL JOIN.", createdAt: "2026-12-02T07:50:00Z" },
       { id: "m2", courseId: "da", groupName: "ПИ-22", senderRole: "student", senderName: "Староста ПИ-22 (демо)", body: "Добрый день! По Теме 4 сдаём таблицу в CSV?", createdAt: "2026-12-02T07:55:00Z" }
@@ -1563,6 +1565,8 @@
       drafts: Array.isArray(payload.drafts) ? payload.drafts : [],
       publications: Array.isArray(payload.publications) ? payload.publications : [],
       presentations: Array.isArray(payload.presentations) ? payload.presentations : [],
+      artifactsCount: Number(payload.artifactsCount || 0) || 0,
+      artifactsRetentionDays: Number(payload.artifactsRetentionDays || 30) || 30,
       groupMessages: Array.isArray(payload.groupMessages) ? payload.groupMessages : [],
       traces: Array.isArray(payload.traces) ? payload.traces : [],
       chatSessions: Array.isArray(payload.chatSessions) ? payload.chatSessions : [],

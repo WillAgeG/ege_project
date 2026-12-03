@@ -29,23 +29,40 @@ _UNIQUE_UI_BLOCK_TYPES = frozenset(
 
 
 def merge_sources(existing: list[dict[str, Any]], new_items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Объединяет ссылки на источники без дублей по `(docId, section)`."""
-    seen = {(s.get("docId"), s.get("section")) for s in existing if isinstance(s, dict)}
-    out = [dict(s) for s in existing if isinstance(s, dict)]
+    """Объединяет ссылки на источники (включая публичные веб-URL) без дублей."""
+    seen: set[tuple[Any, ...]] = set()
+    out: list[dict[str, Any]] = []
+    for s in existing:
+        if not isinstance(s, dict):
+            continue
+        url = str(s.get("url") or "").strip()
+        clean_url = url if url.lower().startswith(("http://", "https://")) else ""
+        key = ("url", clean_url) if clean_url else (s.get("docId"), s.get("section"))
+        seen.add(key)
+        item_copy = dict(s)
+        if clean_url:
+            item_copy["url"] = clean_url
+        else:
+            item_copy.pop("url", None)
+        out.append(item_copy)
+
     for item in new_items:
         if not isinstance(item, dict):
             continue
-        key = (item.get("docId"), item.get("section"))
-        if key not in seen and (item.get("docId") or item.get("section")):
+        url = str(item.get("url") or "").strip()
+        clean_url = url if url.lower().startswith(("http://", "https://")) else ""
+        key = ("url", clean_url) if clean_url else (item.get("docId"), item.get("section"))
+        if key not in seen and (clean_url or item.get("docId") or item.get("section")):
             seen.add(key)
-            out.append(
-                {
-                    "docId": item.get("docId", ""),
-                    "docTitle": item.get("docTitle", ""),
-                    "section": item.get("section", ""),
-                    "title": item.get("title", ""),
-                }
-            )
+            entry: dict[str, Any] = {
+                "docId": item.get("docId", ""),
+                "docTitle": item.get("docTitle", ""),
+                "section": item.get("section", ""),
+                "title": item.get("title", ""),
+            }
+            if clean_url:
+                entry["url"] = clean_url
+            out.append(entry)
     return out
 
 

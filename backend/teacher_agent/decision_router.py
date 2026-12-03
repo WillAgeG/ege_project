@@ -48,32 +48,76 @@ _INTENT_TO_PUBLIC: dict[str, tuple[str, str | None, str | None]] = {
     "review_submission": ("review_submission", "review_submission", None),
     "remote_files": ("remote_files", "gdrive_list_files", None),
     "automations": ("automations", "list_scheduled_tasks", None),
+    "web_search": ("web_search", "web_search", None),
     "general_chat": ("smalltalk", None, None),
 }
 
 _GDRIVE_URL_RE = re.compile(r"(?:docs\.google\.com|drive\.google\.com|@gdrive|\bgdrive\b|google\s*drive|гугл\s*диск)", re.IGNORECASE)
 _GITHUB_URL_RE = re.compile(r"(?:github\.com|@github|\bgithub\b|гитхаб)", re.IGNORECASE)
+_PUBLIC_WEB_URL_RE = re.compile(r"https?://([^\s/<>\"'\)]+)", re.IGNORECASE)
+_NON_WEB_HOSTS = frozenset(
+    {
+        "docs.google.com",
+        "drive.google.com",
+        "github.com",
+        "gist.github.com",
+        "raw.githubusercontent.com",
+        "localhost",
+        "127.0.0.1",
+    }
+)
+_EXPLICIT_WEB_CMD_RE = re.compile(
+    r"(?:поищи\s+в\s+(?:интернете|сети)|найди\s+в\s+(?:интернете|сети)|поиск\s+(?:в|по)\s+(?:интернете|сети)|в\s+интернете|в\s+сети\b|загугл\w*|погугл\w*)",
+    re.IGNORECASE,
+)
+_FRESH_WEB_TOPIC_RE = re.compile(
+    r"(?:выш(?:ло|ел|ла|ли)\s+(?:обновлен\w*|патч|релиз|верси\w*)|нов(?:ое|ые|ая)\s+(?:обновлен\w*|верси\w*|патч\w*)|последн(?:ее|их|яя|ие)\s+(?:обновлен\w*|новост\w*|верси\w*|патч\w*|релиз\w*)|свеж(?:ие|их)\s+новост\w*|патчноут\w*|patch\s*notes|changelog|latest\s+(?:update|patch|release|version|news)|курс\s+(?:доллара|евро|рубля|валют|юаня|биткоина|крипто\w*)|прогноз\s+погоды|погод[аеу]\s+(?:в|на|сегодня|завтра)|кто\s+(?:победил|выиграл)\s+|результат\w+\s+матча)",
+    re.IGNORECASE,
+)
 _AUTOMATION_HINT_RE = re.compile(
     r"(?:\bcron\b|крон|расписан\w+\s+запуск|каждое\s+утро|каждый\s+понедельник|каждый\s+день|ежедневно|в\s+фоне|фонов\w+\s+задач|отложенн\w+\s+запуск|напоминан\w+)",
     re.IGNORECASE,
 )
 
+
+def _has_public_web_url(text: str) -> bool:
+    for m in _PUBLIC_WEB_URL_RE.finditer(text or ""):
+        raw_host = m.group(1).split(":", 1)[0].strip().lower().rstrip(".")
+        if raw_host and raw_host not in _NON_WEB_HOSTS and not raw_host.endswith((".internal", ".local", ".localhost")):
+            return True
+    return False
+
+
+def _is_web_search_query(text: str, *, route: RouteDecision | None = None) -> bool:
+    if _has_public_web_url(text) or _EXPLICIT_WEB_CMD_RE.search(text or ""):
+        return True
+    if _FRESH_WEB_TOPIC_RE.search(text or ""):
+        if route is not None and route.zone == "high" and route.intent in {
+            "create_assignment",
+            "publish_assignment",
+            "announcement",
+            "review_submission",
+        }:
+            return False
+        return True
+    return False
+
 _DECISION_QUESTIONS: dict[str, dict[str, Any]] = {
     "execution_mode": {
         "type": "choice",
-        "instructions": "Decide whether the assistant should answer using plain chat only (zero tools) or call workspace MCP tools.",
+        "instructions": "Decide whether the assistant should answer using plain chat only (zero tools) or call workspace/web MCP tools.",
         "criteria": {
             "chat_only": (
                 "Pure conversational text reply with ZERO tools. "
-                "Use for greetings, casual chat, general knowledge/explanations, translations, coding help, "
-                "or standalone writing unrelated to live clock time/date or private university courses, timetable, student groups, files, or drafts."
+                "Use ONLY for greetings, casual chat, timeless static general knowledge/explanations (e.g. Pythagorean theorem, basic grammar, standard algorithms), "
+                "translations, or offline coding help unrelated to live time/date, live internet facts/updates/news, or private university courses/timetable/files."
             ),
             "use_mcp_tools": (
-                "Requires calling MCP tools: checking current local clock time or today's date/weekday, "
-                "reading the teacher's class schedule/lessons, searching course syllabi/rubrics/requirements, "
-                "preparing a lesson plan/practice/homework, publishing a task, drafting a student group announcement, "
-                "creating or exporting a presentation/slides (PPTX) or PDF document, reviewing student homework, "
-                "accessing Google Drive/GitHub files, or managing cron/background jobs."
+                "Requires calling tools: checking current local clock time/date, "
+                "searching the live internet or reading a public URL (game/software updates, patch notes, recent news, latest releases/versions, current prices/weather/events, post-2024 facts), "
+                "reading the teacher's class schedule, searching course syllabi/rubrics, "
+                "preparing a lesson plan/homework, publishing a task, drafting an announcement, "
+                "creating PPTX/PDF, reviewing student homework, accessing Google Drive/GitHub, or managing cron/background jobs."
             ),
         },
     },
@@ -83,7 +127,7 @@ _DECISION_QUESTIONS: dict[str, dict[str, Any]] = {
             "If workspace tools are used, should the assistant display an interactive visual card/widget "
             "(schedule calendar card or course requirements card) in chat? "
             "Answer YES when the user wants to inspect their timetable/schedule or inspect course requirements/materials. "
-            "Answer NO if the user asks only for current clock time/date, asks for plain text only, asks not to show a card/calendar/widget, "
+            "Answer NO if the user asks for web_search, current clock time/date, plain text only, asks not to show a card/calendar/widget, "
             "or asks for a deliverable workflow (lesson plan, assignment, announcement, slides, PDF, review)."
         ),
     },
@@ -91,10 +135,11 @@ _DECISION_QUESTIONS: dict[str, dict[str, Any]] = {
         "type": "choice",
         "instructions": "Select the single best primary intent of the user's message.",
         "criteria": {
-            "general_chat": "Greeting, casual chat, knowledge question, translation, or coding help with no tools needed.",
+            "general_chat": "Greeting, casual chat, timeless static knowledge question, translation, or coding help with no web search and no workspace tools needed.",
+            "web_search": "Needs live internet search or reading a public URL: recent updates, game/software patch notes, news, current prices/weather/events, post-2024 facts, or explicit request to search the web.",
             "current_time": "Asking for the current local clock time, today's calendar date, or current day of the week.",
             "schedule_view": "Looking up the teacher's university class timetable, lessons, or teaching workload.",
-            "search_course": "Looking up guidelines, rubric, format, deadlines, or materials in a course.",
+            "search_course": "Looking up guidelines, rubric, format, deadlines, or materials in a university course.",
             "create_assignment": "Preparing or generating a lesson plan, practice exercises, quiz, or homework.",
             "publish_assignment": "Publishing, revealing a hidden topic, or setting a publishing deadline.",
             "announcement": "Writing or sending an announcement to a student group.",
@@ -104,6 +149,14 @@ _DECISION_QUESTIONS: dict[str, dict[str, Any]] = {
             "remote_files": "Listing or reading files from Google Drive or GitHub.",
             "automations": "Creating, listing, pausing, or running recurring cron schedules or background jobs.",
         },
+    },
+    "needs_web_search": {
+        "type": "noul",
+        "instructions": (
+            "Does answering accurately require searching the live internet or fetching a public web page? "
+            "Answer YES for recent updates/patch notes, current news, recent releases/versions (games, software, frameworks), live prices/weather/events, post-2024 facts, public HTTP/HTTPS URLs, or explicit requests to search online. "
+            "Answer NO for greetings, timeless static concepts, private university timetable/courses/drafts, or Google Drive/GitHub requests."
+        ),
     },
     "needs_current_time": {
         "type": "noul",
@@ -209,6 +262,8 @@ class TurnDecision:
 
     def is_chat_only(self, threshold: float = 0.55) -> bool:
         if self.engine == "explicit_command":
+            return False
+        if self.primary_intent == "web_search" or self.prob("needs_web_search") >= 0.50:
             return False
         if self.execution_mode == "chat_only" and float(self.execution_mode_confidence or 0.0) >= threshold:
             return True
@@ -330,11 +385,18 @@ def select_tools_for_turn(
     p_rev = decision.prob("needs_review_tool")
     p_remote = decision.prob("needs_remote_files")
     p_auto = decision.prob("needs_automations")
+    p_web = decision.prob("needs_web_search")
 
     if has_attachment and decision.prob("prompt_injection_risk") >= 0.70:
         return ("review_submission",)
 
-    if not is_explicit and not has_attachment and decision.is_chat_only():
+    wants_web = bool(
+        p_web >= 0.45
+        or decision.primary_intent == "web_search"
+        or _has_public_web_url(message)
+    )
+
+    if not is_explicit and not has_attachment and not wants_web and decision.is_chat_only():
         return ()
 
     ui_cards_allowed = is_explicit or (decision.prob("allow_ui_cards", 1.0) >= 0.45)
@@ -401,6 +463,8 @@ def select_tools_for_turn(
         enabled_categories.add("remote_github")
     if wants_auto:
         enabled_categories.add("automations")
+    if wants_web:
+        enabled_categories.add("web_search")
 
     # При gemini_decision_1, если ни одна категория/инструмент не подошла — строго возвращаем (),
     # чтобы оркестратор откатился в чистый чат без подсовывания лишних инструментов.
@@ -493,17 +557,21 @@ def decision_from_semantic_route(
         prim = "remote_files"
     elif is_pdf:
         prim = "pdf_export"
+    elif _is_web_search_query(clean, route=route):
+        prim = "web_search"
     else:
         prim = intent_map.get(route.intent, "general_chat")
 
     forbid_sched_ui = _forbids_schedule_card(clean)
     is_clock_q = prim == "current_time"
+    is_web_q = prim == "web_search"
     probs: dict[str, float] = {
-        "allow_ui_cards": 0.05 if (forbid_sched_ui or is_clock_q) else (0.90 if prim in {"schedule_view", "search_course"} else 0.15),
+        "allow_ui_cards": 0.05 if (forbid_sched_ui or is_clock_q or is_web_q) else (0.90 if prim in {"schedule_view", "search_course"} else 0.15),
+        "needs_web_search": 0.92 if is_web_q else (0.75 if _has_public_web_url(clean) else 0.03),
         "needs_current_time": 0.95 if is_clock_q else 0.03,
-        "show_schedule_card": 0.02 if (forbid_sched_ui or is_clock_q) else (0.92 if prim == "schedule_view" else 0.04),
+        "show_schedule_card": 0.02 if (forbid_sched_ui or is_clock_q or is_web_q) else (0.92 if prim == "schedule_view" else 0.04),
         "show_course_requirements": 0.92 if prim == "search_course" else 0.05,
-        "needs_schedule_data": 0.05 if is_clock_q else (0.85 if prim in {"schedule_view", "create_assignment", "announcement"} else 0.10),
+        "needs_schedule_data": 0.05 if (is_clock_q or is_web_q) else (0.85 if prim in {"schedule_view", "create_assignment", "announcement"} else 0.10),
         "needs_course_data": 0.90 if prim in {"search_course", "create_assignment", "publish_assignment", "slides_pptx", "review_submission"} else 0.12,
         "needs_assignment_tool": 0.92 if (prim == "create_assignment" or routed.get("tool") == "prepare_assignment_proposal") else 0.05,
         "needs_publish_tool": 0.92 if (prim == "publish_assignment" or is_publish_assignment_query(clean)) else 0.05,

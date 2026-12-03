@@ -15011,6 +15011,75 @@
         taInternal.state.autoModalOpen === false,
         "expected switching from Работа back to Чат to auto-close Ресурсы and Автоматизация modals"
       );
+
+      // Проверка UI модалки «Мои файлы» (teacher-agent-files.js)
+      const indexHtmlTxt = readFileText("frontend/index.html");
+      assert(
+        indexHtmlTxt.includes("styles/teacher-agent-files.css") &&
+        indexHtmlTxt.includes("views/teacher-agent-files.js"),
+        "expected teacher-agent-files CSS and JS included in frontend/index.html"
+      );
+      assert(
+        typeof taInternal.renderFilesTriggerBtnHTML === "function" &&
+        typeof taInternal.renderFilesModalHTML === "function" &&
+        typeof taInternal.registerFilesActions === "function",
+        "expected teacher-agent-files helpers registered on EGE._ta"
+      );
+      taInternal.state.data.artifactsCount = 2;
+      taInternal.state.mainMode = "chat";
+      const filesBtnChatHtml = taInternal.renderFilesTriggerBtnHTML();
+      taInternal.state.mainMode = "work";
+      const filesBtnWorkHtml = taInternal.renderFilesTriggerBtnHTML();
+      assert(
+        filesBtnChatHtml.includes('id="ta-files-toggle"') &&
+        filesBtnChatHtml.includes("Файлы") &&
+        filesBtnChatHtml.includes("ta-files-nav-badge") &&
+        filesBtnWorkHtml.includes('id="ta-files-toggle"'),
+        "expected Файлы trigger button rendered in both Чат and Работа modes"
+      );
+      taInternal.state.filesLoaded = true;
+      taInternal.state.filesModalOpen = true;
+      taInternal.state.filesStorageDriver = "s3";
+      taInternal.state.filesRetentionDays = 30;
+      taInternal.state.filesItems = [
+        {
+          id: "pdf-smoke1",
+          kind: "pdf",
+          title: "Конспект по параметрам",
+          subtitle: "Алгебра ЕГЭ",
+          filename: "params.pdf",
+          ext: "pdf",
+          sizeBytes: 151552,
+          pageCount: 4,
+          slideCount: 0,
+          createdAt: "2026-12-01T10:00:00Z",
+          expiresAt: "2026-12-31T10:00:00Z",
+          daysLeft: 28,
+          expired: false,
+          previewable: true,
+          downloadUrl: "/api/teacher-agent/pdfs/pdf-smoke1/download",
+          previewManifestUrl: "/api/teacher-agent/pdfs/pdf-smoke1/preview"
+        }
+      ];
+      taInternal.state.filesCounts = { all: 1, pdf: 1, presentation: 0, file: 0 };
+      const filesModalHtml = taInternal.renderFilesModalHTML();
+      assert(
+        filesModalHtml.includes('id="ta-files-modal"') &&
+        filesModalHtml.includes("Мои файлы") &&
+        filesModalHtml.includes("Конспект по параметрам") &&
+        filesModalHtml.includes("в S3 30 дней") &&
+        filesModalHtml.includes("/api/teacher-agent/pdfs/pdf-smoke1/download"),
+        "expected Мои файлы modal to render artifact row with S3 30-day retention and download link"
+      );
+      taInternal.state.filesItems = [];
+      taInternal.state.filesCounts = { all: 0, pdf: 0, presentation: 0, file: 0 };
+      const filesEmptyHtml = taInternal.renderFilesModalHTML();
+      assert(
+        filesEmptyHtml.includes("Сохранённых ИИ-файлов пока нет"),
+        "expected empty state message inside Мои файлы modal"
+      );
+      taInternal.state.filesModalOpen = false;
+      taInternal.state.filesLoaded = false;
     }
 
     // 19. Проверка /admin (отдельная авторизация + админ-разделы + ИИ + Общение + Календарь + баланс)
@@ -17957,19 +18026,24 @@
       );
     }
 
-    // БЛОК 48: Плавное затухание нижнего края ленты чата и кнопка прокрутки вниз (#ta-scroll-down-btn)
+    // БЛОК 48: Плавное затухание верхнего/нижнего краёв ленты чата, плавающая верхняя панель и кнопка прокрутки вниз (#ta-scroll-down-btn)
     {
       const taCssText = readFileText("frontend/styles/teacher-agent.css");
+      const taRailCssText = readFileText("frontend/styles/teacher-agent-rail.css");
       assert(
+        taCssText.includes(".ta-chat-log.has-top-fade") &&
         taCssText.includes(".ta-chat-log.has-bottom-fade") &&
+        taCssText.includes(".ta-chat-log.has-top-fade.has-bottom-fade") &&
         taCssText.includes("mask-image:") &&
         taCssText.includes(".ta-scroll-down-btn") &&
         taCssText.includes(".ta-scroll-down-btn.is-visible") &&
         taCssText.includes(".ta-scroll-down-btn.is-tap-pulse") &&
         taCssText.includes("margin-inline: auto;") &&
         !taCssText.includes("translate(-50%") &&
-        taCssText.includes(':root[data-theme="dark"] .ta-scroll-down-btn'),
-        "expected teacher-agent.css to define smooth bottom fade mask and centered circular scroll-down button without horizontal jump"
+        taCssText.includes(':root[data-theme="dark"] .ta-scroll-down-btn') &&
+        /\.ta-workspace-body\.is-unified-side\s+\.ta-open-chat\s*>\s*\.ta-session-bar\s*\{[^}]*position:\s*absolute;[^}]*pointer-events:\s*none;/.test(taRailCssText) &&
+        /#ta-workspace\s+\.ta-workspace-body\.is-unified-side\s+\.ta-chat-log\s*\{[^}]*padding-top:\s*64px;/.test(taRailCssText),
+        "expected teacher-agent.css and teacher-agent-rail.css to define smooth top/bottom fade masks, floating desktop session bar, and centered circular scroll-down button"
       );
       const envScrollUi = installGlobals({
         host: { backend: true },
@@ -18027,22 +18101,33 @@
 
       globalThis.EGE._ta.syncChatScrollUi(mockLog);
       assert(
+        mockLog.classList.contains("has-top-fade") &&
         mockLog.classList.contains("has-bottom-fade") &&
         mockBtn.classList.contains("is-visible") &&
         mockBtn.attrs["aria-hidden"] === "false" &&
         mockBtn.tabIndex === 0,
-        "expected syncChatScrollUi to enable bottom fade and show scroll-down button when scrolled up"
+        "expected syncChatScrollUi to enable top and bottom fades and show scroll-down button in middle of scroll"
       );
 
       clickAction(envScrollUi, { a: "ta-scroll-bottom" });
       await flushMicrotasks(2);
       assert(
         mockLog.scrollTop === 1200 &&
+        mockLog.classList.contains("has-top-fade") &&
         !mockLog.classList.contains("has-bottom-fade") &&
         !mockBtn.classList.contains("is-visible") &&
         mockBtn.attrs["aria-hidden"] === "true" &&
         mockBtn.tabIndex === -1,
-        "expected clicking ta-scroll-bottom to scroll to bottom and clear fade/button"
+        "expected clicking ta-scroll-bottom to scroll to bottom, keep top fade, and clear bottom fade/button"
+      );
+
+      mockLog.scrollTop = 0;
+      globalThis.EGE._ta.syncChatScrollUi(mockLog);
+      assert(
+        !mockLog.classList.contains("has-top-fade") &&
+        mockLog.classList.contains("has-bottom-fade") &&
+        mockBtn.classList.contains("is-visible"),
+        "expected syncChatScrollUi at top of log to clear top fade while keeping bottom fade"
       );
     }
 
@@ -18449,6 +18534,38 @@
       });
       await flushMicrotasks(2);
       assert(uxTaState.modelMenuOpen === true && uxTaState.effortFlyoutModelId === "", "expected tapping inside #ta-model-popover outside flyout to close only effort flyout");
+
+      // Web-search sources render as safe external links (no javascript: URLs, no search toggle button)
+      uxTaState.chatMessages.push({
+        id: "msg-web-test",
+        role: "assistant",
+        content: "Вышло обновление Barotrauma 1.11.",
+        sources: [
+          {
+            docId: "web:abc123",
+            docTitle: "Barotrauma Patch",
+            section: "store.steampowered.com",
+            url: "https://store.steampowered.com/news/app/602960"
+          },
+          {
+            docId: "bad-src",
+            docTitle: "Unsafe Source",
+            section: "bad",
+            url: "javascript:alert(1)"
+          }
+        ]
+      });
+      globalThis.EGE._ta.renderApp();
+      await flushMicrotasks(2);
+      const taMainHtml = envUxTa.elements.get("main").innerHTML;
+      assert(
+        taMainHtml.includes('<a class="ta-pill ta-source-chip is-clickable is-web" href="https://store.steampowered.com/news/app/602960" target="_blank" rel="noopener noreferrer"'),
+        "expected https web source to render as safe external link chip"
+      );
+      assert(
+        !taMainHtml.includes("javascript:alert(1)"),
+        "expected non-http(s) source url to be rejected from external anchor href"
+      );
     }
 
     out("APP_SMOKE_TESTS_OK");

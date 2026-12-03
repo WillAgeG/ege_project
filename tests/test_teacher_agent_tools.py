@@ -175,6 +175,8 @@ def test_draft_plan_preview_security_and_publish_to_course_and_chat(tmp_path: Pa
             "list_background_jobs",
             "get_background_job",
             "cancel_background_job",
+            "web_search",
+            "web_fetch",
         }
         assert "confirm_publish" not in tool_names and "publish" not in tool_names
         blocked = tools.dispatch_tool("confirm_publish", {"draft_id": "x"}, owner_id=DEMO_OWNER_ID, request_id="r", trace_id="t")

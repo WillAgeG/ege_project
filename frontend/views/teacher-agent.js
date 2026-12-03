@@ -651,10 +651,13 @@
       return;
     }
     const maxScroll = Math.max(0, (Number(logEl.scrollHeight) || 0) - (Number(logEl.clientHeight) || 0));
-    const dist = Math.max(0, maxScroll - (Number(logEl.scrollTop) || 0));
+    const scrollTop = Math.max(0, Number(logEl.scrollTop) || 0);
+    const dist = Math.max(0, maxScroll - scrollTop);
+    const hasTopFade = maxScroll > 4 && scrollTop > 6;
     const hasFade = maxScroll > 4 && dist > 6;
     const showBtn = maxScroll > 4 && dist > 56;
     if (logEl.classList && typeof logEl.classList.toggle === "function") {
+      logEl.classList.toggle("has-top-fade", hasTopFade);
       logEl.classList.toggle("has-bottom-fade", hasFade);
     }
     if (btn && btn.classList && typeof btn.classList.toggle === "function") {
@@ -1416,7 +1419,17 @@
               </div>`
             : "";
           const srcHTML = (m.sources && m.sources.length)
-            ? `<div class="ta-msg-tags">${m.sources.map((s) => `<button type="button" class="ta-pill ta-source-chip is-clickable" data-a="ta-source-open" data-doc-id="${esc(s.docId || "")}" data-doc-title="${esc(s.docTitle || "")}" data-section="${esc(s.section || "")}" data-course-id="${esc(s.courseId || "")}" title="Открыть материал"><span class="ta-source-ico" aria-hidden="true">${cardSvgs.file}</span><span>${esc(s.docTitle || "")}${s.section ? ` · ${esc(s.section)}` : ""}</span></button>`).join("")}</div>`
+            ? `<div class="ta-msg-tags">${m.sources.map((s) => {
+                const rawUrl = String((s && s.url) || "").trim();
+                const isWebUrl = /^https?:\/\//i.test(rawUrl);
+                const docTitle = String((s && s.docTitle) || "").trim();
+                const sec = String((s && s.section) || "").trim();
+                const secSuffix = sec && sec.toLowerCase() !== docTitle.toLowerCase() ? ` · ${esc(sec)}` : "";
+                if (isWebUrl) {
+                  return `<a class="ta-pill ta-source-chip is-clickable is-web" href="${esc(rawUrl)}" target="_blank" rel="noopener noreferrer" title="${esc(rawUrl)}"><span class="ta-source-ico" aria-hidden="true">${cardSvgs.globe || cardSvgs.file}</span><span>${esc(docTitle || sec || rawUrl)}${secSuffix}</span></a>`;
+                }
+                return `<button type="button" class="ta-pill ta-source-chip is-clickable" data-a="ta-source-open" data-doc-id="${esc((s && s.docId) || "")}" data-doc-title="${esc(docTitle)}" data-section="${esc(sec)}" data-course-id="${esc((s && s.courseId) || "")}" title="Открыть материал"><span class="ta-source-ico" aria-hidden="true">${cardSvgs.file}</span><span>${esc(docTitle)}${sec ? ` · ${esc(sec)}` : ""}</span></button>`;
+              }).join("")}</div>`
             : "";
           const renderBlocks = Array.isArray(disp.uiBlocks) ? disp.uiBlocks : [];
           const genFilesList = renderBlocks.filter((b) => b.type === "generated_file").map((b) => b.data);
@@ -1997,6 +2010,7 @@
         ${inlineModeSegHTML}`}
       </div>
       <div class="ta-session-bar-right">
+        ${typeof TA.renderFilesTriggerBtnHTML === "function" ? TA.renderFilesTriggerBtnHTML() : ""}
         ${isWorkMode && typeof TA.renderResTriggerBtnHTML === "function" ? TA.renderResTriggerBtnHTML() : ""}
         ${isWorkMode && typeof TA.renderAutoTriggerBtnHTML === "function" ? TA.renderAutoTriggerBtnHTML() : ""}
         ${effScope === "demo" ? `<button type="button" class="ta-stand-toggle-btn${state.workToolOpen === "stand" ? " is-open" : ""}" id="ta-stand-toggle" data-a="ta-stand-toggle" aria-expanded="${state.workToolOpen === "stand"}" title="Панель демо-стенда Кейса №3">Стенд</button>` : ""}
@@ -2247,6 +2261,7 @@
       ${renderSourcePreviewModalHTML()}
       ${isWorkMode && typeof TA.renderAutoModalHTML === "function" ? TA.renderAutoModalHTML() : ""}
       ${isWorkMode && typeof TA.renderResModalHTML === "function" ? TA.renderResModalHTML() : ""}
+      ${typeof TA.renderFilesModalHTML === "function" ? TA.renderFilesModalHTML() : ""}
       ${renderDocLightboxHTML()}
     </section>`;
   }
@@ -3516,6 +3531,13 @@
       if (res && (res.automationsChanged || (Array.isArray(res.messages) && res.messages.some((mm) => mm && mm.meta && mm.meta.automationsChanged)))) {
         if (typeof TA.refreshAutomations === "function") TA.refreshAutomations(true);
       }
+      if (res && (res.pdfDocument || res.presentation || (Array.isArray(res.generatedFiles) && res.generatedFiles.length))) {
+        state.filesLoaded = false;
+        const addedCnt = (res.pdfDocument ? 1 : 0) + (res.presentation ? 1 : 0) + (Array.isArray(res.generatedFiles) ? res.generatedFiles.length : 0);
+        if (state.data && typeof state.data === "object") {
+          state.data.artifactsCount = Math.max(0, Number(state.data.artifactsCount || 0) + addedCnt);
+        }
+      }
       if (stillViewingThisSession && wasNearBottomDone) {
         state.pendingChatScroll = "bottom";
       }
@@ -4069,6 +4091,7 @@
     }
     if (typeof TA.handleAutoInput === "function" && TA.handleAutoInput(key, val, id, ds)) return;
     if (typeof TA.handleResInput === "function" && TA.handleResInput(key, val, id, ds)) return;
+    if (typeof TA.handleFilesInput === "function" && TA.handleFilesInput(key, val, id, ds)) return;
     if (TA.handleCourseBuilderInput(key, val, id, ds)) return;
     if (key === "nlCourse") state.newLesson.courseId = val;
     else if (key === "nlGroup") state.newLesson.groupName = val;
@@ -4246,6 +4269,15 @@
       return true;
     }
     if (state.docLightbox && handleDocLightboxKey(e)) return true;
+    if (state.filesModalOpen && e.key === "Escape") {
+      if (typeof e.preventDefault === "function") e.preventDefault();
+      if (typeof TA.closeFilesModal === "function") TA.closeFilesModal();
+      else {
+        state.filesModalOpen = false;
+        renderApp();
+      }
+      return true;
+    }
     if (state.sourcePreview && e.key === "Escape") {
       if (typeof e.preventDefault === "function") e.preventDefault();
       state.sourcePreview = null;
@@ -4417,6 +4449,7 @@
     if (typeof TA.registerAgentActions === "function") TA.registerAgentActions(ACTIONS);
     if (typeof TA.registerAutoActions === "function") TA.registerAutoActions(ACTIONS, null);
     if (typeof TA.registerResActions === "function") TA.registerResActions(ACTIONS);
+    if (typeof TA.registerFilesActions === "function") TA.registerFilesActions(ACTIONS);
   }
 
   function registerForms(FORMS) {

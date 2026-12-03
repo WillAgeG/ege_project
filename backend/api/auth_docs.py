@@ -63,6 +63,13 @@ async def _cleanup_teacher_agent_owner(
 
     db_ok = True
     removed_paths: list[str] = []
+    artifact_refs: list[dict[str, Any]] = []
+    if hasattr(ta_store, "collect_owner_artifact_refs"):
+        try:
+            artifact_refs = ta_store.collect_owner_artifact_refs(owner_id)
+        except Exception:
+            artifact_refs = []
+            logger.exception("Failed to collect teacher_agent artifact refs for %s", owner_id)
     try:
         removed_paths = ta_store.clear_owner_data(
             owner_id,
@@ -98,6 +105,26 @@ async def _cleanup_teacher_agent_owner(
                 removed_files += 1
         except OSError:
             continue
+
+    ta_artifact_storage = getattr(request.app.state, "ta_artifact_storage", None)
+    media_storage = getattr(request.app.state, "media_storage", None)
+    if artifact_refs:
+        for ref in artifact_refs:
+            try:
+                had_s3 = bool(ref.get("s3Bucket") and ref.get("s3Key"))
+                if ta_artifact_storage is not None:
+                    await ta_artifact_storage.delete_artifact_blob(
+                        ref,
+                        kind=str(ref.get("kind") or "file"),
+                        allowed_root=Path(data_dir) if data_dir is not None else None,
+                    )
+                    if had_s3:
+                        removed_files += 1
+                elif media_storage is not None and had_s3:
+                    await media_storage.delete_object(ref["s3Bucket"], ref["s3Key"])
+                    removed_files += 1
+            except Exception:
+                logger.exception("Failed to cleanup S3 artifact for %s", owner_id)
 
     if data_dir is not None:
         try:

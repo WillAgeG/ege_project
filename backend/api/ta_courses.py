@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 import uuid
 
-from fastapi import APIRouter, HTTPException, Request, Response
-from fastapi.responses import FileResponse
+from fastapi import APIRouter, HTTPException, Query, Request, Response
+from fastapi.responses import FileResponse, StreamingResponse
 
 from ..calendar_sync import _ics_escape
 from ..config import Settings
+from ..media_storage import MediaStorageError
 from ..teacher_agent import (
     OfficePreviewError,
     build_course_pdf,
@@ -20,6 +24,7 @@ from ..teacher_agent import (
     is_previewable_office_file,
     render_document_preview,
 )
+from ..teacher_agent.artifact_storage import is_artifact_expired
 from .ta_common import (
     AddMaterialRequest,
     CancelLessonRequest,
@@ -155,6 +160,7 @@ def register_course_routes(router: APIRouter, settings: Settings) -> None:
         is_draft, course_meta, mod_num, mod_title, mod_sub, topics_payload = _resolve_export_course_scope(
             store, owner_id, course_id, body
         )
+        artifact_storage = getattr(request.app.state, "ta_artifact_storage", None)
         pres = build_course_pptx(
             store=None if is_draft else store,
             presentations_dir=None if is_draft else cfg.presentations_dir,
@@ -166,8 +172,14 @@ def register_course_routes(router: APIRouter, settings: Settings) -> None:
             topics=topics_payload,
             media_dir=store.data_dir / "course_media",
             persist=not is_draft,
+            artifact_storage=artifact_storage,
+            retention_days=cfg.artifacts_retention_days,
         )
-        return {"ok": True, "presentation": pres}
+        public_pres = {
+            k: v for k, v in pres.items()
+            if k not in {"filePath", "s3Bucket", "s3Key"}
+        }
+        return {"ok": True, "presentation": public_pres}
 
     @router.post("/courses/{course_id}/export-pdf")
     async def export_course_pdf(
@@ -175,7 +187,7 @@ def register_course_routes(router: APIRouter, settings: Settings) -> None:
         course_id: str,
         body: ExportCoursePdfRequest,
     ) -> dict[str, Any]:
-        store, _, _, _ = _components(request)
+        store, _, _, cfg = _components(request)
         owner_id, _, _ = _resolve_context(request, settings)
         is_draft, course_meta, mod_num, mod_title, mod_sub, topics_payload = _resolve_export_course_scope(
             store, owner_id, course_id, body
@@ -191,7 +203,54 @@ def register_course_routes(router: APIRouter, settings: Settings) -> None:
             media_dir=store.data_dir / "course_media",
             include_answers=body.includeAnswers,
         )
-        return {"ok": True, "document": doc}
+        out: dict[str, Any] = {"ok": True, "document": doc}
+        if not is_draft and isinstance(doc, dict) and doc.get("dataBase64"):
+            pdf_bytes = base64.b64decode(doc["dataBase64"])
+            pdf_id = f"pdf-{uuid.uuid4().hex[:8]}"
+            out_fname = str(doc.get("filename") or "course.pdf").strip() or "course.pdf"
+            artifact_storage = getattr(request.app.state, "ta_artifact_storage", None)
+            if artifact_storage is not None:
+                stored = await artifact_storage.store_bytes_async(
+                    owner_id=owner_id,
+                    kind="pdfs",
+                    item_id=pdf_id,
+                    filename=out_fname,
+                    data=pdf_bytes,
+                    content_type="application/pdf",
+                    fallback_dir=cfg.presentations_dir / "pdfs",
+                )
+            else:
+                pdfs_dir = cfg.presentations_dir / "pdfs"
+                pdfs_dir.mkdir(parents=True, exist_ok=True)
+                fpath = pdfs_dir / f"{pdf_id}-{Path(out_fname).name}"
+                fpath.write_bytes(pdf_bytes)
+                stored = {
+                    "s3Bucket": "",
+                    "s3Key": "",
+                    "storageDriver": "local",
+                    "sizeBytes": len(pdf_bytes),
+                    "filePath": str(fpath),
+                }
+            saved_pdf = store.save_pdf_document(
+                pdf_id=pdf_id,
+                owner_id=owner_id,
+                course_id=course_id,
+                title=str(doc.get("title") or course_meta["title"]),
+                subtitle=str(mod_title or ""),
+                filename=out_fname,
+                file_path=stored["filePath"],
+                page_count=int(doc.get("pageCount") or 1),
+                size_bytes=int(stored.get("sizeBytes") or len(pdf_bytes)),
+                s3_bucket=str(stored.get("s3Bucket") or ""),
+                s3_key=str(stored.get("s3Key") or ""),
+                storage_driver=str(stored.get("storageDriver") or "local"),
+                retention_days=cfg.artifacts_retention_days,
+            )
+            out["pdfDocument"] = {
+                k: v for k, v in saved_pdf.items()
+                if k not in {"filePath", "s3Bucket", "s3Key"}
+            }
+        return out
 
     @router.post("/courses/{course_id}/materials")
     async def add_course_material(
@@ -454,8 +513,142 @@ def register_course_routes(router: APIRouter, settings: Settings) -> None:
         owner_id, _, _ = _resolve_context(request, settings)
         return {"ok": True, "publications": store.list_publications(owner_id=owner_id)}
 
+    def _assert_artifact_not_expired(doc: dict[str, Any]) -> None:
+        if is_artifact_expired(doc):
+            raise HTTPException(
+                status_code=410,
+                detail="Срок хранения файла (30 дней) истёк. Файл был автоматически удалён.",
+            )
+
+    def _safe_artifact_filename(raw_name: str, fallback: str = "file") -> str:
+        clean = str(raw_name or "").replace("\r", " ").replace("\n", " ").strip()
+        return Path(clean).name[:180] or fallback
+
+    async def _chain_stream(first_chunk: bytes, rest_iter: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
+        if first_chunk:
+            yield first_chunk
+        async for chunk in rest_iter:
+            if chunk:
+                yield chunk
+
+    async def _build_artifact_download_response(
+        request: Request,
+        doc: dict[str, Any],
+        *,
+        media_type: str,
+        filename: str,
+        inline: bool = False,
+        not_found_msg: str = "Файл отсутствует на диске.",
+    ) -> Response:
+        _assert_artifact_not_expired(doc)
+        safe_name = _safe_artifact_filename(filename)
+        artifact_storage = getattr(request.app.state, "ta_artifact_storage", None)
+        common_sec_headers = {
+            "Cache-Control": "private, no-cache",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "sandbox",
+        }
+        if doc.get("s3Bucket") and doc.get("s3Key") and artifact_storage is not None:
+            try:
+                first_chunk, rest_iter = await artifact_storage.open_download_stream(doc)
+                disp = "inline" if inline else "attachment"
+                return StreamingResponse(
+                    _chain_stream(first_chunk, rest_iter),
+                    media_type=media_type,
+                    headers={
+                        **common_sec_headers,
+                        "Content-Disposition": f"{disp}; filename*=UTF-8''{quote(safe_name)}",
+                    },
+                )
+            except FileNotFoundError:
+                raw_fallback = str(doc.get("filePath") or "").strip()
+                if not raw_fallback or not Path(raw_fallback).is_file():
+                    raise HTTPException(status_code=404, detail=not_found_msg)
+            except MediaStorageError as exc:
+                raise HTTPException(status_code=exc.status or 502, detail=exc.message) from exc
+
+        raw_fp = str(doc.get("filePath") or "").strip()
+        fpath = Path(raw_fp) if raw_fp else None
+        if fpath is None or not fpath.is_file():
+            raise HTTPException(status_code=404, detail=not_found_msg)
+        return FileResponse(
+            fpath,
+            media_type=media_type,
+            filename=safe_name,
+            content_disposition_type="inline" if inline else "attachment",
+            headers=common_sec_headers,
+        )
+
+    @router.get("/artifacts")
+    async def list_artifacts(
+        request: Request,
+        kind: str = Query(default="all"),
+        q: str = Query(default="", max_length=120),
+        limit: int = Query(default=100, ge=1, le=200),
+    ) -> dict[str, Any]:
+        store, _, _, cfg = _components(request)
+        owner_id, _, _ = _resolve_context(request, settings)
+        items = store.list_user_artifacts(
+            owner_id,
+            kind=kind,
+            query=q,
+            include_expired=False,
+            limit=limit,
+        )
+        counts = store.count_user_artifacts(owner_id)
+        artifact_storage = getattr(request.app.state, "ta_artifact_storage", None)
+        storage_driver = (
+            str(getattr(artifact_storage, "driver", "local") or "local")
+            if artifact_storage is not None
+            else "local"
+        )
+        return {
+            "ok": True,
+            "retentionDays": int(getattr(cfg, "artifacts_retention_days", 30) or 30),
+            "storageDriver": storage_driver,
+            "artifacts": items,
+            "counts": counts,
+            "totalSizeBytes": int(counts.get("totalSizeBytes") or 0),
+        }
+
+    @router.delete("/artifacts/{kind}/{item_id}")
+    async def delete_artifact(
+        request: Request,
+        kind: str,
+        item_id: str,
+    ) -> dict[str, Any]:
+        store, _, _, _ = _components(request)
+        owner_id, _, _ = _resolve_context(request, settings)
+        clean_kind = str(kind or "").strip().lower()
+        if clean_kind not in {"pdf", "presentation", "file"}:
+            raise HTTPException(status_code=400, detail="Некорректный тип файла.")
+        try:
+            deleted = store.delete_user_artifact(owner_id, clean_kind, item_id)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Файл не найден.")
+
+        artifact_storage = getattr(request.app.state, "ta_artifact_storage", None)
+        if artifact_storage is not None:
+            await artifact_storage.delete_artifact_blob(
+                deleted,
+                kind=clean_kind,
+                allowed_root=store.data_dir,
+            )
+        else:
+            raw_fp = str(deleted.get("filePath") or "").strip()
+            if raw_fp:
+                try:
+                    fp = Path(raw_fp).resolve()
+                    if fp.is_file() and fp.is_relative_to(Path(store.data_dir).resolve()):
+                        fp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        return {"ok": True, "deletedId": item_id, "kind": clean_kind}
+
     @router.get("/presentations/{pres_id}/download")
-    async def download_presentation(request: Request, pres_id: str) -> FileResponse:
+    async def download_presentation(request: Request, pres_id: str) -> Response:
         store, _, _, _ = _components(request)
         owner_id, _, _ = _resolve_context(request, settings)
         pres = store.get_presentation(pres_id)
@@ -463,18 +656,17 @@ def register_course_routes(router: APIRouter, settings: Settings) -> None:
             raise HTTPException(status_code=404, detail="Презентация не найдена.")
         if pres["ownerId"] != owner_id:
             raise HTTPException(status_code=403, detail="Нет прав доступа к этой презентации.")
-        fpath = Path(pres["filePath"])
-        if not fpath.is_file():
-            raise HTTPException(status_code=404, detail="Файл презентации отсутствует на диске.")
-        return FileResponse(
-            fpath,
+        return await _build_artifact_download_response(
+            request,
+            pres,
             media_type="application/vnd.openxmlformats-officedocument.presentationml.presentation",
             filename=pres["filename"],
-            headers={"Cache-Control": "no-cache"},
+            inline=False,
+            not_found_msg="Файл презентации отсутствует на диске.",
         )
 
     @router.get("/pdfs/{pdf_id}/download")
-    async def download_pdf_document(request: Request, pdf_id: str, inline: bool = False) -> FileResponse:
+    async def download_pdf_document(request: Request, pdf_id: str, inline: bool = False) -> Response:
         store, _, _, _ = _components(request)
         owner_id, _, _ = _resolve_context(request, settings)
         doc = store.get_pdf_document(pdf_id)
@@ -482,19 +674,17 @@ def register_course_routes(router: APIRouter, settings: Settings) -> None:
             raise HTTPException(status_code=404, detail="PDF-документ не найден.")
         if doc["ownerId"] != owner_id:
             raise HTTPException(status_code=403, detail="Нет прав доступа к этому PDF-документу.")
-        fpath = Path(doc["filePath"])
-        if not fpath.is_file():
-            raise HTTPException(status_code=404, detail="PDF-файл отсутствует на диске.")
-        return FileResponse(
-            fpath,
+        return await _build_artifact_download_response(
+            request,
+            doc,
             media_type="application/pdf",
             filename=doc["filename"],
-            content_disposition_type="inline" if inline else "attachment",
-            headers={"Cache-Control": "no-cache"},
+            inline=inline,
+            not_found_msg="PDF-файл отсутствует на диске.",
         )
 
     @router.get("/files/{file_id}/download")
-    async def download_generated_file(request: Request, file_id: str, inline: bool = False) -> FileResponse:
+    async def download_generated_file(request: Request, file_id: str, inline: bool = False) -> Response:
         store, _, _, _ = _components(request)
         owner_id, _, _ = _resolve_context(request, settings)
         doc = store.get_generated_file(file_id)
@@ -502,18 +692,16 @@ def register_course_routes(router: APIRouter, settings: Settings) -> None:
             raise HTTPException(status_code=404, detail="Файл не найден.")
         if doc["ownerId"] != owner_id:
             raise HTTPException(status_code=403, detail="Нет прав доступа к этому файлу.")
-        fpath = Path(doc["filePath"])
-        if not fpath.is_file():
-            raise HTTPException(status_code=404, detail="Файл отсутствует на диске.")
-        return FileResponse(
-            fpath,
+        return await _build_artifact_download_response(
+            request,
+            doc,
             media_type=doc["mimeType"],
             filename=doc["filename"],
-            content_disposition_type="inline" if inline else "attachment",
-            headers={"Cache-Control": "no-cache"},
+            inline=inline,
+            not_found_msg="Файл отсутствует на диске.",
         )
 
-    def _resolve_preview_artifact(
+    async def _resolve_preview_artifact(
         request: Request,
         kind: str,
         item_id: str,
@@ -540,9 +728,22 @@ def register_course_routes(router: APIRouter, settings: Settings) -> None:
             raise HTTPException(status_code=404, detail=not_found_msg)
         if doc["ownerId"] != owner_id:
             raise HTTPException(status_code=403, detail=forbidden_msg)
-        fpath = Path(doc["filePath"])
-        if not fpath.is_file():
-            raise HTTPException(status_code=404, detail="Файл отсутствует на диске.")
+        _assert_artifact_not_expired(doc)
+
+        artifact_storage = getattr(request.app.state, "ta_artifact_storage", None)
+        if artifact_storage is not None:
+            try:
+                fpath = await artifact_storage.materialize_for_preview(doc, kind=kind)
+            except FileNotFoundError as exc:
+                raise HTTPException(status_code=404, detail="Файл отсутствует в хранилище.") from exc
+            except MediaStorageError as exc:
+                raise HTTPException(status_code=exc.status or 502, detail=exc.message) from exc
+        else:
+            raw_fp = str(doc.get("filePath") or "").strip()
+            fpath = Path(raw_fp) if raw_fp else Path("")
+            if not raw_fp or not fpath.is_file():
+                raise HTTPException(status_code=404, detail="Файл отсутствует на диске.")
+
         if kind == "file" and not is_previewable_office_file(fpath):
             raise HTTPException(
                 status_code=422,
@@ -553,7 +754,7 @@ def register_course_routes(router: APIRouter, settings: Settings) -> None:
         return fpath, cache_dir, route_prefix, str(doc.get("filename") or fpath.name)
 
     async def _serve_preview_manifest(request: Request, kind: str, item_id: str) -> dict[str, Any]:
-        fpath, cache_dir, route_prefix, filename = _resolve_preview_artifact(request, kind, item_id)
+        fpath, cache_dir, route_prefix, filename = await _resolve_preview_artifact(request, kind, item_id)
         try:
             manifest = await asyncio.to_thread(render_document_preview, fpath, cache_dir)
         except FileNotFoundError as exc:
@@ -579,7 +780,7 @@ def register_course_routes(router: APIRouter, settings: Settings) -> None:
     async def _serve_preview_page(request: Request, kind: str, item_id: str, page: int) -> FileResponse:
         if page < 1:
             raise HTTPException(status_code=400, detail="Номер страницы должен быть больше 0.")
-        fpath, cache_dir, _, _ = _resolve_preview_artifact(request, kind, item_id)
+        fpath, cache_dir, _, _ = await _resolve_preview_artifact(request, kind, item_id)
         try:
             page_path = get_preview_page_path(cache_dir, page)
         except FileNotFoundError:

@@ -9,7 +9,9 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import logging
 import math
+from pathlib import Path
 import re
+import time
 from typing import Any
 
 import httpx
@@ -129,6 +131,7 @@ class BackgroundScheduler:
         npd_client: Any | None = None,
         ta_automation_runner: Any | None = None,
         ta_store: Any | None = None,
+        ta_artifact_storage: Any | None = None,
         new_api_monitor: Any | None = None,
     ) -> None:
         self.settings = settings
@@ -146,6 +149,7 @@ class BackgroundScheduler:
         self.npd_client = npd_client
         self.ta_automation_runner = ta_automation_runner
         self.ta_store = ta_store
+        self.ta_artifact_storage = ta_artifact_storage
         self.new_api_monitor = new_api_monitor
         self._run_lock = asyncio.Lock()
         self._chat_lock = asyncio.Lock()
@@ -158,6 +162,7 @@ class BackgroundScheduler:
         self._last_run_at: str | None = None
         self._last_result: dict[str, Any] | None = None
         self._last_error: str | None = None
+        self._last_artifacts_prune_ts: float = 0.0
         self._totals: dict[str, int] = {
             "captured": 0,
             "capturedRub": 0,
@@ -177,6 +182,7 @@ class BackgroundScheduler:
             "oauthStatesPruned": 0,
             "telegramTokensPruned": 0,
             "realtimePruned": 0,
+            "artifactsPruned": 0,
             "lockSkipped": 0,
             "errors": 0,
         }
@@ -1039,6 +1045,13 @@ class BackgroundScheduler:
                 except Exception as exc:
                     logger.warning("New-API channel check failed: %s", exc)
 
+            artifacts_pruned = 0
+            try:
+                artifacts_pruned = await self.prune_expired_ta_artifacts()
+            except Exception as exc:
+                logger.warning("TA artifacts prune failed: %s", exc)
+                errors.append({"bookingId": "_artifacts_prune", "error": str(exc)})
+
             self._ticks_total += 1
             self._last_run_at = started_iso
             self._last_error = errors[0]["error"] if errors else None
@@ -1058,6 +1071,7 @@ class BackgroundScheduler:
             self._totals["oauthStatesPruned"] += oauth_states_pruned
             self._totals["telegramTokensPruned"] += telegram_tokens_pruned
             self._totals["realtimePruned"] += realtime_pruned
+            self._totals["artifactsPruned"] += artifacts_pruned
             self._totals["errors"] += len(errors)
 
             result: dict[str, Any] = {
@@ -1087,11 +1101,57 @@ class BackgroundScheduler:
                 "oauthStatesPruned": oauth_states_pruned,
                 "telegramTokensPruned": telegram_tokens_pruned,
                 "realtimePruned": realtime_pruned,
+                "artifactsPruned": artifacts_pruned,
                 "errorCount": len(errors),
                 "errors": errors,
             }
             self._last_result = result
             return result
+
+    async def prune_expired_ta_artifacts(self, *, force: bool = False) -> int:
+        """Удаляет просроченные ИИ-артефакты (30 дней) из S3/диска и чистит старый preview-кэш."""
+        now_mono = time.monotonic()
+        if not force and self._last_artifacts_prune_ts > 0 and (now_mono - self._last_artifacts_prune_ts) < 3600.0:
+            return 0
+        eff_ta_store = self.ta_store or getattr(self.ta_automation_runner, "store", None)
+        if eff_ta_store is None or not hasattr(eff_ta_store, "list_expired_artifacts"):
+            return 0
+
+        pruned = 0
+        allowed_root = Path(eff_ta_store.data_dir).resolve() if getattr(eff_ta_store, "data_dir", None) else None
+        for _ in range(10):
+            batch = eff_ta_store.list_expired_artifacts(limit=200)
+            if not batch:
+                break
+            for item in batch:
+                try:
+                    if self.ta_artifact_storage is not None:
+                        await self.ta_artifact_storage.delete_artifact_blob(
+                            item,
+                            kind=str(item.get("kind") or "file"),
+                            allowed_root=allowed_root,
+                        )
+                    else:
+                        raw_fp = str(item.get("filePath") or "").strip()
+                        if raw_fp and allowed_root is not None:
+                            fp = Path(raw_fp).resolve()
+                            if fp.is_file() and fp.is_relative_to(allowed_root):
+                                fp.unlink(missing_ok=True)
+                    eff_ta_store.mark_artifact_expired(str(item.get("kind") or "file"), str(item.get("id") or ""))
+                    pruned += 1
+                except Exception as exc:
+                    logger.warning("Failed to expire artifact %s/%s: %s", item.get("kind"), item.get("id"), exc)
+            if len(batch) < 200:
+                break
+
+        if self.ta_artifact_storage is not None:
+            try:
+                self.ta_artifact_storage.prune_preview_cache(max_age_hours=24)
+            except Exception as exc:
+                logger.warning("Preview cache prune failed: %s", exc)
+
+        self._last_artifacts_prune_ts = now_mono
+        return pruned
 
     def status(self) -> dict[str, Any]:
         return {
@@ -1123,7 +1183,9 @@ class BackgroundScheduler:
 
 async def _cli_main(*, once: bool, interval_sec: int | None) -> None:
     from databases.postgres.store import create_store
+    from .media_storage import create_media_storage
     from .teacher_agent import TeacherAgentStore, load_teacher_agent_config
+    from .teacher_agent.artifact_storage import ArtifactStorageBridge
 
     settings = load_settings()
     if interval_sec is not None:
@@ -1150,6 +1212,12 @@ async def _cli_main(*, once: bool, interval_sec: int | None) -> None:
     ta_cfg = load_teacher_agent_config(settings)
     ta_store = TeacherAgentStore(ta_cfg.database_url, data_dir=ta_cfg.data_dir)
     http = httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0))
+    media_storage = create_media_storage(settings, http_getter=lambda: http)
+    ta_artifact_storage = ArtifactStorageBridge(
+        media_storage,
+        cache_root=ta_cfg.presentations_dir,
+        bucket=settings.media.s3_bucket_artifacts,
+    )
     realtime = RealtimeBroker()
     telegram = TelegramBotService(
         settings=settings,
@@ -1179,6 +1247,7 @@ async def _cli_main(*, once: bool, interval_sec: int | None) -> None:
         payout_gateway=payout_gateway,
         npd_client=npd_client,
         ta_store=ta_store,
+        ta_artifact_storage=ta_artifact_storage,
     )
     try:
         if once:

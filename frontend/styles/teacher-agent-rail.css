@@ -259,7 +259,19 @@ body.is-ta-rail-resizing {
 
 @media (min-width: 900px) {
   .ta-workspace-body.is-unified-side .ta-open-chat > .ta-session-bar {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    z-index: 15;
     display: flex;
+    padding: 0 20px 0 18px;
+    pointer-events: none;
+    background: transparent;
+  }
+  .ta-workspace-body.is-unified-side .ta-open-chat > .ta-session-bar .ta-session-bar-left > *,
+  .ta-workspace-body.is-unified-side .ta-open-chat > .ta-session-bar .ta-session-bar-right {
+    pointer-events: auto;
   }
   body.is-side-collapsed #ta-workspace .ta-workspace-body.is-unified-side .ta-open-chat > .ta-session-bar {
     padding-left: 52px;
@@ -364,6 +376,20 @@ body.is-ta-rail-resizing {
 
 #ta-workspace .ta-workspace-body .ta-chat-log {
   padding: 20px 24px 28px;
+}
+
+@media (min-width: 900px) {
+  #ta-workspace .ta-workspace-body.is-unified-side .ta-chat-log {
+    padding-top: 64px;
+  }
+  #ta-workspace .ta-workspace-body.is-unified-side .ta-course-pill-row {
+    position: relative;
+    z-index: 12;
+    padding-top: 56px;
+  }
+  #ta-workspace .ta-workspace-body.is-unified-side .ta-course-pill-row + .ta-chat-log {
+    padding-top: 14px;
+  }
 }
 
 #ta-workspace .ta-workspace-body .ta-ag-composer-wrap {
@@ -2468,7 +2494,7 @@ body.is-ta-rail-resizing {
     padding: 0 10px;
   }
   #ta-workspace .ta-workspace-body .ta-chat-log {
-    padding: 8px 2px 22px;
+    padding: 12px 2px 22px;
   }
   .ta-chat-inner {
     max-width: none;

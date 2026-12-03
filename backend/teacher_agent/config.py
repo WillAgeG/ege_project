@@ -80,6 +80,13 @@ class TeacherAgentConfig:
     new_api_user_id: str = "1"
     new_api_retry_attempts: int = 2
     new_api_alert_min_healthy_ratio: float = 0.15
+    artifacts_retention_days: int = 30
+    web_search_enabled: bool = True
+    tavily_api_key: str | None = None
+    serper_api_key: str | None = None
+    brave_api_key: str | None = None
+    web_search_timeout_sec: float = 12.0
+    web_search_cache_ttl_sec: int = 900
 
     @property
     def enabled(self) -> bool:
@@ -456,6 +463,26 @@ def load_teacher_agent_config(settings: Any = None) -> TeacherAgentConfig:
     else:
         enforce_subscriptions = not in_pytest
 
+    try:
+        artifacts_retention_days = max(
+            1, min(365, int(_env_or_dotenv("TA_ARTIFACTS_RETENTION_DAYS", dotenv) or "30"))
+        )
+    except ValueError:
+        artifacts_retention_days = 30
+
+    web_search_raw = _env_or_dotenv("TA_WEB_SEARCH_ENABLED", dotenv).strip().lower()
+    web_search_enabled = web_search_raw not in {"0", "false", "no", "off"}
+    tavily_api_key = _env_or_dotenv("TAVILY_API_KEY", dotenv) or None
+    serper_api_key = _env_or_dotenv("SERPER_API_KEY", dotenv) or None
+    brave_api_key = _env_or_dotenv("BRAVE_API_KEY", dotenv) or None
+    web_search_timeout_sec = _float_env("TA_WEB_SEARCH_TIMEOUT_SEC", 12.0, dotenv)
+    try:
+        web_search_cache_ttl_sec = max(
+            60, min(7200, int(_env_or_dotenv("TA_WEB_SEARCH_CACHE_TTL_SEC", dotenv) or "900"))
+        )
+    except ValueError:
+        web_search_cache_ttl_sec = 900
+
     data_dir = resolve_teacher_agent_data_dir(settings, dotenv)
     database_url = resolve_teacher_agent_database_url(settings, dotenv)
     return TeacherAgentConfig(
@@ -490,4 +517,11 @@ def load_teacher_agent_config(settings: Any = None) -> TeacherAgentConfig:
         new_api_user_id=new_api_user_id,
         new_api_retry_attempts=new_api_retry_attempts,
         new_api_alert_min_healthy_ratio=new_api_alert_ratio,
+        artifacts_retention_days=artifacts_retention_days,
+        web_search_enabled=web_search_enabled,
+        tavily_api_key=tavily_api_key,
+        serper_api_key=serper_api_key,
+        brave_api_key=brave_api_key,
+        web_search_timeout_sec=web_search_timeout_sec,
+        web_search_cache_ttl_sec=web_search_cache_ttl_sec,
     )

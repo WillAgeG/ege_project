@@ -36,6 +36,7 @@ from .tools import (
     READ_ONLY_TOOL_NAMES,
     TeacherAgentTools,
 )
+from .ui_blocks import merge_sources as _merge_sources
 
 
 _VALID_PERM_MODES = frozenset({"review", "default", "auto", "turbo"})
@@ -516,24 +517,6 @@ def _detect_group_hint(tools: TeacherAgentTools, owner_id: str, text: str, cours
     return "ИС-21"
 
 
-def _merge_sources(existing: list[dict[str, Any]], new_items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    seen = {(s.get("docId"), s.get("section")) for s in existing}
-    out = list(existing)
-    for item in new_items:
-        key = (item.get("docId"), item.get("section"))
-        if key not in seen and (item.get("docId") or item.get("section")):
-            seen.add(key)
-            out.append(
-                {
-                    "docId": item.get("docId", ""),
-                    "docTitle": item.get("docTitle", ""),
-                    "section": item.get("section", ""),
-                    "title": item.get("title", ""),
-                }
-            )
-    return out
-
-
 _GROUNDING_MARKERS = (
     "распис",
     "сегодн",
@@ -625,6 +608,8 @@ def _needs_auto_grounding(
     if gen_files and not (_is_pdf_export_query(message) and not has_pdf_artifact):
         return False
     called_tools = set(artifacts.get("toolsCalled") or [])
+    if route is not None and route.intent == "web_search":
+        return False
     sched_tool_called = bool(called_tools & {"get_schedule", "show_schedule_card"})
     forbid_sched_ui = _forbids_schedule_card(message)
     if route is not None and route.zone == "high":

@@ -272,6 +272,8 @@ def build_presentation_pptx(
     materials: list[dict[str, Any]] = (),
     draft: dict[str, Any] | None = None,
     slides_spec: list[dict[str, Any]] | None = None,
+    artifact_storage: Any = None,
+    retention_days: int = 30,
 ) -> dict[str, Any]:
     """Собирает редактируемый PPTX-файл, сохраняет на диск и регистрирует в БД."""
     pres_dir = Path(presentations_dir)
@@ -327,6 +329,23 @@ def build_presentation_pptx(
         _add_footer(slide, sdata.get("footer") or "")
 
     prs.save(str(file_path))
+    size_bytes = file_path.stat().st_size if file_path.is_file() else 0
+    stored_meta: dict[str, Any] = {
+        "filePath": str(file_path),
+        "s3Bucket": "",
+        "s3Key": "",
+        "storageDriver": "local",
+        "sizeBytes": size_bytes,
+    }
+    if artifact_storage is not None:
+        stored_meta = artifact_storage.store_file_sync(
+            owner_id=str(course.get("ownerId") or "demo-teacher"),
+            kind="presentations",
+            item_id=pres_id,
+            filename=filename,
+            local_path=file_path,
+            content_type="application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        )
 
     saved = store.save_presentation(
         pres_id=pres_id,
@@ -335,7 +354,12 @@ def build_presentation_pptx(
         group_name=group_name,
         topic=topic,
         filename=filename,
-        file_path=file_path,
+        file_path=stored_meta["filePath"],
+        size_bytes=int(stored_meta.get("sizeBytes") or size_bytes),
+        s3_bucket=str(stored_meta.get("s3Bucket") or ""),
+        s3_key=str(stored_meta.get("s3Key") or ""),
+        storage_driver=str(stored_meta.get("storageDriver") or "local"),
+        retention_days=retention_days,
         slides=slides_data,
         sources=sources,
     )
@@ -345,6 +369,9 @@ def build_presentation_pptx(
         "filePath": saved["filePath"],
         "downloadUrl": f"/api/teacher-agent/presentations/{saved['id']}/download",
         "slideCount": len(slides_data),
+        "sizeBytes": int(saved.get("sizeBytes") or size_bytes),
+        "storageDriver": saved.get("storageDriver", "local"),
+        "expiresAt": saved.get("expiresAt", ""),
         "slides": slides_data,
         "sources": sources,
     }
@@ -1722,6 +1749,8 @@ def build_course_pptx(
     materials: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
     media_dir: Path | None = None,
     persist: bool = True,
+    artifact_storage: Any = None,
+    retention_days: int = 30,
 ) -> dict[str, Any]:
     """Собирает редактируемый PPTX-файл для конкретной темы или модуля курса со ссылками на материалы."""
     course_title = str(course.get("title") or "Учебный курс").strip() or "Учебный курс"
@@ -1956,6 +1985,23 @@ def build_course_pptx(
         pres_dir.mkdir(parents=True, exist_ok=True)
         file_path = pres_dir / filename
         prs.save(str(file_path))
+        size_bytes = file_path.stat().st_size if file_path.is_file() else 0
+        stored_meta: dict[str, Any] = {
+            "filePath": str(file_path),
+            "s3Bucket": "",
+            "s3Key": "",
+            "storageDriver": "local",
+            "sizeBytes": size_bytes,
+        }
+        if artifact_storage is not None:
+            stored_meta = artifact_storage.store_file_sync(
+                owner_id=str(course.get("ownerId") or "demo-teacher"),
+                kind="presentations",
+                item_id=pres_id,
+                filename=filename,
+                local_path=file_path,
+                content_type="application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            )
         saved = store.save_presentation(
             pres_id=pres_id,
             draft_id=None,
@@ -1963,7 +2009,12 @@ def build_course_pptx(
             group_name=group_name,
             topic=deck_title,
             filename=filename,
-            file_path=file_path,
+            file_path=stored_meta["filePath"],
+            size_bytes=int(stored_meta.get("sizeBytes") or size_bytes),
+            s3_bucket=str(stored_meta.get("s3Bucket") or ""),
+            s3_key=str(stored_meta.get("s3Key") or ""),
+            storage_driver=str(stored_meta.get("storageDriver") or "local"),
+            retention_days=retention_days,
             slides=[{"kicker": s.get("kicker", ""), "title": s.get("title", "")} for s in slide_specs],
             sources=real_sources,
         )
@@ -1973,6 +2024,9 @@ def build_course_pptx(
             "filePath": saved["filePath"],
             "downloadUrl": f"/api/teacher-agent/presentations/{saved['id']}/download",
             "slideCount": total_slides,
+            "sizeBytes": int(saved.get("sizeBytes") or size_bytes),
+            "storageDriver": saved.get("storageDriver", "local"),
+            "expiresAt": saved.get("expiresAt", ""),
             "scopeType": scope_type,
             "title": deck_title,
             "sources": real_sources,

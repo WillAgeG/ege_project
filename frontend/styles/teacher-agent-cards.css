@@ -2461,6 +2461,10 @@
   transition: border-color .16s cubic-bezier(.2, .8, .2, 1), background .16s cubic-bezier(.2, .8, .2, 1), color .16s cubic-bezier(.2, .8, .2, 1);
 }
 
+.ta-source-chip.is-web {
+  text-decoration: none;
+}
+
 .ta-source-chip.is-clickable:hover,
 .ta-source-chip.is-clickable:focus-visible {
   border-color: var(--accent);

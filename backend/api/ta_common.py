@@ -841,7 +841,12 @@ def _build_state_payload(
         "materials": store.list_materials(owner_id=owner_id),
         "drafts": store.list_drafts(owner_id=owner_id),
         "publications": store.list_publications(owner_id=owner_id),
-        "presentations": store.list_presentations(owner_id=owner_id),
+        "presentations": [
+            {k: v for k, v in p.items() if k not in {"filePath", "s3Bucket", "s3Key"}}
+            for p in store.list_presentations(owner_id=owner_id)
+        ],
+        "artifactsCount": store.count_user_artifacts(owner_id)["all"] if hasattr(store, "count_user_artifacts") else 0,
+        "artifactsRetentionDays": int(getattr(cfg, "artifacts_retention_days", 30) or 30),
         "groupMessages": store.list_group_messages(owner_id=owner_id),
         "traces": store.list_traces(limit=50, owner_id=owner_id),
         "pendingHomeworkCount": store.count_pending_hw_submissions(owner_id),
@@ -1158,6 +1163,7 @@ def _resolve_export_course_scope(
 
     course_meta = {
         "id": course_obj["id"],
+        "ownerId": owner_id,
         "title": body.courseTitle or course_obj.get("title") or "Учебный курс",
         "subject": body.courseSubject or course_obj.get("subject") or "",
         "tone": body.courseTone or course_obj.get("tone") or "blue",

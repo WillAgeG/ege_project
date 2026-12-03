@@ -4594,9 +4594,19 @@ body:has(#ta-workspace) .mini-chat-dock {
   font-size: 12.5px;
 }
 
+.ta-chat-log.has-top-fade {
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, rgba(0, 0, 0, .42) 20px, #000 56px, #000 100%);
+  mask-image: linear-gradient(to bottom, transparent 0, rgba(0, 0, 0, .42) 20px, #000 56px, #000 100%);
+}
+
 .ta-chat-log.has-bottom-fade {
   -webkit-mask-image: linear-gradient(to bottom, #000 0, #000 calc(100% - 56px), rgba(0, 0, 0, .55) calc(100% - 20px), transparent 100%);
   mask-image: linear-gradient(to bottom, #000 0, #000 calc(100% - 56px), rgba(0, 0, 0, .55) calc(100% - 20px), transparent 100%);
+}
+
+.ta-chat-log.has-top-fade.has-bottom-fade {
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, rgba(0, 0, 0, .42) 20px, #000 56px, #000 calc(100% - 56px), rgba(0, 0, 0, .55) calc(100% - 20px), transparent 100%);
+  mask-image: linear-gradient(to bottom, transparent 0, rgba(0, 0, 0, .42) 20px, #000 56px, #000 calc(100% - 56px), rgba(0, 0, 0, .55) calc(100% - 20px), transparent 100%);
 }
 
 .ta-scroll-down-btn {
@@ -4663,9 +4673,19 @@ body:has(#ta-workspace) .mini-chat-dock {
 }
 
 @media (max-width: 899px) {
+  .ta-chat-log.has-top-fade {
+    -webkit-mask-image: linear-gradient(to bottom, transparent 0, rgba(0, 0, 0, .55) 10px, #000 28px, #000 100%);
+    mask-image: linear-gradient(to bottom, transparent 0, rgba(0, 0, 0, .55) 10px, #000 28px, #000 100%);
+  }
+
   .ta-chat-log.has-bottom-fade {
     -webkit-mask-image: linear-gradient(to bottom, #000 0, #000 calc(100% - 42px), rgba(0, 0, 0, .55) calc(100% - 14px), transparent 100%);
     mask-image: linear-gradient(to bottom, #000 0, #000 calc(100% - 42px), rgba(0, 0, 0, .55) calc(100% - 14px), transparent 100%);
+  }
+
+  .ta-chat-log.has-top-fade.has-bottom-fade {
+    -webkit-mask-image: linear-gradient(to bottom, transparent 0, rgba(0, 0, 0, .55) 10px, #000 28px, #000 calc(100% - 42px), rgba(0, 0, 0, .55) calc(100% - 14px), transparent 100%);
+    mask-image: linear-gradient(to bottom, transparent 0, rgba(0, 0, 0, .55) 10px, #000 28px, #000 calc(100% - 42px), rgba(0, 0, 0, .55) calc(100% - 14px), transparent 100%);
   }
 
   .ta-scroll-down-btn {

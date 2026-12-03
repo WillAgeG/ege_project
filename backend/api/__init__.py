@@ -43,6 +43,7 @@ from ..teacher_agent import (
     load_dsh_worker_config,
     load_teacher_agent_config,
 )
+from ..teacher_agent.artifact_storage import ArtifactStorageBridge
 from ..teacher_agent.cbr_rates import fetch_cbr_usd_rate, is_pytest_running, should_auto_refresh_cbr
 from ..telegram_bot import TelegramBotService
 from ..yookassa import YooKassaClient, YooKassaError
@@ -620,18 +621,27 @@ def create_api_app(
             secret=(vault_env_secret or settings.admin_api_token or settings.database_url or ""),
         )
         ta_tools = TeacherAgentTools(ta_store, ta_cfg)
+        ta_artifact_storage = ArtifactStorageBridge(
+            app.state.media_storage,
+            cache_root=ta_cfg.presentations_dir,
+            bucket=settings.media.s3_bucket_artifacts,
+        )
+        ta_tools.artifact_storage = ta_artifact_storage
         dsh_worker = DshSandboxWorker(load_dsh_worker_config(ta_cfg, settings))
         ta_orch = TeacherAgentOrchestrator(ta_tools, ta_cfg, dsh_worker=dsh_worker, key_vault=ai_key_vault)
+        ta_orch.artifact_storage = ta_artifact_storage
         ta_automation_runner = TeacherAgentAutomationRunner(ta_store, ta_orch, ta_cfg)
         ta_tools.attach_automation_runner(ta_automation_runner)
         ta_automation_runner.start()
         scheduler.ta_automation_runner = ta_automation_runner
         scheduler.ta_store = ta_store
+        scheduler.ta_artifact_storage = ta_artifact_storage
         dsh_worker.attach_vektor_mcp(ta_tools, ta_orch)
         app.state.ai_key_vault = ai_key_vault
         app.state.teacher_agent_config = ta_cfg
         app.state.teacher_agent_store = ta_store
         app.state.teacher_agent_tools = ta_tools
+        app.state.ta_artifact_storage = ta_artifact_storage
         app.state.teacher_agent = ta_orch
         app.state.ta_automation_runner = ta_automation_runner
         app.state.dsh_worker = dsh_worker
