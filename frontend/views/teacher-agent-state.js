@@ -1559,6 +1559,8 @@
     });
     state.data = {
       standState: payload.standState || DEFAULT_DATA.standState,
+      adminStand: (payload.adminStand && typeof payload.adminStand === "object") ? payload.adminStand : null,
+      memorySummary: (payload.memorySummary && typeof payload.memorySummary === "object") ? payload.memorySummary : null,
       config: payload.config || DEFAULT_DATA.config,
       catalogCourses: Array.isArray(payload.catalogCourses) ? payload.catalogCourses : [],
       courses: upgradedCourses,

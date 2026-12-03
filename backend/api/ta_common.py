@@ -41,6 +41,7 @@ from ..teacher_agent import (
     resolve_live_model_catalog,
 )
 from ..teacher_agent.activity_trace import sanitize_activity_trace
+from ..teacher_agent.seed import get_admin_case3_stand_state
 from .auth_docs import RateLimiter, current_user
 
 
@@ -509,6 +510,42 @@ class GradeHwSubmissionRequest(BaseModel):
     criteriaScores: list[dict[str, Any]] = Field(default_factory=list)
 
 
+def _normalize_admin_phone_digits(raw: str | None) -> str:
+    digits = re.sub(r"\D+", "", str(raw or ""))
+    if len(digits) == 10:
+        return "7" + digits
+    if len(digits) == 11 and digits.startswith("8"):
+        return "7" + digits[1:]
+    return digits
+
+
+def is_ta_admin_user(request: Request, settings: Settings, user: Any) -> bool:
+    """Возвращает True только для администраторов (роль admin, флаг is_admin или белый список телефонов)."""
+    if user is None:
+        return False
+    if bool(getattr(user, "is_admin", False)):
+        return True
+    if str(getattr(user, "role", "") or "").strip().lower() == "admin":
+        return True
+    phone_digits = _normalize_admin_phone_digits(getattr(user, "phone", ""))
+    if phone_digits:
+        allowed = {
+            _normalize_admin_phone_digits(p)
+            for p in (getattr(settings, "admin_allowed_phones", ()) or ())
+            if p
+        }
+        if phone_digits in allowed:
+            return True
+        db = getattr(request.app.state, "db", None)
+        if db is not None and hasattr(db, "is_admin_phone_whitelisted"):
+            try:
+                if db.is_admin_phone_whitelisted(phone_digits):
+                    return True
+            except Exception:
+                pass
+    return False
+
+
 def _resolve_context(request: Request, settings: Settings) -> tuple[str, str, dict[str, Any] | None]:
     user = current_user(request, settings)
     if user is None:
@@ -539,7 +576,12 @@ def _resolve_context(request: Request, settings: Settings) -> tuple[str, str, di
                 pass
 
     user_display = str(getattr(user, "display_name", "") or getattr(user, "username", "") or "Преподаватель").strip()
-    user_info = {"id": user.id, "name": user_display, "role": user.role}
+    user_info = {
+        "id": user.id,
+        "name": user_display,
+        "role": user.role,
+        "isAdmin": is_ta_admin_user(request, settings, user),
+    }
     return f"user-{user.id}", "workspace", user_info
 
 
@@ -835,6 +877,11 @@ def _build_state_payload(
         "authenticated": bool(user_info),
         "user": user_info,
         "standState": {},
+        "adminStand": (
+            get_admin_case3_stand_state(store, owner_id, tz_name=cfg.tz_name)
+            if bool((user_info or {}).get("isAdmin"))
+            else None
+        ),
         "courses": store.list_courses(owner_id=owner_id),
         "catalogCourses": store.list_published_catalog_courses(),
         "schedule": store.list_schedule(include_cancelled=True, owner_id=owner_id),

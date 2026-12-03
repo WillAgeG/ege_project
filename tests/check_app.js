@@ -18678,6 +18678,49 @@
         chartMsgHtml.includes("inline=1"),
         "expected rendered PNG chart generated_file block to render clickable inline image link"
       );
+
+      // Проверка скрытой админ-панели «Стенд Кейса №3» (teacher-agent-stand.js)
+      assert(
+        idxHtmlMem.includes("styles/teacher-agent-stand.css") &&
+        idxHtmlMem.includes("views/teacher-agent-stand.js"),
+        "expected teacher-agent-stand CSS and JS included in frontend/index.html"
+      );
+      assert(
+        typeof taMemApi.renderAdminStandTriggerBtnHTML === "function" &&
+        typeof taMemApi.renderAdminStandModalHTML === "function" &&
+        typeof taMemApi.registerAdminStandActions === "function",
+        "expected teacher-agent-stand helpers registered on EGE._ta"
+      );
+      uxTaState.data.adminStand = null;
+      uxTaState.adminStandModalOpen = false;
+      assert(
+        taMemApi.renderAdminStandTriggerBtnHTML() === "",
+        "expected Admin Stand trigger button to be hidden for non-admin users"
+      );
+      uxTaState.data.adminStand = {
+        enabled: true,
+        seeded: true,
+        todayIso: "2026-12-04",
+        lessonsTodayCount: 2,
+        publicationsCount: 0,
+        scheduleOutage: true,
+        promptInjection: false,
+        sampleSqlFilename: "student_join_prac4.sql"
+      };
+      uxTaState.adminStandModalOpen = true;
+      taMemApi.renderApp();
+      await flushMicrotasks(2);
+      const standHtml = envUxTa.elements.get("main").innerHTML;
+      assert(
+        standHtml.includes('id="ta-admin-stand-toggle"') &&
+        standHtml.includes('ta-admin-stand-alert-dot') &&
+        standHtml.includes('id="ta-admin-stand-modal"') &&
+        standHtml.includes("Стенд Кейса №3") &&
+        standHtml.includes("Сбой источника расписания") &&
+        standHtml.includes("student_join_prac4.sql"),
+        "expected Admin Stand pill (with active alert dot) and modal controls for admin user"
+      );
+      uxTaState.adminStandModalOpen = false;
     }
 
     out("APP_SMOKE_TESTS_OK");

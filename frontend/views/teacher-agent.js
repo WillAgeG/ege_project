@@ -2019,6 +2019,7 @@
         ${inlineModeSegHTML}`}
       </div>
       <div class="ta-session-bar-right">
+        ${typeof TA.renderAdminStandTriggerBtnHTML === "function" ? TA.renderAdminStandTriggerBtnHTML() : ""}
         ${typeof TA.renderMemoryTriggerBtnHTML === "function" ? TA.renderMemoryTriggerBtnHTML() : ""}
         ${typeof TA.renderFilesTriggerBtnHTML === "function" ? TA.renderFilesTriggerBtnHTML() : ""}
         ${isWorkMode && typeof TA.renderResTriggerBtnHTML === "function" ? TA.renderResTriggerBtnHTML() : ""}
@@ -2273,6 +2274,7 @@
       ${isWorkMode && typeof TA.renderResModalHTML === "function" ? TA.renderResModalHTML() : ""}
       ${typeof TA.renderFilesModalHTML === "function" ? TA.renderFilesModalHTML() : ""}
       ${typeof TA.renderMemoryModalHTML === "function" ? TA.renderMemoryModalHTML() : ""}
+      ${typeof TA.renderAdminStandModalHTML === "function" ? TA.renderAdminStandModalHTML() : ""}
       ${renderDocLightboxHTML()}
     </section>`;
   }
@@ -4566,6 +4568,7 @@
     if (typeof TA.registerResActions === "function") TA.registerResActions(ACTIONS);
     if (typeof TA.registerFilesActions === "function") TA.registerFilesActions(ACTIONS);
     if (typeof TA.registerMemoryActions === "function") TA.registerMemoryActions(ACTIONS);
+    if (typeof TA.registerAdminStandActions === "function") TA.registerAdminStandActions(ACTIONS);
   }
 
   function registerForms(FORMS) {
