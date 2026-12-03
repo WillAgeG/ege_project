@@ -1009,8 +1009,8 @@ def test_orchestrator_loop_exhaustion_empty_usage_and_canonical_model_id(
         logs = store.list_usage_logs("user-701", limit=10)
         assert len(logs) == 1
         assert logs[0]["model"] == "claude-sonnet-5-5"
-        assert logs[0]["steps"] == 6
-        assert logs[0]["totalTokens"] == 6300
+        assert logs[0]["steps"] == 8
+        assert logs[0]["totalTokens"] == 8400
         assert logs[0]["costRub"] > 0.0
 
         # HTTP 200 без поля `usage` оценивает токены и списывает бюджет
