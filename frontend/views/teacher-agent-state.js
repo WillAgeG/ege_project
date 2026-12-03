@@ -1268,7 +1268,9 @@
       content: m.content || "",
       modelLabel: m.modelLabel || "",
       toolsCalled,
-      sources: Array.isArray(m.sources) ? m.sources : [],
+      sources: (Array.isArray(m.sources) && m.sources.length)
+        ? m.sources
+        : (Array.isArray(meta.sources) ? meta.sources : []),
       uiBlocks: Array.isArray(meta.uiBlocks) ? meta.uiBlocks : [],
       attachments: Array.isArray(meta.attachments) ? meta.attachments : (Array.isArray(m.attachments) ? m.attachments : []),
       scheduleCard: meta.scheduleCard || null,

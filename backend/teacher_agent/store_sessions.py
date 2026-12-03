@@ -45,6 +45,7 @@ class _StoreSessionsMixin:
             "role": row["role"],
             "content": row["content"],
             "modelLabel": row["model_label"],
+            "sources": meta.get("sources") if isinstance(meta.get("sources"), list) else [],
             "meta": meta,
             "createdAt": row["created_at"],
         }

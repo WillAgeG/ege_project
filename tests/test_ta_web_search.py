@@ -480,3 +480,194 @@ def test_dsh_compaction_and_merge_sources_preserve_web_data() -> None:
     collect_ui_blocks_and_artifacts(arts, {"ok": True, "sources": merged}, tool_name="web_search")
     assert len(arts["sources"]) == 2  # type: ignore[arg-type]
     assert arts["uiBlocks"] == []
+
+
+def test_orchestrator_web_search_forces_final_synthesis_after_tool_budget(tmp_path: Path) -> None:
+    cfg = _make_cfg(
+        tmp_path,
+        model_specs=(
+            ModelEndpointSpec(
+                id="claude-opus-5-5",
+                name="Claude Opus 5.5",
+                sub="Anthropic",
+                badge="",
+                provider="anthropic",
+                api_model="claude-opus-5-5",
+                base_url="https://api.example.invalid/v1",
+                api_key="sk-test",
+                thinking_levels=("Low", "Medium", "High", "XHigh"),
+                default_effort="High",
+            ),
+        ),
+        default_model_id="claude-opus-5-5",
+    )
+    store = TeacherAgentStore(cfg.database_url, data_dir=tmp_path)
+    track_closeable(store)
+    seed_demo_stand(store, reset=True, presentations_dir=cfg.presentations_dir)
+    tools = TeacherAgentTools(store, cfg)
+
+    class _FakeDdgs:
+        def __init__(self, timeout: int = 5) -> None:
+            del timeout
+
+        def news(self, query: str, **kwargs: object) -> list[dict[str, object]]:
+            del kwargs
+            return [
+                {
+                    "title": f"Barotrauma Companion Update ({query[:20]})",
+                    "url": "https://store.steampowered.com/news/app/602960",
+                    "body": "Вышло бесплатное обновление Companion Update с протезами и садоводством.",
+                    "date": "2026-11-26",
+                }
+            ]
+
+        def text(self, query: str, **kwargs: object) -> list[dict[str, object]]:
+            return self.news(query, **kwargs)
+
+    tools.web_search_client = HybridWebSearchClient(cfg, ddgs_factory=_FakeDdgs)
+    llm_payloads: list[dict[str, object]] = []
+
+    def decision_handler(req: httpx.Request) -> httpx.Response:
+        del req
+        return httpx.Response(
+            200,
+            json={
+                "answers": {
+                    "execution_mode": {"choice": "use_mcp_tools", "confidence": 0.96},
+                    "primary_intent": {"choice": "web_search", "confidence": 0.96, "probabilities": {"web_search": 0.96}},
+                    "needs_web_search": {"noul": 0.97},
+                }
+            },
+        )
+
+    def llm_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        llm_payloads.append(body)
+        if "tools" in body:
+            idx = len(llm_payloads)
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": f"call_ws_{idx}",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "web_search",
+                                            "arguments": json.dumps({"query": f"Barotrauma update round {idx}"}),
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "В Barotrauma вышло Companion Update от 26 ноября 2026: добавлены протезы и садоводство.",
+                        }
+                    }
+                ]
+            },
+        )
+
+    orch = TeacherAgentOrchestrator(
+        tools,
+        cfg,
+        http_transport=httpx.MockTransport(llm_handler),
+        decision_http_transport=httpx.MockTransport(decision_handler),
+        enable_semantic_router=False,
+    )
+    try:
+        res = asyncio.run(
+            orch.handle_message(
+                message="В баратраума вышло обновление опиши его",
+                owner_id=DEMO_OWNER_ID,
+                agent_mode="chat",
+                model_id="claude-opus-5-5",
+                reasoning_effort="XHigh",
+            )
+        )
+        assert res["ok"] is True
+        assert len(llm_payloads) == 5  # 4 tool rounds + 1 guaranteed synthesis round without tools
+        assert "tools" not in llm_payloads[-1]
+        assert "Инструменты выполнены" not in res["reply"]
+        assert "Companion Update" in res["reply"]
+        assert res["sources"]
+        assert res["sources"][0]["url"] == "https://store.steampowered.com/news/app/602960"
+    finally:
+        store.close()
+
+
+def test_chat_mode_persists_web_sources_in_meta_and_rows(tmp_path: Path) -> None:
+    from backend.api.ta_common import _build_assistant_meta
+
+    cfg = _make_cfg(tmp_path)
+    store = TeacherAgentStore(cfg.database_url, data_dir=tmp_path)
+    track_closeable(store)
+    try:
+        sess = store.create_chat_session(owner_id=DEMO_OWNER_ID, title="Тест веб-источников")
+        raw_sources = [
+            {
+                "docId": f"web:{i}",
+                "docTitle": f"Source {i}",
+                "section": f"site{i}.example",
+                "url": f"https://site{i}.example/post",
+            }
+            for i in range(10)
+        ]
+        meta = _build_assistant_meta(
+            {"ok": True, "reply": "Готово", "sources": raw_sources, "toolsCalled": ["web_search"]},
+            "Тест",
+        )
+        assert len(meta["sources"]) == 8
+        assert meta["sources"][0]["url"] == "https://site0.example/post"
+
+        store.add_chat_message(
+            sess["id"],
+            owner_id=DEMO_OWNER_ID,
+            role="assistant",
+            content="Описание обновления.",
+            meta=meta,
+        )
+        msgs = store.list_chat_messages(sess["id"], owner_id=DEMO_OWNER_ID)
+        assert len(msgs) == 1
+        assert len(msgs[0]["sources"]) == 8
+        assert msgs[0]["sources"][0]["url"] == "https://site0.example/post"
+    finally:
+        store.close()
+
+
+def test_activity_trace_partial_fetch_error_stays_done() -> None:
+    from backend.teacher_agent.activity_trace import _derive_checklist_from_steps
+
+    partial = _derive_checklist_from_steps(
+        [
+            {"kind": "search", "status": "done"},
+            {"kind": "read", "status": "error"},
+            {"kind": "read", "status": "done"},
+        ]
+    )
+    assert partial[0]["id"] == "stage-analyze"
+    assert partial[0]["status"] == "done"
+
+    all_failed = _derive_checklist_from_steps(
+        [
+            {"kind": "search", "status": "error"},
+            {"kind": "read", "status": "error"},
+        ]
+    )
+    assert all_failed[0]["id"] == "stage-analyze"
+    assert all_failed[0]["status"] == "error"
+

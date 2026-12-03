@@ -1187,7 +1187,7 @@ def _derive_checklist_from_steps(steps: list[dict[str, Any]]) -> list[dict[str, 
         matching = [s for s in steps if s.get("kind") in kinds]
         if not matching:
             continue
-        if any(s.get("status") == "error" for s in matching):
+        if all(s.get("status") == "error" for s in matching):
             st = "error"
         elif any(s.get("status") == "running" for s in matching):
             st = "in_progress"

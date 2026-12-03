@@ -1419,7 +1419,7 @@
               </div>`
             : "";
           const srcHTML = (m.sources && m.sources.length)
-            ? `<div class="ta-msg-tags">${m.sources.map((s) => {
+            ? `<div class="ta-msg-tags">${m.sources.slice(0, 8).map((s) => {
                 const rawUrl = String((s && s.url) || "").trim();
                 const isWebUrl = /^https?:\/\//i.test(rawUrl);
                 const docTitle = String((s && s.docTitle) || "").trim();

@@ -1111,6 +1111,7 @@ def _build_assistant_meta(res: dict[str, Any], orig_query: str, *, force_local: 
         "toolRouter": res.get("toolRouter") or "",
         "routerDecision": res.get("routerDecision") or None,
         "toolsCalled": res.get("toolsCalled") or [],
+        "sources": (res.get("sources") or [])[:8],
         "uiBlocks": res.get("uiBlocks") or [],
         "scheduleCard": res.get("scheduleCard") or None,
         "searchCard": res.get("searchCard") or None,
