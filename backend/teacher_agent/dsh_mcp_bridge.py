@@ -50,6 +50,7 @@ class DshTurnContext:
     strict_tool_gate: bool = False
     artifacts: dict[str, Any] = field(default_factory=dict)
     on_event: Callable[[dict[str, Any]], None] | None = None
+    model_id: str | None = None
 
 
 def _slim_topics_plan_list(tplan: list[Any]) -> list[dict[str, Any]]:

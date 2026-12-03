@@ -63,6 +63,7 @@ class _StoreArtifactsMixin:
         *,
         pres_id: str | None = None,
         draft_id: str | None = None,
+        owner_id: str = "",
         course_id: str,
         group_name: str,
         topic: str,
@@ -90,18 +91,27 @@ class _StoreArtifactsMixin:
             str(storage_driver or "").strip().lower()
             or ("s3" if eff_s3_key else "local")
         )
+        eff_owner = str(owner_id or "").strip()
         with self.transaction() as conn:
+            if not eff_owner and course_id:
+                c_row = conn.execute(
+                    "SELECT owner_id FROM ta_courses WHERE id = %s",
+                    (course_id,),
+                ).fetchone()
+                if c_row and c_row.get("owner_id"):
+                    eff_owner = str(c_row["owner_id"]).strip()
             conn.execute(
                 """
                 INSERT INTO ta_presentations (
-                    id, draft_id, course_id, group_name, topic, filename,
+                    id, draft_id, owner_id, course_id, group_name, topic, filename,
                     file_path, size_bytes, s3_bucket, s3_key, storage_driver,
                     slides_json, sources_json, created_at, expires_at, expired_at
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 """,
                 (
                     pid,
                     draft_id,
+                    eff_owner,
                     course_id,
                     group_name.strip(),
                     topic.strip(),
@@ -126,7 +136,7 @@ class _StoreArtifactsMixin:
         with self.connection() as conn:
             row = conn.execute(
                 """
-                SELECT p.*, c.owner_id AS owner_id
+                SELECT p.*, COALESCE(NULLIF(p.owner_id, ''), c.owner_id) AS owner_id
                 FROM ta_presentations p
                 LEFT JOIN ta_courses c ON c.id = p.course_id
                 WHERE p.id = %s
@@ -144,7 +154,7 @@ class _StoreArtifactsMixin:
         clauses: list[str] = []
         params: list[Any] = []
         if owner_id is not None:
-            clauses.append("c.owner_id = %s")
+            clauses.append("COALESCE(NULLIF(p.owner_id, ''), c.owner_id) = %s")
             params.append(owner_id)
         if course_id:
             clauses.append("p.course_id = %s")
@@ -153,9 +163,9 @@ class _StoreArtifactsMixin:
         with self.connection() as conn:
             rows = conn.execute(
                 f"""
-                SELECT p.*, c.owner_id AS owner_id
+                SELECT p.*, COALESCE(NULLIF(p.owner_id, ''), c.owner_id) AS owner_id
                 FROM ta_presentations p
-                JOIN ta_courses c ON c.id = p.course_id
+                LEFT JOIN ta_courses c ON c.id = p.course_id
                 {where_sql}
                 ORDER BY p.created_at DESC
                 """,

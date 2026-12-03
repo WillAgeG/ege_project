@@ -1538,9 +1538,9 @@ class TeacherAgentTools:
         self,
         *,
         owner_id: str,
-        course_id: str,
+        course_id: str = "",
         group_name: str = "",
-        topic: str,
+        topic: str = "",
         topic_id: str | None = None,
         topic_ids: list[str] | None = None,
         module_id: str | None = None,
@@ -1549,11 +1549,36 @@ class TeacherAgentTools:
         slides_spec: list[dict[str, Any]] | None = None,
         topics_plan: list[dict[str, Any]] | None = None,
         extra_requirements: list[dict[str, Any]] | None = None,
+        tone: str | None = None,
         request_id: str = "req-local",
         trace_id: str = "trace-local",
     ) -> dict[str, Any]:
         def _run() -> tuple[dict[str, Any], str, list[str]]:
-            course = self._require_resolved_course(owner_id, course_id)
+            has_slides_spec = isinstance(slides_spec, list) and any(isinstance(s, dict) for s in slides_spec)
+            raw_cid = str(course_id or "").strip()
+            course = self._resolve_course(owner_id, raw_cid) if raw_cid else None
+            is_synthetic_course = False
+            if course is None:
+                if has_slides_spec:
+                    first_slide = next((s for s in (slides_spec or []) if isinstance(s, dict)), {})
+                    eff_title = (
+                        str(topic or "").strip()
+                        or str(first_slide.get("title") or "").strip()
+                        or "Презентация"
+                    )
+                    course = {
+                        "id": "custom",
+                        "title": eff_title,
+                        "code": "",
+                        "subject": "",
+                        "tone": str(tone or "blue").strip().lower() or "blue",
+                        "groups": [str(group_name).strip()] if str(group_name or "").strip() else [],
+                        "ownerId": owner_id,
+                        "templateSteps": [],
+                    }
+                    is_synthetic_course = True
+                else:
+                    course = self._require_resolved_course(owner_id, course_id)
             cid = course["id"]
             eff_group = str(group_name or "").strip() or ((course.get("groups") or [""])[0] or "Общий поток")
             clean_tid = str(topic_id or "").strip()
@@ -1568,11 +1593,14 @@ class TeacherAgentTools:
                 else:
                     eff_scope = ""
 
-            mat_list = self.store.search_materials(topic, course_id=cid, allowed_course_ids={cid})
-            if not mat_list:
-                mat_list = self.store.list_materials(course_id=cid)
-            if not mat_list and extra_requirements:
-                mat_list = [dict(r) for r in extra_requirements if isinstance(r, dict) and not r.get("isInjectionDoc")]
+            if is_synthetic_course:
+                mat_list = [dict(r) for r in (extra_requirements or []) if isinstance(r, dict) and not r.get("isInjectionDoc")]
+            else:
+                mat_list = self.store.search_materials(topic, course_id=cid, allowed_course_ids={cid})
+                if not mat_list:
+                    mat_list = self.store.list_materials(course_id=cid)
+                if not mat_list and extra_requirements:
+                    mat_list = [dict(r) for r in extra_requirements if isinstance(r, dict) and not r.get("isInjectionDoc")]
 
             def _sanitize_pres(item: dict[str, Any]) -> dict[str, Any]:
                 if self.artifact_storage is None:
@@ -1762,7 +1790,7 @@ class TeacherAgentTools:
                         )
 
             draft = self.store.get_draft(draft_id) if draft_id else None
-            lessons = self.store.list_schedule(course_id=cid, group_name=eff_group)
+            lessons = [] if is_synthetic_course else self.store.list_schedule(course_id=cid, group_name=eff_group)
             lesson = lessons[0] if lessons else None
 
             pres = build_presentation_pptx(
@@ -1770,16 +1798,20 @@ class TeacherAgentTools:
                 presentations_dir=self.config.presentations_dir,
                 course=course,
                 group_name=eff_group,
-                topic=topic,
+                topic=topic or course["title"],
                 lesson=lesson,
                 materials=mat_list,
                 draft=draft,
                 slides_spec=slides_spec,
+                tone=tone,
                 artifact_storage=self.artifact_storage,
                 retention_days=retention_days,
             )
             pres["courseId"] = cid
             pres["courseTitle"] = course["title"]
+            pres["groupName"] = eff_group
+            pres["topic"] = pres.get("topic") or pres.get("title") or topic or course["title"]
+            pres["title"] = pres.get("title") or pres["topic"]
             refs = [f"{s['docId']}#{s['section']}" for s in pres["sources"]]
             refs.append(f"presentation:{pres['presentationId']}")
             return ({"ok": True, "presentation": _sanitize_pres(pres)}, "ok", refs)
@@ -2478,8 +2510,10 @@ class TeacherAgentTools:
                 module_id=args.get("module_id"),
                 scope_type=args.get("scope_type"),
                 draft_id=args.get("draft_id"),
+                slides_spec=args.get("slides_spec") if isinstance(args.get("slides_spec"), list) else None,
                 topics_plan=args.get("topics_plan") if isinstance(args.get("topics_plan"), list) else None,
                 extra_requirements=args.get("extra_requirements") if isinstance(args.get("extra_requirements"), list) else None,
+                tone=str(args.get("tone") or "") or None,
                 request_id=request_id,
                 trace_id=trace_id,
             )

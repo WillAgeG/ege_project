@@ -399,19 +399,81 @@ MCP_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
     {
         "name": "export_presentation",
         "title": "Экспорт презентации PPTX",
-        "description": "Собрать редактируемую презентацию PPTX по созданной практике, теме или модулю курса со ссылками на источники.",
+        "description": (
+            "Собрать редактируемую презентацию PPTX по практике, теме, модулю курса или загруженному материалу со ссылками на источники. "
+            "Для качественной презентации передавай подробный `slides_spec` (обычно 8–14 слайдов: титульный `cover`, план `agenda`, "
+            "теория и разбор примеров с `content_md` / таблицами / блоками кода, практические задания, типовые ошибки `callout`, "
+            "домашнее задание и критерии оценивания, итоги `summary`, плюс заметки преподавателя `notes`). "
+            "Пропускай `slides_spec` только если нужно дословно выгрузить уже полностью наполненный многотемный модуль курса."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "course_id": {"type": "string"},
+                "course_id": {"type": "string", "description": "ID или название курса (необязательно, если передан `slides_spec`)."},
                 "group_name": {"type": "string"},
-                "topic": {"type": "string"},
+                "topic": {"type": "string", "description": "Название презентации / темы практики."},
                 "topic_id": {"type": "string"},
                 "module_id": {"type": "string"},
                 "scope_type": {"type": "string", "enum": ["topic", "module"]},
                 "draft_id": {"type": "string"},
+                "tone": {
+                    "type": "string",
+                    "enum": ["blue", "emerald", "amber", "violet", "rose", "slate"],
+                    "description": "Цветовая палитра презентации.",
+                },
+                "slides_spec": {
+                    "type": "array",
+                    "description": "Структурированный список слайдов (рекомендуется 8–14 слайдов для полноценного занятия).",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "layout": {
+                                "type": "string",
+                                "enum": ["cover", "agenda", "divider", "content", "summary"],
+                                "description": "Тип макета слайда.",
+                            },
+                            "badge": {"type": "string", "description": "Короткий бейдж для cover/divider (например, «ПРАКТИКА» или «ТЕМА 01»)."},
+                            "kicker": {"type": "string", "description": "Надзаголовок слайда."},
+                            "title": {"type": "string", "description": "Заголовок слайда."},
+                            "bullets": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": "Ключевые тезисы слайда.",
+                            },
+                            "content_md": {
+                                "type": "string",
+                                "description": "Развёрнутое содержимое в Markdown (подзаголовки, абзацы, списки, таблицы, блоки кода ```lang).",
+                            },
+                            "code": {"type": "string", "description": "Опциональный блок кода/SQL (рендерится тёмной карточкой)."},
+                            "code_lang": {"type": "string", "description": "Язык кода (sql, python, js и т.д.)."},
+                            "table": {
+                                "type": "object",
+                                "properties": {
+                                    "headers": {"type": "array", "items": {"type": "string"}},
+                                    "rows": {
+                                        "type": "array",
+                                        "items": {"type": "array", "items": {"type": "string"}},
+                                    },
+                                },
+                                "description": "Нативная таблица PowerPoint для сравнений, схем и критериев.",
+                            },
+                            "callout": {
+                                "type": "object",
+                                "properties": {
+                                    "title": {"type": "string"},
+                                    "text": {"type": "string"},
+                                    "tone": {"type": "string", "enum": ["accent", "amber", "emerald"]},
+                                },
+                                "description": "Акцентная карточка (важное правило, частая ошибка, совет).",
+                            },
+                            "notes": {"type": "string", "description": "Заметки докладчика/преподавателя к слайду."},
+                            "footer": {"type": "string", "description": "Нижний колонтитул / источник слайда."},
+                        },
+                        "required": ["title"],
+                    },
+                },
             },
-            "required": ["course_id", "topic"],
+            "required": ["topic"],
         },
         "annotations": {
             "readOnlyHint": True,

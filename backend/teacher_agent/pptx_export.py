@@ -261,6 +261,138 @@ def _default_slides_from_context(
     return [slide1, slide2, slide3, slide4, slide5]
 
 
+def _build_rich_slides_from_spec(
+    slides_spec: list[dict[str, Any]],
+    *,
+    course: dict[str, Any],
+    group_name: str,
+    topic: str,
+    materials: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Превращает LLM-спецификацию `slides_spec` в богатые спецификации слайдов с авто-пагинацией."""
+    course_title = str(course.get("title") or topic or "Презентация").strip() or "Презентация"
+    primary_mat = materials[0] if materials else None
+    default_footer = (
+        f"{course_title} · {primary_mat['docTitle']} ({primary_mat['section']})"
+        if primary_mat
+        else (f"{course_title} · {group_name}" if group_name else course_title)
+    )
+    default_kicker = f"{course_title} · {group_name}" if group_name else course_title
+    valid_layouts = {"cover", "agenda", "divider", "content", "summary"}
+
+    clean_items = [s for s in slides_spec if isinstance(s, dict)][:30]
+    rendered: list[dict[str, Any]] = []
+
+    for idx, raw in enumerate(clean_items):
+        raw_layout = str(raw.get("layout") or "").strip().lower()
+        layout = raw_layout if raw_layout in valid_layouts else ("cover" if idx == 0 else "content")
+        kicker = _strip_md_inline(str(raw.get("kicker") or default_kicker)).strip() or default_kicker
+        title = _strip_md_inline(str(raw.get("title") or topic or f"Слайд {idx + 1}")).strip() or f"Слайд {idx + 1}"
+        footer = _strip_md_inline(str(raw.get("footer") or default_footer)).strip() or default_footer
+        notes = str(raw.get("notes") or "").strip()
+        badge = _strip_md_inline(str(raw.get("badge") or ("ПРАКТИКА" if layout == "cover" else f"РАЗДЕЛ {idx:02d}"))).strip()
+
+        raw_bullets = [
+            _strip_md_inline(str(b)).strip()
+            for b in (raw.get("bullets") or [])
+            if _strip_md_inline(str(b)).strip()
+        ]
+        raw_md = str(raw.get("content_md") or raw.get("contentMd") or "").strip()
+
+        if layout in {"cover", "divider"}:
+            cover_bullets = list(raw_bullets)
+            if not cover_bullets and raw_md:
+                for ln in raw_md.splitlines():
+                    cleaned = _strip_md_inline(re.sub(r"^\s*(?:[-*•]|\d+[.)])\s+", "", ln)).strip()
+                    if cleaned:
+                        cover_bullets.append(cleaned)
+                        if len(cover_bullets) >= 6:
+                            break
+            rendered.append({
+                "layout": layout,
+                "badge": badge,
+                "kicker": kicker,
+                "title": title,
+                "bullets": cover_bullets,
+                "footer": footer,
+                "notes": notes,
+            })
+            continue
+
+        flow_blocks: list[dict[str, Any]] = []
+        if raw_md:
+            parsed = _parse_markdown_for_slide(raw_md, media_dir=None)
+            flow_blocks.extend(parsed["blocks"])
+
+        existing_texts = {
+            str(b.get("text") or "").strip().lstrip("•-– ").strip().lower()
+            for b in flow_blocks
+            if _is_text_block(b)
+        }
+        bullet_blks: list[dict[str, Any]] = []
+        for b in raw_bullets:
+            norm_b = b.lstrip("•-– ").strip()
+            if not norm_b or norm_b.lower() in existing_texts:
+                continue
+            existing_texts.add(norm_b.lower())
+            prefixed = b if re.match(r"^(?:[•\-–]|\d+[.)])\s", b) else f"• {norm_b}"
+            bullet_blks.append({"type": "bullet", "text": prefixed})
+        if bullet_blks:
+            first_non_text = next((i for i, b in enumerate(flow_blocks) if not _is_text_block(b)), len(flow_blocks))
+            flow_blocks[first_non_text:first_non_text] = bullet_blks
+
+        raw_table = raw.get("table")
+        if isinstance(raw_table, dict) and isinstance(raw_table.get("headers"), list) and raw_table["headers"]:
+            tbl_headers = [_strip_md_inline(str(h)) for h in raw_table["headers"]]
+            tbl_rows = [
+                [_strip_md_inline(str(c)) for c in (r or [])]
+                for r in (raw_table.get("rows") or [])
+                if isinstance(r, list)
+            ]
+            flow_blocks.append({"type": "table", "headers": tbl_headers, "rows": tbl_rows})
+
+        raw_code = str(raw.get("code") or "").strip()
+        if raw_code:
+            code_lang = str(raw.get("code_lang") or raw.get("codeLang") or "").strip()
+            flow_blocks.append({"type": "code", "lang": code_lang, "code": raw_code})
+
+        raw_callout = raw.get("callout")
+        if isinstance(raw_callout, dict):
+            ctitle = _strip_md_inline(str(raw_callout.get("title") or "Важно")).strip() or "Важно"
+            ctext = _strip_md_inline(str(raw_callout.get("text") or "")).strip()
+            ctone = str(raw_callout.get("tone") or "accent").strip().lower()
+            if ctone not in {"accent", "amber", "emerald"}:
+                ctone = "accent"
+            if ctext or ctitle:
+                flow_blocks.append({"type": "callout", "title": ctitle, "text": ctext, "tone": ctone})
+
+        if not flow_blocks:
+            flow_blocks = [{"type": "p", "text": title}]
+
+        title_lines_est = _estimate_wrapped_lines(f"{title} (1/3)", _FULL_W_IN, 24.0)
+        max_h = 4.90 if title_lines_est <= 1 else 4.65
+        packed = _pack_flow_blocks(flow_blocks, max_body_h=max_h)
+        for p_idx, page in enumerate(packed):
+            suffix = f" ({p_idx + 1}/{len(packed)})" if len(packed) > 1 else ""
+            summary_bullets = [
+                str(b.get("text") or "").strip()
+                for b in (page.get("flowBlocks") or [])
+                if _is_text_block(b) and str(b.get("text") or "").strip()
+            ]
+            rendered.append({
+                "layout": layout,
+                "kicker": kicker,
+                "title": f"{title}{suffix}",
+                "flowBlocks": page["flowBlocks"],
+                "sideImage": page.get("sideImage"),
+                "bullets": summary_bullets[:8],
+                "footer": footer,
+                "notes": notes if p_idx == 0 else "",
+            })
+
+    return rendered
+
+
 def build_presentation_pptx(
     *,
     store: TeacherAgentStore,
@@ -272,6 +404,7 @@ def build_presentation_pptx(
     materials: list[dict[str, Any]] = (),
     draft: dict[str, Any] | None = None,
     slides_spec: list[dict[str, Any]] | None = None,
+    tone: str | None = None,
     artifact_storage: Any = None,
     retention_days: int = 30,
 ) -> dict[str, Any]:
@@ -293,15 +426,41 @@ def build_presentation_pptx(
         for m in mat_list
     ]
 
-    if slides_spec and isinstance(slides_spec, list):
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+
+    has_rich_spec = bool(slides_spec and isinstance(slides_spec, list) and any(isinstance(s, dict) for s in slides_spec))
+    if has_rich_spec:
+        eff_tone = str(tone or course.get("tone") or "blue").strip().lower()
+        accent, soft_bg, badge_bg = _TONE_PALETTES.get(eff_tone, _TONE_PALETTES["blue"])
+        rich_specs = _build_rich_slides_from_spec(
+            slides_spec or [],
+            course=course,
+            group_name=group_name,
+            topic=topic,
+            materials=mat_list,
+        )
+        total_slides = len(rich_specs)
+        for si, rspec in enumerate(rich_specs):
+            _render_course_slide(
+                prs,
+                rspec,
+                slide_idx=si,
+                total_slides=total_slides,
+                accent=accent,
+                soft_bg=soft_bg,
+                badge_bg=badge_bg,
+            )
         slides_data = [
             {
-                "kicker": str(s.get("kicker") or f"{course['title']} · {group_name}"),
+                "layout": str(s.get("layout") or "content"),
+                "kicker": str(s.get("kicker") or ""),
                 "title": str(s.get("title") or topic),
                 "bullets": [str(b) for b in (s.get("bullets") or [])],
-                "footer": str(s.get("footer") or (f"Источник: {mat_list[0]['section']}" if mat_list else course["title"])),
+                "footer": str(s.get("footer") or ""),
             }
-            for s in slides_spec
+            for s in rich_specs
         ]
     else:
         slides_data = _default_slides_from_context(
@@ -312,21 +471,16 @@ def build_presentation_pptx(
             materials=mat_list,
             draft=draft,
         )
-
-    prs = Presentation()
-    prs.slide_width = Inches(13.333)
-    prs.slide_height = Inches(7.5)
-    blank_layout = prs.slide_layouts[6]
-
-    for idx, sdata in enumerate(slides_data):
-        slide = prs.slides.add_slide(blank_layout)
-        bg = slide.background
-        fill = bg.fill
-        fill.solid()
-        fill.fore_color.rgb = _SOFT_BG if idx == 0 else _WHITE
-        _add_header_band(slide, sdata["kicker"], sdata["title"])
-        _add_bullets(slide, sdata.get("bullets") or [], mono=bool(sdata.get("mono")))
-        _add_footer(slide, sdata.get("footer") or "")
+        blank_layout = prs.slide_layouts[6]
+        for idx, sdata in enumerate(slides_data):
+            slide = prs.slides.add_slide(blank_layout)
+            bg = slide.background
+            fill = bg.fill
+            fill.solid()
+            fill.fore_color.rgb = _SOFT_BG if idx == 0 else _WHITE
+            _add_header_band(slide, sdata["kicker"], sdata["title"])
+            _add_bullets(slide, sdata.get("bullets") or [], mono=bool(sdata.get("mono")))
+            _add_footer(slide, sdata.get("footer") or "")
 
     prs.save(str(file_path))
     size_bytes = file_path.stat().st_size if file_path.is_file() else 0
@@ -350,6 +504,7 @@ def build_presentation_pptx(
     saved = store.save_presentation(
         pres_id=pres_id,
         draft_id=(draft or {}).get("id"),
+        owner_id=str(course.get("ownerId") or ""),
         course_id=course["id"],
         group_name=group_name,
         topic=topic,
@@ -372,6 +527,7 @@ def build_presentation_pptx(
         "sizeBytes": int(saved.get("sizeBytes") or size_bytes),
         "storageDriver": saved.get("storageDriver", "local"),
         "expiresAt": saved.get("expiresAt", ""),
+        "title": topic or course["title"],
         "slides": slides_data,
         "sources": sources,
     }
@@ -1520,6 +1676,12 @@ def _render_course_slide(
                 bp.font.size = Pt(16)
                 bp.font.color.rgb = RGBColor(0xD8, 0xE2, 0xF0)
 
+        notes_txt = str(spec.get("notes") or "").strip()
+        if notes_txt:
+            try:
+                slide.notes_slide.notes_text_frame.text = notes_txt
+            except Exception:
+                pass
         _add_course_footer(slide, str(spec.get("footer") or ""), 1, total_slides, dark_bg=True)
         return
 
@@ -1581,6 +1743,12 @@ def _render_course_slide(
                 bp.font.size = Pt(17)
                 bp.font.color.rgb = _INK
 
+        notes_txt = str(spec.get("notes") or "").strip()
+        if notes_txt:
+            try:
+                slide.notes_slide.notes_text_frame.text = notes_txt
+            except Exception:
+                pass
         _add_course_footer(slide, str(spec.get("footer") or ""), slide_idx + 1, total_slides)
         return
 
@@ -2005,6 +2173,7 @@ def build_course_pptx(
         saved = store.save_presentation(
             pres_id=pres_id,
             draft_id=None,
+            owner_id=str(course.get("ownerId") or ""),
             course_id=str(course.get("id") or ""),
             group_name=group_name,
             topic=deck_title,

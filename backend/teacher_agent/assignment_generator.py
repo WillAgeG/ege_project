@@ -247,6 +247,36 @@ async def _call_decision_1(
     return ans if isinstance(ans, dict) else None
 
 
+_GIGACHAT_GATEWAY_RESERVE_ORDER = (
+    "deepseek-flash",
+    "gemini-3.5-flash-lite",
+    "gemma-4-31b-it",
+    "gpt-6-luna",
+    "claude-haiku-5-5",
+)
+
+
+def _pick_gigachat_gateway_reserve_spec(config: TeacherAgentConfig) -> ModelEndpointSpec | None:
+    """Подбирает быструю резервную модель через шлюз New-API (`via_gateway=True`), если прямой GigaChat недоступен."""
+    specs = list(getattr(config, "model_specs", ()) or ())
+    by_id: dict[str, ModelEndpointSpec] = {}
+    gw_fallback: list[ModelEndpointSpec] = []
+    for s in specs:
+        if not bool(getattr(s, "via_gateway", False)):
+            continue
+        if not (getattr(s, "base_url", "") and getattr(s, "api_key", "")):
+            continue
+        sid = str(getattr(s, "id", "") or "").strip().lower()
+        if not sid or sid == "gigachat3" or getattr(s, "provider", "") == "gigachat":
+            continue
+        by_id[sid] = s
+        gw_fallback.append(s)
+    for cid in _GIGACHAT_GATEWAY_RESERVE_ORDER:
+        if cid in by_id:
+            return by_id[cid]
+    return gw_fallback[0] if gw_fallback else None
+
+
 async def _call_json_llm(
     *,
     config: TeacherAgentConfig,
@@ -256,15 +286,34 @@ async def _call_json_llm(
     timeout_sec: float = 35.0,
     http_transport: httpx.AsyncBaseTransport | None = None,
     usage_sink: list[dict[str, int]] | None = None,
+    allow_gateway_reserve: bool = True,
 ) -> dict[str, Any] | None:
-    """Вызывает выбранную модель (строго без подмены на другую модель, с повторами в пуле New-API)."""
+    """Вызывает выбранную модель (с повторами в пуле New-API и резервом через New-API при падении прямого GigaChat)."""
     base_url, api_key, api_model, _ = config.resolve_model_endpoint(model_id)
     if not base_url or not api_key:
         return None
 
     spec = config.resolve_model_spec(model_id)
     via_gw = bool(spec and getattr(spec, "via_gateway", False))
+    is_direct_gigachat = bool((spec is None or spec.provider == "gigachat") and not via_gw)
     max_retries = max(0, int(getattr(config, "new_api_retry_attempts", 2))) if via_gw else 1
+
+    async def _try_reserve() -> dict[str, Any] | None:
+        if not (is_direct_gigachat and allow_gateway_reserve):
+            return None
+        reserve = _pick_gigachat_gateway_reserve_spec(config)
+        if reserve is None:
+            return None
+        return await _call_json_llm(
+            config=config,
+            model_id=reserve.id,
+            user_prompt=user_prompt,
+            max_tokens=max_tokens,
+            timeout_sec=timeout_sec,
+            http_transport=http_transport,
+            usage_sink=usage_sink,
+            allow_gateway_reserve=False,
+        )
 
     client_kw: dict[str, Any] = {"timeout": httpx.Timeout(timeout_sec, connect=4.0)}
     if http_transport is not None:
@@ -308,6 +357,8 @@ async def _call_json_llm(
                     max_retries=max_retries,
                     telemetry=GATEWAY_TELEMETRY,
                 )
+        if resp.status_code >= 500:
+            return await _try_reserve()
         if resp.status_code != 200:
             return None
         payload = resp.json()
@@ -330,7 +381,9 @@ async def _call_json_llm(
                 }
             usage_sink.append(parsed_u)
         return _extract_json_obj(content)
-    except (httpx.HTTPError, ValueError):
+    except httpx.HTTPError:
+        return await _try_reserve()
+    except ValueError:
         return None
 
 

@@ -395,7 +395,9 @@ def _format_session_memory_prompt(session_memory: dict[str, Any] | None) -> str:
             mem_lines.append(f"- group_name={applied_mem.get('groupName')}")
         mem_lines.append(
             "Если преподаватель ссылается на «эту практику», «эту тему» или «этот модуль» (например, просит сделать слайды), "
-            "передавай в `export_presentation` именно эти `course_id`, `topic_id`/`module_id`, `scope_type` (`topic` или `module`), `topic` и `group_name`."
+            "вызывай `export_presentation` с этим `course_id`, `topic`, `group_name` и подробным `slides_spec` (8–14 слайдов: "
+            "титул, цели и план, теория с примерами кода/таблицами, практические задания, типовые ошибки, критерии и итоги), "
+            "кроме случая, когда просят дословно выгрузить уже готовый многотемный модуль курса."
         )
         blocks.append("\n".join(mem_lines))
     elif isinstance(proposed_mem, dict) and (proposed_mem.get("courseId") or proposed_mem.get("draftContent")):
@@ -413,7 +415,8 @@ def _format_session_memory_prompt(session_memory: dict[str, Any] | None) -> str:
         if proposed_mem.get("groupName"):
             mem_lines.append(f"- group_name={proposed_mem['groupName']}")
         mem_lines.append(
-            "Если преподаватель просит сделать слайды к этой практике — вызови `export_presentation` с этим `course_id`, `topic` и `group_name`. "
+            "Если преподаватель просит сделать слайды к этой практике — вызови `export_presentation` с этим `course_id`, `topic`, `group_name` "
+            "и подробным `slides_spec` (8–14 слайдов: теория, примеры, задания, критерии, итоги). "
             "Если просит опубликовать задание — вызови `prepare_publish_assignment`."
         )
         blocks.append("\n".join(mem_lines))

@@ -173,6 +173,7 @@ class DshSandboxWorker:
                             eff_args,
                             owner_id=ctx.owner_id,
                             message=ctx.message,
+                            model_id=getattr(ctx, "model_id", None),
                             on_event=on_ev,
                         )
                     )

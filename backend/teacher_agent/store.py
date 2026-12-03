@@ -249,7 +249,8 @@ class TeacherAgentStore(
             CREATE TABLE IF NOT EXISTS ta_presentations (
                 id TEXT PRIMARY KEY,
                 draft_id TEXT,
-                course_id TEXT NOT NULL REFERENCES ta_courses(id) ON DELETE CASCADE,
+                owner_id TEXT NOT NULL DEFAULT '',
+                course_id TEXT NOT NULL DEFAULT '',
                 group_name TEXT NOT NULL,
                 topic TEXT NOT NULL,
                 filename TEXT NOT NULL,
@@ -840,6 +841,33 @@ class TeacherAgentStore(
             self._ensure_column("ta_plan_limits", "window_5h_pct", "DOUBLE PRECISION", conn=conn)
             self._ensure_column("ta_plan_limits", "use_percent_mode", "INTEGER NOT NULL DEFAULT 0", conn=conn)
             self._ensure_column("ta_presentations", "size_bytes", "BIGINT NOT NULL DEFAULT 0", conn=conn)
+            self._ensure_column("ta_presentations", "owner_id", "TEXT NOT NULL DEFAULT ''", conn=conn)
+            fk_rows = conn.execute(
+                """
+                SELECT c.conname
+                FROM pg_constraint c
+                JOIN pg_class r ON r.oid = c.conrelid
+                JOIN pg_namespace n ON n.oid = r.relnamespace
+                WHERE n.nspname = current_schema()
+                  AND r.relname = 'ta_presentations'
+                  AND c.contype = 'f'
+                """
+            ).fetchall()
+            for fk in fk_rows:
+                cname = str(fk.get("conname") or "").strip()
+                if cname and re.match(r"^[a-zA-Z0-9_]+$", cname):
+                    conn.execute(f'ALTER TABLE ta_presentations DROP CONSTRAINT IF EXISTS "{cname}"')
+            conn.execute(
+                """
+                UPDATE ta_presentations p
+                SET owner_id = c.owner_id
+                FROM ta_courses c
+                WHERE p.course_id = c.id AND (p.owner_id = '' OR p.owner_id IS NULL)
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_ta_presentations_owner ON ta_presentations(owner_id, created_at DESC)"
+            )
             for tbl in ("ta_presentations", "ta_pdf_documents", "ta_generated_files"):
                 self._ensure_column(tbl, "s3_bucket", "TEXT NOT NULL DEFAULT ''", conn=conn)
                 self._ensure_column(tbl, "s3_key", "TEXT NOT NULL DEFAULT ''", conn=conn)
@@ -1075,6 +1103,13 @@ class TeacherAgentStore(
                 for tbl in ("ta_group_messages", "ta_presentations", "ta_materials", "ta_schedule"):
                     conn.execute(f"DELETE FROM {tbl} WHERE course_id IN ({ph})", course_ids)
 
+            own_pres_rows = conn.execute(
+                "SELECT file_path FROM ta_presentations WHERE owner_id = %s",
+                (clean_owner,),
+            ).fetchall()
+            _collect_paths(own_pres_rows)
+            conn.execute("DELETE FROM ta_presentations WHERE owner_id = %s", (clean_owner,))
+
             pdf_rows = conn.execute(
                 "SELECT file_path FROM ta_pdf_documents WHERE owner_id = %s",
                 (clean_owner,),
@@ -1158,8 +1193,8 @@ class TeacherAgentStore(
                 """
                 SELECT p.id, p.s3_bucket, p.s3_key, p.file_path
                 FROM ta_presentations p
-                JOIN ta_courses c ON c.id = p.course_id
-                WHERE c.owner_id = %s
+                LEFT JOIN ta_courses c ON c.id = p.course_id
+                WHERE COALESCE(NULLIF(p.owner_id, ''), c.owner_id) = %s
                 """,
                 (clean_owner,),
             ).fetchall()

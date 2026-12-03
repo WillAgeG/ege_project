@@ -112,6 +112,15 @@ from .orchestrator_helpers import (
 )
 
 
+_GIGACHAT_GATEWAY_RESERVE_ORDER = (
+    "deepseek-flash",
+    "gemini-3.5-flash-lite",
+    "gemma-4-31b-it",
+    "gpt-6-luna",
+    "claude-haiku-5-5",
+)
+
+
 class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallbackMixin):
     """Связывает шлюз GigaChat (https://contest.ctai.dev/v1), MCP-реестр инструментов и локальный фоллбэк."""
 
@@ -1295,30 +1304,59 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
             or (has_vault_key and not all_catalog_disabled)
         )
         if can_run_llm and not force_local:
+            eff_model_id = model_id
+            gigachat_failover_meta: dict[str, str] | None = None
             if (
                 not via_gw
                 and not has_vault_key
                 and self._http_transport is None
                 and time.monotonic() < self._llm_backoff_by_base.get(llm_base, 0.0)
             ):
-                return self._run_local_fallback(
-                    message=clean_msg,
-                    owner_id=owner_id,
-                    active_draft_id=active_draft_id,
-                    selected_course=eff_course,
-                    attachment_text=attachment_text,
-                    attachment_filename=attachment_filename,
-                    attachment_images=attachment_images,
-                    request_id=request_id,
-                    trace_id=trace_id,
-                    agent_mode=eff_mode,
-                    perm_mode=eff_perm,
-                    work_tools=work_tools,
-                    project_context=project_context,
-                    session_memory=session_memory,
-                    llm_offline=True,
-                    on_event=on_event,
+                reserve = (
+                    self._pick_gigachat_gateway_reserve(live_cat)
+                    if (spec is None or getattr(spec, "provider", "") == "gigachat")
+                    else None
                 )
+                if reserve is not None:
+                    eff_model_id = reserve.id
+                    spec = reserve
+                    llm_base = reserve.base_url
+                    llm_key = reserve.api_key
+                    eff_model = reserve.api_model
+                    via_gw = True
+                    gigachat_failover_meta = {
+                        "fallbackFrom": "gigachat3",
+                        "fallbackTo": reserve.id,
+                        "fallbackModelName": reserve.name,
+                    }
+                    if on_event is not None:
+                        try:
+                            on_event({
+                                "type": "status",
+                                "stage": "thinking",
+                                "label": f"GigaChat 3 недоступен — использую {reserve.name}…",
+                            })
+                        except Exception:
+                            pass
+                else:
+                    return self._run_local_fallback(
+                        message=clean_msg,
+                        owner_id=owner_id,
+                        active_draft_id=active_draft_id,
+                        selected_course=eff_course,
+                        attachment_text=attachment_text,
+                        attachment_filename=attachment_filename,
+                        attachment_images=attachment_images,
+                        request_id=request_id,
+                        trace_id=trace_id,
+                        agent_mode=eff_mode,
+                        perm_mode=eff_perm,
+                        work_tools=work_tools,
+                        project_context=project_context,
+                        session_memory=session_memory,
+                        llm_offline=True,
+                        on_event=on_event,
+                    )
             use_fast_direct_chat = bool(
                 eff_mode == "chat"
                 and not attachment_images
@@ -1331,7 +1369,7 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
                 and not has_vault_key
                 and self.dsh_worker is not None
                 and self.dsh_worker.is_unified_ready(
-                    self.config, model_id, model_spec_override=spec
+                    self.config, eff_model_id, model_spec_override=spec
                 )
             ):
                 res = await self._run_dsh_harness_turn(
@@ -1350,7 +1388,7 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
                     work_tools=work_tools,
                     project_context=project_context,
                     session_memory=session_memory,
-                    model_id=model_id,
+                    model_id=eff_model_id,
                     session_id=session_id,
                     reasoning_effort=reasoning_effort,
                     on_event=on_event,
@@ -1372,11 +1410,15 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
                     work_tools=work_tools,
                     project_context=project_context,
                     session_memory=session_memory,
-                    model_id=model_id,
+                    model_id=eff_model_id,
                     session_id=session_id,
                     reasoning_effort=reasoning_effort,
                     on_event=on_event,
                 )
+            if gigachat_failover_meta and isinstance(res, dict) and res.get("ok"):
+                res.setdefault("fallbackFrom", gigachat_failover_meta["fallbackFrom"])
+                res.setdefault("fallbackTo", gigachat_failover_meta["fallbackTo"])
+                res.setdefault("fallbackModelName", gigachat_failover_meta["fallbackModelName"])
             await self._maybe_record_turn_memory(
                 owner_id=owner_id,
                 user_message=clean_msg,
@@ -1472,6 +1514,32 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
             return None, "", "", str(model_id or ""), str(model_id or ""), live_cat
         b, k, m, n = self.config.resolve_model_endpoint(model_id)
         return None, b, k, m, n, live_cat
+
+    def _pick_gigachat_gateway_reserve(
+        self,
+        live_cat: Any,
+        *,
+        exclude_ids: set[str] | None = None,
+    ) -> Any:
+        specs = list(getattr(live_cat, "specs", None) or getattr(self.config, "model_specs", ()) or ())
+        excl = {str(x).strip().lower() for x in (exclude_ids or set()) if str(x).strip()}
+        excl.add("gigachat3")
+        by_id: dict[str, Any] = {}
+        gw_fallback: list[Any] = []
+        for s in specs:
+            if not bool(getattr(s, "via_gateway", False)):
+                continue
+            if not (getattr(s, "base_url", "") and getattr(s, "api_key", "")):
+                continue
+            sid = str(getattr(s, "id", "") or "").strip().lower()
+            if not sid or sid in excl or getattr(s, "provider", "") == "gigachat":
+                continue
+            by_id[sid] = s
+            gw_fallback.append(s)
+        for cid in _GIGACHAT_GATEWAY_RESERVE_ORDER:
+            if cid in by_id:
+                return by_id[cid]
+        return gw_fallback[0] if gw_fallback else None
 
     @staticmethod
     def _emit_tool_step(
@@ -1777,7 +1845,7 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
             and route.zone == "high"
             and route.engine in ("giga_embeddings", "explicit_command", "gemini_decision_1")
             and route.tool in allowed_schema_names
-            and route.tool != "prepare_assignment_proposal"
+            and route.tool not in {"prepare_assignment_proposal", "export_presentation"}
             and not (agent_mode == "work" and is_compound_plan_workflow)
             and not (agent_mode == "work" and route.intent == "publish_assignment" and active_draft_id)
             and not (has_images and route.engine != "explicit_command")
@@ -1862,8 +1930,36 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
                 },
             )
 
-        out_size = getattr(turn_decision, "expected_output_size", "medium")
         if (
+            "export_presentation" in allowed_schema_names
+            and not injection_guarded
+            and (
+                route.intent == "slides_pptx"
+                or any(k in low_msg for k in ("слайд", "презентац", "pptx"))
+            )
+        ):
+            messages.insert(
+                0,
+                {
+                    "role": "system",
+                    "content": (
+                        "[СОЗДАНИЕ ПРЕЗЕНТАЦИИ PPTX АКТИВНО]: При вызове `export_presentation` "
+                        "всегда формируй подробный массив `slides_spec` (8–14 содержательных слайдов): "
+                        "1) титульный (`layout='cover'`), 2) план и цели (`layout='agenda'`), "
+                        "3) 2–5 слайдов теории и пошагового разбора примеров (`content_md` с Markdown, таблицами, блоками кода ``` или полями `table`/`code`), "
+                        "4) 1–2 слайда практических заданий разного уровня, 5) типовые ошибки/подсказки (`callout`), "
+                        "6) домашнее задание и критерии оценивания, 7) итоги и источники (`layout='summary'`). "
+                        "Добавляй краткие заметки преподавателя в `notes`. "
+                        "Пропускай `slides_spec` только если в курсе уже есть богатый многотемный модуль (`scope_type='module'`) "
+                        "и преподаватель прямо просит выгрузить его «как есть»."
+                    ),
+                },
+            )
+
+        out_size = getattr(turn_decision, "expected_output_size", "medium")
+        if route.tool in {"export_presentation", "export_pdf"}:
+            max_out_tokens = 6144
+        elif (
             eff_reasoning
             or has_images
             or forced_tool == "prepare_assignment_proposal"
@@ -1978,6 +2074,60 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
                     if acc_usage["tot"] > 0:
                         _flush_turn_usage(max(1, steps_done or 1), status="cancelled", error_code="client_cancelled")
                     raise
+
+        async def _try_gigachat_gateway_failover(reason: str) -> dict[str, Any] | None:
+            if is_fallback_retry or via_gw or not (spec is None or spec.provider == "gigachat"):
+                return None
+            reserve = self._pick_gigachat_gateway_reserve(live_cat)
+            if reserve is None:
+                return None
+            if self._http_transport is None:
+                self._llm_backoff_by_base[llm_base] = time.monotonic() + 180.0
+            self.tools.store.record_trace(
+                owner_id=owner_id,
+                request_id=request_id,
+                trace_id=trace_id,
+                tool_name="gigachat_llm",
+                status="gateway_reserve_failover",
+                duration_ms=1,
+            )
+            if on_event is not None:
+                try:
+                    on_event({
+                        "type": "status",
+                        "stage": "thinking",
+                        "label": f"GigaChat 3 недоступен — переключаюсь на {reserve.name}…",
+                    })
+                except Exception:
+                    pass
+            fb_res = await self._run_gigachat_loop(
+                message=message,
+                owner_id=owner_id,
+                history=history,
+                active_draft_id=active_draft_id,
+                selected_course=selected_course,
+                attachment_text=attachment_text,
+                attachment_filename=attachment_filename,
+                attachment_images=attachment_images,
+                request_id=request_id,
+                trace_id=trace_id,
+                agent_mode=agent_mode,
+                perm_mode=perm_mode,
+                work_tools=work_tools,
+                project_context=project_context,
+                session_memory=session_memory,
+                model_id=reserve.id,
+                session_id=session_id,
+                reasoning_effort=reasoning_effort,
+                is_fallback_retry=True,
+                precomputed_decision=(route, turn_decision),
+                on_event=on_event,
+            )
+            if isinstance(fb_res, dict) and fb_res.get("ok"):
+                fb_res["fallbackFrom"] = "gigachat3"
+                fb_res["fallbackTo"] = reserve.id
+                fb_res["fallbackModelName"] = reserve.name
+            return fb_res
 
         max_tool_rounds = 4 if is_direct_utility_only else 7
         async with _cancellable_client_session() as client:
@@ -2252,6 +2402,9 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
                                 )
                         break
                 except httpx.TimeoutException:
+                    gw_fb = await _try_gigachat_gateway_failover("timeout")
+                    if gw_fb is not None:
+                        return gw_fb
                     if self._http_transport is None:
                         if not via_gw:
                             self._llm_backoff_by_base[llm_base] = time.monotonic() + 180.0
@@ -2304,6 +2457,9 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
                         **artifacts,
                     }
                 except httpx.HTTPError as exc:
+                    gw_fb = await _try_gigachat_gateway_failover(type(exc).__name__)
+                    if gw_fb is not None:
+                        return gw_fb
                     if self._http_transport is None:
                         if not via_gw:
                             self._llm_backoff_by_base[llm_base] = time.monotonic() + 180.0
@@ -2376,6 +2532,10 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
                             "error": f"Превышен лимит запросов или квоты токенов {gateway_label} (429).",
                             **artifacts,
                         }
+                    if resp.status_code >= 500:
+                        gw_fb = await _try_gigachat_gateway_failover(f"http_{resp.status_code}")
+                        if gw_fb is not None:
+                            return gw_fb
                     if resp.status_code != 200:
                         status_tag = "auth_error" if resp.status_code in (401, 403) else "upstream_error"
                         self.tools.store.record_trace(
@@ -2962,13 +3122,18 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
             low_q = (message or "").lower()
             wants_module = any(k in low_q for k in ("модул", "весь модуль", "по модулю"))
             has_custom_md = tname == "export_pdf" and bool(str(args.get("content_md") or "").strip())
+            has_custom_slides = (
+                tname == "export_presentation"
+                and isinstance(args.get("slides_spec"), list)
+                and len(args["slides_spec"]) >= 2
+            )
             proposed_mem = session_memory.get("proposedPractice") if isinstance(session_memory, dict) else None
             if not has_custom_md and isinstance(applied_mem, dict) and applied_mem.get("courseId"):
                 if not args.get("course_id") or not self.tools._resolve_course(owner_id, str(args.get("course_id") or "")):
                     args["course_id"] = applied_mem["courseId"]
                 if not args.get("group_name") and applied_mem.get("groupName"):
                     args["group_name"] = applied_mem["groupName"]
-                if str(args.get("course_id") or "") == str(applied_mem["courseId"]):
+                if not has_custom_slides and str(args.get("course_id") or "") == str(applied_mem["courseId"]):
                     added_tids = [str(tid) for tid in (applied_mem.get("addedTopicIds") or []) if str(tid).strip()]
                     if tname == "export_presentation" and len(added_tids) >= 2 and not wants_module:
                         args["topic_ids"] = added_tids
@@ -2991,6 +3156,8 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
                             args["module_id"] = applied_mem["moduleId"]
                         if not str(args.get("topic") or "").strip() or "этой" in low_q or "практик" in low_q:
                             args["topic"] = applied_mem.get("topicTitle") or applied_mem.get("stepTitle") or "Практика"
+                elif has_custom_slides and not str(args.get("topic") or "").strip():
+                    args["topic"] = applied_mem.get("topicTitle") or applied_mem.get("stepTitle") or "Практика"
                 if tname == "export_pdf" and not str(args.get("title") or "").strip():
                     args["title"] = str(args.get("topic") or "Материалы курса").strip()
             elif not has_custom_md and isinstance(proposed_mem, dict) and (proposed_mem.get("courseId") or proposed_mem.get("draftContent")):
@@ -3001,11 +3168,13 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
                 if not args.get("group_name") and proposed_mem.get("groupName"):
                     args["group_name"] = proposed_mem["groupName"]
                 dc_p = proposed_mem.get("draftContent") if isinstance(proposed_mem.get("draftContent"), dict) else {}
-                if tname == "export_presentation" and isinstance(dc_p.get("topicsPlan"), list) and dc_p["topicsPlan"]:
+                if not has_custom_slides and tname == "export_presentation" and isinstance(dc_p.get("topicsPlan"), list) and dc_p["topicsPlan"]:
                     args["topics_plan"] = dc_p["topicsPlan"]
                 if tname == "export_presentation" and isinstance(proposed_mem.get("requirements"), list) and proposed_mem["requirements"]:
                     args["extra_requirements"] = proposed_mem["requirements"]
-                if not str(args.get("topic") or "").strip() or "этой" in low_q or "практик" in low_q:
+                if not has_custom_slides and (not str(args.get("topic") or "").strip() or "этой" in low_q or "практик" in low_q):
+                    args["topic"] = proposed_mem.get("topic") or dc_p.get("topicTitle") or "Практика"
+                elif has_custom_slides and not str(args.get("topic") or "").strip():
                     args["topic"] = proposed_mem.get("topic") or dc_p.get("topicTitle") or "Практика"
                 if tname == "export_pdf" and not str(args.get("title") or "").strip():
                     args["title"] = str(args.get("topic") or "Материалы курса").strip()
