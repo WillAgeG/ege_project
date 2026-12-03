@@ -112,6 +112,7 @@ class _OrchestratorDshMixin:
             llm_base, llm_model = spec.base_url, spec.api_model
         else:
             llm_base, _, llm_model, _ = self.config.resolve_model_endpoint(model_id)
+        canonical_log_model = (spec.id if spec is not None and getattr(spec, "id", None) else llm_model) or llm_model
         via_gw = bool(spec and getattr(spec, "via_gateway", False))
         now_dt = self.tools._stand_now()
 
@@ -346,14 +347,50 @@ class _OrchestratorDshMixin:
         if not dsh_res.get("ok"):
             err_txt = str(dsh_res.get("error") or "")
             low_err = err_txt.lower()
-            is_rate = "429" in low_err or "rate_limit" in low_err or "quota" in low_err
+            is_rate = "429" in low_err or "rate_limit" in low_err or "rate limit" in low_err or "quota" in low_err
             dur_ms = int(dsh_res.get("durationMs") or 0)
             is_turn_timeout = (
                 dsh_res.get("finishReason") == "timeout"
                 or "timed out waiting for deepseek harness" in low_err
             )
             is_long_turn_timeout = is_turn_timeout and dur_ms >= 20000
+
+            def _record_dsh_error_usage(err_status: str, err_code: str, *, only_if_tokens: bool = False) -> None:
+                err_usage_raw = dsh_res.get("usage")
+                has_err_usage = isinstance(err_usage_raw, dict) and int(err_usage_raw.get("totalTokens") or 0) > 0
+                if only_if_tokens and not has_err_usage:
+                    return
+                err_usage = dict(err_usage_raw) if has_err_usage else {"steps": 1, "totalTokens": 0}
+                if has_err_usage and int(err_usage.get("steps") or 0) <= 0:
+                    err_usage["steps"] = 1
+                dsh_log_model = (
+                    (spec.id if spec is not None and getattr(spec, "id", None) else "")
+                    or str(
+                        dsh_res.get("canonicalModel")
+                        or (dsh_res.get("dshWorker") or {}).get("model")
+                        or canonical_log_model
+                    )
+                )
+                try:
+                    self.tools.store.record_usage_log(
+                        owner_id=owner_id,
+                        session_id=dsh_sid,
+                        request_id=request_id,
+                        agent_mode=agent_mode,
+                        provider=str(dsh_res.get("provider") or ""),
+                        model=dsh_log_model,
+                        usage=err_usage,
+                        cost_usd=float(dsh_res.get("costUsd") or 0.0) if has_err_usage else 0.0,
+                        cost_rub=float(dsh_res.get("costRub") or 0.0) if has_err_usage else 0.0,
+                        duration_ms=int(dsh_res.get("durationMs") or 1),
+                        status=err_status,
+                        error_code=err_code,
+                    )
+                except Exception:
+                    pass
+
             if via_gw and is_rate and not is_fallback_retry:
+                _record_dsh_error_usage("rate_limited", "dsh_retry_rate_limited", only_if_tokens=True)
                 return await self._run_dsh_harness_turn(
                     message=message,
                     owner_id=owner_id,
@@ -387,6 +424,7 @@ class _OrchestratorDshMixin:
                     status="rate_limited",
                     duration_ms=int(dsh_res.get("durationMs") or 1),
                 )
+                _record_dsh_error_usage("rate_limited", "dsh_rate_limited")
                 return {
                     "ok": False,
                     "mode": "dsh_harness",
@@ -407,6 +445,7 @@ class _OrchestratorDshMixin:
                         status="turn_timeout",
                         duration_ms=dur_ms or 1,
                     )
+                    _record_dsh_error_usage("timeout", "dsh_timeout")
                     return {
                         "ok": False,
                         "mode": "dsh_harness",
@@ -425,6 +464,7 @@ class _OrchestratorDshMixin:
                     status="turn_timeout_fallback",
                     duration_ms=dur_ms or 1,
                 )
+                _record_dsh_error_usage("timeout", "dsh_timeout_fallback", only_if_tokens=True)
                 fb = self._run_local_fallback(
                     message=message,
                     owner_id=owner_id,
@@ -480,6 +520,7 @@ class _OrchestratorDshMixin:
                     status="network_fallback",
                     duration_ms=dur_ms or 1,
                 )
+                _record_dsh_error_usage("error", "dsh_network_fallback", only_if_tokens=True)
                 fb = self._run_local_fallback(
                     message=message,
                     owner_id=owner_id,
@@ -509,23 +550,8 @@ class _OrchestratorDshMixin:
                 status="upstream_error",
                 duration_ms=int(dsh_res.get("durationMs") or 1),
             )
-            try:
-                err_low = err_txt.lower()
-                err_status = "rate_limited" if ("429" in err_low or "rate limit" in err_low or "квот" in err_low) else "error"
-                self.tools.store.record_usage_log(
-                    owner_id=owner_id,
-                    session_id=dsh_sid,
-                    request_id=request_id,
-                    agent_mode=agent_mode,
-                    provider=str(dsh_res.get("provider") or ""),
-                    model=str((dsh_res.get("dshWorker") or {}).get("model") or llm_model),
-                    usage={"steps": 1, "totalTokens": 0},
-                    duration_ms=int(dsh_res.get("durationMs") or 1),
-                    status=err_status,
-                    error_code="dsh_error",
-                )
-            except Exception:
-                pass
+            err_status = "rate_limited" if ("429" in low_err or "rate limit" in low_err or "квот" in low_err) else "error"
+            _record_dsh_error_usage(err_status, "dsh_error")
             return {
                 "ok": False,
                 "mode": "dsh_harness",
@@ -539,13 +565,17 @@ class _OrchestratorDshMixin:
 
         usage_obj = dsh_res.get("usage")
         if isinstance(usage_obj, dict) and int(usage_obj.get("totalTokens") or 0) > 0:
+            dsh_ok_model = (
+                (spec.id if spec is not None and getattr(spec, "id", None) else "")
+                or str(dsh_res.get("canonicalModel") or (dsh_res.get("dshWorker") or {}).get("model") or canonical_log_model)
+            )
             self.tools.store.record_usage_log(
                 owner_id=owner_id,
                 session_id=dsh_sid,
                 request_id=request_id,
                 agent_mode=agent_mode,
                 provider=str(dsh_res.get("provider") or ""),
-                model=str((dsh_res.get("dshWorker") or {}).get("model") or llm_model),
+                model=dsh_ok_model,
                 usage=usage_obj,
                 cost_usd=float(dsh_res.get("costUsd") or 0.0),
                 cost_rub=float(dsh_res.get("costRub") or 0.0),

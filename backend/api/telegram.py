@@ -55,9 +55,11 @@ class TelegramBotAuthStartPayload(BaseModel):
 
 
 def resolve_bot_auth_origin(request: Request, settings: Settings) -> str:
-    """Возвращает безопасный origin текущего браузера (localhost/127.0.0.1 или public_base_url) для ссылки возврата из бота."""
-    pub = (settings.public_base_url or "").strip().rstrip("/")
+    """Возвращает безопасный origin текущего браузера (localhost/127.0.0.1, public_base_url или admin_public_url)."""
+    pub = (getattr(settings, "public_base_url", None) or "").strip().rstrip("/")
+    admin_pub = (getattr(settings, "admin_public_url", None) or "").strip().rstrip("/")
     pub_parts = urlsplit(pub) if pub else None
+    admin_parts = urlsplit(admin_pub) if admin_pub else None
     candidates = [
         (request.headers.get("origin") or "").strip(),
         f"{request.url.scheme}://{request.url.netloc}",
@@ -71,7 +73,11 @@ def resolve_bot_auth_origin(request: Request, settings: Settings) -> str:
             return f"{parts.scheme}://{parts.netloc}"
         if pub_parts and parts.scheme == pub_parts.scheme and parts.netloc == pub_parts.netloc:
             return f"{parts.scheme}://{parts.netloc}"
-    return pub or "http://127.0.0.1:8788"
+        if admin_parts and parts.scheme == admin_parts.scheme and parts.netloc == admin_parts.netloc:
+            return f"{parts.scheme}://{parts.netloc}"
+    if admin_pub and str(request.url.path or "").startswith("/api/admin/"):
+        return admin_pub
+    return pub or admin_pub or "http://127.0.0.1:8788"
 
 
 def create_bot_auth_session_record(

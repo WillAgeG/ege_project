@@ -135,6 +135,20 @@
     const ta = document.getElementById("ta-chat-input");
     const hasInterim = Boolean(String(state.voiceInterim || "").trim());
     if (stage && stage.classList) stage.classList.toggle("has-interim", hasInterim);
+    const hasComposerC = Boolean(
+      String(state.chatInput || "").trim() ||
+      hasInterim ||
+      (Array.isArray(state.pendingFiles) && state.pendingFiles.length) ||
+      state.pendingFile
+    );
+    if (typeof document.querySelector === "function") {
+      const compEl = document.querySelector("#ta-workspace .ta-ag-composer");
+      if (compEl && compEl.classList) {
+        if (typeof compEl.classList.toggle === "function") compEl.classList.toggle("has-content", hasComposerC);
+        else if (hasComposerC && typeof compEl.classList.add === "function") compEl.classList.add("has-content");
+        else if (!hasComposerC && typeof compEl.classList.remove === "function") compEl.classList.remove("has-content");
+      }
+    }
     if (ta) ta.placeholder = chatInputPlaceholder(hasInterim);
     if (mirror) {
       mirror.innerHTML = hasInterim ? buildVoiceMirrorInnerHTML(state.chatInput, state.voiceInterim) : "";

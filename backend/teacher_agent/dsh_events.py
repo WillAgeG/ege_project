@@ -46,6 +46,8 @@ MODEL_PRICE_PER_1M_USD: dict[str, tuple[float, float, float]] = {
     "gemini-3.5-flash": (0.75, 0.075, 3.75),
     "gemini-3.6-flash": (0.75, 0.075, 3.75),
     "gemini-3-flash-preview": (0.75, 0.075, 3.75),
+    "gemini-3.5-transcribe": (0.30, 0.03, 2.50),
+    "gemini-3.8-flash-tts": (0.30, 0.03, 2.50),
     "gemma-4-31b-it": (0.10, 0.05, 0.34),
 }
 
@@ -59,6 +61,8 @@ MODEL_PRICE_PER_1M_RUB: dict[str, tuple[float, float, float]] = {
     "deepseek-flash": (21.38, 0.43, 85.5),
     "gemini-3.1-flash-lite": (23.75, 2.38, 142.5),
     "gemini-3.5-flash-lite": (28.5, 2.85, 237.5),
+    "gemini-3.5-transcribe": (28.5, 2.85, 237.5),
+    "gemini-3.8-flash-tts": (28.5, 2.85, 237.5),
     "gemini-3.6-flash": (71.25, 7.13, 356.25),
     "gemini-3-flash-preview": (71.25, 7.13, 356.25),
     "gemini-3.5-flash": (71.25, 7.13, 356.25),
@@ -93,27 +97,124 @@ def normalize_model_price_id(model_id: str | None) -> str:
     return clean
 
 
+ANTHROPIC_CACHE_WRITE_MULTIPLIER: float = 1.25
+
+
+def get_cache_write_multiplier(model_id: str | None) -> float:
+    """Возвращает множитель стоимости записи в кэш: 1.25× для Claude/Anthropic, 1.0× для остальных."""
+    clean = str(model_id or "").strip().lower()
+    if not clean:
+        return 1.0
+    canon = normalize_model_price_id(clean)
+    core = clean.split("/")[-1].strip() if "/" in clean else clean
+    if clean.startswith("anthropic/") or canon.startswith("claude") or core.startswith("claude"):
+        return ANTHROPIC_CACHE_WRITE_MULTIPLIER
+    return 1.0
+
+
+def _candidate_price_keys(model_id: str | None) -> tuple[list[str], str, str]:
+    exact = str(model_id or "").strip().lower()
+    canon = normalize_model_price_id(exact)
+    core = exact.split("/")[-1].strip() if "/" in exact else ""
+    core_canon = normalize_model_price_id(core) if core else ""
+    keys: list[str] = []
+    for k in (exact, canon, core, core_canon):
+        if k and k not in keys:
+            keys.append(k)
+    return keys, exact, canon
+
+
 def _has_price_override(model_id: str | None, price_overrides: dict[str, Any] | None) -> bool:
     if not isinstance(price_overrides, dict) or not price_overrides:
         return False
-    exact = str(model_id or "").strip().lower()
-    canon = normalize_model_price_id(exact)
-    return bool((exact and exact in price_overrides) or (canon and canon in price_overrides))
+    keys, _, _ = _candidate_price_keys(model_id)
+    return any(k in price_overrides for k in keys)
+
+
+def _effective_usd_rub_rate(usd_rub_rate: float | None = None) -> float:
+    if usd_rub_rate is not None:
+        try:
+            cand = float(usd_rub_rate)
+            if cand > 0.0:
+                return cand
+        except (TypeError, ValueError):
+            pass
+    return get_usd_rub_rate()
+
+
+def get_model_price_usd(
+    model_id: str | None,
+    *,
+    price_overrides: dict[str, Any] | None = None,
+    usd_rub_rate: float | None = None,
+) -> tuple[float, float, float]:
+    """Возвращает тариф модели в долларах за 1M токенов `(inputUsd, cacheReadUsd, outputUsd)`."""
+    keys, _, canon = _candidate_price_keys(model_id)
+    eff_rate = _effective_usd_rub_rate(usd_rub_rate)
+    if isinstance(price_overrides, dict) and price_overrides:
+        for key in keys:
+            if key in price_overrides:
+                ov = price_overrides[key]
+                if isinstance(ov, dict):
+                    cur_tag = str(ov.get("priceCurrency") or "").strip().lower()
+                    has_usd_cols = any(ov.get(k) is not None for k in ("inputUsd", "cacheReadUsd", "outputUsd"))
+                    if cur_tag == "usd" or (has_usd_cols and cur_tag != "rub"):
+                        try:
+                            return (
+                                round(max(0.0, float(ov.get("inputUsd") or 0.0)), 6),
+                                round(max(0.0, float(ov.get("cacheReadUsd") or 0.0)), 6),
+                                round(max(0.0, float(ov.get("outputUsd") or 0.0)), 6),
+                            )
+                        except (TypeError, ValueError):
+                            pass
+                break
+        if _has_price_override(model_id, price_overrides):
+            in_r, cr_r, out_r = get_model_price_rub(
+                model_id,
+                price_overrides=price_overrides,
+                usd_rub_rate=eff_rate,
+            )
+            return (
+                round(in_r / eff_rate, 6),
+                round(cr_r / eff_rate, 6),
+                round(out_r / eff_rate, 6),
+            )
+    if any(k.endswith(":free") for k in keys) or canon == "gigachat3":
+        return (0.0, 0.0, 0.0)
+    for key in keys:
+        if key in MODEL_PRICE_PER_1M_USD:
+            return MODEL_PRICE_PER_1M_USD[key]
+    return DEFAULT_FALLBACK_PRICE_USD
 
 
 def get_model_price_rub(
     model_id: str | None,
     *,
     price_overrides: dict[str, Any] | None = None,
+    usd_rub_rate: float | None = None,
 ) -> tuple[float, float, float]:
     """Возвращает тариф модели в рублях за 1M токенов `(inputRub, cacheReadRub, outputRub)`."""
-    exact = str(model_id or "").strip().lower()
-    canon = normalize_model_price_id(exact)
+    keys, exact, canon = _candidate_price_keys(model_id)
     if isinstance(price_overrides, dict) and price_overrides:
-        for key in (exact, canon):
-            if key and key in price_overrides:
+        for key in keys:
+            if key in price_overrides:
                 ov = price_overrides[key]
                 if isinstance(ov, dict):
+                    cur_tag = str(ov.get("priceCurrency") or "").strip().lower()
+                    has_usd_cols = any(ov.get(k) is not None for k in ("inputUsd", "cacheReadUsd", "outputUsd"))
+                    if cur_tag == "usd" or (has_usd_cols and cur_tag != "rub"):
+                        try:
+                            eff_rate = _effective_usd_rub_rate(usd_rub_rate)
+                            in_u = max(0.0, float(ov.get("inputUsd") or 0.0))
+                            cr_u = max(0.0, float(ov.get("cacheReadUsd") or 0.0))
+                            out_u = max(0.0, float(ov.get("outputUsd") or 0.0))
+                            return (
+                                round(in_u * eff_rate, 4),
+                                round(cr_u * eff_rate, 4),
+                                round(out_u * eff_rate, 4),
+                            )
+                        except (TypeError, ValueError):
+                            pass
                     try:
                         return (
                             max(0.0, float(ov.get("inputRub") or 0.0)),
@@ -131,29 +232,67 @@ def get_model_price_rub(
                         )
                     except (TypeError, ValueError):
                         pass
-    usd_rub = get_usd_rub_rate()
+
+    if any(k.endswith(":free") for k in keys) or canon == "gigachat3":
+        return (0.0, 0.0, 0.0)
+
+    usd_rub = _effective_usd_rub_rate(usd_rub_rate)
     if abs(usd_rub - DEFAULT_USD_RUB_RATE) < 1e-6:
-        if exact in MODEL_PRICE_PER_1M_RUB:
-            return MODEL_PRICE_PER_1M_RUB[exact]
-        if canon in MODEL_PRICE_PER_1M_RUB:
-            return MODEL_PRICE_PER_1M_RUB[canon]
-        if canon == "gigachat3":
-            return (0.0, 0.0, 0.0)
+        for key in keys:
+            if key in MODEL_PRICE_PER_1M_RUB:
+                return MODEL_PRICE_PER_1M_RUB[key]
         return DEFAULT_FALLBACK_PRICE_RUB
 
-    if exact in MODEL_PRICE_PER_1M_USD:
-        in_u, cr_u, out_u = MODEL_PRICE_PER_1M_USD[exact]
-    elif canon in MODEL_PRICE_PER_1M_USD:
-        in_u, cr_u, out_u = MODEL_PRICE_PER_1M_USD[canon]
-    elif canon == "gigachat3":
-        return (0.0, 0.0, 0.0)
-    else:
+    in_u = cr_u = out_u = None
+    for key in keys:
+        if key in MODEL_PRICE_PER_1M_USD:
+            in_u, cr_u, out_u = MODEL_PRICE_PER_1M_USD[key]
+            break
+    if in_u is None:
         in_u, cr_u, out_u = DEFAULT_FALLBACK_PRICE_USD
     return (
-        round(in_u * usd_rub, 2),
-        round(cr_u * usd_rub, 2),
-        round(out_u * usd_rub, 2),
+        round(in_u * usd_rub, 4),
+        round(cr_u * usd_rub, 4),
+        round(out_u * usd_rub, 4),
     )
+
+
+def parse_raw_llm_usage(raw_u: Any) -> dict[str, int]:
+    """Нормализует `usage` из OpenAI/New-API (`prompt_tokens`) и Anthropic (`input_tokens`) без двойного списания кэша."""
+    if not isinstance(raw_u, dict):
+        return {
+            "inputTokens": 0,
+            "cacheReadTokens": 0,
+            "cacheWriteTokens": 0,
+            "outputTokens": 0,
+            "totalTokens": 0,
+        }
+    p_det = raw_u.get("prompt_tokens_details") or raw_u.get("input_tokens_details") or {}
+    det_cr = p_det.get("cached_tokens") if isinstance(p_det, dict) else 0
+    det_cw = p_det.get("cache_creation_tokens") if isinstance(p_det, dict) else 0
+    cr = max(0, int(raw_u.get("cache_read_input_tokens") or raw_u.get("cache_read_tokens") or raw_u.get("cacheReadTokens") or det_cr or 0))
+    cw = max(0, int(raw_u.get("cache_creation_input_tokens") or raw_u.get("cache_write_tokens") or raw_u.get("cacheWriteTokens") or det_cw or 0))
+    if "prompt_tokens" in raw_u and raw_u.get("prompt_tokens") is not None:
+        p_tot = max(0, int(raw_u.get("prompt_tokens") or 0))
+        if p_tot >= cr + cw:
+            uncached = p_tot - cr - cw
+        elif p_tot >= cr:
+            uncached = p_tot - cr
+        else:
+            uncached = p_tot
+    else:
+        # В нативном Anthropic (`input_tokens`) и внутреннем camelCase `uncached` уже без cache_read/cache_write
+        uncached = max(0, int(raw_u.get("input_tokens") or raw_u.get("inputTokens") or 0))
+    out_t = max(0, int(raw_u.get("completion_tokens") or raw_u.get("output_tokens") or raw_u.get("outputTokens") or 0))
+    raw_tot = max(0, int(raw_u.get("total_tokens") or raw_u.get("totalTokens") or 0))
+    tot_t = max(raw_tot, uncached + cr + cw + out_t)
+    return {
+        "inputTokens": uncached,
+        "cacheReadTokens": cr,
+        "cacheWriteTokens": cw,
+        "outputTokens": out_t,
+        "totalTokens": tot_t,
+    }
 
 
 def _normalize_usage_dict(raw: dict[str, Any] | None, *, default_steps: int = 1) -> dict[str, Any]:
@@ -225,16 +364,29 @@ def estimate_usage_cost(
     usage: dict[str, Any] | None,
     *,
     price_overrides: dict[str, Any] | None = None,
+    usd_rub_rate: float | None = None,
 ) -> tuple[float, float]:
     """Оценивает стоимость запроса в USD и RUB по единому прайсу (₽ за 1M токенов)."""
     u = usage if isinstance(usage, dict) else {}
-    usd_rub = get_usd_rub_rate()
-    in_r, cr_r, out_r = get_model_price_rub(model_id, price_overrides=price_overrides)
+    usd_rub = _effective_usd_rub_rate(usd_rub_rate)
+    in_r, cr_r, out_r = get_model_price_rub(
+        model_id,
+        price_overrides=price_overrides,
+        usd_rub_rate=usd_rub,
+    )
     inp = max(0, int(u.get("inputTokens") or u.get("input_tokens") or 0))
     cread = max(0, int(u.get("cacheReadTokens") or u.get("cache_read_tokens") or 0))
     cwrite = max(0, int(u.get("cacheWriteTokens") or u.get("cache_write_tokens") or 0))
     out = max(0, int(u.get("outputTokens") or u.get("output_tokens") or 0))
-    cost_rub = ((inp + cwrite) * in_r + cread * cr_r + out * out_r) / 1_000_000.0
+    tot = max(0, int(u.get("totalTokens") or u.get("total_tokens") or 0))
+    parts_sum = inp + cread + cwrite + out
+    cw_mult = get_cache_write_multiplier(model_id)
+    if parts_sum > 0:
+        cost_rub = ((inp + cwrite * cw_mult) * in_r + cread * cr_r + out * out_r) / 1_000_000.0
+    elif tot > 0:
+        cost_rub = (tot * in_r) / 1_000_000.0
+    else:
+        cost_rub = 0.0
     cost_usd = cost_rub / usd_rub if usd_rub > 0 else 0.0
     return round(cost_usd, 6), round(cost_rub, 4)
 

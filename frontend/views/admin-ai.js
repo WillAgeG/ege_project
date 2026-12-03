@@ -729,7 +729,7 @@
     ${legendHTML}
     ${inspBucket ? `<div class="adm-ai-bucket-tip small">
       <span class="muted">Срез <b style="color:var(--ink)">${esc(inspBucket.label)}</b> · вызовов: <b class="num" style="color:var(--ink)">${inspBucket.totalCalls || 0}</b> · всего: <b class="num" style="color:var(--ink)">${esc(metric === "tokens" ? fmtCompactNum(inspBucket.totalTokens) + " ток." : fmtMoney(inspBucket.totalCostUsd, inspBucket.totalCostRub, cur))}</b></span>
-      ${inspItems ? `<div class="adm-ai-tip-chips">${inspItems}</div>` : `<span class="muted">Вызовов за интервал не было</span>`}
+      ${inspItems ? `<div class="adm-ai-tip-chips">${inspItems}</div>` : `<span class="muted">${buckets.every((b) => !(Number(b.totalCalls) > 0)) ? "Вызовов за выбранный период ещё не было — переключите окно на «7 дн» или «Всё время»" : "Вызовов за интервал не было"}</span>`}
     </div>` : ""}`;
   }
 
@@ -1072,11 +1072,29 @@
     if (!rows.length) {
       return `<div class="adm-empty"><b>Расхода ИИ по пользователям за выбранный период ещё нет</b></div>`;
     }
+    const fmtEtaShort = (secRaw) => {
+      const sec = Math.round(Number(secRaw) || 0);
+      if (!(sec > 0)) return "";
+      const totalMin = Math.max(1, Math.ceil(sec / 60));
+      const days = Math.floor(totalMin / (24 * 60));
+      const remMin = totalMin % (24 * 60);
+      const hours = Math.floor(remMin / 60);
+      const mins = remMin % 60;
+      if (days > 0) return hours > 0 ? `${days} д ${hours} ч` : `${days} д`;
+      if (hours > 0) return mins > 0 ? `${hours} ч ${mins} мин` : `${hours} ч`;
+      return `${mins} мин`;
+    };
+    const userIdOf = (u) => {
+      if (u && u.userId != null && Number(u.userId) > 0) return String(u.userId);
+      const oid = String((u && u.ownerId) || "");
+      const m = /^user-(\d+)$/.exec(oid);
+      return m ? m[1] : "";
+    };
     return `<div class="adm-section-card">
       <div class="row between" style="gap:10px;flex-wrap:wrap">
         <div>
           <h2 class="h3" style="margin:0">Расход оркестратора по пользователям</h2>
-          <div class="small muted">Среднее за ${db.spanDays || 1} дн. · сопоставление с оплаченным тарифом (маржа)</div>
+          <div class="small muted">Среднее за ${db.spanDays || 1} дн. · маржа = месячный тариф − расход ИИ за выбранный период</div>
         </div>
         <span class="small muted num">Пользователей: ${rows.length}</span>
       </div>
@@ -1086,7 +1104,7 @@
             <tr>
               <th>Пользователь</th>
               <th>Тариф ИИ</th>
-              <th>Баланс (5ч / 7д)</th>
+              <th>Доступно (5ч / 7д)</th>
               <th>Вызовы</th>
               <th>Токены</th>
               <th>Расход ИИ</th>
@@ -1102,21 +1120,43 @@
               const marginUsd = margin / (Number(d.usdRubRate) || 95);
               const marginCls = margin > 0 ? "is-good" : (margin < 0 ? "is-bad" : "is-muted");
               const q = u.quota || null;
+              const uidVal = userIdOf(u);
               let balHTML = `<span class="small muted">—</span>`;
               if (q) {
                 const lim5 = Number(q.limit5hRub) || 0;
                 const lim7 = Number(q.limit7dRub) || 0;
                 const has5 = Boolean(q.has5hLimit) && lim5 > 0;
+                const used5 = Number(q.used5hRub) || 0;
+                const used7 = Number(q.used7dRub) || 0;
+                const rem5 = q.remaining5hRub != null ? Number(q.remaining5hRub) : Math.max(0, lim5 - used5);
+                const rem7 = q.remaining7dRub != null ? Number(q.remaining7dRub) : Math.max(0, lim7 - used7);
+                const eta5 = fmtEtaShort(q.resetIn5hSec);
+                const eta7 = fmtEtaShort(q.resetIn7dSec);
+                const pctStyle = (pct) => (pct <= 0 ? ' style="color:var(--bad);font-weight:700"' : (pct <= 25 ? ' style="color:var(--warn, #d97706);font-weight:700"' : ""));
+                const p5 = q.remaining5hPct != null ? Number(q.remaining5hPct) : 100;
+                const p7 = q.remaining7dPct != null ? Number(q.remaining7dPct) : 100;
+                const tip = `Потрачено: 5ч ${formatRubVal(used5)} ₽ · 7д ${formatRubVal(used7)} ₽`;
+                let linesHtml = "";
                 if (!has5 && lim7 <= 0) {
-                  balHTML = `<span class="small muted">Безлимит</span>`;
+                  linesHtml = `<span class="small muted">${q.isCustomQuota ? "Безлимит (свой)" : "Безлимит"}</span>`;
                 } else {
-                  const pctStyle = (pct) => (pct <= 0 ? ' style="color:var(--bad);font-weight:700"' : (pct <= 15 ? ' style="color:var(--warn, #d97706);font-weight:700"' : ""));
-                  const p5 = q.remaining5hPct != null ? Number(q.remaining5hPct) : 100;
-                  const p7 = q.remaining7dPct != null ? Number(q.remaining7dPct) : 100;
-                  const l5 = has5 ? `<div class="small num"${pctStyle(p5)}>5ч: ${esc(formatRubVal(q.used5hRub))} / ${esc(formatRubVal(lim5))} ₽ (${p5}%)</div>` : "";
-                  const l7 = lim7 > 0 ? `<div class="small muted num"${pctStyle(p7)}>7д: ${esc(formatRubVal(q.used7dRub))} / ${esc(formatRubVal(lim7))} ₽ (${p7}%)</div>` : "";
-                  balHTML = `<div class="stack" style="gap:2px">${l5}${l7}</div>`;
+                  const l5 = has5
+                    ? `<div class="small num"${pctStyle(p5)}>5ч: <b>${esc(formatRubVal(rem5))}</b> / ${esc(formatRubVal(lim5))} ₽ (${p5}%)${eta5 ? ` <span class="muted">· ↻ ${esc(eta5)}</span>` : ""}</div>`
+                    : `<div class="small muted num">5ч: без лимита</div>`;
+                  const l7 = lim7 > 0
+                    ? `<div class="small muted num"${pctStyle(p7)}>7д: <b>${esc(formatRubVal(rem7))}</b> / ${esc(formatRubVal(lim7))} ₽ (${p7}%)${eta7 ? ` <span class="muted">· ↻ ${esc(eta7)}</span>` : ""}</div>`
+                    : "";
+                  linesHtml = `${l5}${l7}`;
                 }
+                const customBadge = q.isCustomQuota ? `<span class="adm-quota-custom-pill">Свой лимит</span>` : "";
+                const hasUsage = used5 > 0 || used7 > 0 || (Number(q.resetIn5hSec) || 0) > 0 || (Number(q.resetIn7dSec) || 0) > 0;
+                const resetBtn = uidVal
+                  ? `<button type="button" class="adm-tbl-btn is-chip-action adm-quota-reset-btn${hasUsage ? " is-has-usage" : ""}" data-a="adm-user-quota-reset-quick" data-id="${esc(uidVal)}" data-name="${esc(u.displayName || u.ownerId)}" data-from-tab="admin-ai" title="Сбросить расход 5ч и 7д">↻ Сброс</button>`
+                  : "";
+                const editBtn = uidVal
+                  ? `<button type="button" class="adm-tbl-btn is-chip-action" data-a="adm-user-quota-open" data-id="${esc(uidVal)}" data-name="${esc(u.displayName || u.ownerId)}" data-from-tab="admin-ai">± Лимиты</button>`
+                  : "";
+                balHTML = `<div class="stack" style="gap:3px" title="${esc(tip)}">${linesHtml}${(customBadge || resetBtn || editBtn) ? `<div class="row" style="gap:5px;flex-wrap:wrap;margin-top:2px">${customBadge}${resetBtn}${editBtn}</div>` : ""}</div>`;
               }
               return `<tr>
                 <td class="adm-cell-primary" data-label="Пользователь">
@@ -1124,7 +1164,7 @@
                   <div class="small muted">${esc(u.phone || (u.username ? "@" + u.username : u.ownerId))}</div>
                 </td>
                 <td data-label="Тариф ИИ"><span class="adm-plan-pill is-${esc(u.planId || "free")}">${esc(u.planName || "Бесплатный")}</span>${u.planPriceRub ? `<div class="small muted num">${Number(u.planPriceRub).toLocaleString("ru-RU")} ₽</div>` : ""}</td>
-                <td data-label="Баланс (5ч / 7д)">${balHTML}</td>
+                <td data-label="Доступно (5ч / 7д)">${balHTML}</td>
                 <td class="num" data-label="Вызовы"><b>${Number(u.calls || 0).toLocaleString("ru-RU")}</b></td>
                 <td class="num" data-label="Токены"><b>${esc(fmtCompactNum(u.totalTokens))}</b><div class="small muted">кэш ${u.cacheHitPct || 0}%</div></td>
                 <td class="num" data-label="Расход ИИ"><b>${esc(fmtMoney(u.costUsd, u.costRub, currency))}</b></td>
@@ -1196,40 +1236,214 @@
     return crR > 0 ? crR : Math.max(inR, outR);
   }
 
+  function ensurePricingSettingsDraft(state) {
+    if (!state.drafts) state.drafts = {};
+    const d = (state && state.data && state.data.aiAnalytics) || null;
+    const rawSrv = (d && d.pricingSettings) || {};
+    const defRate = Number(rawSrv.defaultUsdRubRate || 95) || 95;
+    const cbrRate = rawSrv.cbrUsdRubRate != null && Number(rawSrv.cbrUsdRubRate) > 0 ? Number(rawSrv.cbrUsdRubRate) : null;
+    const srvMode = rawSrv.rateMode === "manual" ? "manual" : "cbr";
+    const srvRate = Number(rawSrv.usdRubRate || (d && d.usdRubRate) || cbrRate || defRate) || defRate;
+    const srv = {
+      discountPct: Number(rawSrv.discountPct || 0),
+      discountMultiplier: Number(rawSrv.discountMultiplier || 1),
+      usdRubRate: srvRate,
+      defaultUsdRubRate: defRate,
+      rateMode: srvMode,
+      rateSource: String(rawSrv.rateSource || (srvMode === "manual" ? "manual" : (cbrRate ? "cbr" : "fallback"))),
+      cbrUsdRubRate: cbrRate,
+      cbrRateDate: String(rawSrv.cbrRateDate || ""),
+      cbrFetchedAt: String(rawSrv.cbrFetchedAt || ""),
+      manualUsdRubRate: rawSrv.manualUsdRubRate != null ? Number(rawSrv.manualUsdRubRate) : (srvMode === "manual" ? srvRate : null),
+      isCustom: Boolean(rawSrv.isCustom),
+    };
+    const draft = state.drafts.pricingSettings || null;
+    const curMode = draft && draft.rateMode ? (draft.rateMode === "manual" ? "manual" : "cbr") : srv.rateMode;
+    return {
+      srv,
+      cur: {
+        discountPct: draft && draft.discountPct !== undefined ? draft.discountPct : formatRubInput(srv.discountPct || 0),
+        rateMode: curMode,
+        usdRubRate: draft && draft.usdRubRate !== undefined
+          ? draft.usdRubRate
+          : formatRubInput(curMode === "cbr" ? (srv.cbrUsdRubRate || srv.usdRubRate || defRate) : srv.usdRubRate),
+      }
+    };
+  }
+
+  function parsePricingSettingsNumbers(cur, fallbackRate, psSrv) {
+    const discRaw = parseRubInput(cur && cur.discountPct, 95, true);
+    const validDisc = Number.isFinite(discRaw) && discRaw >= 0 && discRaw <= 95;
+    const discountPct = validDisc ? Math.round(discRaw * 10000) / 10000 : 0;
+    const discountMultiplier = discountPct > 0 ? Math.round((1 / (1 - discountPct / 100)) * 10000) / 10000 : 1;
+    const rateMode = (cur && cur.rateMode === "manual") ? "manual" : "cbr";
+    const cbrOrDef = (psSrv && psSrv.cbrUsdRubRate > 0 ? psSrv.cbrUsdRubRate : null)
+      || (psSrv && psSrv.usdRubRate > 0 ? psSrv.usdRubRate : null)
+      || (Number(fallbackRate) > 0 ? Number(fallbackRate) : 95);
+    const rateRaw = parseRubInput(cur && cur.usdRubRate, 500, false);
+    const validManualRate = Number.isFinite(rateRaw) && rateRaw >= 10 && rateRaw <= 500;
+    const usdRubRate = rateMode === "manual"
+      ? (validManualRate ? Math.round(rateRaw * 10000) / 10000 : cbrOrDef)
+      : Math.round(Number(cbrOrDef) * 10000) / 10000;
+    return {
+      discountPct,
+      discountMultiplier,
+      rateMode,
+      usdRubRate,
+      validDisc,
+      validRate: rateMode === "cbr" ? true : validManualRate,
+    };
+  }
+
+  function isPricingSettingsDirty(srv, cur) {
+    if (!cur) return false;
+    const discRaw = parseRubInput(cur.discountPct, 95, true);
+    if (!Number.isFinite(discRaw) || discRaw < 0 || discRaw > 95) return true;
+    const srvD = Math.round((Number((srv && srv.discountPct) || 0)) * 10000) / 10000;
+    if (Math.abs(Math.round(discRaw * 10000) / 10000 - srvD) > 1e-6) return true;
+    const srvMode = (srv && srv.rateMode === "manual") ? "manual" : "cbr";
+    const curMode = (cur.rateMode === "manual") ? "manual" : "cbr";
+    if (curMode !== srvMode) return true;
+    if (curMode === "manual") {
+      const rateRaw = parseRubInput(cur.usdRubRate, 500, false);
+      if (!Number.isFinite(rateRaw) || rateRaw < 10 || rateRaw > 500) return true;
+      const srvR = Math.round((Number((srv && srv.usdRubRate) || 95)) * 10000) / 10000;
+      if (Math.abs(rateRaw - srvR) > 1e-6) return true;
+    }
+    return false;
+  }
+
+  function formatCbrPillText(psSrv) {
+    if (psSrv && Number(psSrv.cbrUsdRubRate) > 0) {
+      const dt = psSrv.cbrRateDate ? ` (${psSrv.cbrRateDate})` : "";
+      return `ЦБ РФ: ${formatRubVal(psSrv.cbrUsdRubRate)} ₽/$${dt}`;
+    }
+    return `ЦБ РФ: резерв ${formatRubVal((psSrv && psSrv.defaultUsdRubRate) || 95)} ₽/$`;
+  }
+
+  function formatRateSourceText(psSrv, rateMode, usdRubRate) {
+    const cbr = psSrv && Number(psSrv.cbrUsdRubRate) > 0 ? Number(psSrv.cbrUsdRubRate) : 0;
+    const eff = Number(usdRubRate || (psSrv && psSrv.usdRubRate) || 0);
+    if (cbr > 0 && (rateMode !== "manual" || Math.abs(eff - cbr) < 1e-4)) {
+      return `ЦБ РФ${psSrv.cbrRateDate ? " · " + psSrv.cbrRateDate : ""}`;
+    }
+    if (rateMode === "manual") return "внутренний курс";
+    return `резерв (${formatRubVal((psSrv && psSrv.defaultUsdRubRate) || 95)} ₽/$)`;
+  }
+
+  function formatRateHintText() {
+    return "Курс конвертации цен API из $ в ₽";
+  }
+
+  function formatBaseNormHint(derived, pricingNums, isFreePlan) {
+    if (isFreePlan) return "Бесплатный тариф";
+    const rate = Number((pricingNums && pricingNums.usdRubRate) || 95);
+    const baseUsd = rate > 0 ? Math.round((derived.baseNormRub / rate) * 100) / 100 : 0;
+    if (pricingNums && pricingNums.discountPct > 0) {
+      return `${formatUsdVal(baseUsd)}/нед · со скидкой ${formatRubVal(derived.discNormRub)} ₽ (${formatUsdVal(derived.discNormUsd)})`;
+    }
+    return `${formatUsdVal(baseUsd)}/нед`;
+  }
+
   function buildMergedPlanLimitRow(item, draftsMap) {
     const d = (draftsMap && item && draftsMap[item.planId]) || null;
+    const defBase = item.baseWeeklyNormRub != null
+      ? item.baseWeeklyNormRub
+      : Math.round(((Number(item.priceRub) || 0) / 4) * 100) / 100;
+    const defW = item.weeklyUsagePct != null ? item.weeklyUsagePct : (item.planId === "free" ? 0 : 100);
+    const def5 = item.window5hPct != null ? item.window5hPct : (item.has5hLimit ? 20 : 0);
     return {
       planId: item.planId,
       has5hLimit: d && d.has5hLimit !== undefined ? !!d.has5hLimit : !!item.has5hLimit,
-      limit5hRub: d && d.limit5hRub !== undefined ? d.limit5hRub : formatRubInput(item.limit5hRub),
-      limit7dRub: d && d.limit7dRub !== undefined ? d.limit7dRub : formatRubInput(item.limit7dRub),
+      baseWeeklyNormRub: d && d.baseWeeklyNormRub !== undefined ? d.baseWeeklyNormRub : formatRubInput(defBase),
+      weeklyUsagePct: d && d.weeklyUsagePct !== undefined ? d.weeklyUsagePct : formatRubInput(defW),
+      window5hPct: d && d.window5hPct !== undefined ? d.window5hPct : formatRubInput(def5),
+      usePercentMode: d && d.usePercentMode !== undefined ? !!d.usePercentMode : (item.usePercentMode !== false),
+    };
+  }
+
+  function computePlanRowDerived(item, cur, pricingNums) {
+    const priceRub = Number((item && item.priceRub) || 0);
+    const fallbackBase = item && item.baseWeeklyNormRub != null
+      ? Number(item.baseWeeklyNormRub) || 0
+      : Math.round((priceRub / 4) * 100) / 100;
+    const parsedBase = parseRubInput(cur && cur.baseWeeklyNormRub, 1_000_000, true);
+    const baseNormRub = Number.isFinite(parsedBase)
+      ? Math.round(parsedBase * 100) / 100
+      : fallbackBase;
+    const mult = Number((pricingNums && pricingNums.discountMultiplier) || 1);
+    const rate = Number((pricingNums && pricingNums.usdRubRate) || 95);
+    const discNormRub = Math.round(baseNormRub * mult * 100) / 100;
+    const has5 = Boolean(cur && cur.has5hLimit);
+    const wPct = parseRubInput(cur && cur.weeklyUsagePct, 500, true);
+    const h5Pct = parseRubInput(cur && cur.window5hPct, 100, true);
+    let limit7dRub = 0;
+    let limit5hRub = 0;
+    if (cur && cur.usePercentMode === false && item && item.limit7dRub != null) {
+      limit7dRub = Number(item.limit7dRub) || 0;
+      limit5hRub = has5 ? (Number(item.limit5hRub) || 0) : 0;
+    } else {
+      limit7dRub = (Number.isFinite(wPct) && discNormRub > 0)
+        ? Math.round(discNormRub * (wPct / 100) * 100) / 100
+        : 0;
+      limit5hRub = (has5 && Number.isFinite(h5Pct) && limit7dRub > 0)
+        ? Math.round(limit7dRub * (h5Pct / 100) * 100) / 100
+        : 0;
+    }
+    return {
+      baseNormRub,
+      discNormRub,
+      discNormUsd: rate > 0 ? Math.round((discNormRub / rate) * 100) / 100 : 0,
+      limit7dRub,
+      limit5hRub,
+      limit7dUsd: rate > 0 ? Math.round((limit7dRub / rate) * 100) / 100 : 0,
+      limit5hUsd: rate > 0 ? Math.round((limit5hRub / rate) * 100) / 100 : 0,
+      wPct,
+      h5Pct,
     };
   }
 
   function isPlanLimitDirty(item, cur) {
     if (!item || !cur) return false;
-    const r5 = parseRubInput(cur.limit5hRub, 1_000_000, true);
-    const r7 = parseRubInput(cur.limit7dRub, 10_000_000, true);
-    const srv5 = Math.round((Number(item.limit5hRub) || 0) * 100) / 100;
-    const srv7 = Math.round((Number(item.limit7dRub) || 0) * 100) / 100;
+    const baseRub = parseRubInput(cur.baseWeeklyNormRub, 1_000_000, true);
+    const srvBase = Math.round((Number(
+      item.baseWeeklyNormRub != null
+        ? item.baseWeeklyNormRub
+        : Math.round(((Number(item.priceRub) || 0) / 4) * 100) / 100
+    )) * 100) / 100;
+    const wPct = parseRubInput(cur.weeklyUsagePct, 500, true);
+    const h5Pct = parseRubInput(cur.window5hPct, 100, true);
+    const srvW = Math.round((Number(item.weeklyUsagePct != null ? item.weeklyUsagePct : (item.planId === "free" ? 0 : 100))) * 100) / 100;
+    const srv5 = item.has5hLimit ? Math.round((Number(item.window5hPct != null ? item.window5hPct : 20)) * 100) / 100 : 0;
+    const cur5 = cur.has5hLimit ? (Number.isFinite(h5Pct) ? Math.round(h5Pct * 100) / 100 : NaN) : 0;
     return (
       Boolean(cur.has5hLimit) !== Boolean(item.has5hLimit)
-      || !Number.isFinite(r5)
-      || Math.abs(Math.round(r5 * 100) / 100 - srv5) > 1e-6
-      || !Number.isFinite(r7)
-      || Math.abs(Math.round(r7 * 100) / 100 - srv7) > 1e-6
+      || !Number.isFinite(baseRub)
+      || Math.abs(Math.round(baseRub * 100) / 100 - srvBase) > 1e-6
+      || !Number.isFinite(wPct)
+      || Math.abs(Math.round(wPct * 100) / 100 - srvW) > 1e-6
+      || (cur.has5hLimit && !Number.isFinite(cur5))
+      || Math.abs(cur5 - srv5) > 1e-6
     );
   }
 
-  function formatLimitRubHint(rubVal, enabled, benchBlended, benchName) {
+  function formatUsdVal(v) {
+    const num = Math.max(0, Math.round((Number(v) || 0) * 10000) / 10000);
+    if (num <= 0) return "$0";
+    const s = Number.isInteger(num) ? String(num) : String(num).replace(/(\.\d*?[1-9])0+$/, "$1").replace(/\.0+$/, "");
+    return `$${s}`;
+  }
+
+  function formatLimitRubHint(rubVal, usdVal, enabled, benchBlended, benchName, isFreePlan) {
     if (!enabled) return "Без 5ч лимита";
-    const rub = parseRubInput(rubVal, 10_000_000, true);
-    if (!Number.isFinite(rub) || rub <= 0) return "Без лимита (0 ₽)";
+    const rub = Number(rubVal);
+    if (!Number.isFinite(rub) || rub <= 0) return isFreePlan ? "Безлимит ($0)" : "$0 (нет квоты)";
+    const usdPrefix = `${formatUsdVal(usdVal)} → ${formatRubVal(rub)} ₽`;
     const rate = Number(benchBlended);
-    if (!Number.isFinite(rate) || rate <= 0) return `${formatRubVal(rub)} ₽`;
+    if (!Number.isFinite(rate) || rate <= 0) return usdPrefix;
     const tok = Math.round((rub / rate) * 1_000_000);
     const label = String(benchName || "флагман").trim();
-    return `${formatRubVal(rub)} ₽ (≈ ${fmtQuotaCap(tok)} смеш. ${label})`;
+    return `${usdPrefix} (≈ ${fmtQuotaCap(tok)} смеш. ${label})`;
   }
 
   function safeModelDomId(modelId) {
@@ -1250,43 +1464,54 @@
     return items.find((it) => it && String(it.modelId || "").trim().toLowerCase() === key) || null;
   }
 
-  function buildMergedModelPriceRow(item, draftsMap) {
+  function _serverModelUsdNum(item, fieldUsd, fieldRub, rate) {
+    if (!item) return 0;
+    if (item[fieldUsd] != null) return Math.max(0, Math.round((Number(item[fieldUsd]) || 0) * 10000) / 10000);
+    const r = Number(rate) > 0 ? Number(rate) : 95;
+    return Math.max(0, Math.round(((Number(item[fieldRub]) || 0) / r) * 10000) / 10000);
+  }
+
+  function buildMergedModelPriceRow(item, draftsMap, rate) {
     const mid = String((item && item.modelId) || "");
     const low = mid.trim().toLowerCase();
     const d = (draftsMap && item && (draftsMap[mid] || draftsMap[low])) || null;
+    const effRate = Number(rate) > 0 ? Number(rate) : 95;
     return {
       modelId: item.modelId,
-      inputRub: d && d.inputRub !== undefined ? d.inputRub : formatRubInput(item.inputRub),
-      cacheReadRub: d && d.cacheReadRub !== undefined ? d.cacheReadRub : formatRubInput(item.cacheReadRub),
-      outputRub: d && d.outputRub !== undefined ? d.outputRub : formatRubInput(item.outputRub),
+      inputUsd: d && d.inputUsd !== undefined ? d.inputUsd : formatRubInput(_serverModelUsdNum(item, "inputUsd", "inputRub", effRate)),
+      cacheReadUsd: d && d.cacheReadUsd !== undefined ? d.cacheReadUsd : formatRubInput(_serverModelUsdNum(item, "cacheReadUsd", "cacheReadRub", effRate)),
+      outputUsd: d && d.outputUsd !== undefined ? d.outputUsd : formatRubInput(_serverModelUsdNum(item, "outputUsd", "outputRub", effRate)),
     };
   }
 
-  function isModelPriceDirty(item, cur) {
+  function isModelPriceDirty(item, cur, rate) {
     if (!item || !cur) return false;
-    const inR = parseRubInput(cur.inputRub, 100_000, false);
-    const crR = parseRubInput(cur.cacheReadRub, 100_000, false);
-    const outR = parseRubInput(cur.outputRub, 500_000, false);
-    if (![inR, crR, outR].every((n) => Number.isFinite(n))) return true;
-    const sIn = Math.round((Number(item.inputRub) || 0) * 10000) / 10000;
-    const sCr = Math.round((Number(item.cacheReadRub) || 0) * 10000) / 10000;
-    const sOut = Math.round((Number(item.outputRub) || 0) * 10000) / 10000;
-    return Math.abs(inR - sIn) > 1e-6 || Math.abs(crR - sCr) > 1e-6 || Math.abs(outR - sOut) > 1e-6;
+    const inU = parseRubInput(cur.inputUsd, 5_000, false);
+    const crU = parseRubInput(cur.cacheReadUsd, 5_000, false);
+    const outU = parseRubInput(cur.outputUsd, 20_000, false);
+    if (![inU, crU, outU].every((n) => Number.isFinite(n))) return true;
+    const effRate = Number(rate) > 0 ? Number(rate) : 95;
+    const sIn = _serverModelUsdNum(item, "inputUsd", "inputRub", effRate);
+    const sCr = _serverModelUsdNum(item, "cacheReadUsd", "cacheReadRub", effRate);
+    const sOut = _serverModelUsdNum(item, "outputUsd", "outputRub", effRate);
+    return Math.abs(inU - sIn) > 1e-6 || Math.abs(crU - sCr) > 1e-6 || Math.abs(outU - sOut) > 1e-6;
   }
 
   function getProLimitsContext(state) {
     const d = (state && state.data && state.data.aiAnalytics) || null;
     const planItems = Array.isArray(d && d.planLimits) ? d.planLimits : [];
     const draftsMap = (state && state.drafts && state.drafts.planLimits) || {};
+    const { srv: psSrv, cur: psCur } = ensurePricingSettingsDraft(state);
+    const pricingNums = parsePricingSettingsNumbers(psCur, (psSrv && psSrv.usdRubRate) || (d && d.usdRubRate) || 95, psSrv);
+    const usdRubRate = pricingNums.usdRubRate;
     const proItem = planItems.find((it) => it && it.planId === "pro") || null;
-    let proLimit5hRub = 400;
-    let proLimit7dRub = 2300;
+    let proLimit5hRub = 99.5;
+    let proLimit7dRub = 497.5;
     if (proItem) {
       const merged = buildMergedPlanLimitRow(proItem, draftsMap);
-      const r5 = parseRubInput(merged.limit5hRub, 1_000_000, true);
-      const r7 = parseRubInput(merged.limit7dRub, 10_000_000, true);
-      proLimit5hRub = merged.has5hLimit && Number.isFinite(r5) ? r5 : 0;
-      proLimit7dRub = Number.isFinite(r7) ? r7 : 0;
+      const derived = computePlanRowDerived(proItem, merged, pricingNums);
+      proLimit5hRub = merged.has5hLimit ? derived.limit5hRub : 0;
+      proLimit7dRub = derived.limit7dRub;
     }
     const priceItems = Array.isArray(d && d.modelPrices) ? d.modelPrices : [];
     const mpDrafts = (state && state.drafts && state.drafts.modelPrices) || {};
@@ -1297,31 +1522,62 @@
     if (benchRow) {
       benchModelId = String(benchRow.modelId || "");
       benchName = String(benchRow.name || benchRow.modelId || "");
-      const mergedOp = buildMergedModelPriceRow(benchRow, mpDrafts);
-      const inR = parseRubInput(mergedOp.inputRub, 100_000, false);
-      const crR = parseRubInput(mergedOp.cacheReadRub, 100_000, false);
-      const outR = parseRubInput(mergedOp.outputRub, 500_000, false);
-      if (Number.isFinite(inR) && Number.isFinite(crR) && Number.isFinite(outR)) {
-        const b = blendedRubPer1M(inR, crR, outR);
+      const mergedOp = buildMergedModelPriceRow(benchRow, mpDrafts, usdRubRate);
+      const inU = parseRubInput(mergedOp.inputUsd, 5_000, false);
+      const crU = parseRubInput(mergedOp.cacheReadUsd, 5_000, false);
+      const outU = parseRubInput(mergedOp.outputUsd, 20_000, false);
+      if (Number.isFinite(inU) && Number.isFinite(crU) && Number.isFinite(outU)) {
+        const b = blendedRubPer1M(inU * usdRubRate, crU * usdRubRate, outU * usdRubRate);
         if (b > 0) opusBlended = b;
       }
     }
-    return { proLimit5hRub, proLimit7dRub, opusBlended, benchName, benchModelId };
+    return { proLimit5hRub, proLimit7dRub, opusBlended, benchName, benchModelId, pricingNums };
   }
 
-  function formatProCapacityHint(inVal, crVal, outVal, proLimit5hRub, proLimit7dRub) {
-    const inR = parseRubInput(inVal, 100_000, false);
-    const crR = parseRubInput(crVal, 100_000, false);
-    const outR = parseRubInput(outVal, 500_000, false);
-    if (![inR, crR, outR].every((n) => Number.isFinite(n))) return "Укажите цены ≥ 0";
-    if (inR <= 0 && crR <= 0 && outR <= 0) return "Безлимит (0 ₽ · не тратит баланс)";
-    const blended = blendedRubPer1M(inR, crR, outR);
-    if (blended <= 0) return "Безлимит (0 ₽)";
+  function formatProCapacityHint(inUsdVal, crUsdVal, outUsdVal, proLimit5hRub, proLimit7dRub, rate) {
+    const inU = parseRubInput(inUsdVal, 5_000, false);
+    const crU = parseRubInput(crUsdVal, 5_000, false);
+    const outU = parseRubInput(outUsdVal, 20_000, false);
+    if (![inU, crU, outU].every((n) => Number.isFinite(n))) return "Укажите цены в $ ≥ 0";
+    if (inU <= 0 && crU <= 0 && outU <= 0) return "Безлимит ($0 · 0 ₽)";
+    const effRate = Number(rate) > 0 ? Number(rate) : 95;
+    const blended = blendedRubPer1M(inU * effRate, crU * effRate, outU * effRate);
+    if (blended <= 0) return "Безлимит ($0 · 0 ₽)";
     const cap7 = proLimit7dRub > 0 ? Math.round((proLimit7dRub / blended) * 1_000_000) : 0;
     const cap5 = proLimit5hRub > 0 ? Math.round((proLimit5hRub / blended) * 1_000_000) : 0;
     const p7 = cap7 > 0 ? `${fmtQuotaCap(cap7)} / 7д` : "без 7д";
     const p5 = cap5 > 0 ? ` · ${fmtQuotaCap(cap5)} / 5ч` : "";
     return `${p7}${p5}`;
+  }
+
+  function renderPlanBudgetCellHTML(it, derived, has5) {
+    if (it.planId === "free" && !(derived.limit7dRub > 0)) {
+      return `<div><b>Безлимит ($0)</b></div><div class="small muted">бесплатные модели</div>`;
+    }
+    const line7 = `7д: <b>${esc(formatUsdVal(derived.limit7dUsd))}</b> <span class="muted">(${esc(formatRubVal(derived.limit7dRub))} ₽)</span>`;
+    const line5 = has5
+      ? `<div class="small muted num">5ч: ${esc(formatUsdVal(derived.limit5hUsd))} (${esc(formatRubVal(derived.limit5hRub))} ₽)</div>`
+      : `<div class="small muted">5ч: без ограничения</div>`;
+    return `<div class="num">${line7}</div>${line5}`;
+  }
+
+  function renderDiscountPreviewStripHTML(items, pricingNums, draftsMap) {
+    const paid = (Array.isArray(items) ? items : []).filter((it) => it && Number(it.priceRub || 0) > 0);
+    if (!paid.length) return "";
+    const parts = paid.map((it) => {
+      const cur = buildMergedPlanLimitRow(it, draftsMap);
+      const derived = computePlanRowDerived(it, cur, pricingNums);
+      return `<span class="num"><b>${esc(it.name || it.planId)}</b>: ${esc(formatUsdVal(derived.discNormUsd))}/нед (${esc(formatRubVal(derived.discNormRub))} ₽)</span>`;
+    });
+    return `<span class="small muted">100% недельная норма с учётом скидки:</span> ${parts.join('<span class="muted">·</span>')}`;
+  }
+
+  function formatModelPriceSubHint(usdVal, defUsdVal, rate) {
+    const u = parseRubInput(usdVal, 20_000, false);
+    if (!Number.isFinite(u)) return "Укажите цену в $";
+    const effRate = Number(rate) > 0 ? Number(rate) : 95;
+    const rub = Math.round(u * effRate * 100) / 100;
+    return `→ ${formatRubVal(rub)} ₽ · умолч. ${formatUsdVal(defUsdVal)}`;
   }
 
   function renderLimitsSubtab(d, state) {
@@ -1331,34 +1587,82 @@
     const priceItems = Array.isArray(d && d.modelPrices) ? d.modelPrices : [];
     const mpDrafts = ensureModelPriceDrafts(state);
     const anyCustomPrice = priceItems.some((it) => Boolean(it && it.isCustom));
-    const usdRubRate = Number((d && d.usdRubRate) || 95);
-    const { proLimit5hRub, proLimit7dRub, opusBlended, benchName, benchModelId } = getProLimitsContext(state);
+    const { srv: psSrv, cur: psCur } = ensurePricingSettingsDraft(state);
+    const psDirty = isPricingSettingsDirty(psSrv, psCur);
+    const { proLimit5hRub, proLimit7dRub, opusBlended, benchName, benchModelId, pricingNums } = getProLimitsContext(state);
+    const usdRubRate = pricingNums.usdRubRate;
+    const rateSrcTxt = formatRateSourceText(psSrv, pricingNums.rateMode, usdRubRate);
+    const rateHintTxt = formatRateHintText(psSrv, pricingNums);
+    const cbrPillTxt = formatCbrPillText(psSrv);
     const opusSrv = (benchModelId && priceItems.find((it) => it && it.modelId === benchModelId)) || pickBenchmarkModelRow(priceItems);
-    const opusMerged = opusSrv ? buildMergedModelPriceRow(opusSrv, mpDrafts) : null;
-    const opusInNum = opusMerged ? parseRubInput(opusMerged.inputRub, 100_000, false) : NaN;
-    const opusCrNum = opusMerged ? parseRubInput(opusMerged.cacheReadRub, 100_000, false) : NaN;
-    const opusOutNum = opusMerged ? parseRubInput(opusMerged.outputRub, 500_000, false) : NaN;
-    const hasBenchPrices = Number.isFinite(opusInNum) && Number.isFinite(opusCrNum) && Number.isFinite(opusOutNum) && opusSrv;
+    const opusMerged = opusSrv ? buildMergedModelPriceRow(opusSrv, mpDrafts, usdRubRate) : null;
+    const opusInUsd = opusMerged ? parseRubInput(opusMerged.inputUsd, 5_000, false) : NaN;
+    const opusCrUsd = opusMerged ? parseRubInput(opusMerged.cacheReadUsd, 5_000, false) : NaN;
+    const opusOutUsd = opusMerged ? parseRubInput(opusMerged.outputUsd, 20_000, false) : NaN;
+    const hasBenchPrices = Number.isFinite(opusInUsd) && Number.isFinite(opusCrUsd) && Number.isFinite(opusOutUsd) && opusSrv;
+    const opusInRub = hasBenchPrices ? Math.round(opusInUsd * usdRubRate * 100) / 100 : 0;
+    const opusCrRub = hasBenchPrices ? Math.round(opusCrUsd * usdRubRate * 100) / 100 : 0;
+    const opusOutRub = hasBenchPrices ? Math.round(opusOutUsd * usdRubRate * 100) / 100 : 0;
     const formulaText = hasBenchPrices
-      ? `Ориентир: ${benchName || opusSrv.name || opusSrv.modelId} (${formatRubVal(opusInNum)} / ${formatRubVal(opusCrNum)} / ${formatRubVal(opusOutNum)} ₽ за 1M) · расход в квотах на 100% сходится с аналитикой «По пользователям».`
-      : "Эталонная платная модель не выбрана — тарифные лимиты считаются напрямую в рублях.";
+      ? `Ориентир: ${benchName || opusSrv.name || opusSrv.modelId} (${formatUsdVal(opusInUsd)} / ${formatUsdVal(opusCrUsd)} / ${formatUsdVal(opusOutUsd)} за 1M → ${formatRubVal(opusInRub)} / ${formatRubVal(opusCrRub)} / ${formatRubVal(opusOutRub)} ₽) · расход на 100% сходится с аналитикой «По пользователям».`
+      : "Эталонная платная модель не выбрана — тарифные лимиты считаются напрямую в долларах и рублях.";
 
     const headerCard = `<div class="adm-section-card adm-lim-head-card">
       <div class="row between" style="gap:12px;flex-wrap:wrap;align-items:flex-start">
         <div class="stack" style="gap:6px;flex:1 1 440px">
-          <h2 class="h3" style="margin:0">Внутренний бюджет тарифов и прайс API</h2>
-          <div class="small muted">Бюджет задаётся во внутренней валюте (₽) на основе единого прайса API (курс ${esc(formatRubVal(usdRubRate))} ₽/$). Конечные пользователи видят только проценты остатка и таймер сброса — внутренний баланс полностью скрыт.</div>
+          <h2 class="h3" style="margin:0">Лимиты тарифов по реальным ценам API</h2>
+          <div class="small muted">Цены моделей задаются в долларах ($) по прайсу API и автоматически переводятся нашим внутренним конвертатором по официальному курсу ЦБ РФ. Скидка подписки увеличивает доступную норму API, а база и проценты по каждому тарифу задают лимит на 7 дней и 5 часов. Пользователи видят только проценты остатка и таймер сброса.</div>
         </div>
-        <button type="button" class="btn ghost sm" data-a="adm-ai-plan-limit-reset-all"${anyCustom ? "" : " disabled"}>Сбросить все бюджеты</button>
+        <button type="button" class="btn ghost sm" data-a="adm-ai-plan-limit-reset-all"${anyCustom ? "" : " disabled"}>Сбросить все лимиты</button>
       </div>
       <div class="adm-lim-formula">
-        <div><b>Формула расхода:</b> <span class="num">расход ₽ = ((input + cacheWrite) × вход + cacheRead × кэш + output × выход) / 1M</span></div>
+        <div><b>Формула расхода:</b> <span class="num">расход $ = ((input + cacheWrite × k) × вход + cacheRead × кэш + output × выход) / 1M</span> <span class="small muted">→ в ₽ по курсу <span id="adm-lim-formula-rate" class="num">${esc(formatRubVal(usdRubRate))}</span> ₽/$ (<span id="adm-lim-formula-src">${esc(rateSrcTxt)}</span>) · k = 1.25 для Claude, 1.0 для остальных</span></div>
         <div class="small muted" id="adm-lim-opus-formula">${esc(formulaText)}</div>
       </div>
     </div>`;
 
+    const discountCard = `<div class="adm-section-card adm-lim-discount-card">
+      <div class="row between" style="gap:12px;flex-wrap:wrap;align-items:flex-start">
+        <div class="stack" style="gap:4px;flex:1 1 420px">
+          <div class="adm-plan-head">
+            <h3 class="h4" style="margin:0">Уровень скидки подписки и курс ЦБ РФ</h3>
+            <span class="adm-lim-mult-pill num" id="adm-lim-discount-mult">Множитель API: ×${esc(formatRubInput(pricingNums.discountMultiplier))}</span>
+            ${psSrv.isCustom ? `<span class="adm-lim-custom-pill">Изменён</span>` : ""}
+          </div>
+          <div class="small muted">Скидка D% снижает себестоимость API для подписчика: <span class="num">доступная норма = база ÷ (1 − D%)</span>. Процент в таблице ниже ограничивает долю от этой нормы (напр. 80% оставляет 20% маржи).</div>
+        </div>
+        <div class="adm-tbl-actions">
+          <button type="button" class="adm-tbl-btn is-subtle" data-a="adm-ai-pricing-refresh-cbr">Обновить курс ЦБ</button>
+          <button type="button" id="adm-lim-pricing-save" class="adm-tbl-btn${psDirty ? " is-primary" : " is-subtle"}" data-a="adm-ai-pricing-save">Применить</button>
+          ${(psSrv.isCustom || psDirty) ? `<button type="button" class="adm-tbl-btn is-ghost-quiet" data-a="adm-ai-pricing-reset">Сбросить</button>` : ""}
+        </div>
+      </div>
+      <div class="adm-lim-discount-grid">
+        <div class="adm-lim-field">
+          <span class="small muted">Скидка подписки на API (%)</span>
+          <div class="adm-lim-inp-wrap">
+            <input type="text" inputmode="decimal" autocomplete="off" spellcheck="false" id="adm-lim-discount-inp" class="adm-lim-inp has-unit num" data-adm-input="ai-pricing-discount" value="${esc(psCur.discountPct)}" placeholder="0" aria-label="Уровень скидки подписки в процентах">
+            <span class="adm-lim-unit" aria-hidden="true">%</span>
+          </div>
+          <div class="adm-lim-hint num">От 0 до 95%, можно дробное (напр. 78.231)</div>
+        </div>
+        <div class="adm-lim-field">
+          <span class="small muted">Внутренний конвертатор USD → RUB (₽/$)</span>
+          <div class="adm-lim-rate-row">
+            <div class="adm-lim-inp-wrap">
+              <input type="text" inputmode="decimal" autocomplete="off" spellcheck="false" id="adm-lim-rate-inp" class="adm-lim-inp has-unit num" data-adm-input="ai-pricing-rate" value="${esc(psCur.usdRubRate)}" aria-label="Курс доллара для внутреннего конвертатора в рублях">
+              <span class="adm-lim-unit" aria-hidden="true">₽</span>
+            </div>
+            <span class="adm-lim-cbr-text num" id="adm-lim-cbr-inline">${esc(cbrPillTxt)}</span>
+          </div>
+          <div class="adm-lim-hint num" id="adm-lim-rate-hint">${esc(rateHintTxt)}</div>
+        </div>
+      </div>
+      <div class="adm-lim-discount-preview" id="adm-lim-discount-preview">${renderDiscountPreviewStripHTML(items, pricingNums, draftsMap)}</div>
+    </div>`;
+
     if (!items.length) {
-      return `${headerCard}<div class="adm-empty"><b>Список тарифов пуст</b><span>Нажмите «Обновить», чтобы загрузить конфигурацию лимитов.</span></div>`;
+      return `${headerCard}${discountCard}<div class="adm-empty"><b>Список тарифов пуст</b><span>Нажмите «Обновить», чтобы загрузить конфигурацию лимитов.</span></div>`;
     }
 
     const tableCard = `<div class="adm-table-card">
@@ -1367,9 +1671,11 @@
           <thead>
             <tr>
               <th>Тариф</th>
+              <th>100% база (₽/нед)</th>
               <th>5ч окно</th>
-              <th>Бюджет / 5 ч (₽)</th>
-              <th>Бюджет / 7 дн (₽)</th>
+              <th>Лимит / 5ч (% от 7д)</th>
+              <th>Лимит / 7д (% от нормы)</th>
+              <th>Бюджет ($ → ₽)</th>
               <th class="adm-col-actions">Действия</th>
             </tr>
           </thead>
@@ -1377,18 +1683,23 @@
             ${items.map((it) => {
               const pid = it.planId;
               const cur = buildMergedPlanLimitRow(it, draftsMap);
+              const derived = computePlanRowDerived(it, cur, pricingNums);
               const dirty = isPlanLimitDirty(it, cur);
-              const rub5Hint = formatLimitRubHint(cur.limit5hRub, cur.has5hLimit, opusBlended, benchName);
-              const rub7Hint = formatLimitRubHint(cur.limit7dRub, true, opusBlended, benchName);
-              const def = it.defaults || {};
+              const isFree = pid === "free" && !(derived.baseNormRub > 0);
+              const defBaseRub = it.defaultBaseWeeklyNormRub != null
+                ? Number(it.defaultBaseWeeklyNormRub) || 0
+                : Math.round(((Number(it.priceRub) || 0) / 4) * 100) / 100;
+              const baseHint = formatBaseNormHint(derived, pricingNums, isFree);
+              const hint5 = formatLimitRubHint(derived.limit5hRub, derived.limit5hUsd, cur.has5hLimit, opusBlended, benchName, isFree);
+              const hint7 = formatLimitRubHint(derived.limit7dRub, derived.limit7dUsd, true, opusBlended, benchName, isFree);
               const catalogItems = Array.isArray(d && d.modelCatalog) ? d.modelCatalog : [];
               const freeModelsList = catalogItems.filter((m) => m && m.enabled !== false && m.requiredPlan === "free");
               const freeTitle = freeModelsList.length
                 ? freeModelsList.slice(0, 2).map((m) => m.name || m.id).join(", ")
                 : "Бесплатные модели";
-              const recLine = Number(def.limit7dRub || 0) === 0
+              const subPlanLine = isFree
                 ? `${freeTitle} · безлимит`
-                : `реком.: ${formatRubVal(def.limit7dRub || 0)} ₽/7д`;
+                : `умолч. база: ${formatRubVal(defBaseRub)} ₽/нед`;
               return `<tr>
                 <td class="adm-cell-primary" data-label="Тариф">
                   <div class="adm-lim-plan-cell">
@@ -1397,7 +1708,16 @@
                       <span class="adm-id-inline num">${esc(it.quotaMultiplier || "1×")}</span>
                       ${it.isCustom ? `<span class="adm-lim-custom-pill">Изменён</span>` : ""}
                     </div>
-                    <div class="small muted num">${esc(it.priceFormatted || "0 ₽")} · ${esc(recLine)}</div>
+                    <div class="small muted num">${esc(it.priceFormatted || "0 ₽")} · ${esc(subPlanLine)}</div>
+                  </div>
+                </td>
+                <td class="adm-cell-block adm-cell-input" data-label="100% база (₽/нед)">
+                  <div class="adm-lim-field">
+                    <div class="adm-lim-inp-wrap is-price">
+                      <input type="text" inputmode="decimal" autocomplete="off" spellcheck="false" class="adm-lim-inp has-unit num" data-adm-input="ai-plan-limit-base" data-id="${esc(pid)}" value="${esc(cur.baseWeeklyNormRub)}"${isFree ? " disabled" : ""} aria-label="100% недельная база в рублях для ${esc(it.name)}">
+                      <span class="adm-lim-unit" aria-hidden="true">₽</span>
+                    </div>
+                    <div class="adm-lim-hint num" id="adm-lim-base-hint-${esc(pid)}">${esc(baseHint)}</div>
                   </div>
                 </td>
                 <td data-label="5ч окно">
@@ -1406,23 +1726,26 @@
                     <span>${cur.has5hLimit ? "Вкл." : "Выкл."}</span>
                   </label>
                 </td>
-                <td class="adm-cell-block adm-cell-input" data-label="Бюджет / 5 ч (₽)">
+                <td class="adm-cell-block adm-cell-input" data-label="Лимит / 5ч (% от 7д)">
                   <div class="adm-lim-field">
                     <div class="adm-lim-inp-wrap">
-                      <input type="number" min="0" max="1000000" step="any" class="adm-lim-inp has-unit num" data-adm-input="ai-plan-limit-rub5" data-id="${esc(pid)}" value="${esc(cur.limit5hRub)}"${cur.has5hLimit ? "" : " disabled"} aria-label="Бюджет за 5 часов в рублях для ${esc(it.name)}">
-                      <span class="adm-lim-unit" aria-hidden="true">₽</span>
+                      <input type="text" inputmode="decimal" autocomplete="off" spellcheck="false" class="adm-lim-inp has-unit num" data-adm-input="ai-plan-limit-pct5" data-id="${esc(pid)}" value="${esc(cur.window5hPct)}"${cur.has5hLimit ? "" : " disabled"} aria-label="Процент 5-часового окна от недельного лимита для ${esc(it.name)}">
+                      <span class="adm-lim-unit" aria-hidden="true">%</span>
                     </div>
-                    <div class="adm-lim-hint num" id="adm-lim-hint-rub5-${esc(pid)}">${esc(rub5Hint)}</div>
+                    <div class="adm-lim-hint num" id="adm-lim-hint-rub5-${esc(pid)}">${esc(hint5)}</div>
                   </div>
                 </td>
-                <td class="adm-cell-block adm-cell-input" data-label="Бюджет / 7 дн (₽)">
+                <td class="adm-cell-block adm-cell-input" data-label="Лимит / 7д (% от нормы)">
                   <div class="adm-lim-field">
                     <div class="adm-lim-inp-wrap">
-                      <input type="number" min="0" max="10000000" step="any" class="adm-lim-inp has-unit num" data-adm-input="ai-plan-limit-rub7" data-id="${esc(pid)}" value="${esc(cur.limit7dRub)}" aria-label="Бюджет за 7 дней в рублях для ${esc(it.name)}">
-                      <span class="adm-lim-unit" aria-hidden="true">₽</span>
+                      <input type="text" inputmode="decimal" autocomplete="off" spellcheck="false" class="adm-lim-inp has-unit num" data-adm-input="ai-plan-limit-pct7" data-id="${esc(pid)}" value="${esc(cur.weeklyUsagePct)}"${isFree ? " disabled" : ""} aria-label="Процент от недельной нормы для ${esc(it.name)}">
+                      <span class="adm-lim-unit" aria-hidden="true">%</span>
                     </div>
-                    <div class="adm-lim-hint num" id="adm-lim-hint-rub7-${esc(pid)}">${esc(rub7Hint)}</div>
+                    <div class="adm-lim-hint num" id="adm-lim-hint-rub7-${esc(pid)}">${esc(hint7)}</div>
                   </div>
+                </td>
+                <td data-label="Бюджет ($ → ₽)">
+                  <div class="adm-lim-budget-cell" id="adm-lim-budget-${esc(pid)}">${renderPlanBudgetCellHTML(it, derived, cur.has5hLimit)}</div>
                 </td>
                 <td class="adm-col-actions" data-label="Действия">
                   <div class="adm-tbl-actions">
@@ -1440,8 +1763,8 @@
     const pricesCard = priceItems.length ? `<div class="adm-section-card adm-mw-head-card">
       <div class="row between" style="gap:12px;flex-wrap:wrap;align-items:flex-start">
         <div class="stack" style="gap:4px;flex:1 1 440px">
-          <h3 class="h4" style="margin:0">Прайс API по моделям (₽ за 1M токенов)</h3>
-          <div class="small muted">Единая цена для квот пользователей и отчётов админки (курс ${esc(formatRubVal(usdRubRate))} ₽/$). Столбец «Запас на «Про»» показывает ориентировочный объём при миксе 80% input / 20% output.</div>
+          <h3 class="h4" style="margin:0">Реальный прайс API по моделям ($ за 1M токенов)</h3>
+          <div class="small muted">Цены задаются в долларах ($) по прайсу API, а наш внутренний конвертатор переводит их в ₽ по курсу <span id="adm-mp-rate-lbl" class="num">${esc(formatRubVal(usdRubRate))}</span> ₽/$ (<span id="adm-mp-rate-src">${esc(rateSrcTxt)}</span>). Столбец «Запас на «Про»» показывает ориентировочный объём при миксе 80% input / 20% output.</div>
         </div>
         <button type="button" class="btn ghost sm" data-a="adm-ai-model-price-reset-all"${anyCustomPrice ? "" : " disabled"}>Сбросить весь прайс</button>
       </div>
@@ -1453,9 +1776,9 @@
             <tr>
               <th>Модель</th>
               <th>Доступ</th>
-              <th>Вход (₽/1M)</th>
-              <th>Кэш (₽/1M)</th>
-              <th>Выход (₽/1M)</th>
+              <th>Вход ($/1M)</th>
+              <th>Кэш ($/1M)</th>
+              <th>Выход ($/1M)</th>
               <th>Запас на «Про»</th>
               <th class="adm-col-actions">Действия</th>
             </tr>
@@ -1464,10 +1787,16 @@
             ${priceItems.map((mp) => {
               const mid = mp.modelId;
               const safeId = safeModelDomId(mid);
-              const curP = buildMergedModelPriceRow(mp, mpDrafts);
-              const dirty = isModelPriceDirty(mp, curP);
-              const capHint = formatProCapacityHint(curP.inputRub, curP.cacheReadRub, curP.outputRub, proLimit5hRub, proLimit7dRub);
+              const curP = buildMergedModelPriceRow(mp, mpDrafts, usdRubRate);
+              const dirty = isModelPriceDirty(mp, curP, usdRubRate);
+              const capHint = formatProCapacityHint(curP.inputUsd, curP.cacheReadUsd, curP.outputUsd, proLimit5hRub, proLimit7dRub, usdRubRate);
               const reqPid = mp.requiredPlan || "start";
+              const defInU = mp.defaultInputUsd != null ? mp.defaultInputUsd : _serverModelUsdNum(mp, "defaultInputUsd", "defaultInputRub", usdRubRate);
+              const defCrU = mp.defaultCacheReadUsd != null ? mp.defaultCacheReadUsd : _serverModelUsdNum(mp, "defaultCacheReadUsd", "defaultCacheReadRub", usdRubRate);
+              const defOutU = mp.defaultOutputUsd != null ? mp.defaultOutputUsd : _serverModelUsdNum(mp, "defaultOutputUsd", "defaultOutputRub", usdRubRate);
+              const inSub = formatModelPriceSubHint(curP.inputUsd, defInU, usdRubRate);
+              const crSub = formatModelPriceSubHint(curP.cacheReadUsd, defCrU, usdRubRate);
+              const outSub = formatModelPriceSubHint(curP.outputUsd, defOutU, usdRubRate);
               return `<tr>
                 <td class="adm-cell-primary" data-label="Модель">
                   <div class="adm-mw-model-cell">
@@ -1481,31 +1810,31 @@
                 <td data-label="Доступ">
                   <span class="adm-plan-pill is-${esc(reqPid)}"><i class="adm-plan-dot" aria-hidden="true"></i>${esc(mp.requiredPlanName || "Старт")}</span>
                 </td>
-                <td class="adm-cell-block adm-cell-input" data-label="Вход (₽/1M)">
+                <td class="adm-cell-block adm-cell-input" data-label="Вход ($/1M)">
                   <div class="adm-lim-field">
                     <div class="adm-lim-inp-wrap is-price">
-                      <input type="number" min="0" max="100000" step="any" class="adm-lim-inp has-unit num" data-adm-input="ai-model-price-in" data-id="${esc(mid)}" value="${esc(curP.inputRub)}" aria-label="Цена входа за 1M для ${esc(mp.name || mid)}">
-                      <span class="adm-lim-unit" aria-hidden="true">₽</span>
+                      <input type="text" inputmode="decimal" autocomplete="off" spellcheck="false" class="adm-lim-inp has-unit num" data-adm-input="ai-model-price-in" data-id="${esc(mid)}" value="${esc(curP.inputUsd)}" aria-label="Цена входа за 1M для ${esc(mp.name || mid)}">
+                      <span class="adm-lim-unit" aria-hidden="true">$</span>
                     </div>
-                    <div class="adm-lim-hint num">по умолч. ${esc(formatRubVal(mp.defaultInputRub))}</div>
+                    <div class="adm-lim-hint num" id="adm-mp-sub-in-${esc(safeId)}">${esc(inSub)}</div>
                   </div>
                 </td>
-                <td class="adm-cell-block adm-cell-input" data-label="Кэш (₽/1M)">
+                <td class="adm-cell-block adm-cell-input" data-label="Кэш ($/1M)">
                   <div class="adm-lim-field">
                     <div class="adm-lim-inp-wrap is-price">
-                      <input type="number" min="0" max="100000" step="any" class="adm-lim-inp has-unit num" data-adm-input="ai-model-price-cache" data-id="${esc(mid)}" value="${esc(curP.cacheReadRub)}" aria-label="Цена чтения кэша за 1M для ${esc(mp.name || mid)}">
-                      <span class="adm-lim-unit" aria-hidden="true">₽</span>
+                      <input type="text" inputmode="decimal" autocomplete="off" spellcheck="false" class="adm-lim-inp has-unit num" data-adm-input="ai-model-price-cache" data-id="${esc(mid)}" value="${esc(curP.cacheReadUsd)}" aria-label="Цена чтения кэша за 1M для ${esc(mp.name || mid)}">
+                      <span class="adm-lim-unit" aria-hidden="true">$</span>
                     </div>
-                    <div class="adm-lim-hint num">по умолч. ${esc(formatRubVal(mp.defaultCacheReadRub))}</div>
+                    <div class="adm-lim-hint num" id="adm-mp-sub-cr-${esc(safeId)}">${esc(crSub)}</div>
                   </div>
                 </td>
-                <td class="adm-cell-block adm-cell-input" data-label="Выход (₽/1M)">
+                <td class="adm-cell-block adm-cell-input" data-label="Выход ($/1M)">
                   <div class="adm-lim-field">
                     <div class="adm-lim-inp-wrap is-price">
-                      <input type="number" min="0" max="500000" step="any" class="adm-lim-inp has-unit num" data-adm-input="ai-model-price-out" data-id="${esc(mid)}" value="${esc(curP.outputRub)}" aria-label="Цена выхода за 1M для ${esc(mp.name || mid)}">
-                      <span class="adm-lim-unit" aria-hidden="true">₽</span>
+                      <input type="text" inputmode="decimal" autocomplete="off" spellcheck="false" class="adm-lim-inp has-unit num" data-adm-input="ai-model-price-out" data-id="${esc(mid)}" value="${esc(curP.outputUsd)}" aria-label="Цена выхода за 1M для ${esc(mp.name || mid)}">
+                      <span class="adm-lim-unit" aria-hidden="true">$</span>
                     </div>
-                    <div class="adm-lim-hint num">по умолч. ${esc(formatRubVal(mp.defaultOutputRub))}</div>
+                    <div class="adm-lim-hint num" id="adm-mp-sub-out-${esc(safeId)}">${esc(outSub)}</div>
                   </div>
                 </td>
                 <td data-label="Запас на «Про»">
@@ -1528,19 +1857,19 @@
     const activeFreeModels = catalogModels.filter((m) => m && m.enabled !== false && m.requiredPlan === "free");
     const freeSummaryTxt = activeFreeModels.length
       ? `Открыты бесплатные модели: <b>${esc(activeFreeModels.map((m) => m.name || m.id).join(", "))}</b> — не расходуют внутренний бюджет платных тарифов.`
-      : "Открыты бесплатные модели каталога (0 ₽/1M) — не расходуют внутренний бюджет платных тарифов.";
-    const activePaidPrices = priceItems.filter((p) => p && p.enabled !== false && Number(p.outputRub) > 0);
+      : "Открыты бесплатные модели каталога ($0/1M) — не расходуют внутренний бюджет платных тарифов.";
+    const activePaidPrices = priceItems.filter((p) => p && p.enabled !== false && (Number(p.outputUsd) > 0 || Number(p.outputRub) > 0));
     const sampleModels = (opusSrv ? [opusSrv, ...activePaidPrices.filter((p) => p.modelId !== opusSrv.modelId)] : activePaidPrices).slice(0, 3);
     const formatPlanSample = (lim7dRub) => {
       if (!sampleModels.length || !(lim7dRub > 0)) {
         return `Бюджет ${formatRubVal(lim7dRub)} ₽ за 7д для активных моделей каталога.`;
       }
       const chunks = sampleModels.map((mp) => {
-        const merged = buildMergedModelPriceRow(mp, mpDrafts);
-        const inR = parseRubInput(merged.inputRub, 100_000, false);
-        const crR = parseRubInput(merged.cacheReadRub, 100_000, false);
-        const outR = parseRubInput(merged.outputRub, 500_000, false);
-        const b = blendedRubPer1M(inR, crR, outR);
+        const merged = buildMergedModelPriceRow(mp, mpDrafts, usdRubRate);
+        const inU = parseRubInput(merged.inputUsd, 5_000, false);
+        const crU = parseRubInput(merged.cacheReadUsd, 5_000, false);
+        const outU = parseRubInput(merged.outputUsd, 20_000, false);
+        const b = blendedRubPer1M(inU * usdRubRate, crU * usdRubRate, outU * usdRubRate);
         if (!(b > 0)) return "";
         return `~${fmtQuotaCap(Math.round((lim7dRub / b) * 1_000_000))} смеш. <b>${esc(mp.name || mp.modelId)}</b>`;
       }).filter(Boolean);
@@ -1549,28 +1878,27 @@
 
     const benchCard = `<div class="adm-section-card adm-lim-bench-card">
       <div class="row between" style="gap:8px;flex-wrap:wrap">
-        <h3 class="h4" style="margin:0">Ориентиры по виртуальному бюджету тарифов (1 : 5 : 25)</h3>
-        <span class="small muted">${benchName ? `Единая рублёвая экономика под реальные цены API и ориентир «${esc(benchName)}»` : "Единая рублёвая экономика под актуальный каталог моделей"}</span>
+        <h3 class="h4" style="margin:0">Ориентиры по недельному бюджету тарифов</h3>
+        <span class="small muted">${benchName ? `Реальная экономика API · скидка ${esc(formatRubInput(pricingNums.discountPct))}% (×${esc(formatRubInput(pricingNums.discountMultiplier))}) · «${esc(benchName)}»` : "Реальная экономика API под актуальный каталог моделей"}</span>
       </div>
       <div class="adm-lim-bench-grid">
         ${items.map((it) => {
-          const def = it.defaults || {};
-          const l5 = Number(it.limit5hRub != null ? it.limit5hRub : def.limit5hRub) || 0;
-          const l7 = Number(it.limit7dRub != null ? it.limit7dRub : def.limit7dRub) || 0;
-          const has5 = Boolean(it.has5hLimit != null ? it.has5hLimit : def.has5hLimit) && l5 > 0;
-          const topBadge = l7 <= 0
-            ? "Безлимит (0 ₽)"
-            : `${has5 ? `${formatRubVal(l5)} ₽ / 5ч` : "Без 5ч"} · ${formatRubVal(l7)} ₽ / 7д`;
-          const descHtml = it.planId === "free" || l7 <= 0 ? freeSummaryTxt : formatPlanSample(l7);
+          const cur = buildMergedPlanLimitRow(it, draftsMap);
+          const derived = computePlanRowDerived(it, cur, pricingNums);
+          const has5 = cur.has5hLimit && derived.limit5hRub > 0;
+          const topBadge = (it.planId === "free" && !(derived.limit7dRub > 0))
+            ? "Безлимит ($0)"
+            : `${has5 ? `${formatUsdVal(derived.limit5hUsd)} / 5ч` : "Без 5ч"} · ${formatUsdVal(derived.limit7dUsd)} / 7д (${formatRubVal(derived.limit7dRub)} ₽)`;
+          const descHtml = (it.planId === "free" && !(derived.limit7dRub > 0)) ? freeSummaryTxt : formatPlanSample(derived.limit7dRub);
           return `<div class="adm-lim-bench-item">
-            <div class="adm-lim-bench-top"><b>${esc(it.name || it.planId)} · ${esc(it.priceFormatted || "0 ₽")}${it.quotaMultiplier && l7 > 0 ? ` (${esc(it.quotaMultiplier)})` : ""}</b><span class="num muted">${esc(topBadge)}</span></div>
+            <div class="adm-lim-bench-top"><b>${esc(it.name || it.planId)} · ${esc(it.priceFormatted || "0 ₽")}${it.quotaMultiplier && derived.limit7dRub > 0 ? ` (${esc(it.quotaMultiplier)})` : ""}</b><span class="num muted">${esc(topBadge)}</span></div>
             <div class="small muted">${descHtml}</div>
           </div>`;
         }).join("")}
       </div>
     </div>`;
 
-    return `${headerCard}${tableCard}${pricesCard}${benchCard}`;
+    return `${headerCard}${discountCard}${tableCard}${pricesCard}${benchCard}`;
   }
 
   function modelRowMatchesFilters(m, mc) {
@@ -1844,11 +2172,24 @@
     const curModIsArchived = Boolean(curMod && curMod !== "all" && !availModels.includes(curMod));
     const sub = (state.subTabs && state.subTabs["admin-ai"]) || "calls";
 
+    const psHead = (d && d.pricingSettings) || null;
+    const cbrBadgeVal = psHead && Number(psHead.cbrUsdRubRate) > 0
+      ? psHead.cbrUsdRubRate
+      : (d && d.usdRubRate ? d.usdRubRate : null);
+    const cbrBadgeDate = psHead && psHead.cbrRateDate ? ` · ${psHead.cbrRateDate}` : "";
+    const cbrBadgePrefix = psHead && psHead.rateMode === "manual" && cbrBadgeVal
+      ? `Курс ${formatRubVal(psHead.usdRubRate || cbrBadgeVal)} (ЦБ ${formatRubVal(cbrBadgeVal)})`
+      : (cbrBadgeVal ? `ЦБ РФ: ${formatRubVal(cbrBadgeVal)} ₽/$${cbrBadgeDate}` : "");
+    const cbrChipHTML = cbrBadgePrefix
+      ? `<button type="button" class="adm-cbr-chip num" data-a="adm-subtab" data-tab="admin-ai" data-v="limits" title="Официальный курс ЦБ РФ · открыть настройки конвертатора">${esc(cbrBadgePrefix)}</button>`
+      : "";
+
     const controlsHTML = (sub === "limits" || sub === "models") ? "" : `<div class="adm-ai-toolbar">
       <div class="adm-filter-pills" role="group" aria-label="Период анализа">
         ${[["24h", "24 ч"], ["7d", "7 дн"], ["30d", "30 дн"], ["all", "Всё время"]].map(([id, lbl]) => `<button type="button" class="adm-filter-btn" data-a="adm-ai-window" data-v="${id}" aria-pressed="${curWin === id ? "true" : "false"}">${lbl}</button>`).join("")}
       </div>
       <div class="adm-ai-toolbar-right">
+        ${cbrChipHTML}
         <select class="adm-inline-select" data-adm-change="ai-model" data-id="global" aria-label="Фильтр по модели">
           <option value="all"${curMod === "all" ? " selected" : ""}>Все модели</option>
           ${availModels.map((m) => `<option value="${esc(m)}"${curMod === m ? " selected" : ""}>${esc(m)}</option>`).join("")}
@@ -1937,6 +2278,8 @@
     const redModels = Number(red.redundantModels) || 0;
     const redTotal = Number(red.modelsTotal) || 0;
     const singleRouteCnt = Number(red.singleRouteModels) || 0;
+    const zeroRouteCnt = Number(red.zeroRouteModels) || 0;
+    const cancelledCalls = Number(s.cancelledCalls) || 0;
     const availPctRaw = s.availabilityPct != null ? s.availabilityPct : s.successRatePct;
     const slaValText = availPctRaw != null ? `${Number(availPctRaw).toFixed(2)}%` : "—";
     const slaCls = availPctRaw == null ? "is-muted" : (availPctRaw >= 99 ? "is-good" : (availPctRaw >= 95 ? "is-warn" : "is-bad"));
@@ -1948,15 +2291,25 @@
     const slowDemotions = Number(s.slowDemotionsTotal) || 0;
     const demotedCnt = Number(s.demotedRoutesCount) || 0;
     const redBadge = redTotal > 0 ? `Резерв ≥2: ${redModels}/${redTotal}` : "Без данных резерва";
+    const redTagCls = redTotal > 0 && zeroRouteCnt > 0
+      ? "is-bad"
+      : (redTotal > 0 && singleRouteCnt === 0 ? "is-confirm" : "is-warn");
+    const slaRouteNote = redTotal > 0
+      ? ` · одиночных маршрутов: ${singleRouteCnt}${zeroRouteCnt > 0 ? ` · без маршрута: ${zeroRouteCnt}` : ""}`
+      : "";
+    const slaCancelNote = cancelledCalls > 0 ? ` · отменено пользователем: ${cancelledCalls}` : "";
+    const ttftDescText = ttftSamples > 0
+      ? `Живые замеры продакшен-трафика (${ttftSamples} шт., ср. ${Number(s.avgTtftSec || 0).toFixed(2)}s). Выведено медленных маршрутов: ${slowDemotions} · сейчас в деприоритете: ${demotedCnt}.`
+      : `Замеры появятся после первых потоковых ответов · порог деприоритета: ${slowThrSec.toFixed(1)}s.`;
 
     const slaHTML = `<div class="adm-ai-sla-grid">
       <div class="adm-ai-sla-card">
         <div class="adm-ai-sla-head">
           <span class="adm-ai-sla-eyebrow"><i class="adm-ai-dot" style="background:var(--confirm)"></i>ДОСТУПНОСТЬ · SLA</span>
-          <span class="adm-ai-kpi-tag ${redTotal > 0 && singleRouteCnt === 0 ? "is-confirm" : "is-warn"} num">${esc(redBadge)}</span>
+          <span class="adm-ai-kpi-tag ${redTagCls} num">${esc(redBadge)}</span>
         </div>
         <div class="adm-ai-sla-val num ${slaCls}">${esc(slaValText)}</div>
-        <div class="adm-ai-sla-desc small muted num">Автопереключение между провайдерами по факту трафика · кэш-попадания: ${s.cacheHitPct || 0}%${redTotal > 0 ? ` · одиночных маршрутов: ${singleRouteCnt}` : ""}.</div>
+        <div class="adm-ai-sla-desc small muted num">Автопереключение между провайдерами по факту трафика · кэш-попадания: ${s.cacheHitPct || 0}%${esc(slaRouteNote)}${esc(slaCancelNote)}.</div>
       </div>
       <div class="adm-ai-sla-card">
         <div class="adm-ai-sla-head">
@@ -1964,23 +2317,22 @@
           <span class="adm-ai-kpi-tag ${ttftP95Sec > slowThrSec ? "is-warn" : "is-sky"} num">${ttftSamples > 0 ? `p95 ${ttftP95Sec.toFixed(2)}s` : `порог ${slowThrSec.toFixed(1)}s`}</span>
         </div>
         <div class="adm-ai-sla-val num">${esc(ttftValText)}</div>
-        <div class="adm-ai-sla-desc small muted num">Живые замеры продакшен-трафика (${ttftSamples} шт., ср. ${Number(s.avgTtftSec || 0).toFixed(2)}s). Выведено медленных маршрутов: ${slowDemotions} · сейчас в деприоритете: ${demotedCnt}.</div>
+        <div class="adm-ai-sla-desc small muted num">${esc(ttftDescText)}</div>
       </div>
     </div>`;
 
-    // Полоса здоровья моделей (Performance Health)
-    const srText = s.successRatePct != null ? `${Number(s.successRatePct).toFixed(2)}%` : "—";
-    const srCls = s.successRatePct == null ? "is-muted" : (s.successRatePct >= 97 ? "is-good" : (s.successRatePct >= 90 ? "is-warn" : "is-bad"));
+    // Полоса здоровья моделей (дополняет верхние карточки SLA/TTFT без дублирования)
+    const errCls = (Number(s.errorCalls) || 0) === 0 ? "is-good" : "is-bad";
     const healthHTML = `<div class="adm-ai-health-card">
       <div class="adm-ai-health-top">
         <b>Здоровье производительности</b>
-        <span class="adm-ai-health-stat">Успешность <b class="num ${srCls}">${esc(srText)}</b></span>
-        <span class="adm-ai-health-stat">TTFT <b class="num">${esc(ttftValText)}</b>${ttftSamples > 0 ? ` (p95 ${ttftP95Sec.toFixed(2)}s)` : ""}</span>
         <span class="adm-ai-health-stat">Задержка <b class="num">${Number(s.avgLatencySec || 0).toFixed(2)}с</b> (p95 ${Number(s.p95LatencySec || 0).toFixed(2)}с)</span>
         <span class="adm-ai-health-stat">Скорость <b class="num">${Number(s.throughputTps || 0).toFixed(1)} t/s</b></span>
+        <span class="adm-ai-health-stat">Ошибки <b class="num ${errCls}">${Number(s.errorCalls) || 0}</b>${cancelledCalls > 0 ? ` <span class="muted">· отмены ${cancelledCalls}</span>` : ""}</span>
         <span class="adm-ai-health-stat muted">Ретраи ${Number(tel.sameModelRetries) || 0} · Склейки ${Number(tel.streamContinuations) || 0} · 429: ${s.rateLimitedCalls || 0}</span>
       </div>
       ${perfModels.length ? `<div class="adm-ai-model-pills">
+        ${curMod !== "all" ? `<button type="button" class="adm-ai-model-pill is-reset" data-a="adm-ai-pick-model" data-model="${esc(curMod)}" title="Сбросить фильтр модели">× Все модели</button>` : ""}
         ${perfModels.map((pm) => {
           const isPicked = curMod === pm.model;
           const mGood = pm.successRatePct >= 97 && !pm.lowStock;
@@ -2268,6 +2620,100 @@
         (res) => `Свалка очищена (удалено ключей: ${Number((res && res.deleted) || 0)})`
       );
     };
+    ACTIONS["adm-ai-pricing-refresh-cbr"] = async () => {
+      const api = deps && typeof deps.apiAdmin === "function" ? deps.apiAdmin() : (EGE.api && EGE.api.admin);
+      if (!api || typeof api.refreshCbrRate !== "function") return;
+      try {
+        const res = await api.refreshCbrRate(false);
+        state.data.aiAnalytics = state.data.aiAnalytics || {};
+        if (res && res.pricingSettings) state.data.aiAnalytics.pricingSettings = res.pricingSettings;
+        if (res && res.usdRubRate != null) state.data.aiAnalytics.usdRubRate = res.usdRubRate;
+        const nextPlans = Array.isArray(res && res.planLimits)
+          ? res.planLimits
+          : (Array.isArray(res && res.items) ? res.items : null);
+        if (nextPlans) state.data.aiAnalytics.planLimits = nextPlans;
+        if (res && Array.isArray(res.modelPrices)) state.data.aiAnalytics.modelPrices = res.modelPrices;
+        const ps = (res && res.pricingSettings) || {};
+        if (state.drafts && state.drafts.pricingSettings) {
+          const prevDraft = state.drafts.pricingSettings;
+          if (prevDraft.rateMode !== "manual") {
+            state.drafts.pricingSettings = {
+              discountPct: prevDraft.discountPct,
+              rateMode: "cbr",
+              usdRubRate: formatRubInput(ps.cbrUsdRubRate || ps.usdRubRate || (res && res.usdRubRate) || 95)
+            };
+          }
+        }
+        const rStr = formatRubVal(ps.cbrUsdRubRate || (res && res.usdRubRate) || 95);
+        const dStr = ps.cbrRateDate ? ` (${ps.cbrRateDate})` : "";
+        if (deps.toast) deps.toast(`Курс ЦБ РФ обновлён: ${rStr} ₽/$${dStr}`);
+        if (deps.scheduleRender) deps.scheduleRender();
+      } catch (e) {
+        if (deps.toast && deps.errText) deps.toast(deps.errText(e), { tone: "bad" });
+      }
+    };
+    ACTIONS["adm-ai-pricing-save"] = async () => {
+      const api = deps && typeof deps.apiAdmin === "function" ? deps.apiAdmin() : (EGE.api && EGE.api.admin);
+      if (!api || typeof api.setPricingSettings !== "function") return;
+      const { srv, cur } = ensurePricingSettingsDraft(state);
+      const disc = parseRubInput(cur.discountPct, 95, true);
+      if (!Number.isFinite(disc) || disc < 0 || disc > 95) {
+        if (deps.toast) deps.toast("Укажите скидку 0–95%.", { tone: "bad" });
+        return;
+      }
+      const rate = parseRubInput(cur.usdRubRate, 500, false);
+      if (!Number.isFinite(rate) || rate < 10 || rate > 500) {
+        if (deps.toast) deps.toast("Укажите курс USD/RUB от 10 до 500 ₽.", { tone: "bad" });
+        return;
+      }
+      const cbrVal = srv && Number(srv.cbrUsdRubRate) > 0 ? Number(srv.cbrUsdRubRate) : 0;
+      const matchesCbr = cur.rateMode !== "manual" || (cbrVal > 0 && Math.abs(rate - cbrVal) < 1e-4);
+      const payload = matchesCbr
+        ? { discountPct: Math.round(disc * 10000) / 10000, rateMode: "cbr" }
+        : { discountPct: Math.round(disc * 10000) / 10000, rateMode: "manual", usdRubRate: Math.round(rate * 10000) / 10000 };
+      try {
+        const res = await api.setPricingSettings(payload);
+        state.data.aiAnalytics = state.data.aiAnalytics || {};
+        if (res && res.pricingSettings) state.data.aiAnalytics.pricingSettings = res.pricingSettings;
+        if (res && res.usdRubRate != null) state.data.aiAnalytics.usdRubRate = res.usdRubRate;
+        const nextPlans = Array.isArray(res && res.planLimits)
+          ? res.planLimits
+          : (Array.isArray(res && res.items) ? res.items : null);
+        if (nextPlans) state.data.aiAnalytics.planLimits = nextPlans;
+        if (res && Array.isArray(res.modelPrices)) state.data.aiAnalytics.modelPrices = res.modelPrices;
+        if (state.drafts) state.drafts.pricingSettings = null;
+        if (deps.toast) deps.toast("Скидка подписки и конвертатор применены");
+        if (deps.scheduleRender) deps.scheduleRender();
+      } catch (e) {
+        if (deps.toast && deps.errText) deps.toast(deps.errText(e), { tone: "bad" });
+      }
+    };
+    ACTIONS["adm-ai-pricing-reset"] = async () => {
+      const { srv } = ensurePricingSettingsDraft(state);
+      if (srv && !srv.isCustom) {
+        if (state.drafts) state.drafts.pricingSettings = null;
+        if (deps.scheduleRender) deps.scheduleRender();
+        return;
+      }
+      const api = deps && typeof deps.apiAdmin === "function" ? deps.apiAdmin() : (EGE.api && EGE.api.admin);
+      if (!api || typeof api.resetPricingSettings !== "function") return;
+      try {
+        const res = await api.resetPricingSettings();
+        state.data.aiAnalytics = state.data.aiAnalytics || {};
+        if (res && res.pricingSettings) state.data.aiAnalytics.pricingSettings = res.pricingSettings;
+        if (res && res.usdRubRate != null) state.data.aiAnalytics.usdRubRate = res.usdRubRate;
+        const nextPlans = Array.isArray(res && res.planLimits)
+          ? res.planLimits
+          : (Array.isArray(res && res.items) ? res.items : null);
+        if (nextPlans) state.data.aiAnalytics.planLimits = nextPlans;
+        if (res && Array.isArray(res.modelPrices)) state.data.aiAnalytics.modelPrices = res.modelPrices;
+        if (state.drafts) state.drafts.pricingSettings = null;
+        if (deps.toast) deps.toast("Скидка подписки и курс API сброшены к умолчанию");
+        if (deps.scheduleRender) deps.scheduleRender();
+      } catch (e) {
+        if (deps.toast && deps.errText) deps.toast(deps.errText(e), { tone: "bad" });
+      }
+    };
     ACTIONS["adm-ai-plan-limit-save"] = async (el) => {
       const planId = String((el && el.dataset && el.dataset.id) || "").trim().toLowerCase();
       if (!planId) return;
@@ -2277,24 +2723,71 @@
       if (!srv) return;
       const draftsMap = ensurePlanLimitDrafts(state);
       const cur = buildMergedPlanLimitRow(srv, draftsMap);
-      const rub5 = parseRubInput(cur.limit5hRub, 1_000_000, true);
-      const rub7 = parseRubInput(cur.limit7dRub, 10_000_000, true);
-      if (![rub5, rub7].every((n) => Number.isFinite(n) && n >= 0)) {
-        if (deps.toast) deps.toast("Укажите корректный неотрицательный бюджет в рублях.", { tone: "bad" });
+      const baseNorm = parseRubInput(cur.baseWeeklyNormRub, 1_000_000, true);
+      const weeklyPct = parseRubInput(cur.weeklyUsagePct, 500, true);
+      const win5Pct = cur.has5hLimit ? parseRubInput(cur.window5hPct, 100, true) : 0;
+      if (
+        !Number.isFinite(baseNorm) || baseNorm < 0 || baseNorm > 1_000_000
+        || !Number.isFinite(weeklyPct) || weeklyPct < 0 || weeklyPct > 500
+        || (cur.has5hLimit && (!Number.isFinite(win5Pct) || win5Pct < 0 || win5Pct > 100))
+      ) {
+        if (deps.toast) deps.toast("Укажите базу в ₽ (0–1 000 000), процент от нормы (0–500%) и 5ч окно (0–100%).", { tone: "bad" });
         return;
+      }
+      const { srv: psSrv, cur: psCur } = ensurePricingSettingsDraft(state);
+      const psDirty = isPricingSettingsDirty(psSrv, psCur);
+      let appliedPricingFirst = false;
+      if (psDirty && typeof api.setPricingSettings === "function") {
+        const disc = parseRubInput(psCur.discountPct, 95, true);
+        if (!Number.isFinite(disc) || disc < 0 || disc > 95) {
+          if (deps.toast) deps.toast("Укажите скидку 0–95%.", { tone: "bad" });
+          return;
+        }
+        const rate = parseRubInput(psCur.usdRubRate, 500, false);
+        if (!Number.isFinite(rate) || rate < 10 || rate > 500) {
+          if (deps.toast) deps.toast("Укажите курс USD/RUB от 10 до 500 ₽.", { tone: "bad" });
+          return;
+        }
+        const cbrVal = psSrv && Number(psSrv.cbrUsdRubRate) > 0 ? Number(psSrv.cbrUsdRubRate) : 0;
+        const matchesCbr = psCur.rateMode !== "manual" || (cbrVal > 0 && Math.abs(rate - cbrVal) < 1e-4);
+        const psPayload = matchesCbr
+          ? { discountPct: Math.round(disc * 10000) / 10000, rateMode: "cbr" }
+          : { discountPct: Math.round(disc * 10000) / 10000, rateMode: "manual", usdRubRate: Math.round(rate * 10000) / 10000 };
+        try {
+          const psRes = await api.setPricingSettings(psPayload);
+          state.data.aiAnalytics = state.data.aiAnalytics || {};
+          if (psRes && psRes.pricingSettings) state.data.aiAnalytics.pricingSettings = psRes.pricingSettings;
+          if (psRes && psRes.usdRubRate != null) state.data.aiAnalytics.usdRubRate = psRes.usdRubRate;
+          const nextPlans = Array.isArray(psRes && psRes.planLimits)
+            ? psRes.planLimits
+            : (Array.isArray(psRes && psRes.items) ? psRes.items : null);
+          if (nextPlans) state.data.aiAnalytics.planLimits = nextPlans;
+          if (psRes && Array.isArray(psRes.modelPrices)) state.data.aiAnalytics.modelPrices = psRes.modelPrices;
+          if (state.drafts) state.drafts.pricingSettings = null;
+          appliedPricingFirst = true;
+        } catch (e) {
+          if (deps.toast && deps.errText) deps.toast(deps.errText(e), { tone: "bad" });
+          return;
+        }
       }
       try {
         const res = await api.setPlanLimit(planId, {
           has5hLimit: !!cur.has5hLimit,
-          limit5hRub: Math.round(rub5 * 100) / 100,
-          limit7dRub: Math.round(rub7 * 100) / 100
+          baseWeeklyNormRub: Math.round(baseNorm * 100) / 100,
+          weeklyUsagePct: Math.round(weeklyPct * 100) / 100,
+          window5hPct: cur.has5hLimit ? Math.round(win5Pct * 100) / 100 : 0
         });
-        if (res && Array.isArray(res.items)) {
-          state.data.aiAnalytics = state.data.aiAnalytics || {};
-          state.data.aiAnalytics.planLimits = res.items;
-        }
+        state.data.aiAnalytics = state.data.aiAnalytics || {};
+        if (res && Array.isArray(res.items)) state.data.aiAnalytics.planLimits = res.items;
+        if (res && res.pricingSettings) state.data.aiAnalytics.pricingSettings = res.pricingSettings;
         delete draftsMap[planId];
-        if (deps.toast) deps.toast(`Бюджет тарифа «${srv.name || planId}» сохранён`);
+        if (deps.toast) {
+          deps.toast(
+            appliedPricingFirst
+              ? `Скидка/курс применены, лимит тарифа «${srv.name || planId}» сохранён`
+              : `Лимит тарифа «${srv.name || planId}» сохранён`
+          );
+        }
         if (deps.scheduleRender) deps.scheduleRender();
       } catch (e) {
         if (deps.toast && deps.errText) deps.toast(deps.errText(e), { tone: "bad" });
@@ -2314,12 +2807,11 @@
       if (!api || typeof api.resetPlanLimits !== "function") return;
       try {
         const res = await api.resetPlanLimits(planId);
-        if (res && Array.isArray(res.items)) {
-          state.data.aiAnalytics = state.data.aiAnalytics || {};
-          state.data.aiAnalytics.planLimits = res.items;
-        }
+        state.data.aiAnalytics = state.data.aiAnalytics || {};
+        if (res && Array.isArray(res.items)) state.data.aiAnalytics.planLimits = res.items;
+        if (res && res.pricingSettings) state.data.aiAnalytics.pricingSettings = res.pricingSettings;
         delete draftsMap[planId];
-        if (deps.toast) deps.toast(`Бюджет тарифа «${(srv && srv.name) || planId}» сброшен к рекомендуемому`);
+        if (deps.toast) deps.toast(`Лимит тарифа «${(srv && srv.name) || planId}» сброшен к рекомендуемому`);
         if (deps.scheduleRender) deps.scheduleRender();
       } catch (e) {
         if (deps.toast && deps.errText) deps.toast(deps.errText(e), { tone: "bad" });
@@ -2330,13 +2822,12 @@
       if (!api || typeof api.resetPlanLimits !== "function") return;
       try {
         const res = await api.resetPlanLimits("all");
-        if (res && Array.isArray(res.items)) {
-          state.data.aiAnalytics = state.data.aiAnalytics || {};
-          state.data.aiAnalytics.planLimits = res.items;
-        }
+        state.data.aiAnalytics = state.data.aiAnalytics || {};
+        if (res && Array.isArray(res.items)) state.data.aiAnalytics.planLimits = res.items;
+        if (res && res.pricingSettings) state.data.aiAnalytics.pricingSettings = res.pricingSettings;
         state.drafts = state.drafts || {};
         state.drafts.planLimits = {};
-        if (deps.toast) deps.toast("Бюджеты всех тарифов сброшены к рекомендуемым");
+        if (deps.toast) deps.toast("Лимиты всех тарифов сброшены к рекомендуемым");
         if (deps.scheduleRender) deps.scheduleRender();
       } catch (e) {
         if (deps.toast && deps.errText) deps.toast(deps.errText(e), { tone: "bad" });
@@ -2350,27 +2841,30 @@
       const srv = getModelPriceServerRow(state, modelId);
       if (!srv) return;
       const mpDrafts = ensureModelPriceDrafts(state);
-      const curP = buildMergedModelPriceRow(srv, mpDrafts);
-      const inR = parseRubInput(curP.inputRub, 100_000, false);
-      const crR = parseRubInput(curP.cacheReadRub, 100_000, false);
-      const outR = parseRubInput(curP.outputRub, 500_000, false);
-      if (![inR, crR, outR].every((n) => Number.isFinite(n))) {
-        if (deps.toast) deps.toast("Укажите корректные цены модели в ₽ за 1M токенов.", { tone: "bad" });
+      const { pricingNums } = getProLimitsContext(state);
+      const usdRubRate = pricingNums.usdRubRate;
+      const curP = buildMergedModelPriceRow(srv, mpDrafts, usdRubRate);
+      const inU = parseRubInput(curP.inputUsd, 5_000, false);
+      const crU = parseRubInput(curP.cacheReadUsd, 5_000, false);
+      const outU = parseRubInput(curP.outputUsd, 20_000, false);
+      if (![inU, crU, outU].every((n) => Number.isFinite(n))) {
+        if (deps.toast) deps.toast("Укажите корректные цены модели в $ за 1M токенов.", { tone: "bad" });
         return;
       }
       try {
         const res = await api.setModelPrice(srv.modelId || modelId, {
-          inputRub: inR,
-          cacheReadRub: crR,
-          outputRub: outR
+          inputUsd: inU,
+          cacheReadUsd: crU,
+          outputUsd: outU
         });
-        if (res && Array.isArray(res.items)) {
-          state.data.aiAnalytics = state.data.aiAnalytics || {};
-          state.data.aiAnalytics.modelPrices = res.items;
-        }
+        state.data.aiAnalytics = state.data.aiAnalytics || {};
+        if (res && Array.isArray(res.items)) state.data.aiAnalytics.modelPrices = res.items;
+        if (res && res.usdRubRate != null) state.data.aiAnalytics.usdRubRate = res.usdRubRate;
         delete mpDrafts[modelId];
         if (srv.modelId) delete mpDrafts[srv.modelId];
-        if (deps.toast) deps.toast(`Прайс «${srv.name || modelId}» сохранён (${formatRubVal(inR)} / ${formatRubVal(crR)} / ${formatRubVal(outR)} ₽)`);
+        const inRubConv = Math.round(inU * usdRubRate * 100) / 100;
+        const outRubConv = Math.round(outU * usdRubRate * 100) / 100;
+        if (deps.toast) deps.toast(`Прайс «${srv.name || modelId}» сохранён (${formatUsdVal(inU)} / ${formatUsdVal(crU)} / ${formatUsdVal(outU)} · → ${formatRubVal(inRubConv)} / ${formatRubVal(outRubConv)} ₽)`);
         if (deps.scheduleRender) deps.scheduleRender();
       } catch (e) {
         if (deps.toast && deps.errText) deps.toast(deps.errText(e), { tone: "bad" });
@@ -2391,10 +2885,9 @@
       if (!api || typeof api.resetModelPrices !== "function") return;
       try {
         const res = await api.resetModelPrices((srv && srv.modelId) || modelId);
-        if (res && Array.isArray(res.items)) {
-          state.data.aiAnalytics = state.data.aiAnalytics || {};
-          state.data.aiAnalytics.modelPrices = res.items;
-        }
+        state.data.aiAnalytics = state.data.aiAnalytics || {};
+        if (res && Array.isArray(res.items)) state.data.aiAnalytics.modelPrices = res.items;
+        if (res && res.usdRubRate != null) state.data.aiAnalytics.usdRubRate = res.usdRubRate;
         delete mpDrafts[modelId];
         if (srv && srv.modelId) delete mpDrafts[srv.modelId];
         if (deps.toast) deps.toast(`Прайс «${(srv && srv.name) || modelId}» сброшен к умолчанию`);
@@ -2408,10 +2901,9 @@
       if (!api || typeof api.resetModelPrices !== "function") return;
       try {
         const res = await api.resetModelPrices("all");
-        if (res && Array.isArray(res.items)) {
-          state.data.aiAnalytics = state.data.aiAnalytics || {};
-          state.data.aiAnalytics.modelPrices = res.items;
-        }
+        state.data.aiAnalytics = state.data.aiAnalytics || {};
+        if (res && Array.isArray(res.items)) state.data.aiAnalytics.modelPrices = res.items;
+        if (res && res.usdRubRate != null) state.data.aiAnalytics.usdRubRate = res.usdRubRate;
         state.drafts = state.drafts || {};
         state.drafts.modelPrices = {};
         if (deps.toast) deps.toast("Прайс всех моделей сброшен к базовым значениям");
@@ -2658,61 +3150,143 @@
     };
   }
 
+  function syncLimitsLiveDom(state) {
+    const doc = root.document;
+    if (!doc || typeof doc.getElementById !== "function") return;
+    const d = (state && state.data && state.data.aiAnalytics) || null;
+    const planItems = Array.isArray(d && d.planLimits) ? d.planLimits : [];
+    const priceItems = Array.isArray(d && d.modelPrices) ? d.modelPrices : [];
+    const draftsMap = ensurePlanLimitDrafts(state);
+    const mpDrafts = ensureModelPriceDrafts(state);
+    const { srv: psSrv, cur: psCur } = ensurePricingSettingsDraft(state);
+    const { proLimit5hRub, proLimit7dRub, opusBlended, benchName, benchModelId, pricingNums } = getProLimitsContext(state);
+    const usdRubRate = pricingNums.usdRubRate;
+    const rateSrcTxt = formatRateSourceText(psSrv, pricingNums.rateMode, usdRubRate);
+
+    const multEl = doc.getElementById("adm-lim-discount-mult");
+    if (multEl) multEl.textContent = `Множитель API: ×${formatRubInput(pricingNums.discountMultiplier)}`;
+    const cbrInlineEl = doc.getElementById("adm-lim-cbr-inline");
+    if (cbrInlineEl) cbrInlineEl.textContent = formatCbrPillText(psSrv);
+    const rateHintEl = doc.getElementById("adm-lim-rate-hint");
+    if (rateHintEl) rateHintEl.textContent = formatRateHintText(psSrv, pricingNums);
+    const formulaRateEl = doc.getElementById("adm-lim-formula-rate");
+    if (formulaRateEl) formulaRateEl.textContent = formatRubVal(usdRubRate);
+    const formulaSrcEl = doc.getElementById("adm-lim-formula-src");
+    if (formulaSrcEl) formulaSrcEl.textContent = rateSrcTxt;
+    const prevEl = doc.getElementById("adm-lim-discount-preview");
+    if (prevEl) prevEl.innerHTML = renderDiscountPreviewStripHTML(planItems, pricingNums, draftsMap);
+    const psSaveBtn = doc.getElementById("adm-lim-pricing-save");
+    if (psSaveBtn && psSaveBtn.classList) {
+      const psDirty = isPricingSettingsDirty(psSrv, psCur);
+      psSaveBtn.classList.toggle("is-primary", psDirty);
+      psSaveBtn.classList.toggle("is-subtle", !psDirty);
+    }
+    const mpRateLbl = doc.getElementById("adm-mp-rate-lbl");
+    if (mpRateLbl) mpRateLbl.textContent = formatRubVal(usdRubRate);
+    const mpRateSrc = doc.getElementById("adm-mp-rate-src");
+    if (mpRateSrc) mpRateSrc.textContent = rateSrcTxt;
+
+    const formulaEl = doc.getElementById("adm-lim-opus-formula");
+    if (formulaEl) {
+      const opusSrv = (benchModelId && priceItems.find((it) => it && it.modelId === benchModelId)) || pickBenchmarkModelRow(priceItems);
+      const opusMerged = opusSrv ? buildMergedModelPriceRow(opusSrv, mpDrafts, usdRubRate) : null;
+      const opusInUsd = opusMerged ? parseRubInput(opusMerged.inputUsd, 5_000, false) : NaN;
+      const opusCrUsd = opusMerged ? parseRubInput(opusMerged.cacheReadUsd, 5_000, false) : NaN;
+      const opusOutUsd = opusMerged ? parseRubInput(opusMerged.outputUsd, 20_000, false) : NaN;
+      const hasBenchPrices = Number.isFinite(opusInUsd) && Number.isFinite(opusCrUsd) && Number.isFinite(opusOutUsd) && opusSrv;
+      const opusInRub = hasBenchPrices ? Math.round(opusInUsd * usdRubRate * 100) / 100 : 0;
+      const opusCrRub = hasBenchPrices ? Math.round(opusCrUsd * usdRubRate * 100) / 100 : 0;
+      const opusOutRub = hasBenchPrices ? Math.round(opusOutUsd * usdRubRate * 100) / 100 : 0;
+      formulaEl.textContent = hasBenchPrices
+        ? `Ориентир: ${benchName || opusSrv.name || opusSrv.modelId} (${formatUsdVal(opusInUsd)} / ${formatUsdVal(opusCrUsd)} / ${formatUsdVal(opusOutUsd)} за 1M → ${formatRubVal(opusInRub)} / ${formatRubVal(opusCrRub)} / ${formatRubVal(opusOutRub)} ₽) · расход на 100% сходится с аналитикой «По пользователям».`
+        : "Эталонная платная модель не выбрана — тарифные лимиты считаются напрямую в долларах и рублях.";
+    }
+
+    planItems.forEach((pit) => {
+      if (!pit || !pit.planId) return;
+      const pid = pit.planId;
+      const curLim = buildMergedPlanLimitRow(pit, draftsMap);
+      const derived = computePlanRowDerived(pit, curLim, pricingNums);
+      const isFree = pid === "free" && !(derived.baseNormRub > 0);
+      const bHint = doc.getElementById(`adm-lim-base-hint-${pid}`);
+      if (bHint) bHint.textContent = formatBaseNormHint(derived, pricingNums, isFree);
+      const h5 = doc.getElementById(`adm-lim-hint-rub5-${pid}`);
+      if (h5) h5.textContent = formatLimitRubHint(derived.limit5hRub, derived.limit5hUsd, curLim.has5hLimit, opusBlended, benchName, isFree);
+      const h7 = doc.getElementById(`adm-lim-hint-rub7-${pid}`);
+      if (h7) h7.textContent = formatLimitRubHint(derived.limit7dRub, derived.limit7dUsd, true, opusBlended, benchName, isFree);
+      const budEl = doc.getElementById(`adm-lim-budget-${pid}`);
+      if (budEl) budEl.innerHTML = renderPlanBudgetCellHTML(pit, derived, curLim.has5hLimit);
+      const saveBtn = doc.getElementById(`adm-lim-save-${pid}`);
+      if (saveBtn && saveBtn.classList) {
+        const dirty = isPlanLimitDirty(pit, curLim);
+        saveBtn.classList.toggle("is-primary", dirty);
+        saveBtn.classList.toggle("is-subtle", !dirty);
+      }
+    });
+
+    priceItems.forEach((mp) => {
+      if (!mp || !mp.modelId) return;
+      const safeId = safeModelDomId(mp.modelId);
+      const curP = buildMergedModelPriceRow(mp, mpDrafts, usdRubRate);
+      const defInU = mp.defaultInputUsd != null ? mp.defaultInputUsd : _serverModelUsdNum(mp, "defaultInputUsd", "defaultInputRub", usdRubRate);
+      const defCrU = mp.defaultCacheReadUsd != null ? mp.defaultCacheReadUsd : _serverModelUsdNum(mp, "defaultCacheReadUsd", "defaultCacheReadRub", usdRubRate);
+      const defOutU = mp.defaultOutputUsd != null ? mp.defaultOutputUsd : _serverModelUsdNum(mp, "defaultOutputUsd", "defaultOutputRub", usdRubRate);
+      const subIn = doc.getElementById(`adm-mp-sub-in-${safeId}`);
+      if (subIn) subIn.textContent = formatModelPriceSubHint(curP.inputUsd, defInU, usdRubRate);
+      const subCr = doc.getElementById(`adm-mp-sub-cr-${safeId}`);
+      if (subCr) subCr.textContent = formatModelPriceSubHint(curP.cacheReadUsd, defCrU, usdRubRate);
+      const subOut = doc.getElementById(`adm-mp-sub-out-${safeId}`);
+      if (subOut) subOut.textContent = formatModelPriceSubHint(curP.outputUsd, defOutU, usdRubRate);
+      const capEl = doc.getElementById(`adm-mp-cap-${safeId}`);
+      if (capEl) capEl.textContent = formatProCapacityHint(curP.inputUsd, curP.cacheReadUsd, curP.outputUsd, proLimit5hRub, proLimit7dRub, usdRubRate);
+      const saveBtn = doc.getElementById(`adm-mp-save-${safeId}`);
+      if (saveBtn && saveBtn.classList) {
+        const dirty = isModelPriceDirty(mp, curP, usdRubRate);
+        saveBtn.classList.toggle("is-primary", dirty);
+        saveBtn.classList.toggle("is-subtle", !dirty);
+      }
+    });
+  }
+
   function handleInput(el, state) {
     if (!el || !el.dataset) return false;
     const kind = el.dataset.admInput;
     if (!kind) return false;
+    if (kind === "ai-pricing-discount" || kind === "ai-pricing-rate") {
+      const { srv, cur } = ensurePricingSettingsDraft(state);
+      const rawVal = String(el.value || "");
+      let nextMode = cur.rateMode;
+      if (kind === "ai-pricing-rate") {
+        const parsedRate = parseRubInput(rawVal, 500, false);
+        const cbr = srv && Number(srv.cbrUsdRubRate) > 0 ? Number(srv.cbrUsdRubRate) : 0;
+        nextMode = (cbr > 0 && Number.isFinite(parsedRate) && Math.abs(parsedRate - cbr) < 1e-4) ? "cbr" : "manual";
+      }
+      state.drafts = state.drafts || {};
+      state.drafts.pricingSettings = {
+        discountPct: kind === "ai-pricing-discount" ? rawVal : cur.discountPct,
+        rateMode: nextMode,
+        usdRubRate: kind === "ai-pricing-rate" ? rawVal : cur.usdRubRate
+      };
+      syncLimitsLiveDom(state);
+      return true;
+    }
     if (kind === "ai-model-price-in" || kind === "ai-model-price-cache" || kind === "ai-model-price-out") {
       const modelId = String(el.dataset.id || "").trim().toLowerCase();
       if (!modelId) return false;
       const srv = getModelPriceServerRow(state, modelId);
       if (!srv) return false;
       const mpDrafts = ensureModelPriceDrafts(state);
-      const curP = buildMergedModelPriceRow(srv, mpDrafts);
+      const { pricingNums } = getProLimitsContext(state);
+      const curP = buildMergedModelPriceRow(srv, mpDrafts, pricingNums.usdRubRate);
       const rawVal = String(el.value || "");
-      if (kind === "ai-model-price-in") curP.inputRub = rawVal;
-      else if (kind === "ai-model-price-cache") curP.cacheReadRub = rawVal;
-      else curP.outputRub = rawVal;
+      if (kind === "ai-model-price-in") curP.inputUsd = rawVal;
+      else if (kind === "ai-model-price-cache") curP.cacheReadUsd = rawVal;
+      else curP.outputUsd = rawVal;
       mpDrafts[modelId] = curP;
-
-      const safeId = safeModelDomId(srv.modelId || modelId);
-      const doc = root.document;
-      if (doc && typeof doc.getElementById === "function") {
-        const { proLimit5hRub, proLimit7dRub, opusBlended, benchName, benchModelId } = getProLimitsContext(state);
-        const capEl = doc.getElementById(`adm-mp-cap-${safeId}`);
-        if (capEl) {
-          capEl.textContent = formatProCapacityHint(
-            curP.inputRub,
-            curP.cacheReadRub,
-            curP.outputRub,
-            proLimit5hRub,
-            proLimit7dRub
-          );
-        }
-        const saveBtn = doc.getElementById(`adm-mp-save-${safeId}`);
-        if (saveBtn && saveBtn.classList) {
-          const dirty = isModelPriceDirty(srv, curP);
-          saveBtn.classList.toggle("is-primary", dirty);
-          saveBtn.classList.toggle("is-subtle", !dirty);
-        }
-        if (benchModelId && modelId === benchModelId.trim().toLowerCase()) {
-          const planItems = (state && state.data && state.data.aiAnalytics && Array.isArray(state.data.aiAnalytics.planLimits))
-            ? state.data.aiAnalytics.planLimits
-            : [];
-          const draftsMap = ensurePlanLimitDrafts(state);
-          planItems.forEach((pit) => {
-            if (!pit || !pit.planId) return;
-            const curLim = buildMergedPlanLimitRow(pit, draftsMap);
-            const h5 = doc.getElementById(`adm-lim-hint-rub5-${pit.planId}`);
-            if (h5) h5.textContent = formatLimitRubHint(curLim.limit5hRub, curLim.has5hLimit, opusBlended, benchName);
-            const h7 = doc.getElementById(`adm-lim-hint-rub7-${pit.planId}`);
-            if (h7) h7.textContent = formatLimitRubHint(curLim.limit7dRub, true, opusBlended, benchName);
-          });
-        }
-      }
+      syncLimitsLiveDom(state);
       return true;
     }
-    if (kind.startsWith("ai-plan-limit-")) {
+    if (kind === "ai-plan-limit-base" || kind === "ai-plan-limit-pct5" || kind === "ai-plan-limit-pct7") {
       const planId = String(el.dataset.id || "").trim().toLowerCase();
       if (!planId) return false;
       const srv = getPlanLimitServerRow(state, planId);
@@ -2720,44 +3294,12 @@
       const draftsMap = ensurePlanLimitDrafts(state);
       const cur = buildMergedPlanLimitRow(srv, draftsMap);
       const rawVal = String(el.value || "");
-      if (kind === "ai-plan-limit-rub5") cur.limit5hRub = rawVal;
-      else if (kind === "ai-plan-limit-rub7") cur.limit7dRub = rawVal;
+      if (kind === "ai-plan-limit-base") cur.baseWeeklyNormRub = rawVal;
+      else if (kind === "ai-plan-limit-pct5") cur.window5hPct = rawVal;
+      else cur.weeklyUsagePct = rawVal;
+      cur.usePercentMode = true;
       draftsMap[planId] = cur;
-
-      const doc = root.document;
-      if (doc && typeof doc.getElementById === "function") {
-        const { proLimit5hRub, proLimit7dRub, opusBlended, benchName } = getProLimitsContext(state);
-        const h5 = doc.getElementById(`adm-lim-hint-rub5-${planId}`);
-        if (h5) h5.textContent = formatLimitRubHint(cur.limit5hRub, cur.has5hLimit, opusBlended, benchName);
-        const h7 = doc.getElementById(`adm-lim-hint-rub7-${planId}`);
-        if (h7) h7.textContent = formatLimitRubHint(cur.limit7dRub, true, opusBlended, benchName);
-        const saveBtn = doc.getElementById(`adm-lim-save-${planId}`);
-        if (saveBtn && saveBtn.classList) {
-          const dirty = isPlanLimitDirty(srv, cur);
-          saveBtn.classList.toggle("is-primary", dirty);
-          saveBtn.classList.toggle("is-subtle", !dirty);
-        }
-        if (planId === "pro") {
-          const priceItems = (state && state.data && state.data.aiAnalytics && Array.isArray(state.data.aiAnalytics.modelPrices))
-            ? state.data.aiAnalytics.modelPrices
-            : [];
-          const mpDrafts = ensureModelPriceDrafts(state);
-          priceItems.forEach((mp) => {
-            if (!mp || !mp.modelId) return;
-            const curP = buildMergedModelPriceRow(mp, mpDrafts);
-            const capEl = doc.getElementById(`adm-mp-cap-${safeModelDomId(mp.modelId)}`);
-            if (capEl) {
-              capEl.textContent = formatProCapacityHint(
-                curP.inputRub,
-                curP.cacheReadRub,
-                curP.outputRub,
-                proLimit5hRub,
-                proLimit7dRub
-              );
-            }
-          });
-        }
-      }
+      syncLimitsLiveDom(state);
       return true;
     }
     if (kind === "ai-models-search") {
@@ -2857,8 +3399,13 @@
       const srv = getPlanLimitServerRow(state, planId);
       if (!srv) return false;
       const draftsMap = ensurePlanLimitDrafts(state);
-      const cur = draftsMap[planId] || buildMergedPlanLimitRow(srv, draftsMap);
+      const cur = buildMergedPlanLimitRow(srv, draftsMap);
       cur.has5hLimit = !!el.checked;
+      cur.usePercentMode = true;
+      if (cur.has5hLimit) {
+        const curW5 = parseRubInput(cur.window5hPct, 100, true);
+        if (!Number.isFinite(curW5) || curW5 <= 0) cur.window5hPct = "20";
+      }
       draftsMap[planId] = cur;
       if (deps && typeof deps.scheduleRender === "function") deps.scheduleRender();
       return true;

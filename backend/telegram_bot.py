@@ -49,6 +49,7 @@ class TelegramBotService(
         self._poll_task: asyncio.Task[Any] | None = None
         self._saved_webhook_url: str = ""
         self._webhook_sync_task: asyncio.Task[Any] | None = None
+        self._commands_synced: bool = False
 
     @property
     def enabled(self) -> bool:
@@ -64,14 +65,23 @@ class TelegramBotService(
         target_url = f"{base}/api/telegram/webhook"
         try:
             info = await self.client.get_webhook_info()
+            synced = False
             if str(info.get("url") or "").strip() != target_url:
                 await self.client.set_webhook(
                     target_url,
                     secret_token=(self.settings.telegram.webhook_secret or "").strip() or None,
                 )
                 logger.info("Telegram production webhook synced: %s", target_url)
-                return True
-            return False
+                synced = True
+            if not self._commands_synced:
+                try:
+                    await self.client.set_my_commands(BOT_COMMANDS)
+                    self._commands_synced = True
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning("Telegram setMyCommands sync failed: %s", exc)
+            return synced
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -145,6 +155,14 @@ class TelegramBotService(
             raise
         except Exception as exc:
             logger.debug("telegram delete_webhook before polling skipped: %s", exc)
+        if not self._commands_synced:
+            try:
+                await self.client.set_my_commands(BOT_COMMANDS)
+                self._commands_synced = True
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("telegram set_my_commands before polling skipped: %s", exc)
         offset: int | None = None
         while True:
             try:

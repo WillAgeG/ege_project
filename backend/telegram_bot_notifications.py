@@ -35,13 +35,27 @@ class TelegramBotNotificationsMixin:
         if hasattr(self.db, "get_user_by_id") and hasattr(self.db, "find_telegram_chat_by_phone"):
             user = self.db.get_user_by_id(uid)
             if user is not None and getattr(user, "phone", None) and bool(getattr(user, "contact_verified", False)):
-                return str(self.db.find_telegram_chat_by_phone(user.phone) or "").strip()
+                return str(self.db.find_telegram_chat_by_phone(user.phone, include_muted=False) or "").strip()
         return ""
+
+    @staticmethod
+    def _filter_https_inline_keyboard(rows: list[list[dict[str, str]]]) -> dict[str, Any] | None:
+        clean_rows: list[list[dict[str, str]]] = []
+        for row in rows:
+            clean_row: list[dict[str, str]] = []
+            for btn in row:
+                url = btn.get("url")
+                if url is not None and not str(url).strip().startswith("https://"):
+                    continue
+                clean_row.append(btn)
+            if clean_row:
+                clean_rows.append(clean_row)
+        return {"inline_keyboard": clean_rows} if clean_rows else None
 
     async def send_otp_by_phone(self, phone_digits: str, code: str) -> bool:
         if not self.client.enabled:
             return False
-        chat_id = self.db.find_telegram_chat_by_phone(phone_digits)
+        chat_id = self.db.find_telegram_chat_by_phone(phone_digits, include_muted=True)
         if not chat_id:
             return False
         text = (
@@ -53,7 +67,7 @@ class TelegramBotNotificationsMixin:
     async def send_admin_otp_by_phone(self, phone_digits: str, code: str) -> bool:
         if not self.client.enabled:
             return False
-        chat_id = self.db.find_telegram_chat_by_phone(phone_digits)
+        chat_id = self.db.find_telegram_chat_by_phone(phone_digits, include_muted=True)
         if not chat_id:
             return False
         text = (
@@ -87,15 +101,15 @@ class TelegramBotNotificationsMixin:
         ]
         if note:
             lines.append(f"Комментарий: <i>{self._esc(note)}</i>")
-        kb = {
-            "inline_keyboard": [
+        kb = self._filter_https_inline_keyboard(
+            [
                 [
                     {"text": "✅ Подтвердить", "callback_data": f"bk:accept:{bid}"},
                     {"text": "❌ Отклонить", "callback_data": f"bk:decline:{bid}"},
                 ],
                 [{"text": "Открыть кабинет", "url": f"{self._site_url()}/tutor"}],
             ]
-        }
+        )
         return await self._safe_send(chat_id, "\n".join(lines), reply_markup=kb)
 
     async def notify_booking_status(
@@ -126,7 +140,9 @@ class TelegramBotNotificationsMixin:
             tm_url = str(booking.get("telemostUrl") or "").strip()
             if tm_url:
                 lines.append(f"Видеокомната: {self._esc(tm_url)}")
-            kb = {"inline_keyboard": [[{"text": "Открыть «Учёбу»", "url": f"{self._site_url()}/student"}]]}
+            kb = self._filter_https_inline_keyboard(
+                [[{"text": "Открыть «Учёбу»", "url": f"{self._site_url()}/student"}]]
+            )
             return await self._safe_send(chat_id, "\n".join(lines), reply_markup=kb)
 
         if st == "countered":
@@ -220,7 +236,11 @@ class TelegramBotNotificationsMixin:
         if tm_url.startswith("https://"):
             tm_btn_text = "🎥 Войти в Телемост" if "telemost.yandex." in tm_url.lower() else "🎥 Войти на урок"
             buttons.append([{"text": tm_btn_text, "url": tm_url}])
-        return await self._safe_send(target_chat, "\n".join(lines), reply_markup={"inline_keyboard": buttons})
+        return await self._safe_send(
+            target_chat,
+            "\n".join(lines),
+            reply_markup=self._filter_https_inline_keyboard(buttons),
+        )
 
     async def notify_student_lesson_ping(
         self,
@@ -259,7 +279,11 @@ class TelegramBotNotificationsMixin:
         if tm_url.startswith("https://"):
             tm_btn_text = "🎥 Войти в Телемост" if "telemost.yandex." in tm_url.lower() else "🎥 Войти на урок"
             buttons.append([{"text": tm_btn_text, "url": tm_url}])
-        return await self._safe_send(chat_id, "\n".join(lines), reply_markup={"inline_keyboard": buttons})
+        return await self._safe_send(
+            chat_id,
+            "\n".join(lines),
+            reply_markup=self._filter_https_inline_keyboard(buttons),
+        )
 
     async def notify_tutor_lesson_ping(
         self,
@@ -298,7 +322,11 @@ class TelegramBotNotificationsMixin:
         if tm_url.startswith("https://"):
             tm_btn_text = "🎥 Войти в Телемост" if "telemost.yandex." in tm_url.lower() else "🎥 Войти на урок"
             buttons.append([{"text": tm_btn_text, "url": tm_url}])
-        return await self._safe_send(chat_id, "\n".join(lines), reply_markup={"inline_keyboard": buttons})
+        return await self._safe_send(
+            chat_id,
+            "\n".join(lines),
+            reply_markup=self._filter_https_inline_keyboard(buttons),
+        )
 
     async def notify_video_link_updated(
         self,
@@ -350,7 +378,11 @@ class TelegramBotNotificationsMixin:
                 "url": f"{self._site_url()}/{'tutor' if is_tutor_recipient else 'student'}",
             }
         ])
-        return await self._safe_send(chat_id, "\n".join(lines), reply_markup={"inline_keyboard": buttons})
+        return await self._safe_send(
+            chat_id,
+            "\n".join(lines),
+            reply_markup=self._filter_https_inline_keyboard(buttons),
+        )
 
     async def notify_tutor_payment_reminder(
         self,
@@ -386,7 +418,11 @@ class TelegramBotNotificationsMixin:
         buttons: list[list[dict[str, str]]] = [
             [{"text": "💳 Пополнить баланс", "url": f"{self._site_url()}/student"}]
         ]
-        return await self._safe_send(chat_id, "\n".join(lines), reply_markup={"inline_keyboard": buttons})
+        return await self._safe_send(
+            chat_id,
+            "\n".join(lines),
+            reply_markup=self._filter_https_inline_keyboard(buttons),
+        )
 
     async def notify_student_chat_message(
         self,
@@ -419,7 +455,11 @@ class TelegramBotNotificationsMixin:
         buttons: list[list[dict[str, str]]] = [
             [{"text": "💬 Ответить в «Общении»", "url": f"{self._site_url()}/tutor#tutor-comm"}]
         ]
-        return await self._safe_send(chat_id, "\n".join(lines), reply_markup={"inline_keyboard": buttons})
+        return await self._safe_send(
+            chat_id,
+            "\n".join(lines),
+            reply_markup=self._filter_https_inline_keyboard(buttons),
+        )
 
     async def notify_unanswered_chat_message(
         self,
@@ -477,7 +517,11 @@ class TelegramBotNotificationsMixin:
         buttons: list[list[dict[str, str]]] = [
             [{"text": "💬 Ответить в «Общении»", "url": target_url}]
         ]
-        return await self._safe_send(chat_id, "\n".join(lines), reply_markup={"inline_keyboard": buttons})
+        return await self._safe_send(
+            chat_id,
+            "\n".join(lines),
+            reply_markup=self._filter_https_inline_keyboard(buttons),
+        )
 
     async def notify_tutor_payout_captured(
         self,
@@ -502,7 +546,9 @@ class TelegramBotNotificationsMixin:
             f"На баланс (94%): <b>{self._fmt_rub(payout_rub)}</b>\n"
             f"Удержано: {self._fmt_rub(fee_rub)} (сервис 5%) + {self._fmt_rub(sbp_fee_rub)} (СБП 1%)"
         )
-        kb = {"inline_keyboard": [[{"text": "Открыть кабинет", "url": f"{self._site_url()}/tutor"}]]}
+        kb = self._filter_https_inline_keyboard(
+            [[{"text": "Открыть кабинет", "url": f"{self._site_url()}/tutor"}]]
+        )
         return await self._safe_send(chat_id, text, reply_markup=kb)
 
     async def notify_booking_expired(
@@ -533,7 +579,9 @@ class TelegramBotNotificationsMixin:
         ]
         if int(refunded_rub or 0) > 0:
             lines.append(f"Зарезервированные <b>{self._fmt_rub(refunded_rub)}</b> (100%) возвращены на баланс.")
-        kb = {"inline_keyboard": [[{"text": "Подобрать другого репетитора", "url": f"{self._site_url()}/student#market"}]]}
+        kb = self._filter_https_inline_keyboard(
+            [[{"text": "Подобрать другого репетитора", "url": f"{self._site_url()}/student#market"}]]
+        )
         return await self._safe_send(chat_id, "\n".join(lines), reply_markup=kb)
 
     async def notify_subscription_expiry_reminder(
@@ -546,8 +594,9 @@ class TelegramBotNotificationsMixin:
         expires_at_iso: str,
         kind: str,
         chat_id: str | None = None,
+        rule: dict[str, Any] | None = None,
     ) -> bool:
-        """Отправляет в Telegram напоминание об окончании подписки «Вектор ИИ» (за 3 дня, 24 ч или в день окончания)."""
+        """Отправляет в Telegram напоминание об окончании подписки «Вектор ИИ» (учитывая правила админки)."""
         if not self.client.enabled:
             return False
         target_chat = str(chat_id or "").strip() or self.resolve_user_notif_chat_id(user_id)
@@ -559,7 +608,8 @@ class TelegramBotNotificationsMixin:
             clean_plan = "start"
         raw_plan_name = str(plan_name or clean_plan).strip() or clean_plan
         p_name = self._esc(raw_plan_name)
-        price_txt = self._esc(self._fmt_rub(price_rub))
+        price_raw = self._fmt_rub(price_rub)
+        price_txt = self._esc(price_raw)
 
         exp_label = str(expires_at_iso or "").strip()
         if exp_label:
@@ -573,7 +623,40 @@ class TelegramBotNotificationsMixin:
             except ValueError:
                 pass
 
+        renew_url = f"{self._site_url()}/teacher-agent?sub_renew={clean_plan}"
         eff_kind = str(kind or "expired").strip().lower()
+
+        if isinstance(rule, dict):
+            from .teacher_agent.store_notifications import render_notification_template
+
+            vars_map = {
+                "plan": raw_plan_name,
+                "price": price_raw,
+                "expiresAt": exp_label,
+                "renewUrl": renew_url,
+                "site": self._site_url(),
+            }
+            rendered_title = render_notification_template(rule.get("titleTemplate") or "", vars_map).strip()
+            rendered_body = render_notification_template(rule.get("bodyTemplate") or "", vars_map).strip()
+            btn_text = render_notification_template(rule.get("buttonText") or "", vars_map).strip()
+            btn_url_raw = str(rule.get("buttonUrl") or "").strip()
+            btn_url = render_notification_template(btn_url_raw or renew_url, vars_map).strip()
+            if btn_url.startswith("/"):
+                btn_url = f"{self._site_url()}{btn_url}"
+
+            lines: list[str] = []
+            if rendered_title:
+                lines.append(f"<b>{self._esc(rendered_title)}</b>")
+            if rendered_body:
+                lines.append(self._esc(rendered_body))
+            reply_markup: dict[str, Any] | None = None
+            if btn_text and btn_url:
+                if btn_url.startswith("https://"):
+                    reply_markup = self._filter_https_inline_keyboard([[{"text": btn_text, "url": btn_url}]])
+                else:
+                    lines.append(f"{self._esc(btn_text)}: {self._esc(btn_url)}")
+            return await self._safe_send(target_chat, "\n".join(lines), reply_markup=reply_markup)
+
         if eff_kind == "3d":
             lines = [
                 f"⏳ <b>Подписка «Вектор ИИ · {p_name}» истекает через 3 дня</b>",
@@ -593,8 +676,7 @@ class TelegramBotNotificationsMixin:
                 f"Продлите «{p_name}» ({price_txt}/мес) в 1 клик, чтобы сразу вернуть все модели и квоты.",
             ]
 
-        renew_url = f"{self._site_url()}/teacher-agent?sub_renew={clean_plan}"
-        reply_markup: dict[str, Any] | None = None
+        reply_markup = None
         if renew_url.startswith("https://"):
             reply_markup = {
                 "inline_keyboard": [[{"text": f"🔄 Продлить «{raw_plan_name}»", "url": renew_url}]]
@@ -602,3 +684,39 @@ class TelegramBotNotificationsMixin:
         else:
             lines.append(f"Продлить подписку: {self._esc(renew_url)}")
         return await self._safe_send(target_chat, "\n".join(lines), reply_markup=reply_markup)
+
+    async def send_custom_notification(
+        self,
+        chat_id: str,
+        *,
+        title: str,
+        body: str,
+        button_text: str = "",
+        button_url: str = "",
+    ) -> bool:
+        """Отправляет произвольное уведомление админа конкретному Telegram-чату."""
+        if not self.client.enabled:
+            return False
+        target_chat = str(chat_id or "").strip()
+        if not target_chat:
+            return False
+        clean_title = str(title or "").strip()
+        clean_body = str(body or "").strip()
+        lines: list[str] = []
+        if clean_title:
+            lines.append(f"<b>{self._esc(clean_title)}</b>")
+        if clean_body:
+            lines.append(self._esc(clean_body))
+        if not lines:
+            return False
+        btn_txt = str(button_text or "").strip()[:64]
+        raw_url = str(button_url or "").strip()[:500]
+        if raw_url.startswith("/"):
+            raw_url = f"{self._site_url()}{raw_url}"
+        reply_markup: dict[str, Any] | None = None
+        if btn_txt and raw_url:
+            if raw_url.startswith("https://"):
+                reply_markup = self._filter_https_inline_keyboard([[{"text": btn_txt, "url": raw_url}]])
+            else:
+                lines.append(f"{self._esc(btn_txt)}: {self._esc(raw_url)}")
+        return await self._safe_send(target_chat, "\n\n".join(lines), reply_markup=reply_markup)

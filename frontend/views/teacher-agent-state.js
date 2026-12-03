@@ -931,6 +931,7 @@
     railCollapsed: false,
     railWidth: readRailWidth(),
     mobileRailOpen: false,
+    mobileComposerExpanded: false,
     chatSearch: "",
     renamingChatId: "",
     renamingChatTitle: "",
@@ -1106,7 +1107,7 @@
     return `${dd}.${mm}.${yyyy}`;
   }
 
-  function isSubExpiringSoon(sub, nowMs) {
+  function isSubExpiringSoon(sub, nowMs, leadHours) {
     if (!sub || typeof sub !== "object") return false;
     const pid = String(sub.planId || "free").toLowerCase();
     if (!pid || pid === "free" || !sub.expiresAt) return false;
@@ -1114,16 +1115,34 @@
     if (!Number.isFinite(expMs)) return false;
     const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
     const diff = expMs - now;
-    return diff > 0 && diff <= ONE_DAY_MS;
+    const hrs = Number.isFinite(Number(leadHours)) && Number(leadHours) > 0 ? Number(leadHours) : 24;
+    const windowMs = hrs * 3600 * 1000;
+    return diff > 0 && diff <= windowMs;
   }
 
-  function checkSubscriptionExpiryNotice(sub, nowMs) {
-    if (!isSubExpiringSoon(sub, nowMs)) return false;
+  function applyNoticePlaceholders(tpl, vars) {
+    let out = String(tpl || "");
+    const map = vars && typeof vars === "object" ? vars : {};
+    Object.keys(map).forEach((k) => {
+      out = out.split("{" + k + "}").join(String(map[k] != null ? map[k] : ""));
+    });
+    return out;
+  }
+
+  function checkSubscriptionExpiryNotice(sub, nowMs, noticeCfg) {
+    const cfg = (noticeCfg && typeof noticeCfg === "object")
+      ? noticeCfg
+      : (state.data && state.data.config && state.data.config.expiryNotice && typeof state.data.config.expiryNotice === "object"
+          ? state.data.config.expiryNotice
+          : null);
+    if (cfg && cfg.enabled === false) return false;
+    const leadHours = cfg && Number.isFinite(Number(cfg.leadHours)) ? Number(cfg.leadHours) : 24;
+    if (!isSubExpiringSoon(sub, nowMs, leadHours)) return false;
     const dateStr = formatSubExpiresDate(sub.expiresAt);
     if (!dateStr) return false;
     const owner = String(sub.ownerId || "default");
     const pid = String(sub.planId || "start");
-    const sig = `${owner}:${pid}:${dateStr}`;
+    const sig = `${owner}:${pid}:${dateStr}:${leadHours}`;
     try {
       if (typeof localStorage !== "undefined" && localStorage.getItem(SUB_EXP_NOTICE_LS) === sig) {
         return false;
@@ -1131,8 +1150,14 @@
       if (typeof localStorage !== "undefined") localStorage.setItem(SUB_EXP_NOTICE_LS, sig);
     } catch (e) { /* игнор */ }
     const planName = String(sub.planName || pid);
-    const title = "Пора продлить подписку";
-    const msg = `Тариф «${planName}» действует до ${dateStr} (остался 1 день). Продлите подписку, чтобы сохранить доступ к моделям.`;
+    const priceLabel = sub.priceFormatted || (Number(sub.priceRub || 0) > 0 ? `${Number(sub.priceRub).toLocaleString("ru-RU")} ₽` : "");
+    const tplVars = { plan: planName, price: priceLabel, expiresAt: dateStr };
+    const titleTpl = cfg && String(cfg.titleTemplate || "").trim() ? cfg.titleTemplate : "Пора продлить подписку";
+    const bodyTpl = cfg && String(cfg.bodyTemplate || "").trim()
+      ? cfg.bodyTemplate
+      : "Тариф «{plan}» действует до {expiresAt} (остался 1 день). Продлите подписку, чтобы сохранить доступ к моделям.";
+    const title = applyNoticePlaceholders(titleTpl, tplVars);
+    const msg = applyNoticePlaceholders(bodyTpl, tplVars);
     if (typeof _ctx.notifySide === "function") {
       _ctx.notifySide(title, msg, { inbox: true });
     } else if (typeof _ctx.pushNotification === "function") {
@@ -1313,6 +1338,11 @@
     state.ctxProjMenuOpen = false;
     state.ctxFilesMenuOpen = false;
     state.ctxProjSearch = "";
+    if (target !== "work") {
+      state.autoModalOpen = false;
+      state.resModalOpen = false;
+      if (typeof TA.syncAutoPolling === "function") TA.syncAutoPolling();
+    }
   }
 
   function resetClientState(nextUid) {
@@ -1396,6 +1426,7 @@
     state.railCollapsed = false;
     state.railWidth = readRailWidth();
     state.mobileRailOpen = false;
+    state.mobileComposerExpanded = false;
     state.chatSearch = "";
     state.renamingChatId = "";
     state.renamingChatTitle = "";

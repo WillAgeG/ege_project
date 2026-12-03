@@ -410,7 +410,7 @@
       return { ids, ephemeral };
     }
     if (!state.busy) return { ids, ephemeral };
-    if (state.streamMsg) {
+    if (state.streamMsg && !state.streamMsg._turnOwned) {
       if (state.streamMsg.mode !== mode) return { ids, ephemeral };
       const sSid = String(state.streamMsg.sessionId || "new");
       if (sSid && sSid !== "new") ids.add(sSid);
@@ -442,7 +442,7 @@
     return "";
   }
 
-  function renderChatsRailHTML(sessionsList, activeSessId, modeSegHTML) {
+  function renderChatsRailHTML(sessionsList, activeSessId, modeSegHTML, opts) {
     const query = String(state.chatSearch || "").trim().toLowerCase();
     const sorted = sortPinnedFirst(sessionsList);
     const filtered = query
@@ -495,23 +495,28 @@
          ${(regularItems.length || ephemeralThinkingHTML) ? `${pinnedItems.length ? `<div class="ta-rail-section-label">Диалоги</div>` : ""}<div class="ta-rail-list">${ephemeralThinkingHTML}${regularItems.map(renderChatRow).join("")}</div>` : ""}`
       : `<div class="small muted" style="padding:8px 6px">${query ? "Чаты по запросу не найдены" : "Сохранённых чатов пока нет — напишите первое сообщение"}</div>`;
 
-    return `<div class="ta-rail-head ta-rail-mode-head">${modeSegHTML || ""}</div>
-      <div class="ta-rail-body">
-        <div class="ta-rail-section-head">
-          <div class="ta-rail-head-title">${railSvgs.chat}<span>Чаты</span><span class="ta-session-count">${sessionsList.length}</span></div>
-          <div class="ta-rail-head-acts">
-            <button type="button" class="ta-rail-icon-btn ta-rail-close-mobile" data-a="ta-rail-close" title="Скрыть панель" aria-label="Скрыть панель">${railSvgs.close}</button>
-          </div>
-        </div>
-        <button type="button" class="ta-rail-new-btn" id="ta-new-chat-btn" data-a="ta-new-session">
-          ${railSvgs.plus}
-          <span>Новый чат</span>
-        </button>
+    const unifiedSide = Boolean(opts && opts.unifiedSide);
+    const sectionHeadHTML = `<div class="ta-rail-section-head">
+        <div class="ta-rail-head-title">${railSvgs.chat}<span>Чаты</span><span class="ta-session-count">${sessionsList.length}</span></div>
+        ${unifiedSide ? "" : `<div class="ta-rail-head-acts">
+          <button type="button" class="ta-rail-icon-btn ta-rail-close-mobile" data-a="ta-rail-close" title="Скрыть панель" aria-label="Скрыть панель">${railSvgs.close}</button>
+        </div>`}
+      </div>`;
+    const newBtnHTML = `<button type="button" class="ta-rail-new-btn" id="ta-new-chat-btn" data-a="ta-new-session">
+        ${railSvgs.plus}
+        <span>Новый чат</span>
+      </button>`;
+    const bodyHTML = `<div class="ta-rail-body">
+        ${unifiedSide ? `${newBtnHTML}${sectionHeadHTML}` : `${sectionHeadHTML}${newBtnHTML}`}
         <div class="ta-rail-scroll">${listHTML}</div>
       </div>`;
+    return unifiedSide
+      ? bodyHTML
+      : `<div class="ta-rail-head ta-rail-mode-head">${modeSegHTML || ""}</div>
+      ${bodyHTML}`;
   }
 
-  function renderProjectsRailHTML(workSessionsList, activeSessId, modeSegHTML) {
+  function renderProjectsRailHTML(workSessionsList, activeSessId, modeSegHTML, opts) {
     const projects = sortPinnedFirst(state.data.workProjects || []);
     const courses = state.data.courses || [];
     const courseMap = {};
@@ -678,6 +683,13 @@
     const defaultProjTitle = nextDefaultProjectTitle();
     const formHTML = state.projectFormOpen
       ? `<form class="ta-proj-form" id="ta-project-form" data-f="ta-project-form">
+          <div class="ta-proj-form-head">
+            <div class="ta-proj-form-head-l">
+              <span class="ta-proj-form-badge is-${esc(pf.color || "blue")}" aria-hidden="true">${railSvgs.folder}</span>
+              <span class="ta-proj-form-title">${state.editingProjectId ? "Редактировать" : "Новый проект"}</span>
+            </div>
+            <button type="button" class="ta-proj-form-close" data-a="ta-project-form-cancel" title="Закрыть" aria-label="Закрыть">${railSvgs.close}</button>
+          </div>
           <div class="ta-proj-field">
             <label class="ta-proj-lbl" for="ta-proj-title-inp">Название (необязательно)</label>
             <input type="text" class="ta-proj-form-inp" id="ta-proj-title-inp" data-ta-input="projTitle" value="${esc(pf.title || "")}" placeholder="${esc(defaultProjTitle)}" aria-label="Название проекта (необязательно)" maxlength="80">
@@ -688,12 +700,15 @@
             <button type="button" role="tab" aria-selected="${srcMode === "computer"}" class="ta-proj-src-tab${srcMode === "computer" ? " is-active" : ""}" data-a="ta-proj-source-mode" data-mode="computer">${railSvgs.pc}<span>Компьютер</span></button>
           </div>
           ${sourceBodyHTML}
-          <div class="ta-proj-colors" role="radiogroup" aria-label="Цвет проекта">
-            ${(PROJECT_COLORS || []).map((col) => `<button type="button" class="ta-proj-swatch${(pf.color || "blue") === col.id ? " is-active" : ""}" data-a="ta-project-color-pick" data-color="${esc(col.id)}" title="${esc(col.label)}" aria-label="${esc(col.label)}"><span class="ta-proj-dot is-${esc(col.id)}"></span></button>`).join("")}
+          <div class="ta-proj-colors-row">
+            <span class="ta-proj-lbl">Цвет</span>
+            <div class="ta-proj-colors" role="radiogroup" aria-label="Цвет проекта">
+              ${(PROJECT_COLORS || []).map((col) => `<button type="button" class="ta-proj-swatch${(pf.color || "blue") === col.id ? " is-active" : ""}" data-a="ta-project-color-pick" data-color="${esc(col.id)}" title="${esc(col.label)}" aria-label="${esc(col.label)}"><span class="ta-proj-dot is-${esc(col.id)}"></span></button>`).join("")}
+            </div>
           </div>
           <div class="ta-proj-form-btns">
-            <button type="submit" class="btn sm">${state.editingProjectId ? "Сохранить" : "Создать проект"}</button>
-            <button type="button" class="btn ghost sm" data-a="ta-project-form-cancel">Отмена</button>
+            <button type="submit" class="btn sm ta-proj-submit-btn">${state.editingProjectId ? "Сохранить" : "Создать проект"}</button>
+            <button type="button" class="btn ghost sm ta-proj-cancel-btn" data-a="ta-project-form-cancel">Отмена</button>
           </div>
         </form>`
       : "";
@@ -766,7 +781,7 @@
             </div>` : ""}
           </div>`;
         }).join("")
-      : `<div class="small muted" style="padding:8px 6px">${pQuery ? "Ничего не найдено" : "Проектов пока нет — создайте первый"}</div>`;
+      : ((state.projectFormOpen && !pQuery) ? "" : `<div class="ta-proj-empty-note">${pQuery ? "Ничего не найдено" : "Проектов пока нет — создайте первый"}</div>`);
 
     const ungroupedHTML = visibleUngrouped.length
       ? `<div class="ta-proj-ungrouped" data-drop-project="">
@@ -777,9 +792,9 @@
           <div class="ta-proj-ungrouped-head">Перетащите сюда — Без проекта</div>
         </div>`;
 
+    const unifiedSide = Boolean(opts && opts.unifiedSide);
     const searchOpen = Boolean(state.projectSearchOpen || state.projectSearch);
-    return `<div class="ta-rail-head ta-rail-mode-head">${modeSegHTML || ""}</div>
-      <div class="ta-rail-body">
+    const bodyHTML = `<div class="ta-rail-body">
         <button type="button" class="ta-rail-new-btn" id="ta-new-work-btn" data-a="ta-new-session">
           ${railSvgs.plus}
           <span>Новый чат</span>
@@ -789,7 +804,7 @@
           <div class="ta-rail-head-acts">
             <button type="button" class="ta-rail-icon-btn${searchOpen ? " is-open" : ""}" id="ta-proj-search-toggle" data-a="ta-project-search-toggle" title="Поиск проектов и чатов" aria-label="Поиск проектов и чатов" aria-expanded="${searchOpen}">${railSvgs.filter}</button>
             <button type="button" class="ta-rail-icon-btn${state.projectFormOpen ? " is-open" : ""}" id="ta-proj-add-btn" data-a="ta-project-form-toggle" title="${state.projectFormOpen ? "Скрыть форму проекта" : "Новый проект"}" aria-label="${state.projectFormOpen ? "Скрыть форму проекта" : "Новый проект"}" aria-expanded="${Boolean(state.projectFormOpen)}">${railSvgs.folderPlus}</button>
-            <button type="button" class="ta-rail-icon-btn ta-rail-close-mobile" data-a="ta-rail-close" title="Скрыть панель" aria-label="Скрыть панель">${railSvgs.close}</button>
+            ${unifiedSide ? "" : `<button type="button" class="ta-rail-icon-btn ta-rail-close-mobile" data-a="ta-rail-close" title="Скрыть панель" aria-label="Скрыть панель">${railSvgs.close}</button>`}
           </div>
         </div>
         ${searchOpen ? `<div class="ta-rail-search">
@@ -803,6 +818,10 @@
           ${ungroupedHTML}
         </div>
       </div>`;
+    return unifiedSide
+      ? bodyHTML
+      : `<div class="ta-rail-head ta-rail-mode-head">${modeSegHTML || ""}</div>
+      ${bodyHTML}`;
   }
 
 
@@ -1106,7 +1125,7 @@
     };
 
     const computeRailDropPlan = (dObj, clientX, clientY) => {
-      const rail = typeof document.getElementById === "function" ? document.getElementById("ta-entity-rail") : null;
+      const rail = typeof document.getElementById === "function" ? (document.getElementById("ta-entity-rail") || document.getElementById("side-ta-slot")) : null;
       if (!rail || typeof rail.querySelectorAll !== "function") return null;
       const rRect = typeof rail.getBoundingClientRect === "function" ? rail.getBoundingClientRect() : null;
       if (rRect && (clientX < rRect.left - 36 || clientX > rRect.right + 48)) return null;
@@ -1217,7 +1236,7 @@
       if (!e || (e.pointerType !== "touch" && e.button !== 0)) return;
       const t = e.target && e.target.nodeType === 3 ? e.target.parentElement : e.target;
       if (!t || typeof t.closest !== "function") return;
-      if (!t.closest("#ta-entity-rail")) return;
+      if (!t.closest("#side-ta-slot, #ta-entity-rail")) return;
       if (t.closest(".ta-rail-act-btn, .ta-pin-dot-btn, .ta-rail-row-menu, input, textarea, select, form, #ta-rail-resizer")) return;
       if (state.renamingChatId || state.renamingWorkId) return;
 

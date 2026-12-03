@@ -73,6 +73,14 @@
     TA.ensureRailDragReorderListeners();
     if (typeof TA.ensureModelFlyoutListeners === "function") TA.ensureModelFlyoutListeners();
     const _ctx = getCtx();
+    const ensureTeacherAgentView = () => {
+      const ctx = typeof getCtx === "function" ? getCtx() : _ctx;
+      if (ctx && ctx.ui && ctx.ui.view !== "teacher-agent" && typeof ctx.go === "function") {
+        ctx.go("teacher-agent");
+        return ctx.ui.view === "teacher-agent";
+      }
+      return true;
+    };
     const isAiMode = () => Boolean(TA.isAiWorkspaceMode && TA.isAiWorkspaceMode());
     ACTIONS["ta-main-mode"] = (el) => {
       _selectSessionSeq += 1;
@@ -140,6 +148,7 @@
       renderApp();
     };
     ACTIONS["ta-new-project-chat"] = (el) => {
+      if (!ensureTeacherAgentView()) return;
       const pid = el && el.dataset ? (el.dataset.id || "") : "";
       state.activeProjectId = pid;
       if (pid) {
@@ -588,6 +597,7 @@
       renderApp();
     };
     ACTIONS["ta-select-project"] = async (el) => {
+      if (!ensureTeacherAgentView()) return;
       const pid = el && el.dataset ? (el.dataset.id || "") : "";
       state.activeProjectId = pid;
       state.projectFormOpen = false;
@@ -639,6 +649,7 @@
       } catch (e) { notify(e.message); }
     };
     ACTIONS["ta-new-session"] = () => {
+      if (!ensureTeacherAgentView()) return;
       _selectSessionSeq += 1;
       const isWork = activeSessionMode() === "work";
       if (isWork) {
@@ -665,6 +676,7 @@
     ACTIONS["ta-select-session"] = async (el) => {
       const sid = el && el.dataset ? el.dataset.id : "";
       if (!sid) return;
+      if (!ensureTeacherAgentView()) return;
       const reqSeq = ++_selectSessionSeq;
       if (typeof TA.clearSessionUnread === "function") TA.clearSessionUnread(sid);
       const isWork = activeSessionMode() === "work";

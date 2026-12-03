@@ -21,6 +21,7 @@ from .store_artifacts import _StoreArtifactsMixin
 from .store_automations import _StoreAutomationsMixin
 from .store_courses import _StoreCoursesMixin
 from .store_homework_usage import _StoreHomeworkUsageMixin
+from .store_notifications import _StoreNotificationsMixin
 from .store_publishing import _StorePublishingMixin
 from .store_sessions import _StoreSessionsMixin
 
@@ -44,6 +45,7 @@ class TeacherAgentStore(
     _StoreArtifactsMixin,
     _StoreSessionsMixin,
     _StoreHomeworkUsageMixin,
+    _StoreNotificationsMixin,
     _StoreAutomationsMixin,
 ):
     """PostgreSQL-хранилище курсов, расписания, материалов, черновиков, публикаций, чатов и трасс."""
@@ -523,6 +525,36 @@ class TeacherAgentStore(
             )
             """,
             """
+            CREATE TABLE IF NOT EXISTS ta_notification_rules (
+                rule_id TEXT PRIMARY KEY,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                lead_hours DOUBLE PRECISION NOT NULL DEFAULT 24.0,
+                title_template TEXT NOT NULL DEFAULT '',
+                body_template TEXT NOT NULL DEFAULT '',
+                button_text TEXT NOT NULL DEFAULT '',
+                button_url TEXT NOT NULL DEFAULT '',
+                updated_by TEXT NOT NULL DEFAULT 'admin',
+                updated_at TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS ta_notification_campaigns (
+                id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL DEFAULT 'manual',
+                channel TEXT NOT NULL DEFAULT 'telegram',
+                audience TEXT NOT NULL DEFAULT 'self',
+                title TEXT NOT NULL DEFAULT '',
+                body TEXT NOT NULL DEFAULT '',
+                button_text TEXT NOT NULL DEFAULT '',
+                button_url TEXT NOT NULL DEFAULT '',
+                recipients_total INTEGER NOT NULL DEFAULT 0,
+                sent_count INTEGER NOT NULL DEFAULT 0,
+                failed_count INTEGER NOT NULL DEFAULT 0,
+                created_by TEXT NOT NULL DEFAULT 'admin',
+                created_at TEXT NOT NULL
+            )
+            """,
+            """
             CREATE TABLE IF NOT EXISTS ta_ai_key_vault (
                 id TEXT PRIMARY KEY,
                 pool TEXT NOT NULL DEFAULT 'paid' CHECK (pool IN ('free', 'paid', 'decision')),
@@ -572,8 +604,36 @@ class TeacherAgentStore(
                 limit_7d_tokens BIGINT NOT NULL DEFAULT 0,
                 limit_5h_rub DOUBLE PRECISION NOT NULL DEFAULT 0.0,
                 limit_7d_rub DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+                base_weekly_norm_rub DOUBLE PRECISION,
+                weekly_usage_pct DOUBLE PRECISION,
+                window_5h_pct DOUBLE PRECISION,
+                use_percent_mode INTEGER NOT NULL DEFAULT 0,
                 cache_read_weight DOUBLE PRECISION NOT NULL DEFAULT 0.10,
                 updated_by TEXT NOT NULL DEFAULT 'admin',
+                updated_at TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS ta_pricing_settings (
+                id TEXT PRIMARY KEY,
+                discount_pct DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+                usd_rub_rate DOUBLE PRECISION,
+                rate_mode TEXT NOT NULL DEFAULT 'cbr',
+                cbr_usd_rub_rate DOUBLE PRECISION,
+                cbr_rate_date TEXT NOT NULL DEFAULT '',
+                cbr_fetched_at TEXT NOT NULL DEFAULT '',
+                updated_by TEXT NOT NULL DEFAULT 'admin',
+                updated_at TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS ta_user_quota_overrides (
+                owner_id TEXT PRIMARY KEY,
+                has_5h_limit INTEGER,
+                limit_5h_rub DOUBLE PRECISION,
+                limit_7d_rub DOUBLE PRECISION,
+                quota_reset_at TEXT NOT NULL DEFAULT '',
+                updated_by TEXT NOT NULL DEFAULT '',
                 updated_at TEXT NOT NULL
             )
             """,
@@ -583,6 +643,10 @@ class TeacherAgentStore(
                 input_rub DOUBLE PRECISION NOT NULL DEFAULT 0.0,
                 cache_read_rub DOUBLE PRECISION NOT NULL DEFAULT 0.0,
                 output_rub DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+                input_usd DOUBLE PRECISION,
+                cache_read_usd DOUBLE PRECISION,
+                output_usd DOUBLE PRECISION,
+                price_currency TEXT NOT NULL DEFAULT 'rub',
                 updated_by TEXT NOT NULL DEFAULT 'admin',
                 updated_at TEXT NOT NULL
             )
@@ -688,6 +752,7 @@ class TeacherAgentStore(
             "CREATE INDEX IF NOT EXISTS idx_ta_sub_orders_status_created ON ta_subscription_orders(status, created_at ASC)",
             "CREATE INDEX IF NOT EXISTS idx_ta_subscriptions_plan_expires ON ta_subscriptions(plan_id, expires_at)",
             "CREATE INDEX IF NOT EXISTS idx_ta_phone_subs_status ON ta_phone_subscriptions(status, updated_at)",
+            "CREATE INDEX IF NOT EXISTS idx_ta_notification_campaigns_created ON ta_notification_campaigns(created_at DESC)",
         )
         with self.transaction() as conn:
             conn.execute("SELECT pg_advisory_xact_lock(%s)", (self._schema_lock_key,))
@@ -728,6 +793,28 @@ class TeacherAgentStore(
             self._ensure_column("ta_usage_logs", "status", "TEXT NOT NULL DEFAULT 'ok'", conn=conn)
             self._ensure_column("ta_usage_logs", "error_code", "TEXT NOT NULL DEFAULT ''", conn=conn)
             self._ensure_column("ta_usage_logs", "ttft_ms", "INTEGER NOT NULL DEFAULT 0", conn=conn)
+            self._ensure_column("ta_plan_limits", "base_weekly_norm_rub", "DOUBLE PRECISION", conn=conn)
+            self._ensure_column("ta_plan_limits", "weekly_usage_pct", "DOUBLE PRECISION", conn=conn)
+            self._ensure_column("ta_plan_limits", "window_5h_pct", "DOUBLE PRECISION", conn=conn)
+            self._ensure_column("ta_plan_limits", "use_percent_mode", "INTEGER NOT NULL DEFAULT 0", conn=conn)
+            self._ensure_column("ta_pricing_settings", "rate_mode", "TEXT NOT NULL DEFAULT 'cbr'", conn=conn)
+            self._ensure_column("ta_pricing_settings", "cbr_usd_rub_rate", "DOUBLE PRECISION", conn=conn)
+            self._ensure_column("ta_pricing_settings", "cbr_rate_date", "TEXT NOT NULL DEFAULT ''", conn=conn)
+            self._ensure_column("ta_pricing_settings", "cbr_fetched_at", "TEXT NOT NULL DEFAULT ''", conn=conn)
+            ps_rate_meta = conn.execute(
+                """
+                SELECT is_nullable
+                FROM information_schema.columns
+                WHERE table_schema = %s AND table_name = 'ta_pricing_settings' AND column_name = 'usd_rub_rate'
+                """,
+                (self.schema,),
+            ).fetchone()
+            if ps_rate_meta and str(ps_rate_meta.get("is_nullable") or "").upper() == "NO":
+                conn.execute("ALTER TABLE ta_pricing_settings ALTER COLUMN usd_rub_rate DROP NOT NULL")
+            self._ensure_column("ta_model_prices", "input_usd", "DOUBLE PRECISION", conn=conn)
+            self._ensure_column("ta_model_prices", "cache_read_usd", "DOUBLE PRECISION", conn=conn)
+            self._ensure_column("ta_model_prices", "output_usd", "DOUBLE PRECISION", conn=conn)
+            self._ensure_column("ta_model_prices", "price_currency", "TEXT NOT NULL DEFAULT 'rub'", conn=conn)
             for col_tbl, col_name in (
                 ("ta_phone_subscriptions", "claimed_by_user_id"),
                 ("ta_remote_connections", "expires_at"),
@@ -959,6 +1046,7 @@ class TeacherAgentStore(
                 conn.execute("DELETE FROM ta_remote_connections WHERE owner_id = %s", (clean_owner,))
                 conn.execute("DELETE FROM ta_usage_logs WHERE owner_id = %s", (clean_owner,))
                 conn.execute("DELETE FROM ta_subscriptions WHERE owner_id = %s", (clean_owner,))
+                conn.execute("DELETE FROM ta_user_quota_overrides WHERE owner_id = %s", (clean_owner,))
                 conn.execute("DELETE FROM ta_subscription_orders WHERE owner_id = %s", (clean_owner,))
                 conn.execute("DELETE FROM ta_subscription_reminders_sent WHERE owner_id = %s", (clean_owner,))
                 if user_id is not None and int(user_id) > 0:

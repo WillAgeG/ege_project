@@ -8,6 +8,7 @@ import contextlib
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import logging
+import math
 import re
 from typing import Any
 
@@ -22,6 +23,7 @@ from .pally import PallyClient
 from .payouts import YooKassaPayoutsClient
 from .realtime import RealtimeBroker
 from .tbank import TBankClient
+from .teacher_agent.cbr_rates import fetch_cbr_usd_rate, is_pytest_running, should_auto_refresh_cbr
 from .telegram_bot import TelegramBotService
 from .yookassa import YooKassaClient
 
@@ -461,6 +463,30 @@ class BackgroundScheduler:
 
     async def _run_once_body(self, now_utc: datetime, started_iso: str) -> dict[str, Any]:
         if True:
+            if hasattr(self.db, "reenable_expired_telegram_mutes"):
+                try:
+                    self.db.reenable_expired_telegram_mutes(now=now_utc)
+                except Exception as exc:
+                    logger.warning("Scheduler telegram mute auto-reenable failed: %s", exc)
+            ta_store_ref = getattr(self, "ta_store", None)
+            if (
+                ta_store_ref is not None
+                and hasattr(ta_store_ref, "get_pricing_settings")
+                and hasattr(ta_store_ref, "save_cbr_usd_rate")
+                and not is_pytest_running()
+            ):
+                try:
+                    cur_ps = ta_store_ref.get_pricing_settings()
+                    if should_auto_refresh_cbr(cur_ps.get("cbrFetchedAt"), now_utc=now_utc):
+                        cbr_res = await fetch_cbr_usd_rate(respect_error_cooldown=True)
+                        if isinstance(cbr_res, dict) and cbr_res.get("rate") is not None:
+                            ta_store_ref.save_cbr_usd_rate(
+                                rate=float(cbr_res["rate"]),
+                                rate_date=str(cbr_res.get("date") or ""),
+                                fetched_at=str(cbr_res.get("fetchedAt") or ""),
+                            )
+                except Exception as exc:
+                    logger.warning("Scheduler CBR USD rate refresh failed: %s", exc)
             captured_ids: list[str] = []
             captured_rub = 0
             expired_ids: list[str] = []
@@ -787,17 +813,40 @@ class BackgroundScheduler:
                 and getattr(self.telegram, "enabled", False)
                 and hasattr(self.telegram, "notify_subscription_expiry_reminder")
             ):
-                try:
-                    expiring_subs = eff_ta_store.list_expiring_subscriptions(
-                        now_utc=now_utc,
-                        lookahead_hours=72,
-                        lookback_hours=24,
-                        limit=500,
-                    )
-                except Exception as exc:
+                from .teacher_agent.store_notifications import DEFAULT_NOTIFICATION_RULES_MAP
+
+                rules_by_id: dict[str, dict[str, Any]] = {
+                    k: dict(v) for k, v in DEFAULT_NOTIFICATION_RULES_MAP.items()
+                }
+                if hasattr(eff_ta_store, "list_notification_rules"):
+                    try:
+                        for item in eff_ta_store.list_notification_rules():
+                            rid = str((item or {}).get("id") or "")
+                            if rid:
+                                rules_by_id[rid] = item
+                    except Exception as exc:
+                        logger.warning("Loading notification rules failed, using defaults: %s", exc)
+
+                r24 = rules_by_id.get("sub_expiry_24h_tg") or DEFAULT_NOTIFICATION_RULES_MAP["sub_expiry_24h_tg"]
+                r3d = rules_by_id.get("sub_expiry_3d_tg") or DEFAULT_NOTIFICATION_RULES_MAP["sub_expiry_3d_tg"]
+                rexp = rules_by_id.get("sub_expired_tg") or DEFAULT_NOTIFICATION_RULES_MAP["sub_expired_tg"]
+                lead_24h = max(1.0, float(r24.get("leadHours") or 24.0))
+                lead_3d = max(lead_24h + 1.0, float(r3d.get("leadHours") or 72.0))
+
+                if bool(r24.get("enabled", True)) or bool(r3d.get("enabled", True)) or bool(rexp.get("enabled", True)):
+                    try:
+                        expiring_subs = eff_ta_store.list_expiring_subscriptions(
+                            now_utc=now_utc,
+                            lookahead_hours=max(72, int(math.ceil(lead_3d))),
+                            lookback_hours=24,
+                            limit=500,
+                        )
+                    except Exception as exc:
+                        expiring_subs = []
+                        logger.warning("Listing expiring subscriptions failed: %s", exc)
+                        errors.append({"bookingId": "_sub_reminders", "error": str(exc)})
+                else:
                     expiring_subs = []
-                    logger.warning("Listing expiring subscriptions failed: %s", exc)
-                    errors.append({"bookingId": "_sub_reminders", "error": str(exc)})
 
                 for sub in expiring_subs:
                     owner_id = str(sub.get("ownerId") or "").strip()
@@ -809,13 +858,21 @@ class BackgroundScheduler:
                     if exp_dt is None:
                         continue
                     delta_hours = (exp_dt - now_utc).total_seconds() / 3600.0
-                    if 24.0 < delta_hours <= 72.0:
-                        rem_kind = "3d"
-                    elif 0.0 < delta_hours <= 24.0:
-                        rem_kind = "24h"
+                    matched_rule: dict[str, Any] | None = None
+                    rem_kind = ""
+                    if 0.0 < delta_hours <= lead_24h:
+                        if bool(r24.get("enabled", True)):
+                            rem_kind = "24h"
+                            matched_rule = r24
+                    elif lead_24h < delta_hours <= lead_3d:
+                        if bool(r3d.get("enabled", True)):
+                            rem_kind = "3d"
+                            matched_rule = r3d
                     elif -24.0 <= delta_hours <= 0.0:
-                        rem_kind = "expired"
-                    else:
+                        if bool(rexp.get("enabled", True)):
+                            rem_kind = "expired"
+                            matched_rule = rexp
+                    if not rem_kind or matched_rule is None:
                         continue
 
                     if eff_ta_store.has_subscription_reminder_sent(
@@ -845,6 +902,7 @@ class BackgroundScheduler:
                             expires_at_iso=exp_raw,
                             kind=rem_kind,
                             chat_id=chat_id,
+                            rule=matched_rule,
                         )
                         if sent:
                             eff_ta_store.mark_subscription_reminder_sent(

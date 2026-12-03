@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timedelta, timezone
 import hmac
 import json
 import os
@@ -26,7 +27,13 @@ from ..observability import MetricsRegistry
 from ..otp_delivery import OtpDeliveryService
 from ..pally import PallyClient
 from ..payouts import YooKassaPayoutsClient
+from ..scheduler import parse_iso_utc
 from ..tbank import TBankClient
+from ..teacher_agent.cbr_rates import (
+    fetch_cbr_usd_rate,
+    is_pytest_running,
+    should_auto_refresh_cbr,
+)
 from ..teacher_agent.dsh_events import get_usd_rub_rate
 from ..teacher_agent.model_catalog import (
     PROVIDER_META,
@@ -37,9 +44,12 @@ from ..teacher_agent.model_catalog import (
 from ..teacher_agent.subscriptions import (
     PAID_PLAN_ORDER,
     SUBSCRIPTION_PLANS,
+    build_quota_summary,
+    compute_proportional_quota_grant,
     get_plan,
     list_model_prices_config,
     list_plan_limits_config,
+    normalize_pricing_settings,
 )
 from ..yookassa import YooKassaClient
 from .auth_docs import (
@@ -108,6 +118,16 @@ class AdminUserBalancePayload(BaseModel):
     reason: str = Field(default="", max_length=240)
 
 
+class AdminUserAiQuotaPayload(BaseModel):
+    has5hLimit: bool | None = None
+    limit5hRub: float | None = Field(default=None, ge=0.0, le=1_000_000.0)
+    limit7dRub: float | None = Field(default=None, ge=0.0, le=10_000_000.0)
+    addBudgetRub: float | None = Field(default=None, ge=0.0, le=10_000_000.0)
+    addBudgetWindow: str = Field(default="7d", max_length=12)
+    resetUsageNow: bool = False
+    clearOverride: bool = False
+
+
 class AdminModerateUserPayload(BaseModel):
     verified: bool | None = None
     bumped: bool | None = None
@@ -172,6 +192,9 @@ class AdminPlanLimitPayload(BaseModel):
     limit7dTokens: int | None = Field(default=None, ge=0, le=50_000_000_000)
     limit5hRub: float | None = Field(default=None, ge=0.0, le=1_000_000.0)
     limit7dRub: float | None = Field(default=None, ge=0.0, le=10_000_000.0)
+    baseWeeklyNormRub: float | None = Field(default=None, ge=0.0, le=1_000_000.0)
+    weeklyUsagePct: float | None = Field(default=None, ge=0.0, le=500.0)
+    window5hPct: float | None = Field(default=None, ge=0.0, le=100.0)
     cacheReadWeight: float | None = Field(default=None, ge=0.0, le=1.0)
 
 
@@ -179,10 +202,23 @@ class AdminPlanLimitResetPayload(BaseModel):
     planId: str | None = Field(default=None, max_length=24)
 
 
+class AdminPricingSettingsPayload(BaseModel):
+    discountPct: float | None = Field(default=None, ge=0.0, le=95.0)
+    usdRubRate: float | None = Field(default=None, ge=10.0, le=500.0)
+    rateMode: str | None = Field(default=None, max_length=16)
+
+
+class AdminPricingCbrRefreshPayload(BaseModel):
+    switchToCbr: bool = Field(default=True)
+
+
 class AdminModelPricePayload(BaseModel):
-    inputRub: float = Field(..., ge=0.0, le=100_000.0)
-    cacheReadRub: float = Field(..., ge=0.0, le=100_000.0)
-    outputRub: float = Field(..., ge=0.0, le=500_000.0)
+    inputUsd: float | None = Field(default=None, ge=0.0, le=5_000.0)
+    cacheReadUsd: float | None = Field(default=None, ge=0.0, le=5_000.0)
+    outputUsd: float | None = Field(default=None, ge=0.0, le=20_000.0)
+    inputRub: float | None = Field(default=None, ge=0.0, le=100_000.0)
+    cacheReadRub: float | None = Field(default=None, ge=0.0, le=100_000.0)
+    outputRub: float | None = Field(default=None, ge=0.0, le=500_000.0)
 
 
 class AdminModelPriceResetPayload(BaseModel):
@@ -222,6 +258,30 @@ class AdminAiModelTogglePayload(BaseModel):
 
 class AdminAiModelSyncPayload(BaseModel):
     disableMissing: bool = Field(default=False)
+
+
+class AdminNotificationRulePayload(BaseModel):
+    enabled: bool = Field(default=True)
+    leadHours: float = Field(default=24.0, ge=0.0, le=336.0)
+    titleTemplate: str = Field(default="", max_length=200)
+    bodyTemplate: str = Field(default="", max_length=2000)
+    buttonText: str = Field(default="", max_length=64)
+    buttonUrl: str = Field(default="", max_length=500)
+
+
+class AdminNotificationRuleResetPayload(BaseModel):
+    ruleId: str | None = Field(default="all", max_length=64)
+
+
+class AdminNotificationSendPayload(BaseModel):
+    channel: str = Field(default="telegram", max_length=16)
+    audience: str = Field(default="self", max_length=48)
+    targetUser: str = Field(default="", max_length=64)
+    title: str = Field(default="", max_length=200)
+    body: str = Field(..., min_length=1, max_length=2000)
+    buttonText: str = Field(default="", max_length=64)
+    buttonUrl: str = Field(default="", max_length=500)
+    respectMute: bool = Field(default=True)
 
 
 def _architecture_layers() -> list[dict[str, Any]]:
@@ -639,7 +699,11 @@ def create_admin_router(settings: Settings) -> APIRouter:
                 detail={"code": "invalid_phone", "message": "Введите корректный номер телефона."},
             )
         db = request.app.state.db
-        linked_chat = db.find_telegram_chat_by_phone(digits) if hasattr(db, "find_telegram_chat_by_phone") else None
+        linked_chat = (
+            db.find_telegram_chat_by_phone(digits, include_muted=True)
+            if hasattr(db, "find_telegram_chat_by_phone")
+            else None
+        )
         allowed, _ = _is_admin_identity_allowed(
             db,
             settings,
@@ -742,7 +806,11 @@ def create_admin_router(settings: Settings) -> APIRouter:
             )
         _get_otp_store(request).verify(f"admin:{digits}", payload.code)
         db = request.app.state.db
-        chat_id = db.find_telegram_chat_by_phone(digits) if hasattr(db, "find_telegram_chat_by_phone") else None
+        chat_id = (
+            db.find_telegram_chat_by_phone(digits, include_muted=True)
+            if hasattr(db, "find_telegram_chat_by_phone")
+            else None
+        )
         return _finalize_admin_login(
             db,
             settings,
@@ -1036,10 +1104,10 @@ def create_admin_router(settings: Settings) -> APIRouter:
             elif hasattr(ta_store, "get_subscription"):
                 subs_map = {oid: ta_store.get_subscription(oid) for oid in owner_ids}
         free_plan = get_plan("free")
-        out: list[dict[str, Any]] = []
+        resolved_subs: dict[str, dict[str, Any]] = {}
         for u in users:
             oid = f"user-{int(u['id'])}"
-            sub = subs_map.get(oid) or {
+            resolved_subs[oid] = subs_map.get(oid) or {
                 "ownerId": oid,
                 "planId": free_plan["id"],
                 "planName": free_plan["name"],
@@ -1051,7 +1119,34 @@ def create_admin_router(settings: Settings) -> APIRouter:
                 "expiresAt": None,
                 "isPaid": False,
             }
-            out.append({**u, "subscription": sub})
+        quota_map: dict[str, dict[str, Any]] = {}
+        if ta_store is not None and owner_ids and hasattr(ta_store, "get_owners_quota_summaries"):
+            try:
+                quota_map = ta_store.get_owners_quota_summaries(owner_ids, subs_map=resolved_subs)
+            except Exception:
+                quota_map = {}
+        plan_overrides = (
+            ta_store.get_plan_limits_overrides()
+            if (ta_store is not None and hasattr(ta_store, "get_plan_limits_overrides"))
+            else None
+        )
+        pricing_settings = (
+            ta_store.get_pricing_settings()
+            if (ta_store is not None and hasattr(ta_store, "get_pricing_settings"))
+            else None
+        )
+        out: list[dict[str, Any]] = []
+        for u in users:
+            oid = f"user-{int(u['id'])}"
+            sub = resolved_subs[oid]
+            ai_q = quota_map.get(oid) or build_quota_summary(
+                sub["planId"],
+                None,
+                None,
+                overrides=plan_overrides,
+                pricing_settings=pricing_settings,
+            )
+            out.append({**u, "subscription": sub, "aiQuota": ai_q})
         return out
 
     @router.get("/api/admin/users")
@@ -1140,6 +1235,70 @@ def create_admin_router(settings: Settings) -> APIRouter:
         users = [u for u in db.admin_list_users(limit=500) if int(u["id"]) == uid]
         enriched = _enrich_users_with_subscriptions(request, users)
         return {"ok": True, "subscription": sub, "user": enriched[0] if enriched else None}
+
+    @router.post("/api/admin/users/{user_id}/ai-quota")
+    async def admin_set_user_ai_quota(
+        user_id: int,
+        payload: AdminUserAiQuotaPayload,
+        request: Request,
+    ) -> dict[str, Any]:
+        auth_mode = _require_admin(request, settings)
+        db = request.app.state.db
+        uid = int(user_id)
+        if hasattr(db, "get_user_by_id") and db.get_user_by_id(uid) is None:
+            raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Пользователь не найден."})
+        ta_store = getattr(request.app.state, "teacher_agent_store", None)
+        if ta_store is None or not hasattr(ta_store, "upsert_user_quota_override"):
+            raise HTTPException(
+                status_code=503,
+                detail={"code": "store_unavailable", "message": "Хранилище лимитов не инициализировано."},
+            )
+        owner_id = f"user-{uid}"
+        actor = _plan_limits_actor(request, auth_mode)
+        granted_info: dict[str, Any] | None = None
+        try:
+            if payload.addBudgetRub is not None:
+                cur_q = ta_store.get_owner_quota_summary(owner_id)
+                grant = compute_proportional_quota_grant(
+                    cur_q,
+                    add_budget_rub=float(payload.addBudgetRub),
+                    window=payload.addBudgetWindow,
+                )
+                ta_store.upsert_user_quota_override(
+                    owner_id,
+                    has_5h_limit=bool(grant["has5hLimit"]),
+                    limit_5h_rub=float(grant["limit5hRub"]),
+                    limit_7d_rub=float(grant["limit7dRub"]),
+                    reset_usage_now=bool(payload.resetUsageNow),
+                    clear_limits=False,
+                    updated_by=actor,
+                )
+                granted_info = {
+                    "delta5hRub": float(grant["delta5hRub"]),
+                    "delta7dRub": float(grant["delta7dRub"]),
+                }
+            elif payload.clearOverride and not payload.resetUsageNow:
+                ta_store.delete_user_quota_override(owner_id)
+            else:
+                ta_store.upsert_user_quota_override(
+                    owner_id,
+                    has_5h_limit=payload.has5hLimit,
+                    limit_5h_rub=payload.limit5hRub,
+                    limit_7d_rub=payload.limit7dRub,
+                    reset_usage_now=bool(payload.resetUsageNow),
+                    clear_limits=bool(payload.clearOverride),
+                    updated_by=actor,
+                )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail={"code": "invalid_quota", "message": str(exc)}) from exc
+
+        ai_quota = ta_store.get_owner_quota_summary(owner_id)
+        users = [u for u in db.admin_list_users(limit=1000) if int(u["id"]) == uid]
+        enriched = _enrich_users_with_subscriptions(request, users)
+        out: dict[str, Any] = {"ok": True, "aiQuota": ai_quota, "user": enriched[0] if enriched else None}
+        if granted_info is not None:
+            out["granted"] = granted_info
+        return out
 
     @router.get("/api/admin/phone-subscriptions")
     async def admin_list_phone_subscriptions(request: Request) -> dict[str, Any]:
@@ -1851,6 +2010,7 @@ def create_admin_router(settings: Settings) -> APIRouter:
         _require_admin(request, settings)
         ta_cfg, monitor, decision_pool_status = _collect_gateway_live_state(request)
         ta_store = getattr(request.app.state, "teacher_agent_store", None)
+        await _ensure_fresh_cbr_rate(request, ta_store, force=False)
         http = getattr(request.app.state, "http", None)
         channels_summary = (
             await monitor.fetch_summary(client=http)
@@ -1860,6 +2020,14 @@ def create_admin_router(settings: Settings) -> APIRouter:
         kv = _get_key_vault(request)
         vault_keys = kv.list_keys() if kv is not None else []
         vault_pool_summary = kv.pool_summary() if kv is not None else None
+        live_cat = resolve_live_model_catalog(
+            ta_cfg,
+            ta_store,
+            key_vault=kv,
+            new_api_channels=channels_summary,
+            include_disabled=True,
+        )
+        active_cat_entries = [m for m in live_cat.all_entries if isinstance(m, dict) and m.get("enabled", True)]
         payload = await build_ai_analytics_payload(
             ta_store=ta_store,
             db=request.app.state.db,
@@ -1869,21 +2037,20 @@ def create_admin_router(settings: Settings) -> APIRouter:
             decision_pool_status=decision_pool_status,
             vault_keys=vault_keys,
             vault_pool_summary=vault_pool_summary,
+            active_catalog_entries=active_cat_entries,
             window=window,
             model_filter=model,
             http_client=http,
         )
-        live_cat = resolve_live_model_catalog(
-            ta_cfg,
-            ta_store,
-            key_vault=kv,
-            new_api_channels=channels_summary,
-            include_disabled=True,
+        pricing_settings = (
+            ta_store.get_pricing_settings()
+            if (ta_store is not None and hasattr(ta_store, "get_pricing_settings"))
+            else normalize_pricing_settings(None)
         )
         plan_limits = (
             ta_store.list_plan_limits()
             if (ta_store is not None and hasattr(ta_store, "list_plan_limits"))
-            else list_plan_limits_config()
+            else list_plan_limits_config(pricing_settings=pricing_settings)
         )
         model_prices = (
             ta_store.list_model_prices(
@@ -1894,6 +2061,7 @@ def create_admin_router(settings: Settings) -> APIRouter:
             else list_model_prices_config(
                 extra_models=live_cat.all_entries,
                 plan_overrides=live_cat.required_plans,
+                usd_rub_rate=pricing_settings["usdRubRate"],
             )
         )
         return {
@@ -1904,7 +2072,8 @@ def create_admin_router(settings: Settings) -> APIRouter:
             "providerMeta": PROVIDER_META,
             "planLimits": plan_limits,
             "modelPrices": model_prices,
-            "usdRubRate": get_usd_rub_rate(),
+            "pricingSettings": pricing_settings,
+            "usdRubRate": pricing_settings["usdRubRate"],
         }
 
     @router.get("/api/admin/ai-keys")
@@ -2133,6 +2302,48 @@ def create_admin_router(settings: Settings) -> APIRouter:
             include_disabled=True,
         )
 
+    def _admin_pricing_settings_snapshot(ta_store: Any) -> dict[str, Any]:
+        if ta_store is not None and hasattr(ta_store, "get_pricing_settings"):
+            return ta_store.get_pricing_settings()
+        return normalize_pricing_settings(None)
+
+    async def _ensure_fresh_cbr_rate(
+        request: Request,
+        ta_store: Any,
+        *,
+        force: bool = False,
+        switch_to_cbr: bool = False,
+    ) -> tuple[dict[str, Any], bool]:
+        if ta_store is None or not hasattr(ta_store, "get_pricing_settings"):
+            return normalize_pricing_settings(None), False
+        pricing = ta_store.get_pricing_settings()
+        if not force:
+            allow_in_tests = bool(getattr(request.app.state, "allow_cbr_auto_refresh_in_tests", False))
+            if is_pytest_running() and not allow_in_tests:
+                return pricing, False
+            if not should_auto_refresh_cbr(pricing.get("cbrFetchedAt")):
+                return pricing, False
+        fetcher = getattr(request.app.state, "cbr_rate_fetcher", None) or fetch_cbr_usd_rate
+        http = getattr(request.app.state, "http", None)
+        try:
+            res = await fetcher(client=http, respect_error_cooldown=(not force))
+        except TypeError:
+            res = await fetcher(client=http)
+        except Exception:
+            res = None
+        if isinstance(res, dict) and res.get("rate") is not None and hasattr(ta_store, "save_cbr_usd_rate"):
+            try:
+                updated = ta_store.save_cbr_usd_rate(
+                    rate=float(res["rate"]),
+                    rate_date=str(res.get("date") or ""),
+                    fetched_at=str(res.get("fetchedAt") or ""),
+                    switch_to_cbr=switch_to_cbr,
+                )
+                return updated, True
+            except Exception:
+                return pricing, False
+        return pricing, False
+
     def _admin_model_prices_snapshot(request: Request, ta_store: Any) -> list[dict[str, Any]]:
         live_cat = _resolve_admin_live_catalog(request)
         if ta_store is not None and hasattr(ta_store, "list_model_prices"):
@@ -2140,9 +2351,11 @@ def create_admin_router(settings: Settings) -> APIRouter:
                 extra_models=live_cat.all_entries,
                 plan_overrides=live_cat.required_plans,
             )
+        pricing = _admin_pricing_settings_snapshot(ta_store)
         return list_model_prices_config(
             extra_models=live_cat.all_entries,
             plan_overrides=live_cat.required_plans,
+            usd_rub_rate=pricing["usdRubRate"],
         )
 
     @router.get("/api/admin/ai-models")
@@ -2445,13 +2658,20 @@ def create_admin_router(settings: Settings) -> APIRouter:
     async def admin_plan_limits_list(request: Request) -> dict[str, Any]:
         _require_admin(request, settings)
         ta_store = getattr(request.app.state, "teacher_agent_store", None)
+        pricing, _ = await _ensure_fresh_cbr_rate(request, ta_store, force=False)
         items = (
             ta_store.list_plan_limits()
             if (ta_store is not None and hasattr(ta_store, "list_plan_limits"))
-            else list_plan_limits_config()
+            else list_plan_limits_config(pricing_settings=pricing)
         )
         model_prices = _admin_model_prices_snapshot(request, ta_store)
-        return {"ok": True, "items": items, "modelPrices": model_prices, "usdRubRate": get_usd_rub_rate()}
+        return {
+            "ok": True,
+            "items": items,
+            "modelPrices": model_prices,
+            "pricingSettings": pricing,
+            "usdRubRate": pricing["usdRubRate"],
+        }
 
     @router.post("/api/admin/plan-limits/reset")
     async def admin_plan_limits_reset(
@@ -2472,7 +2692,8 @@ def create_admin_router(settings: Settings) -> APIRouter:
                 detail={"code": "invalid_plan", "message": "Допустимые тарифы: free, start, pro, ultra или all."},
             )
         items = ta_store.reset_plan_limit(None if target == "all" else target)
-        return {"ok": True, "items": items}
+        pricing = _admin_pricing_settings_snapshot(ta_store)
+        return {"ok": True, "items": items, "pricingSettings": pricing, "usdRubRate": pricing["usdRubRate"]}
 
     @router.post("/api/admin/plan-limits/{plan_id}")
     async def admin_plan_limit_update(
@@ -2493,24 +2714,127 @@ def create_admin_router(settings: Settings) -> APIRouter:
                 status_code=503,
                 detail={"code": "store_unavailable", "message": "Хранилище лимитов не инициализировано."},
             )
-        item = ta_store.upsert_plan_limit(
-            clean_plan,
-            has_5h_limit=payload.has5hLimit,
-            limit_5h_tokens=payload.limit5hTokens,
-            limit_7d_tokens=payload.limit7dTokens,
-            limit_5h_rub=payload.limit5hRub,
-            limit_7d_rub=payload.limit7dRub,
-            cache_read_weight=payload.cacheReadWeight,
-            updated_by=_plan_limits_actor(request, auth_mode),
+        try:
+            item = ta_store.upsert_plan_limit(
+                clean_plan,
+                has_5h_limit=payload.has5hLimit,
+                limit_5h_tokens=payload.limit5hTokens,
+                limit_7d_tokens=payload.limit7dTokens,
+                limit_5h_rub=payload.limit5hRub,
+                limit_7d_rub=payload.limit7dRub,
+                base_weekly_norm_rub=payload.baseWeeklyNormRub,
+                weekly_usage_pct=payload.weeklyUsagePct,
+                window_5h_pct=payload.window5hPct,
+                cache_read_weight=payload.cacheReadWeight,
+                updated_by=_plan_limits_actor(request, auth_mode),
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "invalid_plan_limit", "message": str(exc)},
+            ) from exc
+        pricing = _admin_pricing_settings_snapshot(ta_store)
+        return {"ok": True, "item": item, "items": ta_store.list_plan_limits(), "pricingSettings": pricing}
+
+    @router.post("/api/admin/pricing-settings")
+    async def admin_pricing_settings_update(
+        payload: AdminPricingSettingsPayload,
+        request: Request,
+    ) -> dict[str, Any]:
+        auth_mode = _require_admin(request, settings)
+        ta_store = getattr(request.app.state, "teacher_agent_store", None)
+        if ta_store is None or not hasattr(ta_store, "upsert_pricing_settings"):
+            raise HTTPException(
+                status_code=503,
+                detail={"code": "store_unavailable", "message": "Хранилище настроек скидки и курса не инициализировано."},
+            )
+        try:
+            pricing = ta_store.upsert_pricing_settings(
+                discount_pct=payload.discountPct,
+                usd_rub_rate=payload.usdRubRate,
+                rate_mode=payload.rateMode,
+                updated_by=_plan_limits_actor(request, auth_mode),
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "invalid_pricing_settings", "message": str(exc)},
+            ) from exc
+        plan_limits = ta_store.list_plan_limits()
+        return {
+            "ok": True,
+            "pricingSettings": pricing,
+            "usdRubRate": pricing["usdRubRate"],
+            "items": plan_limits,
+            "planLimits": plan_limits,
+            "modelPrices": _admin_model_prices_snapshot(request, ta_store),
+        }
+
+    @router.post("/api/admin/pricing-settings/refresh-cbr")
+    async def admin_pricing_settings_refresh_cbr(
+        request: Request,
+        payload: AdminPricingCbrRefreshPayload | None = None,
+    ) -> dict[str, Any]:
+        _require_admin(request, settings)
+        ta_store = getattr(request.app.state, "teacher_agent_store", None)
+        if ta_store is None or not hasattr(ta_store, "save_cbr_usd_rate"):
+            raise HTTPException(
+                status_code=503,
+                detail={"code": "store_unavailable", "message": "Хранилище настроек скидки и курса не инициализировано."},
+            )
+        switch_to_cbr = True if payload is None else bool(payload.switchToCbr)
+        pricing, refreshed = await _ensure_fresh_cbr_rate(
+            request,
+            ta_store,
+            force=True,
+            switch_to_cbr=switch_to_cbr,
         )
-        return {"ok": True, "item": item, "items": ta_store.list_plan_limits()}
+        if not refreshed:
+            raise HTTPException(
+                status_code=502,
+                detail={
+                    "code": "cbr_unavailable",
+                    "message": "Не удалось получить официальный курс ЦБ РФ. Используется сохранённое значение.",
+                },
+            )
+        plan_limits = ta_store.list_plan_limits()
+        return {
+            "ok": True,
+            "refreshed": True,
+            "pricingSettings": pricing,
+            "usdRubRate": pricing["usdRubRate"],
+            "items": plan_limits,
+            "planLimits": plan_limits,
+            "modelPrices": _admin_model_prices_snapshot(request, ta_store),
+        }
+
+    @router.post("/api/admin/pricing-settings/reset")
+    async def admin_pricing_settings_reset(request: Request) -> dict[str, Any]:
+        _require_admin(request, settings)
+        ta_store = getattr(request.app.state, "teacher_agent_store", None)
+        if ta_store is None or not hasattr(ta_store, "reset_pricing_settings"):
+            raise HTTPException(
+                status_code=503,
+                detail={"code": "store_unavailable", "message": "Хранилище настроек скидки и курса не инициализировано."},
+            )
+        pricing = ta_store.reset_pricing_settings()
+        plan_limits = ta_store.list_plan_limits()
+        return {
+            "ok": True,
+            "pricingSettings": pricing,
+            "usdRubRate": pricing["usdRubRate"],
+            "items": plan_limits,
+            "planLimits": plan_limits,
+            "modelPrices": _admin_model_prices_snapshot(request, ta_store),
+        }
 
     @router.get("/api/admin/model-prices")
     async def admin_model_prices_list(request: Request) -> dict[str, Any]:
         _require_admin(request, settings)
         ta_store = getattr(request.app.state, "teacher_agent_store", None)
+        pricing, _ = await _ensure_fresh_cbr_rate(request, ta_store, force=False)
         items = _admin_model_prices_snapshot(request, ta_store)
-        return {"ok": True, "items": items, "usdRubRate": get_usd_rub_rate()}
+        return {"ok": True, "items": items, "pricingSettings": pricing, "usdRubRate": pricing["usdRubRate"]}
 
     @router.post("/api/admin/model-prices/reset")
     async def admin_model_prices_reset(
@@ -2532,7 +2856,8 @@ def create_admin_router(settings: Settings) -> APIRouter:
                 status_code=400,
                 detail={"code": "invalid_model_id", "message": str(exc)},
             ) from exc
-        return {"ok": True, "items": _admin_model_prices_snapshot(request, ta_store)}
+        pricing = _admin_pricing_settings_snapshot(ta_store)
+        return {"ok": True, "items": _admin_model_prices_snapshot(request, ta_store), "usdRubRate": pricing["usdRubRate"]}
 
     @router.post("/api/admin/model-prices/{model_id:path}")
     async def admin_model_price_update(
@@ -2553,6 +2878,9 @@ def create_admin_router(settings: Settings) -> APIRouter:
                 input_rub=payload.inputRub,
                 cache_read_rub=payload.cacheReadRub,
                 output_rub=payload.outputRub,
+                input_usd=payload.inputUsd,
+                cache_read_usd=payload.cacheReadUsd,
+                output_usd=payload.outputUsd,
                 updated_by=_plan_limits_actor(request, auth_mode),
             )
         except ValueError as exc:
@@ -2560,6 +2888,452 @@ def create_admin_router(settings: Settings) -> APIRouter:
                 status_code=400,
                 detail={"code": "invalid_model_id", "message": str(exc)},
             ) from exc
-        return {"ok": True, "item": item, "items": _admin_model_prices_snapshot(request, ta_store)}
+        pricing = _admin_pricing_settings_snapshot(ta_store)
+        return {"ok": True, "item": item, "items": _admin_model_prices_snapshot(request, ta_store), "usdRubRate": pricing["usdRubRate"]}
+
+    def _compute_subscription_state(sub: dict[str, Any] | None, now_utc: datetime) -> tuple[bool, float | None]:
+        plan_id = str((sub or {}).get("planId") or "free").strip().lower()
+        status = str((sub or {}).get("status") or "").strip().lower()
+        exp_dt = parse_iso_utc((sub or {}).get("expiresAt"))
+        is_paid = plan_id in {"start", "pro", "ultra"} and status == "active" and (exp_dt is None or exp_dt > now_utc)
+        rem_h = ((exp_dt - now_utc).total_seconds() / 3600.0) if (is_paid and exp_dt is not None) else None
+        return is_paid, rem_h
+
+    def _resolve_admin_self_chat(request: Request) -> tuple[str, int | None]:
+        db = getattr(request.app.state, "db", None)
+        fallback_uid: int | None = None
+
+        adm_sess = current_admin_session(request, settings)
+        if adm_sess:
+            u = adm_sess.get("user")
+            uid = int(u.id) if (u is not None and getattr(u, "id", None) is not None) else None
+            if uid is not None:
+                fallback_uid = uid
+            cid = str(adm_sess.get("chatId") or "").strip()
+            if cid:
+                return cid, uid
+            pdig = str(adm_sess.get("phoneDigits") or "").strip()
+            if pdig and db is not None and hasattr(db, "find_telegram_chat_by_phone"):
+                cid = str(db.find_telegram_chat_by_phone(pdig, include_muted=True) or "").strip()
+                if cid:
+                    return cid, uid
+            if uid is not None and db is not None and hasattr(db, "get_telegram_binding_by_user"):
+                binding = db.get_telegram_binding_by_user(uid)
+                cid = str((binding or {}).get("chatId") or "").strip()
+                if cid:
+                    return cid, uid
+
+        cur = current_user(request, settings)
+        if cur is not None:
+            cuid = int(cur.id)
+            if fallback_uid is None:
+                fallback_uid = cuid
+            if db is not None and hasattr(db, "get_telegram_binding_by_user"):
+                binding = db.get_telegram_binding_by_user(cuid)
+                cid = str((binding or {}).get("chatId") or "").strip()
+                if cid:
+                    return cid, cuid
+            if getattr(cur, "phone", None) and db is not None and hasattr(db, "find_telegram_chat_by_phone"):
+                pdig = _normalize_phone_digits(cur.phone, getattr(cur, "country", "RU") or "RU")
+                if pdig:
+                    cid = str(db.find_telegram_chat_by_phone(pdig, include_muted=True) or "").strip()
+                    if cid:
+                        return cid, cuid
+
+        for phone in tuple(getattr(settings, "admin_allowed_phones", ()) or ()):
+            pdig = _normalize_phone_digits(phone, "RU")
+            if not pdig or db is None:
+                continue
+            if fallback_uid is None and hasattr(db, "find_user_by_phone"):
+                u = db.find_user_by_phone(pdig)
+                if u is not None and getattr(u, "id", None) is not None:
+                    fallback_uid = int(u.id)
+            if hasattr(db, "find_telegram_chat_by_phone"):
+                cid = str(db.find_telegram_chat_by_phone(pdig, include_muted=True) or "").strip()
+                if cid:
+                    return cid, fallback_uid
+
+        return "", fallback_uid
+
+    def _build_notifications_summary(db: Any, ta_store: Any) -> dict[str, Any]:
+        now_utc = datetime.now(timezone.utc)
+        users = db.admin_list_users(limit=2000) if (db is not None and hasattr(db, "admin_list_users")) else []
+        owner_ids = [f"user-{int(u['id'])}" for u in users if u.get("id") is not None]
+        subs_map = (
+            ta_store.list_subscriptions_for_owners(owner_ids)
+            if (ta_store is not None and hasattr(ta_store, "list_subscriptions_for_owners") and owner_ids)
+            else {}
+        )
+        active_paid = 0
+        free_cnt = 0
+        exp_24h = 0
+        exp_72h = 0
+        for u in users:
+            uid = u.get("id")
+            if uid is None:
+                continue
+            is_paid, rem_h = _compute_subscription_state(subs_map.get(f"user-{int(uid)}"), now_utc)
+            if is_paid:
+                active_paid += 1
+                if rem_h is not None:
+                    if 0.0 < rem_h <= 24.0:
+                        exp_24h += 1
+                    if 0.0 < rem_h <= 72.0:
+                        exp_72h += 1
+            else:
+                free_cnt += 1
+
+        tg_stats = (
+            db.get_telegram_binding_stats()
+            if (db is not None and hasattr(db, "get_telegram_binding_stats"))
+            else {"totalBindings": 0, "activeCount": 0, "mutedCount": 0}
+        )
+        act_stats = (
+            ta_store.summarize_notification_activity()
+            if (ta_store is not None and hasattr(ta_store, "summarize_notification_activity"))
+            else {"autoSent7d": 0, "autoSentTotal": 0, "campaignsTotal": 0}
+        )
+        return {
+            "totalUsersCount": len(owner_ids),
+            "activePaidCount": active_paid,
+            "freeUsersCount": free_cnt,
+            "expiring24hCount": exp_24h,
+            "expiring72hCount": exp_72h,
+            "tgTotalBindings": int(tg_stats.get("totalBindings") or 0),
+            "tgActiveCount": int(tg_stats.get("activeCount") or 0),
+            "tgMutedCount": int(tg_stats.get("mutedCount") or 0),
+            "autoSent7d": int(act_stats.get("autoSent7d") or 0),
+            "autoSentTotal": int(act_stats.get("autoSentTotal") or 0),
+            "campaignsTotal": int(act_stats.get("campaignsTotal") or 0),
+        }
+
+    def _build_notifications_payload(request: Request, db: Any, ta_store: Any) -> dict[str, Any]:
+        tg = getattr(request.app.state, "telegram", None)
+        self_chat, _ = _resolve_admin_self_chat(request)
+        return {
+            "ok": True,
+            "rules": ta_store.list_notification_rules(),
+            "campaigns": ta_store.list_notification_campaigns(limit=50),
+            "recentReminders": ta_store.list_recent_subscription_reminders(limit=50),
+            "summary": _build_notifications_summary(db, ta_store),
+            "botConfigured": bool(getattr(tg, "enabled", False)),
+            "botUsername": (settings.telegram.bot_username or "").strip().lstrip("@"),
+            "adminSelfChatLinked": bool(self_chat),
+            "siteUrl": (settings.public_base_url or "").strip().rstrip("/"),
+        }
+
+    def _resolve_uid_telegram_chat(
+        db: Any,
+        tg: Any,
+        uid: int,
+        *,
+        respect_mute: bool,
+        user_item: dict[str, Any] | None = None,
+    ) -> tuple[str, bool]:
+        """Возвращает (chat_id, was_skipped_because_muted)."""
+        if respect_mute:
+            if tg is not None and hasattr(tg, "resolve_user_notif_chat_id"):
+                cid = str(tg.resolve_user_notif_chat_id(uid) or "").strip()
+                if cid:
+                    return cid, False
+                binding = db.get_telegram_binding_by_user(uid) if hasattr(db, "get_telegram_binding_by_user") else None
+                was_muted = bool(binding and not binding.get("notificationsEnabled", True))
+                return "", was_muted
+            binding = db.get_telegram_binding_by_user(uid) if hasattr(db, "get_telegram_binding_by_user") else None
+            if binding:
+                if not binding.get("notificationsEnabled", True):
+                    return "", True
+                return str(binding.get("chatId") or "").strip(), False
+            return "", False
+
+        linked_tg = (user_item or {}).get("linked", {}).get("telegram", {}) if isinstance(user_item, dict) else {}
+        cid = str(linked_tg.get("chatId") or "").strip()
+        if cid:
+            return cid, False
+        if db is not None and hasattr(db, "get_telegram_binding_by_user"):
+            binding = db.get_telegram_binding_by_user(uid)
+            cid = str((binding or {}).get("chatId") or "").strip()
+            if cid:
+                return cid, False
+        phone_digits = str((user_item or {}).get("phoneDigits") or "").strip() if isinstance(user_item, dict) else ""
+        if not phone_digits and db is not None and hasattr(db, "get_user_by_id"):
+            u_obj = db.get_user_by_id(uid)
+            if u_obj is not None and getattr(u_obj, "phone", None):
+                phone_digits = _normalize_phone_digits(u_obj.phone, getattr(u_obj, "country", "RU") or "RU")
+        if phone_digits and db is not None and hasattr(db, "find_telegram_chat_by_phone"):
+            cid = str(db.find_telegram_chat_by_phone(phone_digits, include_muted=True) or "").strip()
+            if cid:
+                return cid, False
+        return "", False
+
+    def _require_notifications_store(request: Request) -> Any:
+        ta_store = getattr(request.app.state, "teacher_agent_store", None)
+        if ta_store is None or not hasattr(ta_store, "list_notification_rules"):
+            raise HTTPException(
+                status_code=503,
+                detail={"code": "store_unavailable", "message": "Хранилище уведомлений PostgreSQL не инициализировано."},
+            )
+        return ta_store
+
+    @router.get("/api/admin/notifications")
+    async def admin_notifications_state(request: Request) -> dict[str, Any]:
+        _require_admin(request, settings)
+        ta_store = _require_notifications_store(request)
+        return _build_notifications_payload(request, request.app.state.db, ta_store)
+
+    @router.post("/api/admin/notifications/rules/reset")
+    async def admin_notifications_rules_reset(
+        request: Request,
+        payload: AdminNotificationRuleResetPayload | None = None,
+    ) -> dict[str, Any]:
+        _require_admin(request, settings)
+        ta_store = _require_notifications_store(request)
+        target = str((payload.ruleId if payload is not None else None) or "").strip() or "all"
+        try:
+            rules = ta_store.reset_notification_rule(None if target == "all" else target)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "invalid_rule_id", "message": str(exc)},
+            ) from exc
+        return {"ok": True, "rules": rules}
+
+    @router.post("/api/admin/notifications/rules/{rule_id}")
+    async def admin_notifications_rule_update(
+        rule_id: str,
+        payload: AdminNotificationRulePayload,
+        request: Request,
+    ) -> dict[str, Any]:
+        auth_mode = _require_admin(request, settings)
+        ta_store = _require_notifications_store(request)
+        try:
+            rule = ta_store.upsert_notification_rule(
+                rule_id,
+                enabled=payload.enabled,
+                lead_hours=payload.leadHours,
+                title_template=payload.titleTemplate,
+                body_template=payload.bodyTemplate,
+                button_text=payload.buttonText,
+                button_url=payload.buttonUrl,
+                updated_by=_plan_limits_actor(request, auth_mode),
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "invalid_notification_rule", "message": str(exc)},
+            ) from exc
+        return {"ok": True, "rule": rule, "rules": ta_store.list_notification_rules()}
+
+    @router.post("/api/admin/notifications/send")
+    async def admin_notifications_send(
+        payload: AdminNotificationSendPayload,
+        request: Request,
+    ) -> dict[str, Any]:
+        auth_mode = _require_admin(request, settings)
+        ta_store = _require_notifications_store(request)
+        db = request.app.state.db
+        tg = getattr(request.app.state, "telegram", None)
+        rt = getattr(request.app.state, "realtime", None)
+
+        channel = str(payload.channel or "telegram").strip().lower()
+        if channel not in {"telegram", "site", "both"}:
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "invalid_channel", "message": "Канал должен быть telegram, site или both."},
+            )
+        audience = str(payload.audience or "self").strip().lower()
+        if audience not in {"self", "expiring_24h", "expiring_72h", "paid", "free", "all", "user"}:
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "invalid_audience", "message": "Неизвестная аудитория получателей."},
+            )
+        clean_body = str(payload.body or "").strip()[:2000]
+        if not clean_body:
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "empty_body", "message": "Текст уведомления не может быть пустым."},
+            )
+        clean_title = str(payload.title or "").strip()[:200] or "Уведомление Вектор"
+        clean_btn_text = str(payload.buttonText or "").strip()[:64]
+        clean_btn_url = str(payload.buttonUrl or "").strip()[:500]
+        respect_mute = bool(payload.respectMute)
+
+        target_uids: list[int] = []
+        tg_chats: list[str] = []
+        skipped_tg = 0
+        audience_label = audience
+
+        if audience == "self":
+            self_chat, self_uid = _resolve_admin_self_chat(request)
+            if channel == "telegram" and not self_chat:
+                raise HTTPException(
+                    status_code=400,
+                    detail={
+                        "code": "admin_tg_not_linked",
+                        "message": "К вашему профилю администратора не привязан Telegram-бот.",
+                    },
+                )
+            if self_uid is not None:
+                target_uids.append(self_uid)
+            if self_chat:
+                tg_chats.append(self_chat)
+        elif audience == "user":
+            raw_target = str(payload.targetUser or "").strip()
+            if not raw_target:
+                raise HTTPException(
+                    status_code=400,
+                    detail={"code": "target_user_required", "message": "Укажите ID пользователя или номер телефона."},
+                )
+            raw_low = raw_target.lower()
+            if raw_low.startswith("user-"):
+                raw_num = raw_target[5:]
+            elif raw_low.startswith("u_"):
+                raw_num = raw_target[2:]
+            else:
+                raw_num = raw_target.lstrip("#")
+            target_user = None
+            if raw_num.isdigit() and hasattr(db, "get_user_by_id"):
+                target_user = db.get_user_by_id(int(raw_num))
+            if target_user is None and hasattr(db, "find_user_by_phone"):
+                pdig = _normalize_phone_digits(raw_target, "RU")
+                if 7 <= len(pdig) <= 15:
+                    target_user = db.find_user_by_phone(pdig)
+            if target_user is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail={"code": "user_not_found", "message": "Пользователь с таким ID или телефоном не найден."},
+                )
+            uid = int(target_user.id)
+            target_uids.append(uid)
+            audience_label = f"user:{uid}"
+            if channel in {"telegram", "both"}:
+                cid, muted = _resolve_uid_telegram_chat(db, tg, uid, respect_mute=respect_mute)
+                if cid:
+                    tg_chats.append(cid)
+                elif muted:
+                    skipped_tg += 1
+        else:
+            users = db.admin_list_users(limit=2000) if hasattr(db, "admin_list_users") else []
+            owner_ids = [f"user-{int(u['id'])}" for u in users if u.get("id") is not None]
+            subs_map = (
+                ta_store.list_subscriptions_for_owners(owner_ids)
+                if (hasattr(ta_store, "list_subscriptions_for_owners") and owner_ids)
+                else {}
+            )
+            now_utc = datetime.now(timezone.utc)
+            seen_chats: set[str] = set()
+            for u in users:
+                uid_raw = u.get("id")
+                if uid_raw is None:
+                    continue
+                uid = int(uid_raw)
+                is_paid, rem_h = _compute_subscription_state(subs_map.get(f"user-{uid}"), now_utc)
+                matches = (
+                    audience == "all"
+                    or (audience == "paid" and is_paid)
+                    or (audience == "free" and not is_paid)
+                    or (audience == "expiring_24h" and is_paid and rem_h is not None and 0.0 < rem_h <= 24.0)
+                    or (audience == "expiring_72h" and is_paid and rem_h is not None and 0.0 < rem_h <= 72.0)
+                )
+                if not matches:
+                    continue
+                target_uids.append(uid)
+                if channel in {"telegram", "both"}:
+                    cid, muted = _resolve_uid_telegram_chat(db, tg, uid, respect_mute=respect_mute, user_item=u)
+                    if cid and cid not in seen_chats:
+                        seen_chats.add(cid)
+                        tg_chats.append(cid)
+                    elif muted:
+                        skipped_tg += 1
+
+        sent_tg = 0
+        failed_tg = 0
+        if channel in {"telegram", "both"} and tg_chats:
+            can_send_tg = tg is not None and bool(getattr(tg, "enabled", False)) and hasattr(tg, "send_custom_notification")
+            if can_send_tg:
+                for chat_id in tg_chats:
+                    ok = await tg.send_custom_notification(
+                        chat_id,
+                        title=clean_title,
+                        body=clean_body,
+                        button_text=clean_btn_text,
+                        button_url=clean_btn_url,
+                    )
+                    if ok:
+                        sent_tg += 1
+                    else:
+                        failed_tg += 1
+            else:
+                failed_tg = len(tg_chats)
+
+        site_published = False
+        if channel in {"site", "both"} and rt is not None and (audience == "all" or target_uids):
+            notice_id = f"ntf-{secrets.token_hex(6)}"
+            rt_payload = {
+                "campaignId": notice_id,
+                "broadcast": audience == "all",
+                "targetUserIds": [] if audience == "all" else target_uids,
+                "title": clean_title,
+                "message": clean_body,
+                "buttonText": clean_btn_text,
+                "buttonUrl": clean_btn_url,
+            }
+            for rt_chan in ("student", "tutor"):
+                rt.publish(
+                    db,
+                    channel=rt_chan,
+                    event_type="admin.notice",
+                    title=clean_title,
+                    message=clean_body,
+                    payload=rt_payload,
+                )
+            site_published = True
+
+        recipients_total = len(tg_chats) if channel == "telegram" else max(len(target_uids), len(tg_chats))
+        if audience == "self" and site_published and recipients_total == 0:
+            recipients_total = 1
+        sent_site = len(target_uids) if (site_published and target_uids) else (1 if site_published else 0)
+        sent_total = sent_tg if channel == "telegram" else (sent_site if channel == "site" else max(sent_tg, sent_site))
+
+        campaign = ta_store.record_notification_campaign(
+            kind="manual",
+            channel=channel,
+            audience=audience_label,
+            title=clean_title,
+            body=clean_body,
+            button_text=clean_btn_text,
+            button_url=clean_btn_url,
+            recipients_total=recipients_total,
+            sent_count=sent_total,
+            failed_count=failed_tg,
+            created_by=_plan_limits_actor(request, auth_mode),
+        )
+        return {
+            "ok": True,
+            "campaign": campaign,
+            "sentTelegram": sent_tg,
+            "failedTelegram": failed_tg,
+            "skippedTelegram": skipped_tg,
+            "sitePublished": site_published,
+            "recipientsTotal": recipients_total,
+        }
+
+    @router.post("/api/admin/notifications/run-reminders")
+    async def admin_notifications_run_reminders(request: Request) -> dict[str, Any]:
+        _require_admin(request, settings)
+        ta_store = _require_notifications_store(request)
+        sched = getattr(request.app.state, "scheduler", None)
+        if sched is None or not hasattr(sched, "run_once"):
+            raise HTTPException(
+                status_code=503,
+                detail={"code": "scheduler_unavailable", "message": "Планировщик не инициализирован."},
+            )
+        result = await sched.run_once()
+        return {
+            "ok": True,
+            "result": result,
+            "recentReminders": ta_store.list_recent_subscription_reminders(limit=50),
+            "summary": _build_notifications_summary(request.app.state.db, ta_store),
+        }
 
     return router

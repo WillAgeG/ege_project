@@ -1116,6 +1116,7 @@
       const rot = rawUrl ? (Number(state.imgRotateByUrl[rawUrl]) || 0) : 0;
       const isFitPage = state.viewerFit !== "width";
       const viewerZoom = normalizeZoom(state.viewerZoom);
+      const canOpenInTab = Boolean(rawUrl && (cat === "image" || cat === "pdf"));
 
       let pv = null;
       if (cat === "pdf" && rawUrl) {
@@ -1139,7 +1140,7 @@
           ${cat === "image" && rawUrl ? `<button type="button" class="btn ghost sm" data-a="hw-img-rotate" data-url="${esc(rawUrl)}" title="Повернуть скан на 90°">${icon("repeat")}<span>Повернуть</span></button>` : ""}
           ${cat === "image" && rawUrl ? `<button type="button" class="btn ghost sm" data-a="hw-img-lightbox" data-url="${esc(rawUrl)}" data-name="${esc(fname)}" title="Открыть крупнее">${icon("eye")}<span>Крупнее</span></button>` : ""}
           ${hasPdfPages ? `<button type="button" class="btn ghost sm" data-a="hw-img-lightbox" data-url="${esc(pv.pages[0])}" data-name="${esc(fname)}" title="Открыть крупнее">${icon("eye")}<span>Крупнее</span></button>` : ""}
-          ${rawUrl ? `<a class="btn ghost sm" href="${esc(rawUrl)}" target="_blank" rel="noopener">Открыть</a>` : ""}
+          ${canOpenInTab ? `<a class="btn ghost sm" href="${esc(rawUrl)}" target="_blank" rel="noopener">Открыть</a>` : ""}
           ${dlUrl ? `<a class="btn ghost sm" href="${esc(dlUrl)}" download="${esc(fname)}">${icon("download")}<span>Скачать</span></a>` : ""}
         </div>
       </div>`;

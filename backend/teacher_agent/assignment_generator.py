@@ -7,6 +7,7 @@ import json
 import os
 import re
 from typing import Any, Callable
+import uuid
 
 import httpx
 
@@ -18,6 +19,7 @@ from ..llm_gateway import (
 )
 from .config import ModelEndpointSpec, TeacherAgentConfig
 from .course_advisor import build_assignment_proposal
+from .dsh_events import parse_raw_llm_usage
 from .store import TeacherAgentStore
 
 
@@ -253,6 +255,7 @@ async def _call_json_llm(
     max_tokens: int = 2200,
     timeout_sec: float = 35.0,
     http_transport: httpx.AsyncBaseTransport | None = None,
+    usage_sink: list[dict[str, int]] | None = None,
 ) -> dict[str, Any] | None:
     """Вызывает выбранную модель (строго без подмены на другую модель, с повторами в пуле New-API)."""
     base_url, api_key, api_model, _ = config.resolve_model_endpoint(model_id)
@@ -313,6 +316,19 @@ async def _call_json_llm(
             return None
         msg = choices[0].get("message") if isinstance(choices[0], dict) else {}
         content = str((msg or {}).get("content") or "")
+        if usage_sink is not None:
+            parsed_u = parse_raw_llm_usage(payload.get("usage") if isinstance(payload, dict) else None)
+            if parsed_u["totalTokens"] <= 0 and (user_prompt or content):
+                est_in = max(1, len(str(user_prompt or "")) // 4)
+                est_out = max(1, len(content) // 4)
+                parsed_u = {
+                    "inputTokens": est_in,
+                    "cacheReadTokens": 0,
+                    "cacheWriteTokens": 0,
+                    "outputTokens": est_out,
+                    "totalTokens": est_in + est_out,
+                }
+            usage_sink.append(parsed_u)
         return _extract_json_obj(content)
     except (httpx.HTTPError, ValueError):
         return None
@@ -422,6 +438,7 @@ async def _generate_outline(
     macro: dict[str, Any],
     requirements: list[dict[str, Any]],
     http_transport: httpx.AsyncBaseTransport | None = None,
+    usage_sink: list[dict[str, int]] | None = None,
 ) -> list[dict[str, Any]]:
     cnt = int(macro["topics_count"])
     prompt = (
@@ -443,6 +460,7 @@ async def _generate_outline(
         max_tokens=900,
         timeout_sec=25.0,
         http_transport=http_transport,
+        usage_sink=usage_sink,
     )
     raw_topics = parsed.get("topics") if isinstance(parsed, dict) else None
     if not isinstance(raw_topics, list) or not raw_topics:
@@ -560,6 +578,7 @@ async def _generate_topic_content(
     macro: dict[str, Any],
     requirements: list[dict[str, Any]],
     http_transport: httpx.AsyncBaseTransport | None = None,
+    usage_sink: list[dict[str, int]] | None = None,
 ) -> dict[str, Any]:
     async with sem:
         t_title = outline_item["title"]
@@ -609,6 +628,7 @@ async def _generate_topic_content(
             max_tokens=2600,
             timeout_sec=35.0,
             http_transport=http_transport,
+            usage_sink=usage_sink,
         )
 
     steps_out: list[dict[str, Any]] = []
@@ -654,6 +674,7 @@ async def _generate_homework_draft(
     outline: list[dict[str, Any]],
     requirements: list[dict[str, Any]],
     http_transport: httpx.AsyncBaseTransport | None = None,
+    usage_sink: list[dict[str, int]] | None = None,
 ) -> dict[str, Any]:
     primary = requirements[0] if requirements else {}
     doc_title = str(primary.get("docTitle") or "Материалы курса и кафедры")
@@ -686,6 +707,7 @@ async def _generate_homework_draft(
             max_tokens=1800,
             timeout_sec=30.0,
             http_transport=http_transport,
+            usage_sink=usage_sink,
         )
 
     hw_title = str((parsed or {}).get("title") or f"Домашнее задание: {topic or query}").strip()
@@ -725,6 +747,8 @@ async def generate_adaptive_assignment_bundle(
     course_query: str = "",
     duration_min: int | None = None,
     model_id: str | None = None,
+    canonical_model_id: str | None = None,
+    provider: str = "",
     on_event: Callable[[dict[str, Any]], None] | None = None,
     http_transport: httpx.AsyncBaseTransport | None = None,
     decision_http_transport: httpx.AsyncBaseTransport | None = None,
@@ -788,6 +812,7 @@ async def generate_adaptive_assignment_bundle(
     )
 
     # Этап 2: каркас плана из N тем
+    usage_sink: list[dict[str, int]] = []
     _emit_step(
         on_event,
         step_id="ag-outline",
@@ -805,6 +830,7 @@ async def generate_adaptive_assignment_bundle(
         macro=macro,
         requirements=requirements,
         http_transport=http_transport,
+        usage_sink=usage_sink,
     )
     _emit_step(
         on_event,
@@ -851,6 +877,7 @@ async def generate_adaptive_assignment_bundle(
             macro=macro,
             requirements=requirements,
             http_transport=http_transport,
+            usage_sink=usage_sink,
         )
         for idx, item in enumerate(outline)
     ]
@@ -867,6 +894,7 @@ async def generate_adaptive_assignment_bundle(
                 outline=outline,
                 requirements=requirements,
                 http_transport=http_transport,
+                usage_sink=usage_sink,
             ),
         )
         generated_topics = list(results[:-1])
@@ -874,6 +902,38 @@ async def generate_adaptive_assignment_bundle(
     else:
         generated_topics = list(await asyncio.gather(*topic_coros))
         generated_homework = None
+
+    if usage_sink and store is not None and hasattr(store, "record_usage_log"):
+        try:
+            spec = config.resolve_model_spec(canonical_model_id or model_id) if hasattr(config, "resolve_model_spec") else None
+            _, _, ep_model, _ = config.resolve_model_endpoint(model_id)
+            log_model = (
+                canonical_model_id
+                or (spec.id if spec is not None and getattr(spec, "id", None) else None)
+                or ep_model
+                or model_id
+                or "gigachat3"
+            )
+            log_prov = provider or (str(spec.provider) if spec is not None and getattr(spec, "provider", None) else "gigachat")
+            store.record_usage_log(
+                owner_id=owner_id,
+                session_id="",
+                request_id=f"ag-{uuid.uuid4().hex[:10]}",
+                agent_mode="assignment_gen",
+                provider=log_prov,
+                model=str(log_model),
+                usage={
+                    "steps": len(usage_sink),
+                    "inputTokens": sum(int(u.get("inputTokens") or 0) for u in usage_sink),
+                    "cacheReadTokens": sum(int(u.get("cacheReadTokens") or 0) for u in usage_sink),
+                    "cacheWriteTokens": sum(int(u.get("cacheWriteTokens") or 0) for u in usage_sink),
+                    "outputTokens": sum(int(u.get("outputTokens") or 0) for u in usage_sink),
+                    "totalTokens": sum(int(u.get("totalTokens") or 0) for u in usage_sink),
+                },
+                status="ok",
+            )
+        except Exception:
+            pass
 
     _emit_step(
         on_event,

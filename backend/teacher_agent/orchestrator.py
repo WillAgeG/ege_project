@@ -52,6 +52,7 @@ from .course_advisor import (
 )
 from .decision_router import GeminiDecisionRouter, TurnDecision, decision_from_semantic_route
 from .dsh_config import normalize_work_tools
+from .dsh_events import parse_raw_llm_usage
 from .dsh_worker import normalize_reasoning_effort
 from .mcp_registry import build_openai_tool_schemas
 from .semantic_router import RouteDecision, VectorSemanticRouter
@@ -368,6 +369,7 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
         allow_live_emit: bool,
         need_refusal_guard: bool,
         on_event: Callable[[dict[str, Any]], None] | None,
+        on_cancel_usage: Callable[[dict[str, Any] | None, str, list[dict[str, Any]]], None] | None = None,
     ) -> tuple[httpx.Response | None, dict[str, Any] | None, bool]:
         """Выполняет потоковый запрос `/chat/completions` (`stream=True`) с ретраями и сбором tool_calls."""
         model_name = str(payload.get("model") or "")
@@ -378,6 +380,7 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
             t_attempt_start = time.perf_counter()
             first_token_ms = 0
             content_parts: list[str] = []
+            reasoning_parts: list[str] = []
             tool_calls_by_idx: dict[int, dict[str, Any]] = {}
             last_usage: dict[str, Any] | None = None
             guard_buf = ""
@@ -386,6 +389,20 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
             emitted_answering = False
             emitted_live = False
             stream_err_msg = ""
+            cancel_reported = False
+
+            def _report_cancel_usage() -> None:
+                nonlocal cancel_reported
+                if cancel_reported or on_cancel_usage is None:
+                    return
+                cancel_reported = True
+                partial_text = "".join(content_parts) + "".join(reasoning_parts)
+                partial_tcs = [tool_calls_by_idx[k] for k in sorted(tool_calls_by_idx)] if tool_calls_by_idx else []
+                if last_usage or partial_text or partial_tcs:
+                    try:
+                        on_cancel_usage(last_usage, partial_text, partial_tcs)
+                    except Exception:
+                        pass
 
             def _emit_delta(txt: str) -> None:
                 nonlocal emitted_answering, emitted_live
@@ -440,80 +457,113 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
                             False,
                         )
 
-                    async for raw_line in resp.aiter_lines():
-                        if not raw_line or not raw_line.startswith("data:"):
-                            continue
-                        raw_data = raw_line[5:].strip()
-                        if not raw_data or raw_data == "[DONE]":
-                            if raw_data == "[DONE]":
-                                break
-                            continue
-                        try:
-                            ev = json.loads(raw_data)
-                        except json.JSONDecodeError:
-                            continue
-                        if not isinstance(ev, dict):
-                            continue
-                        if isinstance(ev.get("usage"), dict):
-                            last_usage = ev["usage"]
-                        if ev.get("error"):
-                            err_obj = ev["error"]
-                            stream_err_msg = str(
-                                err_obj.get("message") if isinstance(err_obj, dict) else err_obj
-                            ) or "stream_error"
-                            if not content_parts and not tool_calls_by_idx:
-                                break
-                        for ch in ev.get("choices") or []:
-                            if not isinstance(ch, dict):
+                    try:
+                        async for raw_line in resp.aiter_lines():
+                            if not raw_line or not raw_line.startswith("data:"):
                                 continue
-                            delta = ch.get("delta")
-                            if not isinstance(delta, dict):
-                                delta = ch.get("message") if isinstance(ch.get("message"), dict) else {}
-                            r_tok = delta.get("reasoning_content") or delta.get("reasoning") or delta.get("thinking")
-                            if r_tok:
-                                if first_token_ms == 0:
-                                    first_token_ms = max(1, int((time.perf_counter() - t_attempt_start) * 1000))
-                                if not emitted_thinking and on_event is not None:
-                                    emitted_thinking = True
-                                    try:
-                                        on_event({"type": "status", "stage": "thinking", "label": "Рассуждаю…"})
-                                    except Exception:
-                                        pass
-                            for tc_d in delta.get("tool_calls") or []:
-                                if not isinstance(tc_d, dict):
+                            raw_data = raw_line[5:].strip()
+                            if not raw_data or raw_data == "[DONE]":
+                                if raw_data == "[DONE]":
+                                    break
+                                continue
+                            try:
+                                ev = json.loads(raw_data)
+                            except json.JSONDecodeError:
+                                continue
+                            if not isinstance(ev, dict):
+                                continue
+                            if isinstance(ev.get("usage"), dict):
+                                ev_u = ev["usage"]
+                                if last_usage is None:
+                                    last_usage = dict(ev_u)
+                                else:
+                                    for uk, uv in ev_u.items():
+                                        if uv is None:
+                                            continue
+                                        if isinstance(uv, dict):
+                                            prev_sub = last_usage.get(uk)
+                                            merged_sub = dict(prev_sub) if isinstance(prev_sub, dict) else {}
+                                            for sk, sv in uv.items():
+                                                if sv is None:
+                                                    continue
+                                                try:
+                                                    if int(sv) > 0 or sk not in merged_sub:
+                                                        merged_sub[sk] = sv
+                                                except (TypeError, ValueError):
+                                                    merged_sub[sk] = sv
+                                            last_usage[uk] = merged_sub
+                                        else:
+                                            try:
+                                                if int(uv) > 0 or uk not in last_usage:
+                                                    last_usage[uk] = uv
+                                            except (TypeError, ValueError):
+                                                last_usage[uk] = uv
+                            if ev.get("error"):
+                                err_obj = ev["error"]
+                                stream_err_msg = str(
+                                    err_obj.get("message") if isinstance(err_obj, dict) else err_obj
+                                ) or "stream_error"
+                                if not content_parts and not tool_calls_by_idx:
+                                    break
+                            for ch in ev.get("choices") or []:
+                                if not isinstance(ch, dict):
                                     continue
-                                if first_token_ms == 0:
-                                    first_token_ms = max(1, int((time.perf_counter() - t_attempt_start) * 1000))
-                                idx = int(tc_d.get("index") or 0)
-                                slot = tool_calls_by_idx.setdefault(
-                                    idx,
-                                    {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
-                                )
-                                if tc_d.get("id"):
-                                    slot["id"] = str(tc_d["id"])
-                                if tc_d.get("type"):
-                                    slot["type"] = str(tc_d["type"])
-                                fn_d = tc_d.get("function") or {}
-                                if isinstance(fn_d, dict):
-                                    if fn_d.get("name"):
-                                        slot["function"]["name"] += str(fn_d["name"])
-                                    if fn_d.get("arguments") is not None:
-                                        slot["function"]["arguments"] += str(fn_d["arguments"])
-                            txt = delta.get("content")
-                            if isinstance(txt, str) and txt:
-                                if first_token_ms == 0:
-                                    first_token_ms = max(1, int((time.perf_counter() - t_attempt_start) * 1000))
-                                content_parts.append(txt)
-                                if allow_live_emit and not tool_calls_by_idx:
-                                    if guard_active:
-                                        guard_buf += txt
-                                        if len(guard_buf) >= 80:
-                                            guard_active = False
-                                            if not _is_canned_refusal(guard_buf):
-                                                _emit_delta(guard_buf)
-                                            guard_buf = ""
-                                    else:
-                                        _emit_delta(txt)
+                                delta = ch.get("delta")
+                                if not isinstance(delta, dict):
+                                    delta = ch.get("message") if isinstance(ch.get("message"), dict) else {}
+                                r_tok = delta.get("reasoning_content") or delta.get("reasoning") or delta.get("thinking")
+                                if r_tok:
+                                    if isinstance(r_tok, str):
+                                        reasoning_parts.append(r_tok)
+                                    if first_token_ms == 0:
+                                        first_token_ms = max(1, int((time.perf_counter() - t_attempt_start) * 1000))
+                                    if not emitted_thinking and on_event is not None:
+                                        emitted_thinking = True
+                                        try:
+                                            on_event({"type": "status", "stage": "thinking", "label": "Рассуждаю…"})
+                                        except Exception:
+                                            pass
+                                for tc_d in delta.get("tool_calls") or []:
+                                    if not isinstance(tc_d, dict):
+                                        continue
+                                    if first_token_ms == 0:
+                                        first_token_ms = max(1, int((time.perf_counter() - t_attempt_start) * 1000))
+                                    idx = int(tc_d.get("index") or 0)
+                                    slot = tool_calls_by_idx.setdefault(
+                                        idx,
+                                        {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+                                    )
+                                    if tc_d.get("id"):
+                                        slot["id"] = str(tc_d["id"])
+                                    if tc_d.get("type"):
+                                        slot["type"] = str(tc_d["type"])
+                                    fn_d = tc_d.get("function") or {}
+                                    if isinstance(fn_d, dict):
+                                        if fn_d.get("name"):
+                                            slot["function"]["name"] += str(fn_d["name"])
+                                        if fn_d.get("arguments") is not None:
+                                            slot["function"]["arguments"] += str(fn_d["arguments"])
+                                txt = delta.get("content")
+                                if isinstance(txt, str) and txt:
+                                    if first_token_ms == 0:
+                                        first_token_ms = max(1, int((time.perf_counter() - t_attempt_start) * 1000))
+                                    content_parts.append(txt)
+                                    if allow_live_emit and not tool_calls_by_idx:
+                                        if guard_active:
+                                            guard_buf += txt
+                                            if len(guard_buf) >= 80:
+                                                guard_active = False
+                                                if not _is_canned_refusal(guard_buf):
+                                                    _emit_delta(guard_buf)
+                                                guard_buf = ""
+                                        else:
+                                            _emit_delta(txt)
+                    except asyncio.CancelledError:
+                        _report_cancel_usage()
+                        raise
+            except asyncio.CancelledError:
+                _report_cancel_usage()
+                raise
             except (httpx.ConnectError, httpx.ReadError, httpx.RemoteProtocolError):
                 if attempt + 1 < attempts and not content_parts and not tool_calls_by_idx:
                     GATEWAY_TELEMETRY.record_retry()
@@ -596,6 +646,37 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
                 "error": f"Сетевая ошибка при проверке квоты: {type(exc).__name__}",
             }
 
+    @staticmethod
+    def _extract_gemini_media_usage(
+        data: Any,
+        *,
+        fallback_in: int,
+        fallback_out: int,
+    ) -> dict[str, int]:
+        um = data.get("usageMetadata") if isinstance(data, dict) else None
+        inp = cached_tok = out = tot = 0
+        if isinstance(um, dict):
+            prompt_tok = max(0, int(um.get("promptTokenCount") or 0))
+            cached_tok = max(0, int(um.get("cachedContentTokenCount") or 0))
+            inp = max(0, prompt_tok - cached_tok)
+            out = max(0, int(um.get("candidatesTokenCount") or 0))
+            tot = max(0, int(um.get("totalTokenCount") or 0), inp + cached_tok + out)
+            if tot > inp + cached_tok + out and out == 0:
+                out = tot - inp - cached_tok
+        if tot <= 0:
+            inp = max(1, int(fallback_in))
+            out = max(1, int(fallback_out))
+            cached_tok = 0
+            tot = inp + out
+        return {
+            "steps": 1,
+            "inputTokens": inp,
+            "cacheReadTokens": cached_tok,
+            "cacheWriteTokens": 0,
+            "outputTokens": out,
+            "totalTokens": tot,
+        }
+
     async def _transcribe_audio_gemini(
         self,
         *,
@@ -632,6 +713,11 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
             cands = data.get("candidates") if isinstance(data, dict) else None
             parts = (((cands or [{}])[0].get("content") or {}).get("parts") or []) if isinstance(cands, list) else []
             text_val = "".join(str(p.get("text") or "") for p in parts if isinstance(p, dict)).strip()
+            media_usage = self._extract_gemini_media_usage(
+                data,
+                fallback_in=max(1, len(audio_bytes) // 128),
+                fallback_out=max(1, len(text_val) // 4),
+            )
             return {
                 "ok": True,
                 "configured": True,
@@ -639,6 +725,7 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
                 "provider": "gemini",
                 "fallbackFrom": fallback_from,
                 "text": text_val,
+                "_usage": media_usage,
             }
         except (httpx.HTTPError, ValueError):
             return None
@@ -699,6 +786,11 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
             elif fmt == "pcm" and is_wav:
                 with wave.open(io.BytesIO(raw_bytes), "rb") as rf:
                     out_bytes = rf.readframes(rf.getnframes())
+            media_usage = self._extract_gemini_media_usage(
+                data,
+                fallback_in=max(1, len(clean_text) // 4),
+                fallback_out=max(1, len(out_bytes) // 128),
+            )
             return {
                 "ok": True,
                 "configured": True,
@@ -709,6 +801,7 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
                 "format": fmt,
                 "contentType": "audio/wav" if fmt == "wav" else "audio/pcm",
                 "audio": out_bytes,
+                "_usage": media_usage,
             }
         except (httpx.HTTPError, ValueError, wave.Error):
             return None
@@ -1640,31 +1733,39 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
         t_llm_start = time.perf_counter()
         turn_first_ttft_ms = 0
         acc_usage = {"inp": 0, "cread": 0, "cwrite": 0, "out": 0, "tot": 0}
+        usage_flushed = False
+        steps_done = 0
+        log_model = (spec.id if spec is not None and getattr(spec, "id", None) else llm_model) or llm_model
 
-        def _acc_raw_usage(raw_u: Any) -> None:
-            if not isinstance(raw_u, dict):
-                return
-            p_det = raw_u.get("prompt_tokens_details") or raw_u.get("input_tokens_details") or {}
-            cr = max(0, int(
-                raw_u.get("cache_read_input_tokens")
-                or raw_u.get("cache_read_tokens")
-                or (p_det.get("cached_tokens") if isinstance(p_det, dict) else 0)
-                or 0
-            ))
-            cw = max(0, int(raw_u.get("cache_creation_input_tokens") or raw_u.get("cache_write_tokens") or 0))
-            p_tot = max(0, int(raw_u.get("prompt_tokens") or raw_u.get("input_tokens") or 0))
-            uncached = max(0, p_tot - cr - cw) if cr > 0 else p_tot
-            out_t = max(0, int(raw_u.get("completion_tokens") or raw_u.get("output_tokens") or 0))
-            tot_t = max(0, int(raw_u.get("total_tokens") or raw_u.get("totalTokens") or (uncached + cr + cw + out_t)))
-            acc_usage["inp"] += uncached
-            acc_usage["cread"] += cr
-            acc_usage["cwrite"] += cw
-            acc_usage["out"] += out_t
-            acc_usage["tot"] += tot_t
+        def _acc_raw_usage(raw_u: Any) -> int:
+            parsed = parse_raw_llm_usage(raw_u)
+            acc_usage["inp"] += parsed["inputTokens"]
+            acc_usage["cread"] += parsed["cacheReadTokens"]
+            acc_usage["cwrite"] += parsed["cacheWriteTokens"]
+            acc_usage["out"] += parsed["outputTokens"]
+            acc_usage["tot"] += parsed["totalTokens"]
+            return int(parsed["totalTokens"])
+
+        def _acc_fallback_estimate(prompt_msgs: list[dict[str, Any]], reply_obj: Any) -> None:
+            in_chars = 0
+            for m in prompt_msgs or []:
+                if isinstance(m, dict):
+                    c = m.get("content")
+                    in_chars += len(c) if isinstance(c, str) else len(json.dumps(c or "", ensure_ascii=False))
+            out_chars = len(reply_obj) if isinstance(reply_obj, str) else len(json.dumps(reply_obj or "", ensure_ascii=False))
+            est_in = max(1, in_chars // 4)
+            est_out = max(1, out_chars // 4)
+            acc_usage["inp"] += est_in
+            acc_usage["out"] += est_out
+            acc_usage["tot"] += est_in + est_out
 
         def _flush_turn_usage(steps_cnt: int, *, status: str = "ok", error_code: str = "") -> None:
+            nonlocal usage_flushed
+            if usage_flushed:
+                return
             if acc_usage["tot"] <= 0 and status == "ok":
                 return
+            usage_flushed = True
             try:
                 self.tools.store.record_usage_log(
                     owner_id=owner_id,
@@ -1672,7 +1773,7 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
                     request_id=request_id,
                     agent_mode=agent_mode,
                     provider=str(spec.provider if spec else "gigachat"),
-                    model=llm_model,
+                    model=log_model,
                     usage={
                         "steps": max(1, int(steps_cnt or 1)),
                         "inputTokens": acc_usage["inp"],
@@ -1706,7 +1807,31 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
         )
         emitted_live_total = False
 
-        async with self._client_session(llm_timeout) as client:
+        def _on_stream_cancel(
+            raw_u: dict[str, Any] | None,
+            partial_text: str,
+            partial_tcs: list[dict[str, Any]],
+        ) -> None:
+            added = _acc_raw_usage(raw_u) if raw_u else 0
+            if added <= 0 and (partial_text or partial_tcs):
+                out_payload: Any = (
+                    partial_text
+                    if not partial_tcs
+                    else {"content": partial_text, "tool_calls": partial_tcs}
+                )
+                _acc_fallback_estimate(messages, out_payload)
+
+        @asynccontextmanager
+        async def _cancellable_client_session():
+            async with self._client_session(llm_timeout) as c:
+                try:
+                    yield c
+                except asyncio.CancelledError:
+                    if acc_usage["tot"] > 0:
+                        _flush_turn_usage(max(1, steps_done or 1), status="cancelled", error_code="client_cancelled")
+                    raise
+
+        async with _cancellable_client_session() as client:
             for loop_idx in range(6):
                 turn_tool_choice: Any = (
                     {"type": "function", "function": {"name": forced_tool}}
@@ -1785,6 +1910,7 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
                                         allow_live_emit=allow_live_emit,
                                         need_refusal_guard=bool(is_gigachat_provider and loop_idx == 0 and not has_images),
                                         on_event=on_event,
+                                        on_cancel_usage=_on_stream_cancel,
                                     )
                                     if s_data is not None:
                                         stream_data_obj = s_data
@@ -1991,6 +2117,8 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
                             llm_offline=True,
                             on_event=on_event,
                         )
+                        if acc_usage["tot"] > 0:
+                            _flush_turn_usage(max(1, steps_done), status="fallback", error_code="timeout")
                         fb["mode"] = "local_fallback"
                         return fb
                     self.tools.store.record_trace(
@@ -2041,6 +2169,8 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
                             llm_offline=True,
                             on_event=on_event,
                         )
+                        if acc_usage["tot"] > 0:
+                            _flush_turn_usage(max(1, steps_done), status="fallback", error_code=type(exc).__name__)
                         fb["mode"] = "local_fallback"
                         return fb
                     self.tools.store.record_trace(
@@ -2121,10 +2251,13 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
                     except Exception:
                         pass
                 data = stream_data_obj if stream_data_obj is not None else resp.json()
-                _acc_raw_usage(data.get("usage"))
+                steps_done += 1
                 choice = (data.get("choices") or [{}])[0]
                 msg = choice.get("message") or {}
                 tool_calls = msg.get("tool_calls") or []
+                added_tok = _acc_raw_usage(data.get("usage"))
+                if added_tok <= 0 and (msg.get("content") or tool_calls):
+                    _acc_fallback_estimate(messages, msg.get("content") or tool_calls)
 
                 if not tool_calls:
                     if _needs_auto_grounding(
@@ -2157,6 +2290,7 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
                         if local_res.get("readOnlyBlocked"):
                             artifacts["readOnlyBlocked"] = True
                             artifacts["suggestedMode"] = local_res.get("suggestedMode") or "work"
+                            _flush_turn_usage(max(1, steps_done), status="ok")
                             return {
                                 "ok": True,
                                 "mode": "gigachat",
@@ -2230,9 +2364,10 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
                                 )
                                 if g_resp.status_code == 200:
                                     g_data = g_resp.json()
-                                    _acc_raw_usage(g_data.get("usage"))
                                     g_choice = (g_data.get("choices") or [{}])[0]
                                     grounded_reply = str((g_choice.get("message") or {}).get("content") or "").strip()
+                                    if _acc_raw_usage(g_data.get("usage")) <= 0 and grounded_reply:
+                                        _acc_fallback_estimate(grounded_messages, grounded_reply)
                             except httpx.HTTPError:
                                 grounded_reply = ""
 
@@ -2290,20 +2425,17 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
                             )
                             if r_resp.status_code == 200:
                                 r_data = r_resp.json()
-                                _acc_raw_usage(r_data.get("usage"))
                                 r_choice = (r_data.get("choices") or [{}])[0]
                                 r_text = _extract_assistant_reply_text(r_choice.get("message"))
+                                if _acc_raw_usage(r_data.get("usage")) <= 0 and r_text:
+                                    _acc_fallback_estimate(retry_msgs, r_text)
                                 if r_text and not _is_canned_refusal(r_text):
                                     reply = r_text
                         except httpx.HTTPError:
                             pass
                     reply = _clean_assistant_reply(reply, artifacts)
-                    if stream_data_obj is not None and acc_usage["tot"] <= 0 and reply:
-                        est_in = max(1, sum(len(str(m.get("content") or "")) for m in messages) // 4)
-                        est_out = max(1, len(reply) // 4)
-                        acc_usage["inp"] = est_in
-                        acc_usage["out"] = est_out
-                        acc_usage["tot"] = est_in + est_out
+                    if acc_usage["tot"] <= 0 and reply:
+                        _acc_fallback_estimate(messages, reply)
                     if has_images and not emitted_live_total and on_event is not None and reply:
                         try:
                             on_event({"type": "delta", "text": reply})
@@ -2481,6 +2613,7 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
                         }
                     )
 
+        _flush_turn_usage(max(1, steps_done or 6), status="ok")
         return {
             "ok": True,
             "mode": "gigachat",
@@ -2517,6 +2650,9 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
         ):
             return args
         try:
+            spec, _, _, eff_m, _, _ = self._resolve_live_spec_and_endpoint(model_id)
+            canon_mid = (spec.id if spec is not None and getattr(spec, "id", None) else eff_m) or model_id
+            prov_name = str(spec.provider if spec is not None and getattr(spec, "provider", None) else "gigachat")
             bundle = await generate_adaptive_assignment_bundle(
                 store=self.tools.store,
                 config=self.config,
@@ -2527,6 +2663,8 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
                 course_query=str(args.get("course_query") or "").strip(),
                 duration_min=args.get("duration_min"),
                 model_id=model_id,
+                canonical_model_id=canon_mid,
+                provider=prov_name,
                 on_event=on_event,
                 http_transport=self._http_transport,
                 decision_http_transport=self.decision_router._http_transport,

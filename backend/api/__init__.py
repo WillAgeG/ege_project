@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 from contextlib import asynccontextmanager
+import ipaddress
 import logging
 import os
 import sys
@@ -12,6 +15,7 @@ from urllib.parse import urlsplit
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 import httpx
+from starlette.middleware.gzip import GZipMiddleware
 
 from .. import fast_json as json
 from ..ai import AIError
@@ -39,12 +43,20 @@ from ..teacher_agent import (
     load_dsh_worker_config,
     load_teacher_agent_config,
 )
+from ..teacher_agent.cbr_rates import fetch_cbr_usd_rate, is_pytest_running, should_auto_refresh_cbr
 from ..telegram_bot import TelegramBotService
 from ..yookassa import YooKassaClient, YooKassaError
 from databases.postgres.store import create_store
 from databases.common import StorageError
 from .admin import create_admin_router
-from .auth_docs import PhoneOtpStore, RateLimiter, create_auth_docs_router, is_trusted_proxy_peer
+from .auth_docs import (
+    PhoneOtpStore,
+    RateLimiter,
+    _normalize_ip_literal,
+    _trusted_proxy_networks,
+    create_auth_docs_router,
+    is_trusted_proxy_peer,
+)
 from .chat import create_chat_router
 from .courses import close_python_sandbox_pool, create_courses_router
 from .feedback import create_feedback_router
@@ -115,6 +127,9 @@ class CsrfOriginMiddleware:
         pub = _normalize_origin(getattr(settings, "public_base_url", None))
         if pub:
             self.allowed_origins.add(pub)
+        admin_pub = _normalize_origin(getattr(settings, "admin_public_url", None))
+        if admin_pub:
+            self.allowed_origins.add(admin_pub)
 
     def _allowed_for_scope(self, scope: dict, hdrs: dict[bytes, bytes]) -> set[str]:
         allowed = set(self.allowed_origins)
@@ -320,6 +335,9 @@ def _resolve_cors_origins(settings: Settings, explicit: Iterable[str] | None) ->
     pub = (settings.public_base_url or "").strip().rstrip("/")
     if pub and pub not in base:
         base.append(pub)
+    admin_pub = (getattr(settings, "admin_public_url", None) or "").strip().rstrip("/")
+    if admin_pub and admin_pub not in base:
+        base.append(admin_pub)
     return base
 
 
@@ -342,6 +360,163 @@ def create_api_router(settings: Settings) -> APIRouter:
     router = APIRouter()
     _include_api_routers(router, settings)
     return router
+
+
+class TrustedProxyHeadersMiddleware:
+    """Обрабатывает X-Forwarded-Proto / X-Forwarded-For от доверенных прокси (Granian behind Nginx/Railway)."""
+
+    def __init__(self, app, *, settings: Settings) -> None:
+        self.app = app
+        self.settings = settings
+        self.trusted_nets = _trusted_proxy_networks(settings)
+
+    async def __call__(self, scope, receive, send) -> None:
+        stype = scope.get("type")
+        if stype not in ("http", "websocket"):
+            await self.app(scope, receive, send)
+            return
+
+        peer_info = scope.get("client")
+        peer_host = peer_info[0] if (isinstance(peer_info, (tuple, list)) and peer_info) else ""
+        peer_port = int(peer_info[1]) if (isinstance(peer_info, (tuple, list)) and len(peer_info) > 1 and peer_info[1]) else 0
+
+        if not is_trusted_proxy_peer(peer_host, self.settings):
+            await self.app(scope, receive, send)
+            return
+
+        new_scope = dict(scope)
+        new_scope["_vektor_trusted_proxy"] = True
+        hdrs = {bytes(k).lower(): bytes(v) for k, v in (scope.get("headers") or ())}
+
+        raw_proto = hdrs.get(b"x-forwarded-proto", b"").decode("latin-1", errors="ignore").split(",")[0].strip().lower()
+        if stype == "http" and raw_proto in ("http", "https"):
+            new_scope["scheme"] = raw_proto
+        elif stype == "websocket" and raw_proto in ("http", "https", "ws", "wss"):
+            new_scope["scheme"] = "wss" if raw_proto in ("https", "wss") else "ws"
+
+        picked_ip = ""
+        xff = hdrs.get(b"x-forwarded-for", b"").decode("latin-1", errors="ignore")
+        if xff:
+            valid_ips = [ip for part in xff.split(",") if (ip := _normalize_ip_literal(part))]
+            for ip_str in reversed(valid_ips):
+                addr = ipaddress.ip_address(ip_str)
+                if not any(addr in net for net in self.trusted_nets):
+                    picked_ip = ip_str
+                    break
+            if not picked_ip and valid_ips:
+                picked_ip = valid_ips[-1]
+        if not picked_ip:
+            picked_ip = _normalize_ip_literal(hdrs.get(b"x-real-ip", b"").decode("latin-1", errors="ignore")) or ""
+        if picked_ip:
+            new_scope["client"] = (picked_ip, peer_port)
+
+        await self.app(new_scope, receive, send)
+
+
+class SseSafeGZipMiddleware:
+    """Сжимает статику и API JSON через GZip, не буферизуя SSE и AI-потоки."""
+
+    def __init__(self, app, minimum_size: int = 800) -> None:
+        self.app = app
+        self.gzip_app = GZipMiddleware(app, minimum_size=minimum_size)
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] == "http":
+            path = scope.get("path", "")
+            if (
+                path.startswith((
+                    "/api/realtime/stream",
+                    "/api/ai/",
+                    "/api/teacher-agent/files",
+                    "/api/teacher-agent/uploads",
+                ))
+                or path.endswith("/stream")
+            ):
+                await self.app(scope, receive, send)
+                return
+        await self.gzip_app(scope, receive, send)
+
+
+def register_common_middlewares_and_handlers(
+    app: FastAPI,
+    settings: Settings,
+    *,
+    enable_cors: bool = True,
+    cors_origins: list[str] | None = None,
+    expose_docs: bool = True,
+) -> None:
+    resolved_cors = _resolve_cors_origins(settings, cors_origins)
+
+    app.add_middleware(ErrorMonitoringMiddleware)
+    app.add_middleware(CsrfOriginMiddleware, settings=settings, allowed_origins=resolved_cors)
+
+    if settings.security_headers:
+        app.add_middleware(
+            SecurityHeadersMiddleware,
+            csp_policy=_build_csp_policy(settings),
+            is_prod=not expose_docs,
+        )
+
+    if enable_cors:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=resolved_cors,
+            allow_credentials=True,
+            allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+            allow_headers=[
+                "Content-Type",
+                "Authorization",
+                "X-Admin-Token",
+                "X-Metrics-Token",
+                "X-Request-ID",
+                "X-Requested-With",
+                "Last-Event-ID",
+            ],
+            expose_headers=["X-Request-ID"],
+        )
+
+    app.add_middleware(RequestObservabilityMiddleware)
+
+    @app.exception_handler(StorageError)
+    async def handle_storage_error(_: Request, exc: StorageError) -> FastORJSONResponse:
+        return FastORJSONResponse(status_code=exc.status, content={"code": exc.code, "message": exc.message})
+
+    @app.exception_handler(AIError)
+    async def handle_ai_error(_: Request, exc: AIError) -> FastORJSONResponse:
+        return FastORJSONResponse(status_code=exc.status, content={"code": exc.code, "message": exc.message})
+
+    @app.exception_handler(MediaValidationError)
+    async def handle_media_validation_error(_: Request, exc: MediaValidationError) -> FastORJSONResponse:
+        return FastORJSONResponse(status_code=exc.status, content={"code": exc.code, "message": exc.message})
+
+    @app.exception_handler(MediaStorageError)
+    async def handle_media_storage_error(_: Request, exc: MediaStorageError) -> FastORJSONResponse:
+        return FastORJSONResponse(status_code=exc.status, content={"code": exc.code, "message": exc.message})
+
+    @app.exception_handler(YooKassaError)
+    async def handle_yookassa_error(_: Request, exc: YooKassaError) -> FastORJSONResponse:
+        return FastORJSONResponse(status_code=exc.status, content={"code": exc.code, "message": exc.message})
+
+    @app.exception_handler(PallyError)
+    async def handle_pally_error(_: Request, exc: PallyError) -> FastORJSONResponse:
+        return FastORJSONResponse(status_code=exc.status, content={"code": exc.code, "message": exc.message})
+
+    @app.exception_handler(TBankError)
+    async def handle_tbank_error(_: Request, exc: TBankError) -> FastORJSONResponse:
+        return FastORJSONResponse(status_code=exc.status, content={"code": exc.code, "message": exc.message})
+
+    @app.exception_handler(PayoutGatewayError)
+    async def handle_payout_gateway_error(_: Request, exc: PayoutGatewayError) -> FastORJSONResponse:
+        return FastORJSONResponse(status_code=exc.status, content={"code": exc.code, "message": exc.message})
+
+    @app.exception_handler(NpdError)
+    async def handle_npd_error(_: Request, exc: NpdError) -> FastORJSONResponse:
+        return FastORJSONResponse(status_code=exc.status, content={"code": exc.code, "message": exc.message})
+
+
+def register_http_proxy_and_gzip_middlewares(app: FastAPI, settings: Settings) -> None:
+    app.add_middleware(SseSafeGZipMiddleware, minimum_size=800)
+    app.add_middleware(TrustedProxyHeadersMiddleware, settings=settings)
 
 
 def create_api_app(
@@ -491,9 +666,31 @@ def create_api_app(
             and not os.environ.get("PYTEST_CURRENT_TEST")
         ):
             telegram.start_webhook_sync_task()
+
+        async def _warmup_cbr_rate() -> None:
+            try:
+                cur_ps = ta_store.get_pricing_settings()
+                if should_auto_refresh_cbr(cur_ps.get("cbrFetchedAt")):
+                    cbr_res = await fetch_cbr_usd_rate(client=http, respect_error_cooldown=True)
+                    if isinstance(cbr_res, dict) and cbr_res.get("rate") is not None:
+                        ta_store.save_cbr_usd_rate(
+                            rate=float(cbr_res["rate"]),
+                            rate_date=str(cbr_res.get("date") or ""),
+                            fetched_at=str(cbr_res.get("fetchedAt") or ""),
+                        )
+            except Exception as exc:
+                logging.getLogger("vektor.startup").debug("CBR rate warmup skipped: %s", exc)
+
+        cbr_warmup_task: asyncio.Task[None] | None = (
+            None if is_pytest_running() else asyncio.create_task(_warmup_cbr_rate())
+        )
         try:
             yield
         finally:
+            if cbr_warmup_task is not None and not cbr_warmup_task.done():
+                cbr_warmup_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await cbr_warmup_task
             await telegram.stop_polling_task()
             await scheduler.stop()
             await ta_automation_runner.stop()
@@ -517,74 +714,13 @@ def create_api_app(
     )
     app.state.settings = settings
     app.state.metrics = MetricsRegistry()
-    resolved_cors = _resolve_cors_origins(settings, cors_origins)
-
-    app.add_middleware(ErrorMonitoringMiddleware)
-    app.add_middleware(CsrfOriginMiddleware, settings=settings, allowed_origins=resolved_cors)
-
-    if settings.security_headers:
-        app.add_middleware(
-            SecurityHeadersMiddleware,
-            csp_policy=_build_csp_policy(settings),
-            is_prod=not expose_docs,
-        )
-
-    if enable_cors:
-        app.add_middleware(
-            CORSMiddleware,
-            allow_origins=resolved_cors,
-            allow_credentials=True,
-            allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-            allow_headers=[
-                "Content-Type",
-                "Authorization",
-                "X-Admin-Token",
-                "X-Metrics-Token",
-                "X-Request-ID",
-                "X-Requested-With",
-                "Last-Event-ID",
-            ],
-            expose_headers=["X-Request-ID"],
-        )
-
-    app.add_middleware(RequestObservabilityMiddleware)
-
-    @app.exception_handler(StorageError)
-    async def handle_storage_error(_: Request, exc: StorageError) -> FastORJSONResponse:
-        return FastORJSONResponse(status_code=exc.status, content={"code": exc.code, "message": exc.message})
-
-    @app.exception_handler(AIError)
-    async def handle_ai_error(_: Request, exc: AIError) -> FastORJSONResponse:
-        return FastORJSONResponse(status_code=exc.status, content={"code": exc.code, "message": exc.message})
-
-    @app.exception_handler(MediaValidationError)
-    async def handle_media_validation_error(_: Request, exc: MediaValidationError) -> FastORJSONResponse:
-        return FastORJSONResponse(status_code=exc.status, content={"code": exc.code, "message": exc.message})
-
-    @app.exception_handler(MediaStorageError)
-    async def handle_media_storage_error(_: Request, exc: MediaStorageError) -> FastORJSONResponse:
-        return FastORJSONResponse(status_code=exc.status, content={"code": exc.code, "message": exc.message})
-
-    @app.exception_handler(YooKassaError)
-    async def handle_yookassa_error(_: Request, exc: YooKassaError) -> FastORJSONResponse:
-        return FastORJSONResponse(status_code=exc.status, content={"code": exc.code, "message": exc.message})
-
-    @app.exception_handler(PallyError)
-    async def handle_pally_error(_: Request, exc: PallyError) -> FastORJSONResponse:
-        return FastORJSONResponse(status_code=exc.status, content={"code": exc.code, "message": exc.message})
-
-    @app.exception_handler(TBankError)
-    async def handle_tbank_error(_: Request, exc: TBankError) -> FastORJSONResponse:
-        return FastORJSONResponse(status_code=exc.status, content={"code": exc.code, "message": exc.message})
-
-    @app.exception_handler(PayoutGatewayError)
-    async def handle_payout_gateway_error(_: Request, exc: PayoutGatewayError) -> FastORJSONResponse:
-        return FastORJSONResponse(status_code=exc.status, content={"code": exc.code, "message": exc.message})
-
-    @app.exception_handler(NpdError)
-    async def handle_npd_error(_: Request, exc: NpdError) -> FastORJSONResponse:
-        return FastORJSONResponse(status_code=exc.status, content={"code": exc.code, "message": exc.message})
-
+    register_common_middlewares_and_handlers(
+        app,
+        settings,
+        enable_cors=enable_cors,
+        cors_origins=cors_origins,
+        expose_docs=expose_docs,
+    )
     _include_api_routers(app, settings)
     return app
 
@@ -593,6 +729,10 @@ __all__ = [
     "CsrfOriginMiddleware",
     "DEFAULT_CORS_ORIGINS",
     "SecurityHeadersMiddleware",
+    "SseSafeGZipMiddleware",
+    "TrustedProxyHeadersMiddleware",
     "create_api_app",
     "create_api_router",
+    "register_common_middlewares_and_handlers",
+    "register_http_proxy_and_gzip_middlewares",
 ]

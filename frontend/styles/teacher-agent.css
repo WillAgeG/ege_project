@@ -285,13 +285,6 @@ body:has(#ta-workspace) .mini-chat-dock {
   color: var(--bad);
 }
 
-.ta-welcome-sub {
-  font-size: 12.5px;
-  color: var(--muted);
-  text-align: center;
-  max-width: 340px;
-}
-
 .ta-open-chat {
   position: relative;
   flex: 1 1 auto;
@@ -581,58 +574,50 @@ body:has(#ta-workspace) .mini-chat-dock {
 .ta-welcome {
   position: relative;
   margin: auto 0;
-  padding: 24px 16px;
+  padding: 28px 20px;
   display: grid;
   justify-items: center;
   text-align: center;
-  gap: 12px;
+  gap: 20px;
 }
 
-.ta-welcome::before {
-  content: "";
-  position: absolute;
-  width: 220px;
-  height: 140px;
-  border-radius: 999px;
-  background: radial-gradient(circle, color-mix(in srgb, var(--accent) 14%, transparent) 0%, color-mix(in srgb, var(--pro) 8%, transparent) 55%, transparent 75%);
-  filter: blur(18px);
+.ta-welcome-logo {
+  width: 56px;
+  height: 56px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   pointer-events: none;
-  z-index: 0;
+  user-select: none;
+  color: #0f172a;
 }
 
-#ta-workspace[data-mode="work"] .ta-welcome::before {
-  background: radial-gradient(circle, color-mix(in srgb, var(--pro) 16%, transparent) 0%, color-mix(in srgb, var(--accent) 9%, transparent) 55%, transparent 75%);
+.ta-welcome-logo svg {
+  width: 100%;
+  height: 100%;
+  display: block;
 }
 
-.ta-welcome > * {
-  position: relative;
-  z-index: 1;
+.ta-welcome-logo .ta-wm-s1 { stop-color: currentColor; stop-opacity: 0.18; }
+.ta-welcome-logo .ta-wm-s2 { stop-color: currentColor; stop-opacity: 0.10; }
+.ta-welcome-logo .ta-wm-s3 { stop-color: currentColor; stop-opacity: 0.03; }
+
+:root[data-theme="dark"] .ta-welcome-logo {
+  color: #ffffff;
 }
 
-.ta-welcome b {
-  font-size: clamp(16px, 2.2vw, 18.5px);
-  font-weight: 600;
-  letter-spacing: -0.015em;
+:root[data-theme="dark"] .ta-welcome-logo .ta-wm-s1 { stop-opacity: 0.25; }
+:root[data-theme="dark"] .ta-welcome-logo .ta-wm-s2 { stop-opacity: 0.13; }
+:root[data-theme="dark"] .ta-welcome-logo .ta-wm-s3 { stop-opacity: 0.04; }
+
+.ta-welcome-title {
+  font-size: clamp(18px, 2.2vw, 23px);
+  font-weight: 500;
+  letter-spacing: -0.02em;
+  line-height: 1.35;
   color: var(--ink);
-}
-
-.ta-welcome-ico {
-  width: 46px;
-  height: 46px;
-  border-radius: 15px;
-  display: grid;
-  place-items: center;
-  background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 16%, var(--surface)), color-mix(in srgb, var(--pro) 14%, var(--surface)));
-  border: 1px solid color-mix(in srgb, var(--accent) 24%, var(--line));
-  box-shadow: 0 8px 24px color-mix(in srgb, var(--accent) 14%, transparent), inset 0 1px 0 color-mix(in srgb, var(--surface) 80%, transparent);
-  color: var(--accent);
-  transition: color .2s, border-color .2s, box-shadow .2s;
-}
-
-#ta-workspace[data-mode="work"] .ta-welcome-ico {
-  color: var(--pro);
-  border-color: color-mix(in srgb, var(--pro) 28%, var(--line));
-  box-shadow: 0 8px 24px color-mix(in srgb, var(--pro) 16%, transparent), inset 0 1px 0 color-mix(in srgb, var(--surface) 80%, transparent);
+  max-width: 580px;
+  text-wrap: balance;
 }
 
 .ta-msg {
@@ -675,13 +660,13 @@ body:has(#ta-workspace) .mini-chat-dock {
     0 4px 12px rgba(0, 0, 0, .045);
 }
 
-:root[data-theme="dark"] .ta-msg.is-user {
-  background: #131317;
-  color: var(--ink);
-  border-color: rgba(255, 255, 255, .08);
+:root:not([data-theme="light"]) .ta-msg.is-user {
+  background: #1d2028;
+  color: #f5f7fa;
+  border-color: rgba(255, 255, 255, .10);
   box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, .085),
-    0 2px 10px rgba(0, 0, 0, .45);
+    inset 0 1px 0 rgba(255, 255, 255, .06),
+    0 2px 10px rgba(0, 0, 0, .35);
 }
 
 .ta-user-msg-bar {
@@ -2271,6 +2256,17 @@ body:has(#ta-workspace) .mini-chat-dock {
   .ta-ag-model-sub {
     display: none;
   }
+  .ta-welcome {
+    gap: 16px;
+    padding: 20px 14px;
+  }
+  .ta-welcome-logo {
+    width: 48px;
+    height: 48px;
+  }
+  .ta-welcome-title {
+    font-size: 18px;
+  }
 }
 
 @media (max-width: 480px) {
@@ -3852,6 +3848,16 @@ body:has(#ta-workspace) .mini-chat-dock {
     position: relative;
     top: auto;
     flex: none;
+    border-bottom: 0;
+    background: var(--bg);
+  }
+  :root:not([data-theme="light"]) body:has(#ta-workspace),
+  :root:not([data-theme="light"]) .shell:has(#ta-workspace) > .topbar {
+    background: #000000;
+  }
+  :root:not([data-theme="light"]) .ta-workspace-body,
+  :root:not([data-theme="light"]) .ta-workspace-body .ta-open-chat {
+    background: transparent;
   }
   .shell:has(#ta-workspace) > .main {
     flex: 1 1 auto;
@@ -3863,21 +3869,126 @@ body:has(#ta-workspace) .mini-chat-dock {
   .shell:has(#ta-workspace) > .tabbar {
     position: static;
     flex: none;
-    border-top: 1px solid var(--line);
-    background: var(--surface);
+    border-top: 0;
+    background: var(--bg);
   }
   body.is-kb-open .shell:has(#ta-workspace) > .tabbar {
-    display: none;
+    display: grid;
+    transform: none;
+    opacity: 1;
+    pointer-events: auto;
   }
   body.is-kb-open #ta-workspace.ta-shell {
     padding-bottom: max(6px, env(safe-area-inset-bottom, 0px));
+  }
+  #ta-workspace #ta-send-btn {
+    display: none;
+  }
+  #ta-workspace .ta-ag-composer.has-content #ta-send-btn {
+    display: inline-grid;
+  }
+  #ta-workspace .ta-ag-composer.has-content:not(.is-mobile-expanded):not(:focus-within) #ta-voice-btn {
+    display: none;
+  }
+  #ta-workspace .ta-ag-composer.has-content:not(.is-mobile-expanded):not(:focus-within) #ta-send-btn {
+    grid-column: 3;
+    grid-row: 1;
+    width: 36px;
+    height: 36px;
+  }
+  #ta-workspace .ta-ag-composer #ta-cmd-hint-slot:empty {
+    display: none;
+  }
+  #ta-workspace .ta-ag-composer:not(.is-mobile-expanded):not(:focus-within) {
+    display: grid;
+    grid-template-columns: 36px minmax(0, 1fr) 36px;
+    align-items: center;
+    gap: 4px;
+    padding: 6px 8px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--surface) 85%, var(--surface-2));
+    border: 1px solid color-mix(in srgb, var(--line) 75%, transparent);
+    box-shadow: 0 2px 10px rgba(15, 23, 42, .05);
+  }
+  :root:not([data-theme="light"]) #ta-workspace .ta-ag-composer:not(.is-mobile-expanded):not(:focus-within) {
+    background: #1d1f25;
+    border-color: rgba(255, 255, 255, .09);
+    box-shadow: none;
+  }
+  #ta-workspace .ta-ag-composer:not(.is-mobile-expanded):not(:focus-within) .ta-ag-bar,
+  #ta-workspace .ta-ag-composer:not(.is-mobile-expanded):not(:focus-within) .ta-ag-bar-left,
+  #ta-workspace .ta-ag-composer:not(.is-mobile-expanded):not(:focus-within) .ta-ag-bar-right {
+    display: contents;
+  }
+  #ta-workspace .ta-ag-composer:not(.is-mobile-expanded):not(:focus-within) .ta-ag-bar-left > label.ta-ag-icon-btn {
+    grid-column: 1;
+    grid-row: 1;
+    width: 36px;
+    height: 36px;
+  }
+  #ta-workspace .ta-ag-composer:not(.is-mobile-expanded):not(:focus-within) .ta-input-stage {
+    grid-column: 2;
+    grid-row: 1;
+    min-width: 0;
+  }
+  #ta-workspace .ta-ag-composer:not(.is-mobile-expanded):not(:focus-within) .ta-ag-input,
+  #ta-workspace .ta-ag-composer:not(.is-mobile-expanded):not(:focus-within) .ta-input-mirror {
+    min-height: 36px;
+    height: 36px;
+    max-height: 36px;
+    padding: 8px 4px;
+    font-size: 14.5px;
+    line-height: 20px;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+  #ta-workspace .ta-ag-composer:not(.is-mobile-expanded):not(:focus-within) .ta-ag-input::placeholder {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  #ta-workspace .ta-ag-composer:not(.is-mobile-expanded):not(:focus-within) #ta-voice-btn,
+  #ta-workspace .ta-ag-composer:not(.is-mobile-expanded):not(:focus-within) #ta-stop-btn {
+    grid-column: 3;
+    grid-row: 1;
+    width: 36px;
+    height: 36px;
+  }
+  #ta-workspace .ta-ag-composer:not(.is-mobile-expanded):not(:focus-within):has(#ta-stop-btn) #ta-voice-btn {
+    display: none;
+  }
+  #ta-workspace .ta-ag-composer:not(.is-mobile-expanded):not(:focus-within) .ta-ag-model-btn,
+  #ta-workspace .ta-ag-composer:not(.is-mobile-expanded):not(:focus-within) .ta-ag-perm-anchor {
+    display: none;
+  }
+  #ta-workspace .ta-ag-composer.is-mobile-expanded,
+  #ta-workspace .ta-ag-composer:focus-within {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+    padding: 12px 14px 10px;
+    border-radius: 22px;
+    background: var(--surface);
+    border: 1px solid color-mix(in srgb, var(--line-strong, var(--line)) 84%, transparent);
+    box-shadow: 0 6px 20px rgba(15, 23, 42, .08);
+  }
+  :root:not([data-theme="light"]) #ta-workspace .ta-ag-composer.is-mobile-expanded,
+  :root:not([data-theme="light"]) #ta-workspace .ta-ag-composer:focus-within {
+    background: #1c1e24;
+    border-color: rgba(255, 255, 255, .11);
+    box-shadow: none;
+  }
+  #ta-workspace .ta-ag-composer.is-mobile-expanded .ta-ag-input,
+  #ta-workspace .ta-ag-composer:focus-within .ta-ag-input {
+    min-height: 48px;
   }
   .ta-shell {
     padding: 12px;
     padding-bottom: calc(96px + env(safe-area-inset-bottom, 0px));
   }
   #ta-workspace.ta-shell {
-    padding: 6px 10px 8px;
+    padding: 6px 10px max(12px, env(safe-area-inset-bottom, 0px));
     gap: 6px;
     height: 100%;
     min-height: 0;
@@ -3935,7 +4046,7 @@ body:has(#ta-workspace) .mini-chat-dock {
     gap: 10px;
   }
   #ta-workspace.ta-shell {
-    padding: 6px 10px 8px;
+    padding: 6px 10px max(12px, env(safe-area-inset-bottom, 0px));
     gap: 6px;
   }
   .ta-head {

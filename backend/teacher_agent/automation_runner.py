@@ -20,6 +20,12 @@ from .cron_utils import (
     parse_cron_expr,
 )
 from .store import TeacherAgentStore
+from .subscriptions import (
+    format_reset_countdown_ru,
+    is_model_free_quota,
+    is_model_unlocked,
+    required_plan_for_model,
+)
 
 logger = logging.getLogger("vektor.ta.automation")
 
@@ -392,6 +398,56 @@ class TeacherAgentAutomationRunner:
                     started_at=started_iso,
                     progress_label="Запускаю агента…",
                 )
+
+                eff_model = str(job.get("modelId") or self.config.default_model_id or "gigachat3").strip() or "gigachat3"
+                if not force_local and getattr(getattr(self.orchestrator, "config", None), "enforce_subscriptions", False):
+                    live_cat = (
+                        self.orchestrator._resolve_live_catalog()
+                        if hasattr(self.orchestrator, "_resolve_live_catalog")
+                        else None
+                    )
+                    plan_overrides = getattr(live_cat, "required_plans", None) if live_cat is not None else None
+                    sub = self.store.get_subscription(owner_id)
+                    if not is_model_unlocked(eff_model, sub.get("planId"), plan_overrides=plan_overrides):
+                        req = required_plan_for_model(eff_model, plan_overrides=plan_overrides)
+                        err_msg = (
+                            f"Модель «{eff_model}» доступна на тарифе «{req['name']}» ({req['priceFormatted']}/мес). "
+                            "Фоновый запуск отменён."
+                        )
+                        return self.store.update_background_job(
+                            job_id,
+                            status="failed",
+                            progress_label="Требуется подписка",
+                            output_preview=err_msg[:220],
+                            error_text=err_msg,
+                            duration_ms=max(1, int(round((time.monotonic() - t0) * 1000))),
+                            finished_at=_iso_utc(),
+                        )
+                    model_prices = (
+                        self.store.get_model_prices_overrides()
+                        if hasattr(self.store, "get_model_prices_overrides")
+                        else None
+                    )
+                    if not is_model_free_quota(eff_model, price_overrides=model_prices):
+                        quota = self.store.get_owner_quota_summary(owner_id, sub=sub, model_prices=model_prices)
+                        if quota.get("exceeded"):
+                            win = str(quota.get("exceededWindow") or "7d")
+                            countdown = format_reset_countdown_ru(quota.get("resetInSec"))
+                            win_label = "5-часовой" if win == "5h" else "недельный"
+                            err_msg = (
+                                f"Исчерпан {win_label} лимит тарифа «{quota['planName']}». Лимит обновится через {countdown}."
+                                if countdown
+                                else f"Исчерпан {win_label} лимит тарифа «{quota['planName']}»."
+                            )
+                            return self.store.update_background_job(
+                                job_id,
+                                status="failed",
+                                progress_label="Лимит квоты исчерпан",
+                                output_preview=err_msg[:220],
+                                error_text=err_msg,
+                                duration_ms=max(1, int(round((time.monotonic() - t0) * 1000))),
+                                finished_at=_iso_utc(),
+                            )
 
                 if session_id:
                     try:

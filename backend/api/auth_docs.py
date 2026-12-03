@@ -739,6 +739,104 @@ def _get_otp_store(request: Request) -> PhoneOtpStore:
     return store
 
 
+def build_storage_health_payload(db: Any) -> dict[str, Any]:
+    if hasattr(db, "storage_health"):
+        return db.storage_health()
+    db.ping()
+    return {
+        "ok": True,
+        "mode": "postgres",
+        "postgres": "ok",
+        "outboxPending": 0,
+    }
+
+
+def build_me_payload(request: Request, settings: Settings) -> dict[str, Any]:
+    user = current_user(request, settings)
+    pay_enabled = bool(
+        (settings.payments.active_provider == "tbank" and settings.payments.tbank_configured)
+        or (settings.payments.active_provider == "pally" and settings.payments.pally_configured)
+        or (settings.payments.active_provider == "yookassa" and settings.payments.yookassa_configured)
+    )
+    eff_pay_provider = (
+        settings.payments.active_provider
+        if pay_enabled
+        else "none"
+    )
+    phone_req = bool(getattr(settings, "phone_verification_required", False))
+    return {
+        "user": serialize_user(user, request.app.state.db) if user else None,
+        "ai": {"enabled": settings.ai.enabled, "provider": settings.ai.provider},
+        "inviteRequired": bool(settings.invite_code),
+        "demoMode": False,
+        "phoneRequired": phone_req,
+        "telegramBotUsername": settings.telegram.bot_username,
+        "telegramBotId": _telegram_bot_id(settings),
+        "payments": {
+            "provider": eff_pay_provider,
+            "enabled": pay_enabled,
+            "demoPaymentsAllowed": False,
+            "tbankEnabled": bool(
+                settings.payments.active_provider == "tbank" and settings.payments.tbank_configured
+            ),
+            "tbankSandbox": bool(
+                settings.payments.active_provider == "tbank" and settings.payments.tbank_is_sandbox
+            ),
+            "tbankLocalMock": bool(
+                settings.payments.active_provider == "tbank"
+                and settings.payments.tbank_sandbox
+                and settings.payments.tbank_local_mock
+                and not (settings.payments.tbank_terminal_key and settings.payments.tbank_password)
+            ),
+            "pallyEnabled": bool(
+                settings.payments.active_provider == "pally" and settings.payments.pally_configured
+            ),
+            "yookassaEnabled": bool(
+                settings.payments.active_provider == "yookassa" and settings.payments.yookassa_configured
+            ),
+            "receiptEnabled": bool(
+                (
+                    settings.payments.yookassa_receipt_enabled
+                    and settings.payments.active_provider == "yookassa"
+                )
+                or (
+                    settings.payments.tbank_receipt_enabled
+                    and settings.payments.active_provider == "tbank"
+                )
+            ),
+        },
+        "payouts": {
+            "provider": settings.payouts.active_provider,
+            "pallyEnabled": bool(
+                settings.payouts.active_provider == "pally" and settings.payouts.pally_payouts_configured
+            ),
+            "yookassaEnabled": bool(
+                settings.payouts.active_provider == "yookassa" and settings.payouts.yookassa_payouts_configured
+            ),
+            "autoDispatch": bool(settings.payouts.auto_dispatch),
+            "npdProvider": settings.payouts.active_npd_provider,
+            "npdLive": settings.payouts.active_npd_provider in ("partner", "lknpd"),
+        },
+        "providers": {
+            "local": not phone_req,
+            "phone": True,
+            "google": settings.google.enabled,
+            "github": settings.github.enabled,
+            "telegram": settings.telegram.enabled,
+        },
+        "otpChannels": {
+            "wa": True,
+            "tg": True,
+            "sms": True,
+            "whatsappLive": settings.otp.active_whatsapp_provider != "none",
+            "telegramGatewayLive": bool(settings.otp.telegram_gateway_configured),
+            "telegramBotLive": bool(settings.telegram.bot_api_enabled),
+            "smsLive": settings.otp.active_sms_provider != "none",
+            "smsFallback": bool(settings.otp.sms_fallback_enabled and settings.otp.active_sms_provider != "none"),
+        },
+    }
+
+
 def create_auth_docs_router(settings: Settings) -> APIRouter:
     router = APIRouter()
 
@@ -753,102 +851,11 @@ def create_auth_docs_router(settings: Settings) -> APIRouter:
 
     @router.get("/api/health/storage")
     async def storage_health(request: Request) -> dict[str, Any]:
-        db = request.app.state.db
-        if hasattr(db, "storage_health"):
-            return db.storage_health()
-        db.ping()
-        return {
-            "ok": True,
-            "mode": "postgres",
-            "postgres": "ok",
-            "outboxPending": 0,
-        }
+        return build_storage_health_payload(request.app.state.db)
 
     @router.get("/api/me")
     async def me(request: Request) -> dict[str, Any]:
-        user = current_user(request, settings)
-        pay_enabled = bool(
-            (settings.payments.active_provider == "tbank" and settings.payments.tbank_configured)
-            or (settings.payments.active_provider == "pally" and settings.payments.pally_configured)
-            or (settings.payments.active_provider == "yookassa" and settings.payments.yookassa_configured)
-        )
-        eff_pay_provider = (
-            settings.payments.active_provider
-            if pay_enabled
-            else "none"
-        )
-        phone_req = bool(getattr(settings, "phone_verification_required", False))
-        return {
-            "user": serialize_user(user, request.app.state.db) if user else None,
-            "ai": {"enabled": settings.ai.enabled, "provider": settings.ai.provider},
-            "inviteRequired": bool(settings.invite_code),
-            "demoMode": False,
-            "phoneRequired": phone_req,
-            "telegramBotUsername": settings.telegram.bot_username,
-            "telegramBotId": _telegram_bot_id(settings),
-            "payments": {
-                "provider": eff_pay_provider,
-                "enabled": pay_enabled,
-                "demoPaymentsAllowed": False,
-                "tbankEnabled": bool(
-                    settings.payments.active_provider == "tbank" and settings.payments.tbank_configured
-                ),
-                "tbankSandbox": bool(
-                    settings.payments.active_provider == "tbank" and settings.payments.tbank_is_sandbox
-                ),
-                "tbankLocalMock": bool(
-                    settings.payments.active_provider == "tbank"
-                    and settings.payments.tbank_sandbox
-                    and settings.payments.tbank_local_mock
-                    and not (settings.payments.tbank_terminal_key and settings.payments.tbank_password)
-                ),
-                "pallyEnabled": bool(
-                    settings.payments.active_provider == "pally" and settings.payments.pally_configured
-                ),
-                "yookassaEnabled": bool(
-                    settings.payments.active_provider == "yookassa" and settings.payments.yookassa_configured
-                ),
-                "receiptEnabled": bool(
-                    (
-                        settings.payments.yookassa_receipt_enabled
-                        and settings.payments.active_provider == "yookassa"
-                    )
-                    or (
-                        settings.payments.tbank_receipt_enabled
-                        and settings.payments.active_provider == "tbank"
-                    )
-                ),
-            },
-            "payouts": {
-                "provider": settings.payouts.active_provider,
-                "pallyEnabled": bool(
-                    settings.payouts.active_provider == "pally" and settings.payouts.pally_payouts_configured
-                ),
-                "yookassaEnabled": bool(
-                    settings.payouts.active_provider == "yookassa" and settings.payouts.yookassa_payouts_configured
-                ),
-                "autoDispatch": bool(settings.payouts.auto_dispatch),
-                "npdProvider": settings.payouts.active_npd_provider,
-                "npdLive": settings.payouts.active_npd_provider in ("partner", "lknpd"),
-            },
-            "providers": {
-                "local": not phone_req,
-                "phone": True,
-                "google": settings.google.enabled,
-                "github": settings.github.enabled,
-                "telegram": settings.telegram.enabled,
-            },
-            "otpChannels": {
-                "wa": True,
-                "tg": True,
-                "sms": True,
-                "whatsappLive": settings.otp.active_whatsapp_provider != "none",
-                "telegramGatewayLive": bool(settings.otp.telegram_gateway_configured),
-                "telegramBotLive": bool(settings.telegram.bot_api_enabled),
-                "smsLive": settings.otp.active_sms_provider != "none",
-                "smsFallback": bool(settings.otp.sms_fallback_enabled and settings.otp.active_sms_provider != "none"),
-            },
-        }
+        return build_me_payload(request, settings)
 
     @router.get("/api/me/export")
     async def export_me(request: Request) -> FastORJSONResponse:

@@ -181,7 +181,7 @@ def test_alembic_upgrade_head_on_existing_populated_db_with_chat_media_and_ai_us
         ver_row = conn.execute("SELECT version_num FROM oltp.alembic_version").fetchone()
         assert u_row is not None and u_row[0] == "ai-user"
         assert m_row is not None and m_row[0] == "chat"
-        assert ver_row is not None and ver_row[0] == "20261202_0022"
+        assert ver_row is not None and ver_row[0] == "20261203_0023"
 
 
 def test_fail_stale_running_jobs_respects_cutoff(tmp_path: Path, pg_empty_url: str) -> None:

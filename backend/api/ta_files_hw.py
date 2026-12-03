@@ -46,6 +46,7 @@ from .ta_common import (
     _render_pdf_preview_pages,
     _dsh_worker,
     _resolve_context,
+    _resolve_live_catalog,
     _sanitize_public_turn_result,
     _upload_mgr,
 )
@@ -595,7 +596,14 @@ def register_file_and_homework_routes(router: APIRouter, settings: Settings) -> 
         sub = store.get_hw_submission(submission_id, owner_id=owner_id)
         if not sub:
             raise HTTPException(status_code=404, detail="Работа не найдена.")
-        _assert_model_subscription_allowed(store, cfg, owner_id, body.modelId)
+        live_cat = _resolve_live_catalog(request, store, cfg, include_disabled=False)
+        _assert_model_subscription_allowed(
+            store,
+            cfg,
+            owner_id,
+            body.modelId,
+            plan_overrides=live_cat.required_plans,
+        )
         ai_review = await run_homework_autocheck(
             submission=sub,
             model_id=body.modelId,

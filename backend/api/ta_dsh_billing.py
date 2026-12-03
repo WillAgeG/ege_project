@@ -437,10 +437,12 @@ def register_dsh_billing_routes(router: APIRouter, settings: Settings) -> None:
     async def get_dsh_worker_usage(request: Request) -> dict[str, Any]:
         store, _, _, _ = _components(request)
         owner_id, _, _ = _resolve_context(request, settings)
+        user_ov = store.get_user_quota_override(owner_id) if hasattr(store, "get_user_quota_override") else None
+        since_iso = str(user_ov.get("quotaResetAt") or "").strip() or None if isinstance(user_ov, dict) else None
         return {
             "ok": True,
-            "window5h": store.summarize_usage(owner_id, window_hours=5.0),
-            "window7d": store.summarize_usage(owner_id, window_hours=168.0),
+            "window5h": store.summarize_usage(owner_id, window_hours=5.0, since_iso=since_iso),
+            "window7d": store.summarize_usage(owner_id, window_hours=168.0, since_iso=since_iso),
             "total": store.summarize_usage(owner_id),
             "recent": store.list_usage_logs(owner_id, limit=20),
         }
@@ -468,21 +470,33 @@ def register_dsh_billing_routes(router: APIRouter, settings: Settings) -> None:
         store, _, orch, cfg = _components(request)
         owner_id, _, _ = _resolve_context(request, settings)
         base_usage = await orch.check_usage()
-        w5 = store.summarize_usage(owner_id, window_hours=5.0)
-        w7 = store.summarize_usage(owner_id, window_hours=168.0)
+        user_ov = store.get_user_quota_override(owner_id) if hasattr(store, "get_user_quota_override") else None
+        since_iso = str(user_ov.get("quotaResetAt") or "").strip() or None if isinstance(user_ov, dict) else None
+        w5 = store.summarize_usage(owner_id, window_hours=5.0, since_iso=since_iso)
+        w7 = store.summarize_usage(owner_id, window_hours=168.0, since_iso=since_iso)
         tot = store.summarize_usage(owner_id)
         sub = store.get_subscription(owner_id)
         overrides = store.get_plan_limits_overrides() if hasattr(store, "get_plan_limits_overrides") else None
         model_prices = store.get_model_prices_overrides() if hasattr(store, "get_model_prices_overrides") else None
-        quota = public_quota_summary(
-            build_quota_summary(
+        pricing_settings = store.get_pricing_settings() if hasattr(store, "get_pricing_settings") else None
+        if hasattr(store, "get_owner_quota_summary"):
+            quota_raw = store.get_owner_quota_summary(
+                owner_id,
+                sub=sub,
+                overrides=overrides,
+                model_prices=model_prices,
+                pricing_settings=pricing_settings,
+            )
+        else:
+            quota_raw = build_quota_summary(
                 sub["planId"],
                 w5,
                 w7,
                 overrides=overrides,
                 model_prices=model_prices,
+                pricing_settings=pricing_settings,
             )
-        )
+        quota = public_quota_summary(quota_raw)
         live_cat = _resolve_live_catalog(request, store, cfg, include_disabled=False)
         spec = live_cat.resolve_spec(model)
         ctx_win = int(getattr(spec, "context_window", 128_000) or 128_000) if spec is not None else 128_000
@@ -525,17 +539,27 @@ def register_dsh_billing_routes(router: APIRouter, settings: Settings) -> None:
         sub = store.get_subscription(owner_id)
         overrides = store.get_plan_limits_overrides() if hasattr(store, "get_plan_limits_overrides") else None
         model_prices = store.get_model_prices_overrides() if hasattr(store, "get_model_prices_overrides") else None
-        w5 = store.summarize_usage(owner_id, window_hours=5.0)
-        w7 = store.summarize_usage(owner_id, window_hours=168.0)
-        quota = public_quota_summary(
-            build_quota_summary(
+        pricing_settings = store.get_pricing_settings() if hasattr(store, "get_pricing_settings") else None
+        if hasattr(store, "get_owner_quota_summary"):
+            quota_raw = store.get_owner_quota_summary(
+                owner_id,
+                sub=sub,
+                overrides=overrides,
+                model_prices=model_prices,
+                pricing_settings=pricing_settings,
+            )
+        else:
+            w5 = store.summarize_usage(owner_id, window_hours=5.0)
+            w7 = store.summarize_usage(owner_id, window_hours=168.0)
+            quota_raw = build_quota_summary(
                 sub["planId"],
                 w5,
                 w7,
                 overrides=overrides,
                 model_prices=model_prices,
+                pricing_settings=pricing_settings,
             )
-        )
+        quota = public_quota_summary(quota_raw)
         live_cat = _resolve_live_catalog(request, store, cfg, include_disabled=False)
         avail = decorate_available_models(
             live_cat.public_models(),
@@ -874,32 +898,75 @@ def register_dsh_billing_routes(router: APIRouter, settings: Settings) -> None:
         model: str | None = Form(default=None),
     ) -> dict[str, Any]:
         _guard_ta_ai_media(request, "asr")
-        _, _, orch, _ = _components(request)
+        store, _, orch, _ = _components(request)
         audio_bytes = await file.read()
         if not audio_bytes:
             raise HTTPException(status_code=400, detail="Пустой аудиофайл.")
         if len(audio_bytes) > 15 * 1024 * 1024:
             raise HTTPException(status_code=413, detail="Аудиофайл превышает лимит 15 МБ.")
-        return await orch.transcribe_audio(
+        res = await orch.transcribe_audio(
             audio_bytes=audio_bytes,
             filename=file.filename or "speech.wav",
             content_type=file.content_type or "audio/wav",
             model=model,
         )
+        media_usage = res.pop("_usage", None) if isinstance(res, dict) else None
+        if (
+            isinstance(res, dict)
+            and res.get("ok")
+            and res.get("provider") == "gemini"
+            and isinstance(media_usage, dict)
+            and int(media_usage.get("totalTokens") or 0) > 0
+        ):
+            try:
+                owner_id, _, _ = _resolve_context(request, settings)
+                store.record_usage_log(
+                    owner_id=owner_id,
+                    session_id="",
+                    request_id=f"asr-{uuid.uuid4().hex[:8]}",
+                    agent_mode="asr",
+                    provider="gemini",
+                    model=str(res.get("model") or "gemini-3.5-transcribe"),
+                    usage=media_usage,
+                    status="ok",
+                )
+            except Exception:
+                pass
+        return res
 
     @router.post("/audio/speech")
     async def synthesize_speech_route(request: Request, payload: SpeechRequest) -> Response:
         _guard_ta_ai_media(request, "tts")
-        _, _, orch, _ = _components(request)
+        store, _, orch, _ = _components(request)
         res = await orch.synthesize_speech(
             text=payload.input,
             voice=payload.voice,
             response_format=payload.response_format,
             model=payload.model,
         )
+        media_usage = res.pop("_usage", None) if isinstance(res, dict) else None
         if not res.get("ok"):
             status_code = 503 if not res.get("configured", True) else 502
             raise HTTPException(status_code=status_code, detail=res.get("error") or "Ошибка синтеза речи.")
+        if (
+            res.get("provider") == "gemini"
+            and isinstance(media_usage, dict)
+            and int(media_usage.get("totalTokens") or 0) > 0
+        ):
+            try:
+                owner_id, _, _ = _resolve_context(request, settings)
+                store.record_usage_log(
+                    owner_id=owner_id,
+                    session_id="",
+                    request_id=f"tts-{uuid.uuid4().hex[:8]}",
+                    agent_mode="tts",
+                    provider="gemini",
+                    model=str(res.get("model") or "gemini-3.8-flash-tts"),
+                    usage=media_usage,
+                    status="ok",
+                )
+            except Exception:
+                pass
         return Response(
             content=res["audio"],
             media_type=res["contentType"],

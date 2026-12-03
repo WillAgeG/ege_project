@@ -113,20 +113,40 @@ def test_telegram_link_token_and_webhook_commands(tmp_path: Path) -> None:
         assert st1["binding"]["chatId"] == "5001"
         assert st1["binding"]["telegramUsername"] == "ayana_ege"
 
-        # /tutors, /balance, /notify + callback tg:notify:off, /help, /unlink
-        for uid_num, cmd_text in ((3, "/tutors"), (4, "/balance"), (5, "/notify"), (6, "/help")):
+        # Проверяем минимальное меню команд и 3 кнопки без устаревшего trial5k
+        from backend.telegram_bot_client import BOT_COMMANDS, MAIN_REPLY_KEYBOARD
+
+        assert [c["command"] for c in BOT_COMMANDS] == ["start", "notify", "site", "help"]
+        kb_texts = [btn["text"] for row in MAIN_REPLY_KEYBOARD["keyboard"] for btn in row]
+        assert kb_texts == ["🔔 Уведомления", "🌐 Сайт", "❓ Помощь"]
+
+        for uid_num, cmd_text, exp_kind in (
+            (3, "/site", "site"),
+            (4, "🌐 Сайт", "site"),
+            (5, "/notify", "notify"),
+            (6, "🔔 Уведомления", "notify"),
+            (7, "/help", "help"),
+            (8, "❓ Помощь", "help"),
+            (9, "/balance", "menu"),
+            (10, "💳 Баланс", "menu"),
+            (11, "/bookings", "menu"),
+            (12, "/tutors", "menu"),
+            (13, "🔎 Репетиторы", "menu"),
+            (14, "📚 Мои заявки", "menu"),
+        ):
             r_cmd = client.post(
                 "/api/telegram/webhook",
                 headers=hdr,
                 json={"update_id": uid_num, "message": {"chat": {"id": 5001}, "from": {"id": 5001}, "text": cmd_text}},
             )
             assert r_cmd.status_code == 200
+            assert r_cmd.json()["kind"] == exp_kind
 
         r_cb_off = client.post(
             "/api/telegram/webhook",
             headers=hdr,
             json={
-                "update_id": 7,
+                "update_id": 15,
                 "callback_query": {
                     "id": "cb-off-1",
                     "from": {"id": 5001},
@@ -136,17 +156,23 @@ def test_telegram_link_token_and_webhook_commands(tmp_path: Path) -> None:
             },
         )
         assert r_cb_off.status_code == 200
-        assert client.get("/api/telegram/status").json()["binding"]["notificationsEnabled"] is False
+        st_muted = client.get("/api/telegram/status").json()
+        assert st_muted["binding"]["notificationsEnabled"] is False
+        assert "notificationsMutedUntil" not in st_muted["binding"]
 
         r_unlink = client.post(
             "/api/telegram/webhook",
             headers=hdr,
-            json={"update_id": 8, "message": {"chat": {"id": 5001}, "from": {"id": 5001}, "text": "/unlink"}},
+            json={"update_id": 16, "message": {"chat": {"id": 5001}, "from": {"id": 5001}, "text": "/unlink"}},
         )
         assert r_unlink.status_code == 200 and r_unlink.json()["unlinked"] is True
         assert client.get("/api/telegram/status").json()["linked"] is False
         assert any(m == "sendMessage" and "Telegram привязан" in p["text"] for m, p in sent_calls)
+        assert any(m == "sendMessage" and "@willagex" in p["text"] and "https://t.me/willagex" in p["text"] for m, p in sent_calls)
+        assert any(m == "sendMessage" and "https://vektor-ege.example.com" in p["text"] for m, p in sent_calls)
         assert any(m == "editMessageText" and "выключены" in p["text"] for m, p in sent_calls)
+        assert all("trial5k" not in str(p.get("text", "")).lower() for _, p in sent_calls)
+        assert all("год" not in str(p.get("text", "")).lower() and "365" not in str(p.get("text", "")) for _, p in sent_calls)
 
 
 def test_telegram_contact_share_and_real_otp_delivery(tmp_path: Path) -> None:
@@ -559,6 +585,7 @@ def test_telegram_polling_saves_and_restores_webhook(tmp_path: Path) -> None:
     settings = _make_tg_settings(tmp_path / "poll_restore", webhook_secret="wh-secret-42")
     calls: list[tuple[str, dict]] = []
     deleted_evt = asyncio.Event()
+    cmds_evt = asyncio.Event()
 
     async def run_case() -> None:
         async def handler(request: httpx.Request) -> httpx.Response:
@@ -569,6 +596,9 @@ def test_telegram_polling_saves_and_restores_webhook(tmp_path: Path) -> None:
                 return httpx.Response(200, json={"ok": True, "result": {"url": "https://vektorpro.tech/api/telegram/webhook"}})
             if method == "deleteWebhook":
                 deleted_evt.set()
+                return httpx.Response(200, json={"ok": True, "result": True})
+            if method == "setMyCommands":
+                cmds_evt.set()
                 return httpx.Response(200, json={"ok": True, "result": True})
             if method == "getUpdates":
                 await asyncio.sleep(0.05)
@@ -581,6 +611,7 @@ def test_telegram_polling_saves_and_restores_webhook(tmp_path: Path) -> None:
             svc = TelegramBotService(settings=settings, db=None, http_getter=lambda: http)
             svc.start_polling_task()
             await asyncio.wait_for(deleted_evt.wait(), timeout=2.0)
+            await asyncio.wait_for(cmds_evt.wait(), timeout=2.0)
             await svc.stop_polling_task()
 
     asyncio.run(run_case())
@@ -592,6 +623,9 @@ def test_telegram_polling_saves_and_restores_webhook(tmp_path: Path) -> None:
             "secret_token": "wh-secret-42",
         }
     ]
+    cmd_calls = [body for method, body in calls if method == "setMyCommands"]
+    assert len(cmd_calls) == 1
+    assert [c["command"] for c in cmd_calls[0]["commands"]] == ["start", "notify", "site", "help"]
 
 
 def test_telegram_ensure_production_webhook_syncs_only_when_needed(tmp_path: Path) -> None:
@@ -603,6 +637,7 @@ def test_telegram_ensure_production_webhook_syncs_only_when_needed(tmp_path: Pat
     async def run_case() -> None:
         current_url = ""
         set_calls: list[dict] = []
+        cmd_calls: list[dict] = []
 
         async def handler(request: httpx.Request) -> httpx.Response:
             method = request.url.path.rsplit("/", 1)[-1]
@@ -611,6 +646,9 @@ def test_telegram_ensure_production_webhook_syncs_only_when_needed(tmp_path: Pat
                 return httpx.Response(200, json={"ok": True, "result": {"url": current_url}})
             if method == "setWebhook":
                 set_calls.append(body)
+                return httpx.Response(200, json={"ok": True, "result": True})
+            if method == "setMyCommands":
+                cmd_calls.append(body)
                 return httpx.Response(200, json={"ok": True, "result": True})
             return httpx.Response(200, json={"ok": True, "result": True})
 
@@ -629,6 +667,8 @@ def test_telegram_ensure_production_webhook_syncs_only_when_needed(tmp_path: Pat
                 "secret_token": "wh-secret-42",
             }
         ]
+        assert len(cmd_calls) == 1
+        assert [c["command"] for c in cmd_calls[0]["commands"]] == ["start", "notify", "site", "help"]
 
     asyncio.run(run_case())
 
@@ -723,6 +763,183 @@ def test_telegram_bot_auth_confirmation_link_and_direct_open(tmp_path: Path) -> 
         assert r_open_again.status_code == 302 and r_open_again.headers.get("location") == "/tutor"
         r_comp_again = client.post(f"/api/auth/telegram/bot-session/{tok_local}/complete", json={})
         assert r_comp_again.status_code == 200 and r_comp_again.json()["alreadyCompleted"] is True
+
+
+def test_telegram_hidden_one_year_mute_and_otp_bypass(tmp_path: Path) -> None:
+    import asyncio
+    from datetime import datetime, timedelta, timezone
+    from backend.api.telegram import send_telegram_to_user
+
+    settings = _make_tg_settings(tmp_path / "hidden_mute", dev_demo_mode=False)
+    app = create_app(settings)
+    sent_calls: list[tuple[str, dict]] = []
+    hdr = {"X-Telegram-Bot-Api-Secret-Token": "wh-secret-42"}
+
+    with TestClient(app) as client:
+        _install_mock_tg_http(app, sent_calls)
+
+        # Регистрируем преподавателя с подтверждённым телефоном и белым списком админа
+        user = app.state.db.upsert_oauth_user("telegram", "phone:79142100777", display_name="Сергей", role="tutor")
+        app.state.db.mark_phone_verified(user.id, "+79142100777", phone_digits="79142100777", channel="tg")
+        tutor_prof = app.state.db.upsert_tutor_profile(
+            user.id,
+            {
+                "name": "Сергей ЕГЭ",
+                "subject": "math",
+                "subjectName": "Математика",
+                "city": "Якутск",
+                "price": 1500,
+                "telegram": "@sergey_ege",
+                "whatsapp": "+79142100777",
+            },
+        )
+        tutor_id = tutor_prof["tutor"]["id"]
+        app.state.db.upsert_telegram_binding(
+            "661100",
+            user_id=user.id,
+            telegram_user_id="661100",
+            telegram_username="sergey_ege",
+            phone_digits="79142100777",
+            first_name="Сергей",
+        )
+        app.state.db.admin_add_phone_whitelist("79142100777", label="Админ", added_by="test")
+
+        sess = app.state.db.create_session(user.id, 3600)
+        client.cookies.set("pvm_session", sess)
+
+        # 1. Пользователь отключает уведомления в боте
+        r_off = client.post(
+            "/api/telegram/webhook",
+            headers=hdr,
+            json={
+                "update_id": 4001,
+                "callback_query": {
+                    "id": "cb-mute-1",
+                    "from": {"id": 661100},
+                    "message": {"message_id": 12, "chat": {"id": 661100}},
+                    "data": "tg:notify:off",
+                },
+            },
+        )
+        assert r_off.status_code == 200 and r_off.json()["enabled"] is False
+
+        # В API и сообщениях бота нет упоминаний о сроке 1 год / 365 дней
+        st = client.get("/api/telegram/status").json()
+        assert st["binding"]["notificationsEnabled"] is False
+        assert "notificationsMutedUntil" not in st["binding"]
+        assert all("год" not in str(p.get("text", "")).lower() and "365" not in str(p.get("text", "")) for _, p in sent_calls)
+
+        # В БД скрыто записан notifications_muted_until ≈ +365 дней
+        with app.state.db._pool.connection() as conn:
+            row = conn.execute(
+                "SELECT notifications_enabled, notifications_muted_until FROM oltp.telegram_bindings WHERE chat_id = '661100'"
+            ).fetchone()
+        assert row["notifications_enabled"] is False
+        assert row["notifications_muted_until"] is not None
+        delta_days = (row["notifications_muted_until"] - datetime.now(timezone.utc)).total_seconds() / 86400.0
+        assert 364.0 <= delta_days <= 366.0
+
+        # 2. Во время mute обычные уведомления подавляются (включая tutor lookup и phone fallback)
+        assert app.state.telegram.resolve_user_notif_chat_id(user.id) == ""
+        assert app.state.db.find_telegram_chat_for_tutor(tutor_id) is None
+        assert app.state.db.find_telegram_chat_by_phone("79142100777") is None
+        assert app.state.db.find_telegram_chat_by_phone("79142100777", include_muted=True) == "661100"
+
+        sent_calls.clear()
+        assert asyncio.run(send_telegram_to_user(app.state.db, app.state.telegram, user.id, "Тест")) is False
+        assert asyncio.run(
+            app.state.telegram.notify_booking_status(
+                {"studentUserId": user.id, "tutorName": "Преп", "subjectName": "ЕГЭ", "dayLabel": "Завтра", "hour": "18:00"},
+                "declined",
+            )
+        ) is False
+        assert sent_calls == []
+
+        # 3. Но OTP-коды входа и админки ОБЯЗАНЫ доходить даже при выключенных уведомлениях!
+        client.cookies.clear()
+        r_otp = client.post(
+            "/api/auth/phone/send",
+            json={"phone": "+7 (914) 210-07-77", "country": "RU", "channel": "tg", "mode": "login"},
+        )
+        assert r_otp.status_code == 200 and r_otp.json()["deliveredViaBot"] is True
+        r_adm_otp = client.post(
+            "/api/admin/auth/phone/start",
+            json={"phone": "+7 (914) 210-07-77", "country": "RU"},
+        )
+        assert r_adm_otp.status_code == 200 and r_adm_otp.json()["step"] == "code" and r_adm_otp.json()["deliveredViaBot"] is True
+        assert any("Код подтверждения Вектор" in p["text"] for m, p in sent_calls if m == "sendMessage")
+        assert any("Код входа в админ-панель Вектор" in p["text"] for m, p in sent_calls if m == "sendMessage")
+
+        # 4. Имитируем прошествие 1 года: ленивое чтение само включает уведомления обратно
+        with app.state.db._pool.connection() as conn:
+            with conn.transaction():
+                conn.execute(
+                    "UPDATE oltp.telegram_bindings SET notifications_muted_until = NOW() - INTERVAL '1 minute' WHERE chat_id = '661100'"
+                )
+
+        client.cookies.set("pvm_session", sess)
+        st_after_year = client.get("/api/telegram/status").json()
+        assert st_after_year["binding"]["notificationsEnabled"] is True
+        with app.state.db._pool.connection() as conn:
+            row_after = conn.execute(
+                "SELECT notifications_enabled, notifications_muted_until FROM oltp.telegram_bindings WHERE chat_id = '661100'"
+            ).fetchone()
+        assert row_after["notifications_enabled"] is True
+        assert row_after["notifications_muted_until"] is None
+        assert app.state.db.find_telegram_chat_for_tutor(tutor_id) == "661100"
+
+        # 5. Пакетное автовключение через reenable_expired_telegram_mutes(now=+366d)
+        app.state.db.set_telegram_notifications("661100", False, by_user=False)
+        assert app.state.db.reenable_expired_telegram_mutes(now=datetime.now(timezone.utc) + timedelta(days=364)) == 0
+        assert app.state.db.reenable_expired_telegram_mutes(now=datetime.now(timezone.utc) + timedelta(days=366)) == 1
+        assert app.state.db.get_telegram_binding_by_chat("661100")["notificationsEnabled"] is True
+
+        # 6. Ручное включение также сбрасывает notifications_muted_until
+        app.state.db.set_telegram_notifications("661100", False, by_user=False)
+        assert client.post(
+            "/api/telegram/webhook",
+            headers=hdr,
+            json={
+                "update_id": 4002,
+                "callback_query": {
+                    "id": "cb-mute-2",
+                    "from": {"id": 661100},
+                    "message": {"message_id": 12, "chat": {"id": 661100}},
+                    "data": "tg:notify:on",
+                },
+            },
+        ).status_code == 200
+        with app.state.db._pool.connection() as conn:
+            row_on = conn.execute(
+                "SELECT notifications_enabled, notifications_muted_until FROM oltp.telegram_bindings WHERE chat_id = '661100'"
+            ).fetchone()
+        assert row_on["notifications_enabled"] is True and row_on["notifications_muted_until"] is None
+
+        # 7. Локальный http://127.0.0.1 не ломает отправку (без невалидных inline url-кнопок)
+        from backend.telegram_bot import TelegramBotService
+
+        local_settings = Settings(
+            data_dir=tmp_path / "hidden_mute_local",
+            database_url=settings.database_url,
+            dev_demo_mode=True,
+            ai=settings.ai,
+            google=settings.google,
+            telegram=settings.telegram,
+            public_base_url="http://127.0.0.1:8770",
+        )
+        local_svc = TelegramBotService(settings=local_settings, db=app.state.db, http_getter=lambda: app.state.http)
+        sent_calls.clear()
+        assert asyncio.run(local_svc._cmd_site("661100"))["kind"] == "site"
+        assert asyncio.run(
+            local_svc.notify_booking_status(
+                {"studentUserId": user.id, "tutorName": "Преп", "subjectName": "ЕГЭ", "dayLabel": "Завтра", "hour": "18:00"},
+                "accepted",
+            )
+        ) is True
+        assert len(sent_calls) == 2
+        for _, payload in sent_calls:
+            rm = payload.get("reply_markup") or {}
+            assert "inline_keyboard" not in rm
 
 
 

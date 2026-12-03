@@ -74,6 +74,7 @@ def _resolve_tutor_slug(db: Any, user: Any, raw_slug: str) -> str:
 
 
 _PRIVATE_EVENT_PREFIXES = (
+    "admin.",
     "chat.",
     "lesson.reminder.",
     "market.telemost.",
@@ -167,6 +168,18 @@ def _make_event_filter(db: Any, user: Any) -> Callable[[dict[str, Any]], bool]:
             return True
         uid = int(user.id)
         payload = evt.get("payload") if isinstance(evt.get("payload"), dict) else {}
+        if str(evt.get("eventType") or "").strip().lower() == "admin.notice":
+            if payload.get("broadcast") is True:
+                return True
+            target_ids = payload.get("targetUserIds")
+            if isinstance(target_ids, (list, tuple, set)):
+                for tid in target_ids:
+                    try:
+                        if int(tid) == uid:
+                            return True
+                    except (TypeError, ValueError):
+                        pass
+            return False
         containers = [payload]
         for sub_key in ("message", "booking", "dispute", "payout"):
             sub_val = payload.get(sub_key)

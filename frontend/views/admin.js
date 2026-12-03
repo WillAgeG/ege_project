@@ -41,6 +41,9 @@
       planLimits() { return _admReq("/api/admin/plan-limits", { method: "GET" }); },
       setPlanLimit(planId, payload) { return _admReq("/api/admin/plan-limits/" + encodeURIComponent(planId), { method: "POST", body: payload || {} }); },
       resetPlanLimits(planId) { return _admReq("/api/admin/plan-limits/reset", { method: "POST", body: { planId: planId || "all" } }); },
+      setPricingSettings(payload) { return _admReq("/api/admin/pricing-settings", { method: "POST", body: payload || {} }); },
+      refreshCbrRate(switchToCbr) { return _admReq("/api/admin/pricing-settings/refresh-cbr", { method: "POST", body: { switchToCbr: switchToCbr !== false } }); },
+      resetPricingSettings() { return _admReq("/api/admin/pricing-settings/reset", { method: "POST", body: {} }); },
       modelPrices() { return _admReq("/api/admin/model-prices", { method: "GET" }); },
       setModelPrice(modelId, payload) {
         const clean = String(modelId || "").split("/").map(encodeURIComponent).join("/");
@@ -84,6 +87,9 @@
       },
       setUserSubscription(userId, payload) {
         return _admReq("/api/admin/users/" + encodeURIComponent(userId) + "/subscription", { method: "POST", body: payload || {} });
+      },
+      setUserAiQuota(userId, payload) {
+        return _admReq("/api/admin/users/" + encodeURIComponent(userId) + "/ai-quota", { method: "POST", body: payload || {} });
       },
       adjustUserBalance(userId, payload) {
         return _admReq("/api/admin/users/" + encodeURIComponent(userId) + "/balance", { method: "POST", body: payload || {} });
@@ -149,7 +155,12 @@
       deleteUser(userId) { return _admReq("/api/admin/users/" + encodeURIComponent(userId), { method: "DELETE" }); },
       blacklist(limit) { return _admReq("/api/admin/blacklist" + _admQuery({ limit }), { method: "GET" }); },
       addBlacklist(payload) { return _admReq("/api/admin/blacklist", { method: "POST", body: payload || {} }); },
-      removeBlacklist(entryId) { return _admReq("/api/admin/blacklist/" + encodeURIComponent(entryId), { method: "DELETE" }); }
+      removeBlacklist(entryId) { return _admReq("/api/admin/blacklist/" + encodeURIComponent(entryId), { method: "DELETE" }); },
+      notifications() { return _admReq("/api/admin/notifications", { method: "GET" }); },
+      saveNotificationRule(ruleId, payload) { return _admReq("/api/admin/notifications/rules/" + encodeURIComponent(ruleId), { method: "POST", body: payload || {} }); },
+      resetNotificationRule(ruleId) { return _admReq("/api/admin/notifications/rules/reset", { method: "POST", body: { ruleId: ruleId || "all" } }); },
+      sendNotification(payload) { return _admReq("/api/admin/notifications/send", { method: "POST", body: payload || {} }); },
+      runNotificationReminders() { return _admReq("/api/admin/notifications/run-reminders", { method: "POST", body: {} }); }
     };
   }
 
@@ -202,6 +213,7 @@
       "admin-tutors": "catalog",
       "admin-finance": "payouts",
       "admin-users": "users",
+      "admin-notifications": "rules",
       "admin-system": "ops",
       "admin-ai": "calls"
     },
@@ -253,7 +265,8 @@
       scheduler: null,
       snapshots: null,
       outbox: null,
-      aiAnalytics: null
+      aiAnalytics: null,
+      notifications: null
     },
     drafts: {
       requestStatus: {},
@@ -264,6 +277,7 @@
       userPlan: {},
       planLimits: {},
       modelPrices: {},
+      pricingSettings: null,
       scopedPhone: {},
       phoneSubPlan: "pro",
       phoneSubNote: "",
@@ -280,6 +294,20 @@
       poolFilter: "all",
       busy: false,
       preview: null,
+      lastResult: null
+    },
+    ntfRules: {},
+    ntfBroadcast: {
+      channel: "telegram",
+      audience: "self",
+      targetUser: "",
+      title: "",
+      body: "",
+      buttonText: "",
+      buttonUrl: "",
+      respectMute: true,
+      armed: false,
+      busy: false,
       lastResult: null
     },
     modal: null
@@ -304,6 +332,169 @@
   function fmtRub(val) {
     const n = Math.round(Number(val) || 0);
     return n.toLocaleString("ru-RU") + " ₽";
+  }
+
+  function fmtQuotaRubVal(val) {
+    const num = Math.max(0, Math.round((Number(val) || 0) * 100) / 100);
+    const digits = num > 0 && num < 10 && !Number.isInteger(num) ? (Math.abs(num * 10 - Math.round(num * 10)) < 1e-6 ? 1 : 2) : 0;
+    return num.toLocaleString("ru-RU", { minimumFractionDigits: 0, maximumFractionDigits: digits });
+  }
+
+  function fmtQuotaResetShort(secRaw) {
+    const sec = Math.round(Number(secRaw) || 0);
+    if (!(sec > 0)) return "";
+    const totalMin = Math.max(1, Math.ceil(sec / 60));
+    const days = Math.floor(totalMin / (24 * 60));
+    const remMin = totalMin % (24 * 60);
+    const hours = Math.floor(remMin / 60);
+    const mins = remMin % 60;
+    if (days > 0) return hours > 0 ? `${days} д ${hours} ч` : `${days} д`;
+    if (hours > 0) return mins > 0 ? `${hours} ч ${mins} мин` : `${hours} ч`;
+    return `${mins} мин`;
+  }
+
+  const DEFAULT_QUOTA_RATIO = 5.75;
+
+  function computeQuotaGrantRatio(m) {
+    const curHas5 = Boolean(m && m.has5hLimit);
+    const curL5 = Math.max(0, Number(m && m.limit5hRub) || 0);
+    const curL7 = Math.max(0, Number(m && m.limit7dRub) || 0);
+    const defHas5 = Boolean(m && (m.defaultHas5hLimit !== undefined ? m.defaultHas5hLimit : curHas5));
+    const defL5 = Math.max(0, Number(m && m.defaultLimit5hRub) || 0);
+    const defL7 = Math.max(0, Number(m && m.defaultLimit7dRub) || 0);
+    if (curHas5 && curL5 > 0 && curL7 > 0) return curL7 / curL5;
+    if (defHas5 && defL5 > 0 && defL7 > 0) return defL7 / defL5;
+    return DEFAULT_QUOTA_RATIO;
+  }
+
+  function computeQuotaGrantPreview(m) {
+    if (!m) return null;
+    const rawAmt = String(m.grantAmount || "").trim().replace(",", ".");
+    const amt = Number(rawAmt);
+    const curHas5 = Boolean(m.has5hLimit);
+    const curL5 = Math.max(0, Number(m.limit5hRub) || 0);
+    const curL7 = Math.max(0, Number(m.limit7dRub) || 0);
+    const rem5 = Math.max(0, Number(m.remaining5hRub) || 0);
+    const rem7 = Math.max(0, Number(m.remaining7dRub) || 0);
+    const used5 = Math.max(0, Number(m.used5hRub) || 0);
+    const used7 = Math.max(0, Number(m.used7dRub) || 0);
+    const ratio = computeQuotaGrantRatio(m);
+    const isUnbounded5h = !curHas5 && curL7 > 0;
+    const win = String(m.grantWindow || "7d").toLowerCase();
+    const valid = Number.isFinite(amt) && amt > 0;
+    if (!valid) {
+      return { valid: false, ratio, curHas5, curL5, curL7, nextHas5: curHas5, nextL5: curL5, nextL7: curL7, delta5: 0, delta7: 0, nextRem5: rem5, nextRem7: rem7, resetNow: m.grantResetUsage !== false };
+    }
+    const r2 = (x) => Math.round(x * 100) / 100;
+    let nextHas5 = curHas5;
+    let delta5 = 0;
+    let delta7 = 0;
+    if (win === "pack") {
+      const defHas5 = Boolean(m.defaultHas5hLimit !== undefined ? m.defaultHas5hLimit : curHas5);
+      const defL5 = Math.max(0, Number(m.defaultLimit5hRub) || 0);
+      const defL7 = Math.max(0, Number(m.defaultLimit7dRub) || 0);
+      const base5 = defL5 > 0 ? defL5 : (curL5 > 0 ? curL5 : 80);
+      const base7 = defL7 > 0 ? defL7 : (curL7 > 0 ? curL7 : 460);
+      nextHas5 = isUnbounded5h ? false : (curHas5 || (curL5 <= 0 && curL7 <= 0) || defHas5);
+      delta5 = nextHas5 ? r2(base5 * amt) : 0;
+      delta7 = r2(base7 * amt);
+    } else if (win === "5h") {
+      if (isUnbounded5h) {
+        nextHas5 = false;
+        delta5 = 0;
+        delta7 = r2(amt * ratio);
+      } else {
+        nextHas5 = true;
+        delta5 = r2(amt);
+        delta7 = r2(amt * ratio);
+      }
+    } else {
+      nextHas5 = isUnbounded5h ? false : true;
+      delta7 = r2(amt);
+      delta5 = nextHas5 ? r2(amt / ratio) : 0;
+    }
+    const nextL5 = nextHas5 ? r2(Math.min(1_000_000, curL5 + delta5)) : 0;
+    const nextL7 = r2(Math.min(10_000_000, curL7 + delta7));
+    const resetNow = m.grantResetUsage !== false;
+    const nextRem5 = nextHas5 ? (resetNow ? nextL5 : r2(Math.max(0, nextL5 - used5))) : 0;
+    const nextRem7 = resetNow ? nextL7 : r2(Math.max(0, nextL7 - used7));
+    return { valid: true, ratio, curHas5, curL5, curL7, nextHas5, nextL5, nextL7, delta5, delta7, nextRem5, nextRem7, resetNow };
+  }
+
+  function renderQuotaGrantPreviewHTML(m) {
+    const p = computeQuotaGrantPreview(m);
+    if (!p || !p.valid) {
+      return `<div class="small muted">Введите сумму или выберите пакет — оба окна (5ч и 7д) увеличатся пропорционально (${esc(String(Math.round((p ? p.ratio : DEFAULT_QUOTA_RATIO) * 100) / 100))}×), текущий остаток не сгорит.</div>`;
+    }
+    const line5 = p.nextHas5
+      ? `<span>5ч: <b>${esc(fmtQuotaRubVal(p.curL5))} → ${esc(fmtQuotaRubVal(p.nextL5))} ₽</b> <em class="adm-quota-delta">+${esc(fmtQuotaRubVal(p.delta5))} ₽</em></span>`
+      : `<span>5ч: <b>без лимита</b></span>`;
+    const line7 = `<span>7д: <b>${esc(fmtQuotaRubVal(p.curL7))} → ${esc(fmtQuotaRubVal(p.nextL7))} ₽</b> <em class="adm-quota-delta">+${esc(fmtQuotaRubVal(p.delta7))} ₽</em></span>`;
+    const remNote = p.resetNow
+      ? `Расход и таймеры сбросятся: доступно <b>100%</b> (${p.nextHas5 ? `5ч ${esc(fmtQuotaRubVal(p.nextRem5))} ₽ · ` : ""}7д ${esc(fmtQuotaRubVal(p.nextRem7))} ₽).`
+      : `Текущий остаток не сгорит и вырастет на выданную сумму: доступно ${p.nextHas5 ? `5ч <b>${esc(fmtQuotaRubVal(p.nextRem5))} ₽</b> · ` : ""}7д <b>${esc(fmtQuotaRubVal(p.nextRem7))} ₽</b>.`;
+    return `<div class="adm-quota-preview-lines num">${line5}<span class="adm-dot-sep" aria-hidden="true">·</span>${line7}</div><div class="small muted">${remNote}</div>`;
+  }
+
+  function renderUserAiQuotaCell(u, uLabel) {
+    const q = u && u.aiQuota && typeof u.aiQuota === "object" ? u.aiQuota : null;
+    const limBtnHTML = `<button type="button" class="adm-tbl-btn is-chip-action" data-a="adm-user-quota-open" data-id="${esc(u.id)}" data-name="${esc(uLabel)}" data-from-tab="admin-users">± Лимиты</button>`;
+    if (!q) {
+      return `<div class="adm-quota-cell">
+        <div class="adm-quota-head">
+          <span class="small muted">Нет данных по квоте</span>
+          <div class="adm-quota-head-acts">${limBtnHTML}</div>
+        </div>
+      </div>`;
+    }
+    const lim5 = Number(q.limit5hRub) || 0;
+    const lim7 = Number(q.limit7dRub) || 0;
+    const has5 = Boolean(q.has5hLimit) && lim5 > 0;
+    const used5 = Number(q.used5hRub) || 0;
+    const used7 = Number(q.used7dRub) || 0;
+    const rem5 = q.remaining5hRub != null ? Number(q.remaining5hRub) : Math.max(0, lim5 - used5);
+    const rem7 = q.remaining7dRub != null ? Number(q.remaining7dRub) : Math.max(0, lim7 - used7);
+    const p5 = q.remaining5hPct != null ? Number(q.remaining5hPct) : 100;
+    const p7 = q.remaining7dPct != null ? Number(q.remaining7dPct) : 100;
+    const r5Sec = Number(q.resetIn5hSec) || 0;
+    const r7Sec = Number(q.resetIn7dSec) || 0;
+    const hasActiveUsage = used5 > 0 || used7 > 0 || r5Sec > 0 || r7Sec > 0;
+    const resetBtnHTML = `<button type="button" class="adm-tbl-btn is-chip-action adm-quota-reset-btn${hasActiveUsage ? " is-has-usage" : ""}" data-a="adm-user-quota-reset-quick" data-id="${esc(u.id)}" data-name="${esc(uLabel)}" data-from-tab="admin-users" title="Сбросить расход 5ч и 7д (вернуть 100% и обнулить таймеры)">↻ Сброс</button>`;
+    const toneCls = (pct) => (pct <= 0 ? "is-bad" : (pct <= 25 ? "is-warn" : "is-ok"));
+    const winRow = (winLabel, remVal, limVal, usedVal, pct, rSec) => {
+      const eta = fmtQuotaResetShort(rSec);
+      const tip = `Доступно: ${fmtQuotaRubVal(remVal)} из ${fmtQuotaRubVal(limVal)} ₽ · Потрачено: ${fmtQuotaRubVal(usedVal)} ₽${eta ? ` · Сброс через ${eta}` : ""}`;
+      const wPct = Math.max(0, Math.min(100, pct));
+      return `<div class="adm-quota-row" title="${esc(tip)}">
+        <div class="adm-quota-row-top num">
+          <span class="adm-quota-win">${winLabel}</span>
+          <span class="adm-quota-nums"><b>${esc(fmtQuotaRubVal(remVal))}</b> <span class="muted">/ ${esc(fmtQuotaRubVal(limVal))} ₽</span></span>
+          <span class="adm-quota-pct ${toneCls(pct)}">${pct}%</span>
+        </div>
+        <div class="adm-quota-bar" aria-hidden="true"><span class="adm-quota-bar-fill ${toneCls(pct)}" style="width:${wPct}%"></span></div>
+        ${eta ? `<div class="adm-quota-reset num">↻ через ${esc(eta)}</div>` : ""}
+      </div>`;
+    };
+
+    const customPill = q.isCustomQuota ? `<span class="adm-quota-custom-pill">Свой лимит</span>` : "";
+    let bodyHTML = "";
+    if (!has5 && lim7 <= 0) {
+      bodyHTML = `<div class="small muted">${q.isCustomQuota ? "Без лимита (индивидуально)" : "Только бесплатные модели"}</div>`;
+    } else {
+      const fiveHtml = has5
+        ? winRow("5ч", rem5, lim5, used5, p5, r5Sec)
+        : `<div class="adm-quota-note num">5ч: без лимита</div>`;
+      const sevenHtml = lim7 > 0 ? winRow("7д", rem7, lim7, used7, p7, r7Sec) : "";
+      bodyHTML = `${fiveHtml}${sevenHtml}`;
+    }
+
+    return `<div class="adm-quota-cell">
+      <div class="adm-quota-head">
+        ${customPill || `<span class="small muted">Доступно сейчас</span>`}
+        <div class="adm-quota-head-acts">${resetBtnHTML}${limBtnHTML}</div>
+      </div>
+      <div class="adm-quota-rows">${bodyHTML}</div>
+    </div>`;
   }
 
   function fmtDate(raw) {
@@ -663,6 +854,7 @@
     const sub = state.subTabs[tabId];
     if (tabId === "admin-overview") return ["overview"];
     if (tabId === "admin-ai") return ["aiAnalytics"];
+    if (tabId === "admin-notifications") return ["notifications"];
     if (tabId === "admin-disputes") return [sub === "requests" ? "requests" : "disputes"];
     if (tabId === "admin-tutors") {
       if (sub === "verifications") return ["verifications"];
@@ -707,6 +899,9 @@
         () => adm.aiAnalytics({ window: state.filters.aiWindow || "24h", model: state.filters.aiModel || "all" }),
         force
       );
+    }
+    if (tabId === "admin-notifications") {
+      return fetchKey("notifications", () => adm.notifications(), force);
     }
     if (tabId === "admin-disputes") {
       const sub = state.subTabs["admin-disputes"] || "disputes";
@@ -811,94 +1006,68 @@
           scope: "adm-phone",
           id: "adm-auth-phone",
           name: "phone",
-          label: "Номер телефона администратора",
+          label: "",
+          extraAttrs: 'aria-label="Номер телефона администратора"',
           value: a.phone,
           country: a.country || "RU",
           compact: false,
           dataD: "adm.phone"
         })
-      : `<div class="field"><label for="adm-auth-phone">Номер телефона</label><input id="adm-auth-phone" name="phone" type="tel" class="input" placeholder="+7 (999) 123-45-67" value="${esc(a.phone)}"></div>`;
+      : `<div class="field"><input id="adm-auth-phone" name="phone" type="tel" class="input" placeholder="+7 (999) 123-45-67" aria-label="Номер телефона администратора" value="${esc(a.phone)}"></div>`;
 
     let bodyHTML = "";
     if (a.step === "code") {
       bodyHTML = `<form class="adm-auth-card" data-f="adm-auth-verify">
-        <div class="adm-auth-head">
-          <div class="stack" style="gap:4px">
-            <div class="eyebrow">Подтверждение входа</div>
-            <h1 class="h2" style="margin:0">Код из Telegram-бота</h1>
-          </div>
-          <span class="adm-auth-pill">${icon("shield")} Админ</span>
-        </div>
-        <p class="small ink2" style="margin:0">
-          ${a.deliveredViaBot
-            ? `Отправили 4-значный код в бота <b>${esc(botTag)}</b> для номера <b>${esc(a.phone)}</b>.`
-            : `Введите 4-значный код подтверждения для номера <b>${esc(a.phone)}</b>.`}
-        </p>
+        <h1 class="adm-auth-title">Код из Telegram</h1>
+        <p class="adm-auth-sub">Для номера <b class="num">${esc(a.phone)}</b></p>
         <div class="field" style="margin:0">
-          <label for="adm-auth-code" class="small muted">4-значный код</label>
-          <input id="adm-auth-code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="4" class="adm-auth-code-inp" placeholder="••••" value="${esc(a.code)}" data-adm-input="auth-code">
+          <input id="adm-auth-code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="4" class="adm-auth-code-inp" placeholder="••••" aria-label="4-значный код" value="${esc(a.code)}" data-adm-input="auth-code">
         </div>
         ${a.error ? `<div class="notice">${esc(a.error)}</div>` : ""}
         <div class="adm-auth-actions">
-          <button type="submit" class="btn"${a.busy ? " disabled" : ""}>${a.busy ? "Проверяем…" : "Подтвердить и войти"}</button>
-          <button type="button" class="btn ghost" data-a="adm-auth-resend"${a.busy ? " disabled" : ""}>Отправить код повторно</button>
-          ${a.botAuthDeepLink ? `<a class="btn ghost telegram-btn" href="${esc(a.botAuthDeepLink)}" target="_blank" rel="noopener">${tgSvg()}<span>Открыть ${esc(botTag)}</span></a>` : ""}
-          <button type="button" class="btn ghost" data-a="adm-auth-back">Изменить номер</button>
+          <button type="submit" class="btn adm-auth-submit-btn"${a.busy ? " disabled" : ""}><span>${a.busy ? "Проверяем…" : "Войти"}</span></button>
+          <div class="adm-auth-links">
+            <button type="button" class="btn ghost sm" data-a="adm-auth-resend"${a.busy ? " disabled" : ""}>Код повторно</button>
+            <button type="button" class="btn ghost sm" data-a="adm-auth-back">Другой номер</button>
+          </div>
+          ${a.botAuthDeepLink ? `<a class="btn ghost sm adm-auth-bot-link" href="${esc(a.botAuthDeepLink)}" target="_blank" rel="noopener"><span>Открыть ${esc(botTag)}</span><span class="adm-auth-tg-ico" aria-hidden="true">${tgSvg()}</span></a>` : ""}
         </div>
       </form>`;
     } else if (a.step === "bot_link") {
       bodyHTML = `<div class="adm-auth-card">
-        <div class="adm-auth-head">
-          <div class="stack" style="gap:4px">
-            <div class="eyebrow">Авторизация администратора</div>
-            <h1 class="h2" style="margin:0">Подтвердите через бота</h1>
-          </div>
-          <span class="adm-auth-pill">${icon("shield")} Админ</span>
-        </div>
-        <p class="small ink2" style="margin:0">
-          Откройте нашего бота <b>${esc(botTag)}</b> и подтвердите номер <b>${esc(a.phone)}</b> кнопкой «Поделиться телефоном» — админка откроется автоматически.
-        </p>
+        <h1 class="adm-auth-title">Подтвердите в Telegram</h1>
+        <p class="adm-auth-sub">Подтвердите номер <b class="num">${esc(a.phone)}</b> в боте.</p>
         <div class="adm-auth-bot-box">
           <div class="adm-auth-status-line">
             <span class="adm-pulse-dot" aria-hidden="true"></span>
-            <span>${a.botStatus === "denied" ? "Доступ отклонён" : (a.botStatus === "expired" ? "Ссылка устарела" : "Ожидаем подтверждения из Telegram-бота…")}</span>
+            <span>${a.botStatus === "denied" ? "Доступ отклонён" : (a.botStatus === "expired" ? "Ссылка устарела" : "Ждём подтверждения…")}</span>
           </div>
           ${a.botAuthDeepLink
-            ? `<a class="btn telegram-btn" href="${esc(a.botAuthDeepLink)}" target="_blank" rel="noopener">${tgSvg()}<span>Открыть ${esc(botTag)}</span></a>`
-            : `<div class="small muted">Бот не настроен (укажите TELEGRAM_BOT_USERNAME и TELEGRAM_BOT_TOKEN).</div>`}
+            ? `<a class="btn adm-auth-submit-btn" href="${esc(a.botAuthDeepLink)}" target="_blank" rel="noopener"><span>Открыть ${esc(botTag)}</span><span class="adm-auth-tg-ico" aria-hidden="true">${tgSvg()}</span></a>`
+            : `<div class="small muted">Бот не настроен (TELEGRAM_BOT_USERNAME / TELEGRAM_BOT_TOKEN).</div>`}
         </div>
         ${a.error ? `<div class="notice">${esc(a.error)}</div>` : ""}
         <div class="adm-auth-actions">
-          <button type="button" class="btn ghost" data-a="adm-auth-check-bot"${a.busy ? " disabled" : ""}>${a.busy ? "Проверяем…" : "Проверить подтверждение"}</button>
-          <button type="button" class="btn ghost" data-a="adm-auth-back">Изменить номер</button>
+          <div class="adm-auth-links">
+            <button type="button" class="btn ghost sm" data-a="adm-auth-check-bot"${a.busy ? " disabled" : ""}>${a.busy ? "Проверяем…" : "Проверить"}</button>
+            <button type="button" class="btn ghost sm" data-a="adm-auth-back">Другой номер</button>
+          </div>
         </div>
       </div>`;
     } else {
       bodyHTML = `<form class="adm-auth-card" data-f="adm-auth-start">
-        <div class="adm-auth-head">
-          <div class="stack" style="gap:4px">
-            <div class="eyebrow">Отдельная авторизация · Вектор</div>
-            <h1 class="h2" style="margin:0">Вход в админ-панель</h1>
-          </div>
-          <span class="adm-auth-pill">${icon("shield")} /admin</span>
-        </div>
-        <p class="small ink2" style="margin:0">
-          Доступ строго по белому списку номеров администраторов с подтверждением через Telegram-бота${state.botUsername ? ` (@${esc(state.botUsername)})` : ""}.
-        </p>
+        <h1 class="adm-auth-title">Вход в админ-панель</h1>
         ${phoneField}
         ${a.error ? `<div class="notice">${esc(a.error)}</div>` : ""}
         <div class="adm-auth-actions">
-          <button type="submit" class="btn telegram-btn"${a.busy ? " disabled" : ""}>${tgSvg()}<span>${a.busy ? "Отправляем запрос…" : "Подтвердить через Telegram-бот"}</span></button>
-        </div>
-        <div class="small muted" style="text-align:center">
-          Если бот уже привязан к вашему номеру — 4-значный код придёт сразу в чат.
+          <button type="submit" class="btn adm-auth-submit-btn"${a.busy ? " disabled" : ""}><span>${a.busy ? "Отправляем…" : "Подтвердить"}</span><span class="adm-auth-tg-ico" aria-hidden="true">${tgSvg()}</span></button>
         </div>
       </form>`;
     }
 
     return `<div class="adm-auth-shell">
       <div class="adm-auth-topbar">
-        <div class="brand-lockup">${brandLockupHTML({ sub: "Администратор" })}</div>
+        <div class="brand-lockup">${brandLockupHTML()}</div>
         <button type="button" class="icon-btn" data-a="theme-toggle" aria-label="${dark ? "Светлая тема" : "Тёмная тема"}" title="${dark ? "Светлая тема" : "Тёмная тема"}">${icon(dark ? "sun" : "moon")}</button>
       </div>
       ${bodyHTML}
@@ -1803,6 +1972,7 @@
                   <th>Контакты</th>
                   <th>Роли</th>
                   <th>Подписка ИИ</th>
+                  <th>Лимиты ИИ (5ч / 7д)</th>
                   <th>Баланс и статус</th>
                   <th class="adm-col-actions">Действия</th>
                 </tr>
@@ -1866,11 +2036,11 @@
                   const isTop = !!u.bumped;
                   const topUntilStr = fmtShortDate(u.bumpedUntil);
                   const verifyCtrl = isVer
-                    ? `<span class="adm-status-group"><span class="adm-verify-pill is-on">Проверен ✓</span><button type="button" class="adm-tbl-link" data-a="adm-user-verify-toggle" data-id="${esc(u.id)}" data-v="0">Снять галочку</button></span>`
-                    : `<button type="button" class="adm-tbl-btn is-outline-confirm" data-a="adm-user-verify-toggle" data-id="${esc(u.id)}" data-v="1">Выдать галочку ✓</button>`;
+                    ? `<div class="adm-status-row"><span class="adm-verify-pill is-on">Проверен ✓</span><button type="button" class="adm-tbl-btn is-chip-action is-quiet-danger" data-a="adm-user-verify-toggle" data-id="${esc(u.id)}" data-v="0">Снять галочку</button></div>`
+                    : `<button type="button" class="adm-tbl-btn is-outline-confirm adm-status-full-btn" data-a="adm-user-verify-toggle" data-id="${esc(u.id)}" data-v="1">Выдать галочку ✓</button>`;
                   const topCtrl = isTop
-                    ? `<span class="adm-status-group"><span class="adm-top-pill is-on" title="${u.bumpedUntil ? "В топе до " + esc(fmtDate(u.bumpedUntil)) : "В топе"}">В топе${topUntilStr ? ` до ${esc(topUntilStr)}` : ""}</span><button type="button" class="adm-tbl-link" data-a="adm-user-top-open" data-id="${esc(u.id)}" data-name="${esc(uLabel)}" data-until="${esc(u.bumpedUntil || "")}">Срок</button><span class="adm-dot-sep" aria-hidden="true">·</span><button type="button" class="adm-tbl-link is-muted" data-a="adm-user-top-clear" data-id="${esc(u.id)}">Убрать из топа</button></span>`
-                    : `<button type="button" class="adm-tbl-btn is-outline-accent" data-a="adm-user-top-open" data-id="${esc(u.id)}" data-name="${esc(uLabel)}" data-until="">Поднять в топ</button>`;
+                    ? `<div class="adm-status-row is-top-row"><span class="adm-top-pill is-on" title="${u.bumpedUntil ? "В топе до " + esc(fmtDate(u.bumpedUntil)) : "В топе"}">В топе${topUntilStr ? ` до ${esc(topUntilStr)}` : ""}</span><div class="adm-status-btn-pair"><button type="button" class="adm-tbl-btn is-chip-action" data-a="adm-user-top-open" data-id="${esc(u.id)}" data-name="${esc(uLabel)}" data-until="${esc(u.bumpedUntil || "")}">Срок</button><button type="button" class="adm-tbl-btn is-chip-action is-quiet-danger" data-a="adm-user-top-clear" data-id="${esc(u.id)}">Убрать из топа</button></div></div>`
+                    : `<button type="button" class="adm-tbl-btn is-outline-accent adm-status-full-btn" data-a="adm-user-top-open" data-id="${esc(u.id)}" data-name="${esc(uLabel)}" data-until="">Поднять в топ</button>`;
                   return `<tr class="${u.blacklisted ? "is-blacklisted-row" : ""}">
                     <td class="adm-cell-primary adm-cell-ident" data-label="Пользователь">
                       <div class="adm-user-ident">
@@ -1923,6 +2093,9 @@
                         </div>
                       </div>
                     </td>
+                    <td class="adm-cell-block adm-cell-quota" data-label="Лимиты ИИ (5ч / 7д)">
+                      ${renderUserAiQuotaCell(u, uLabel)}
+                    </td>
                     <td class="adm-cell-block adm-cell-balance" data-label="Баланс и статус">
                       <div class="adm-bal-status-cell">
                         <div class="adm-bal-strip">
@@ -1930,7 +2103,7 @@
                             <b class="num adm-bal-amount">${fmtRub(balRub)}</b>
                             ${frozenRub > 0 ? `<span class="adm-bal-frozen num">резерв ${fmtRub(frozenRub)}</span>` : ""}
                           </div>
-                          <button type="button" class="adm-tbl-btn is-subtle" data-a="adm-user-balance-open" data-id="${esc(u.id)}" data-name="${esc(uLabel)}" data-balance="${esc(balRub)}">± Баланс</button>
+                          <button type="button" class="adm-tbl-btn is-chip-action" data-a="adm-user-balance-open" data-id="${esc(u.id)}" data-name="${esc(uLabel)}" data-balance="${esc(balRub)}">± Баланс</button>
                         </div>
                         <div class="adm-status-strip">
                           ${verifyCtrl}
@@ -1941,9 +2114,9 @@
                     <td class="adm-col-actions" data-label="Действия">
                       <div class="adm-tbl-actions">
                         ${u.blacklisted
-                          ? `<button type="button" class="adm-tbl-btn is-ghost-quiet" data-a="adm-blacklist-remove" data-id="${esc(u.blacklistId || u.phoneDigits || u.id)}">Из ЧС</button>`
-                          : `<button type="button" class="adm-tbl-btn is-ghost-quiet" data-a="adm-user-blacklist-open" data-id="${esc(u.id)}" data-name="${esc(uLabel)}" data-phone="${esc(u.phone || "")}"${isSelf ? " disabled" : ""}>В ЧС</button>`}
-                        <button type="button" class="adm-tbl-btn is-icon is-danger-quiet" data-a="adm-user-delete-open" data-id="${esc(u.id)}" data-name="${esc(uLabel)}" aria-label="Удалить пользователя ${esc(uLabel)}" title="${isSelf ? "Нельзя удалить текущий аккаунт" : "Удалить пользователя"}"${isSelf ? " disabled" : ""}>${icon("trash")}</button>
+                          ? `<button type="button" class="adm-tbl-btn is-outline-neutral" data-a="adm-blacklist-remove" data-id="${esc(u.blacklistId || u.phoneDigits || u.id)}">Из ЧС</button>`
+                          : `<button type="button" class="adm-tbl-btn is-outline-neutral" data-a="adm-user-blacklist-open" data-id="${esc(u.id)}" data-name="${esc(uLabel)}" data-phone="${esc(u.phone || "")}"${isSelf ? " disabled" : ""}>В ЧС</button>`}
+                        <button type="button" class="adm-tbl-btn is-icon is-outline-danger" data-a="adm-user-delete-open" data-id="${esc(u.id)}" data-name="${esc(uLabel)}" aria-label="Удалить пользователя ${esc(uLabel)}" title="${isSelf ? "Нельзя удалить текущий аккаунт" : "Удалить пользователя"}"${isSelf ? " disabled" : ""}>${icon("trash")}</button>
                       </div>
                     </td>
                   </tr>`;
@@ -2087,6 +2260,14 @@
         subTabsHTML,
         renderLoadingOrError,
         fmtRub
+      });
+    }
+    if (tabId === "admin-notifications" && EGE._adminNotifications && typeof EGE._adminNotifications.render === "function") {
+      return EGE._adminNotifications.render({
+        state,
+        sectionHeaderHTML,
+        subTabsHTML,
+        renderLoadingOrError
       });
     }
     if (tabId === "admin-disputes") return renderDisputes();
@@ -2277,6 +2458,109 @@
         </form>
       </div>`;
     }
+    if (m.kind === "user-ai-quota") {
+      const r5Eta = fmtQuotaResetShort(m.resetIn5hSec);
+      const r7Eta = fmtQuotaResetShort(m.resetIn7dSec);
+      const resetNote = m.quotaResetAt ? fmtDate(m.quotaResetAt) : "";
+      const has5Active = Boolean(m.has5hLimit) && Number(m.limit5hRub) > 0;
+      const lim7Val = Number(m.limit7dRub) || 0;
+      const gWin = String(m.grantWindow || "7d");
+      const gAmtStr = String(m.grantAmount || "");
+      const isFreePlan = String(m.planId || "free") === "free";
+      const presets = [
+        ["7d", "100", "+100 ₽"],
+        ["7d", "500", "+500 ₽"],
+        ["7d", "1000", "+1 000 ₽"],
+        ["pack", "1", "+1× тариф"]
+      ];
+      const inputGrantVal = gWin === "pack" ? "" : gAmtStr;
+      return `<div class="modal-back is-sheet-back" role="dialog" aria-modal="true" aria-label="Скрытый ИИ-бюджет пользователя">
+        <form class="modal-card sheet-modal" data-sheet-kind="adm" data-f="adm-user-ai-quota-submit">
+          <div class="sheet-grabber-zone" data-sheet-drag="1" role="button" tabindex="0" data-a="adm-modal-close" aria-label="Свернуть окно">
+            <span class="sheet-grabber"></span>
+          </div>
+          <div class="sheet-head">
+            <div class="stack" style="gap:2px"><div class="eyebrow">Скрытый ИИ-бюджет (API)</div><b>Лимиты ИИ: ${esc(m.name || ("#" + m.id))}</b></div>
+            <button type="button" class="icon-btn sm" data-a="adm-modal-close" aria-label="Закрыть">${icon("x")}</button>
+          </div>
+          <div class="sheet-body stack" style="gap:12px">
+            <div class="row" style="gap:8px;flex-wrap:wrap;align-items:center">
+              <span class="adm-plan-pill is-${esc(m.planId || "free")}"><i class="adm-plan-dot" aria-hidden="true"></i>${esc(m.planName || "Бесплатный")}</span>
+              ${m.isCustomQuota ? `<span class="adm-quota-custom-pill">Индивидуальные лимиты</span>` : `<span class="small muted">По правилам тарифа</span>`}
+              ${resetNote ? `<span class="small muted num">Сброшен вручную: ${esc(resetNote)}</span>` : ""}
+            </div>
+            <div class="adm-quota-summary-grid">
+              <div class="adm-quota-summary-box">
+                <div class="small muted">5-часовое окно</div>
+                <b class="num">${has5Active ? `${esc(fmtQuotaRubVal(m.remaining5hRub))} / ${esc(fmtQuotaRubVal(m.limit5hRub))} ₽ (${m.remaining5hPct}%)` : (m.has5hLimit ? "Без лимита (0 ₽)" : "Отключено")}</b>
+                <div class="small muted num">Потрачено: ${esc(fmtQuotaRubVal(m.used5hRub))} ₽${r5Eta ? ` · ↻ ${esc(r5Eta)}` : ""}</div>
+              </div>
+              <div class="adm-quota-summary-box">
+                <div class="small muted">Недельное окно (7д)</div>
+                <b class="num">${lim7Val > 0 ? `${esc(fmtQuotaRubVal(m.remaining7dRub))} / ${esc(fmtQuotaRubVal(m.limit7dRub))} ₽ (${m.remaining7dPct}%)` : "Без лимита (0 ₽)"}</b>
+                <div class="small muted num">Потрачено: ${esc(fmtQuotaRubVal(m.used7dRub))} ₽${r7Eta ? ` · ↻ ${esc(r7Eta)}` : ""}</div>
+              </div>
+            </div>
+            ${isFreePlan ? `<div class="adm-quota-free-warn" role="status">У пользователя тариф «Бесплатный» — платные модели закрыты тарифом. Чтобы он мог расходовать выданный лимит, переключите тариф минимум на «Старт».</div>` : ""}
+            <div class="adm-quota-grant-box">
+              <div class="adm-quota-grant-head">
+                <div>
+                  <b>Выдать доп. лимит (пропорционально)</b>
+                  <div class="small muted">Прибавляет к обоим окнам — текущий остаток не тратится</div>
+                </div>
+              </div>
+              <div class="adm-quota-presets" role="group" aria-label="Быстрое начисление лимита">
+                ${presets.map(([w, a, lbl]) => {
+                  const active = gWin === w && gAmtStr === a;
+                  return `<button type="button" class="adm-tbl-btn is-chip-action adm-quota-preset-btn${active ? " is-active" : ""}" data-a="adm-user-quota-grant-preset" data-win="${esc(w)}" data-amt="${esc(a)}">${esc(lbl)}</button>`;
+                }).join("")}
+              </div>
+              <div class="adm-quota-grant-row">
+                <input id="adm-uq-grant" type="number" min="1" max="10000000" step="any" class="input num" data-adm-input="user-quota-grant" value="${esc(inputGrantVal)}" placeholder="${gWin === "pack" ? "Выбран пакет +1× тариф" : "Доп. сумма к 7д (₽), напр. 500"}">
+                <button type="button" class="btn sm" data-a="adm-user-quota-grant-apply" data-id="${esc(m.id)}">+ Выдать</button>
+              </div>
+              <label class="adm-lim-check">
+                <input type="checkbox" data-adm-change="user-quota-grant-reset"${m.grantResetUsage !== false ? " checked" : ""}>
+                <span>Сбросить текущий расход и таймеры (5ч и 7д → 100%)</span>
+              </label>
+              <div id="adm-uq-grant-preview" class="adm-quota-preview">${renderQuotaGrantPreviewHTML(m)}</div>
+            </div>
+            <div class="adm-quota-manual-head">
+              <label class="adm-lim-check">
+                <input type="checkbox" name="has5hLimit"${m.has5hLimit ? " checked" : ""} data-adm-change="user-quota-has5h">
+                <span>Ограничивать 5-часовое окно</span>
+              </label>
+              <label class="adm-lim-check">
+                <input type="checkbox" data-adm-change="user-quota-sync"${m.syncRatio !== false ? " checked" : ""}>
+                <span>Сохранять пропорцию 5ч ↔ 7д</span>
+              </label>
+            </div>
+            <div class="adm-quota-fields-grid">
+              <div class="field">
+                <label for="adm-uq-5h">5-часовой бюджет (₽)</label>
+                <input id="adm-uq-5h" name="limit5hRub" type="number" min="0" max="1000000" step="any" class="input num" data-adm-input="user-quota-5h" value="${esc(Number(m.limit5hRub || 0))}" placeholder="0">
+                <span class="small muted num">По тарифу: ${esc(fmtQuotaRubVal(m.defaultLimit5hRub))} ₽ (0 — без лимита)</span>
+              </div>
+              <div class="field">
+                <label for="adm-uq-7d">Недельный бюджет 7д (₽)</label>
+                <input id="adm-uq-7d" name="limit7dRub" type="number" min="0" max="10000000" step="any" class="input num" data-adm-input="user-quota-7d" value="${esc(Number(m.limit7dRub || 0))}" placeholder="0">
+                <span class="small muted num">По тарифу: ${esc(fmtQuotaRubVal(m.defaultLimit7dRub))} ₽ (0 — без лимита)</span>
+              </div>
+            </div>
+            <div class="row between" style="gap:8px;flex-wrap:wrap;padding-top:4px">
+              <div class="row" style="gap:8px;flex-wrap:wrap">
+                <button type="button" class="btn soft sm" data-a="adm-user-quota-reset-usage" data-id="${esc(m.id)}">Сбросить расход сейчас</button>
+                ${m.isCustomQuota ? `<button type="button" class="btn ghost sm" data-a="adm-user-quota-clear" data-id="${esc(m.id)}">Вернуть по тарифу</button>` : ""}
+              </div>
+              <div class="row" style="gap:8px;flex-wrap:wrap;margin-left:auto">
+                <button type="button" class="btn ghost sm" data-a="adm-modal-close">Отмена</button>
+                <button type="submit" class="btn sm">Сохранить лимиты</button>
+              </div>
+            </div>
+          </div>
+        </form>
+      </div>`;
+    }
     if (m.kind === "user-top") {
       const todayYmd = addDaysYmd(0);
       const curYmd = m.untilDate || (m.until ? String(m.until).slice(0, 10) : addDaysYmd(7));
@@ -2346,6 +2630,7 @@
         else if (reloadTab === "admin-users") { clearInactive(["users", "phoneSubscriptions", "verifications", "applications", "whitelist", "blacklist"]); state.drafts.userRoles = {}; state.drafts.userPlan = {}; state.drafts.userRole = {}; state.drafts.scopedPhone = {}; state.drafts.phoneSubNote = ""; state.drafts.wlLabel = ""; state.drafts.blReason = ""; }
         else if (reloadTab === "admin-system") { clearInactive(["ops", "scheduler", "snapshots", "outbox"]); }
         else if (reloadTab === "admin-ai") { clearInactive(["aiAnalytics"]); }
+        else if (reloadTab === "admin-notifications") { clearInactive(["notifications"]); }
         if (reloadTab !== "admin-overview") state.data.overview = null;
         loadTabData(reloadTab, true);
         if (reloadTab !== "admin-overview") fetchKey("overview", () => apiAdmin().overview(), true);
@@ -2355,10 +2640,47 @@
     }
   }
 
+  function findUserQuotaSource(id, fallbackName) {
+    const usersList = state.data.users && Array.isArray(state.data.users.users) ? state.data.users.users : [];
+    const curUser = usersList.find((u) => String(u.id) === String(id)) || null;
+    const aiList = (state.data.aiAnalytics && Array.isArray(state.data.aiAnalytics.userAnalytics))
+      ? state.data.aiAnalytics.userAnalytics
+      : [];
+    const aiRow = aiList.find(
+      (u) => (u.userId != null && String(u.userId) === String(id)) || String(u.ownerId || "") === ("user-" + String(id))
+    ) || null;
+    const sub = (curUser && curUser.subscription && typeof curUser.subscription === "object") ? curUser.subscription : {};
+    const q = (curUser && curUser.aiQuota) || (aiRow && aiRow.quota) || null;
+    const name = (curUser && (curUser.displayName || curUser.username))
+      || (aiRow && aiRow.displayName)
+      || fallbackName
+      || "";
+    const planId = String(sub.planId || (aiRow && aiRow.planId) || "free").toLowerCase();
+    const planName = String(sub.planName || (aiRow && aiRow.planName) || "Бесплатный");
+    return { name, planId, planName, quota: q };
+  }
+
+  function applyUserAiQuotaMutation(uid, payload, fromTab, okMsg) {
+    const reloadTab = fromTab === "admin-ai" ? "admin-ai" : "admin-users";
+    return runAction(
+      async () => {
+        const res = await apiAdmin().setUserAiQuota(uid, payload);
+        if (reloadTab === "admin-ai") state.data.users = null;
+        else state.data.aiAnalytics = null;
+        return res;
+      },
+      reloadTab,
+      okMsg
+    );
+  }
+
   function registerActions(ACTIONS) {
     if (!ACTIONS) return;
     if (EGE._adminAi && typeof EGE._adminAi.registerActions === "function") {
       EGE._adminAi.registerActions(ACTIONS, state, { loadTabData, scheduleRender, apiAdmin, runAction, toast, errText });
+    }
+    if (EGE._adminNotifications && typeof EGE._adminNotifications.registerActions === "function") {
+      EGE._adminNotifications.registerActions(ACTIONS, state, { loadTabData, scheduleRender, apiAdmin, runAction, toast, errText });
     }
     ACTIONS["admin-auth-logout"] = () => { logout(); };
     ACTIONS["adm-auth-back"] = () => {
@@ -2643,6 +2965,123 @@
       };
       renderModal();
     };
+    ACTIONS["adm-user-quota-open"] = (el) => {
+      const id = el && el.dataset && el.dataset.id;
+      if (!id) return;
+      const fallbackName = (el && el.dataset && el.dataset.name) || "";
+      const fromTab = (el && el.dataset && el.dataset.fromTab) || "admin-users";
+      const src = findUserQuotaSource(id, fallbackName);
+      const q = src.quota || {};
+      const lim5 = Number(q.limit5hRub) || 0;
+      const lim7 = Number(q.limit7dRub) || 0;
+      const used5 = Number(q.used5hRub) || 0;
+      const used7 = Number(q.used7dRub) || 0;
+      state.modal = {
+        kind: "user-ai-quota",
+        id: String(id),
+        name: src.name,
+        planId: src.planId,
+        planName: src.planName,
+        fromTab,
+        has5hLimit: q.has5hLimit !== undefined ? Boolean(q.has5hLimit) : true,
+        limit5hRub: lim5,
+        limit7dRub: lim7,
+        remaining5hRub: q.remaining5hRub != null ? Number(q.remaining5hRub) : Math.max(0, lim5 - used5),
+        remaining7dRub: q.remaining7dRub != null ? Number(q.remaining7dRub) : Math.max(0, lim7 - used7),
+        used5hRub: used5,
+        used7dRub: used7,
+        remaining5hPct: q.remaining5hPct != null ? Number(q.remaining5hPct) : 100,
+        remaining7dPct: q.remaining7dPct != null ? Number(q.remaining7dPct) : 100,
+        resetIn5hSec: Number(q.resetIn5hSec || 0),
+        resetIn7dSec: Number(q.resetIn7dSec || 0),
+        defaultHas5hLimit: q.defaultHas5hLimit !== undefined ? Boolean(q.defaultHas5hLimit) : Boolean(q.has5hLimit),
+        defaultLimit5hRub: q.defaultLimit5hRub != null ? Number(q.defaultLimit5hRub) : lim5,
+        defaultLimit7dRub: q.defaultLimit7dRub != null ? Number(q.defaultLimit7dRub) : lim7,
+        isCustomQuota: Boolean(q.isCustomQuota),
+        quotaResetAt: String(q.quotaResetAt || ""),
+        grantAmount: "",
+        grantWindow: "7d",
+        grantResetUsage: true,
+        syncRatio: true
+      };
+      renderModal();
+    };
+    ACTIONS["adm-user-quota-reset-quick"] = (el) => {
+      const id = el && el.dataset && el.dataset.id;
+      if (!id) return;
+      const fromTab = (el && el.dataset && el.dataset.fromTab) || "admin-users";
+      applyUserAiQuotaMutation(
+        id,
+        { resetUsageNow: true },
+        fromTab,
+        "Лимиты 5ч и 7д сброшены — доступно 100%, таймеры обнулены"
+      );
+    };
+    ACTIONS["adm-user-quota-grant-preset"] = (el) => {
+      const m = state.modal;
+      if (!m || m.kind !== "user-ai-quota") return;
+      m.grantWindow = (el && el.dataset && el.dataset.win) || "7d";
+      m.grantAmount = (el && el.dataset && el.dataset.amt) || "";
+      renderModal();
+    };
+    ACTIONS["adm-user-quota-grant-apply"] = (el) => {
+      const m = state.modal;
+      const id = (el && el.dataset && el.dataset.id) || (m && m.id);
+      if (!id || !m || m.kind !== "user-ai-quota") return;
+      const preview = computeQuotaGrantPreview(m);
+      if (!preview || !preview.valid) {
+        toast("Укажите положительную сумму дополнительного лимита.", { tone: "bad" });
+        return;
+      }
+      const amtNum = Number(String(m.grantAmount || "").trim().replace(",", "."));
+      const win = String(m.grantWindow || "7d").toLowerCase();
+      const resetUsageNow = m.grantResetUsage !== false;
+      const fromTab = m.fromTab || "admin-users";
+      state.modal = null;
+      renderModal();
+      applyUserAiQuotaMutation(
+        id,
+        { addBudgetRub: amtNum, addBudgetWindow: win, resetUsageNow },
+        fromTab,
+        (res) => {
+          const g = (res && res.granted) || {};
+          const d5 = Number(g.delta5hRub != null ? g.delta5hRub : preview.delta5);
+          const d7 = Number(g.delta7dRub != null ? g.delta7dRub : preview.delta7);
+          const parts = [];
+          if (d5 > 0) parts.push(`5ч +${fmtQuotaRubVal(d5)} ₽`);
+          if (d7 > 0) parts.push(`7д +${fmtQuotaRubVal(d7)} ₽`);
+          return `Выдан доп. лимит (${parts.join(" · ")})${resetUsageNow ? ", расход сброшен" : ""}`;
+        }
+      );
+    };
+    ACTIONS["adm-user-quota-reset-usage"] = (el) => {
+      const m = state.modal;
+      const id = (el && el.dataset && el.dataset.id) || (m && m.id);
+      if (!id) return;
+      const fromTab = (m && m.fromTab) || "admin-users";
+      state.modal = null;
+      renderModal();
+      applyUserAiQuotaMutation(
+        id,
+        { resetUsageNow: true },
+        fromTab,
+        "Расход по окнам 5ч и 7д сброшен — доступно 100% лимита"
+      );
+    };
+    ACTIONS["adm-user-quota-clear"] = (el) => {
+      const m = state.modal;
+      const id = (el && el.dataset && el.dataset.id) || (m && m.id);
+      if (!id) return;
+      const fromTab = (m && m.fromTab) || "admin-users";
+      state.modal = null;
+      renderModal();
+      applyUserAiQuotaMutation(
+        id,
+        { clearOverride: true },
+        fromTab,
+        "Лимиты ИИ возвращены к настройкам тарифа"
+      );
+    };
     ACTIONS["adm-user-verify-toggle"] = (el) => {
       const id = el && el.dataset && el.dataset.id;
       const verified = (el && el.dataset && el.dataset.v) === "1";
@@ -2752,6 +3191,9 @@
     if (EGE._adminAi && typeof EGE._adminAi.registerForms === "function") {
       EGE._adminAi.registerForms(FORMS, state, { loadTabData, scheduleRender, apiAdmin, runAction, toast, errText });
     }
+    if (EGE._adminNotifications && typeof EGE._adminNotifications.registerForms === "function") {
+      EGE._adminNotifications.registerForms(FORMS, state, { loadTabData, scheduleRender, apiAdmin, runAction, toast, errText });
+    }
     FORMS["adm-auth-start"] = () => { submitPhoneStart(false); };
     FORMS["adm-auth-verify"] = () => { submitCodeVerify(); };
     FORMS["adm-whitelist-add"] = (form) => {
@@ -2833,6 +3275,36 @@
         () => apiAdmin().adjustUserBalance(uid, { deltaRub, reason }),
         "admin-users",
         isDebit ? "Средства списаны с баланса" : "Баланс пользователя пополнен"
+      );
+    };
+    FORMS["adm-user-ai-quota-submit"] = (form) => {
+      const m = state.modal;
+      if (!m || !m.id) return;
+      const h5El = form && form.querySelector ? form.querySelector("[name='has5hLimit']") : null;
+      const l5El = form && form.querySelector ? form.querySelector("[name='limit5hRub']") : null;
+      const l7El = form && form.querySelector ? form.querySelector("[name='limit7dRub']") : null;
+      const has5hLimit = !!(h5El && h5El.checked);
+      const parseLim = (inp, maxCap) => {
+        const clean = String((inp && inp.value) || "0").trim().replace(",", ".");
+        if (!clean) return 0;
+        const v = Number(clean);
+        return Number.isFinite(v) && v >= 0 && v <= maxCap ? Math.round(v * 100) / 100 : NaN;
+      };
+      const limit5hRub = parseLim(l5El, 1_000_000);
+      const limit7dRub = parseLim(l7El, 10_000_000);
+      if (!Number.isFinite(limit5hRub) || !Number.isFinite(limit7dRub)) {
+        toast("Укажите корректные неотрицательные суммы бюджета в рублях.", { tone: "bad" });
+        return;
+      }
+      const uid = m.id;
+      const fromTab = m.fromTab || "admin-users";
+      state.modal = null;
+      renderModal();
+      applyUserAiQuotaMutation(
+        uid,
+        { has5hLimit, limit5hRub, limit7dRub },
+        fromTab,
+        "Индивидуальные лимиты ИИ сохранены"
       );
     };
     FORMS["adm-user-top-submit"] = (form) => {
@@ -2970,8 +3442,54 @@
       state.drafts.blReason = String(el.value || "");
       return true;
     }
+    if (kind === "user-quota-grant") {
+      if (state.modal && state.modal.kind === "user-ai-quota") {
+        state.modal.grantWindow = "7d";
+        state.modal.grantAmount = String(el.value || "");
+        const doc = typeof document !== "undefined" ? document : null;
+        const box = doc && typeof doc.getElementById === "function" ? doc.getElementById("adm-uq-grant-preview") : null;
+        if (box) box.innerHTML = renderQuotaGrantPreviewHTML(state.modal);
+        const modalEl = el.closest ? el.closest(".modal-card") : null;
+        if (modalEl && typeof modalEl.querySelectorAll === "function") {
+          modalEl.querySelectorAll(".adm-quota-preset-btn").forEach((btn) => {
+            const on = btn.dataset && btn.dataset.win === "7d" && String(btn.dataset.amt || "") === String(state.modal.grantAmount || "").trim();
+            if (btn.classList) btn.classList.toggle("is-active", on);
+          });
+        }
+      }
+      return true;
+    }
+    if (kind === "user-quota-5h" || kind === "user-quota-7d") {
+      if (state.modal && state.modal.kind === "user-ai-quota") {
+        const clean = String(el.value || "").trim().replace(",", ".");
+        const v = Number(clean);
+        const ratio = computeQuotaGrantRatio(state.modal);
+        const doc = typeof document !== "undefined" ? document : null;
+        if (kind === "user-quota-5h") {
+          state.modal.limit5hRub = Number.isFinite(v) && v >= 0 ? v : 0;
+          if (state.modal.syncRatio !== false && state.modal.has5hLimit && Number.isFinite(v) && v >= 0 && clean !== "") {
+            const next7 = Math.round(Math.min(10_000_000, v * ratio) * 100) / 100;
+            state.modal.limit7dRub = next7;
+            const el7 = doc && typeof doc.getElementById === "function" ? doc.getElementById("adm-uq-7d") : null;
+            if (el7) el7.value = String(next7);
+          }
+        } else {
+          state.modal.limit7dRub = Number.isFinite(v) && v >= 0 ? v : 0;
+          if (state.modal.syncRatio !== false && state.modal.has5hLimit && Number.isFinite(v) && v >= 0 && clean !== "" && ratio > 0) {
+            const next5 = Math.round(Math.min(1_000_000, v / ratio) * 100) / 100;
+            state.modal.limit5hRub = next5;
+            const el5 = doc && typeof doc.getElementById === "function" ? doc.getElementById("adm-uq-5h") : null;
+            if (el5) el5.value = String(next5);
+          }
+        }
+      }
+      return true;
+    }
     if (EGE._adminAi && typeof EGE._adminAi.handleInput === "function") {
       if (EGE._adminAi.handleInput(el, state, { scheduleRender })) return true;
+    }
+    if (EGE._adminNotifications && typeof EGE._adminNotifications.handleInput === "function") {
+      if (EGE._adminNotifications.handleInput(el, state, { scheduleRender })) return true;
     }
     return false;
   }
@@ -2984,6 +3502,27 @@
       state.drafts.phoneSubPlan = el.value || "pro";
       return true;
     }
+    if (kind === "user-quota-has5h") {
+      if (state.modal && state.modal.kind === "user-ai-quota") {
+        state.modal.has5hLimit = !!el.checked;
+      }
+      return true;
+    }
+    if (kind === "user-quota-grant-reset") {
+      if (state.modal && state.modal.kind === "user-ai-quota") {
+        state.modal.grantResetUsage = !!el.checked;
+        const doc = typeof document !== "undefined" ? document : null;
+        const box = doc && typeof doc.getElementById === "function" ? doc.getElementById("adm-uq-grant-preview") : null;
+        if (box) box.innerHTML = renderQuotaGrantPreviewHTML(state.modal);
+      }
+      return true;
+    }
+    if (kind === "user-quota-sync") {
+      if (state.modal && state.modal.kind === "user-ai-quota") {
+        state.modal.syncRatio = !!el.checked;
+      }
+      return true;
+    }
     if (kind === "ai-model") {
       state.filters.aiModel = el.value || "all";
       state.filters.aiActiveBucket = -1;
@@ -2993,6 +3532,9 @@
     }
     if (EGE._adminAi && typeof EGE._adminAi.handleChange === "function") {
       if (EGE._adminAi.handleChange(el, state, { scheduleRender, apiAdmin, toast, errText, loadTabData })) return true;
+    }
+    if (EGE._adminNotifications && typeof EGE._adminNotifications.handleChange === "function") {
+      if (EGE._adminNotifications.handleChange(el, state, { scheduleRender, apiAdmin, toast, errText, loadTabData })) return true;
     }
     const id = el.dataset.id;
     if (!id) return false;

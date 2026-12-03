@@ -97,11 +97,8 @@ def register_automation_routes(router: APIRouter, settings: Settings) -> None:
         store, _, _, cfg = _components(request)
         owner_id, _, _ = _resolve_context(request, settings)
         runner = _automation_runner(request)
-        eff_mid = body.modelId
-        if body.modelId:
-            resolved_mid, _, _ = _resolve_and_assert_turn_model(request, store, cfg, owner_id, body.modelId)
-            if resolved_mid is not None:
-                eff_mid = resolved_mid
+        resolved_mid, _, _ = _resolve_and_assert_turn_model(request, store, cfg, owner_id, body.modelId)
+        eff_mid = resolved_mid or body.modelId
         try:
             sched = runner.create_schedule(
                 owner_id,
@@ -180,14 +177,26 @@ def register_automation_routes(router: APIRouter, settings: Settings) -> None:
         request: Request,
         body: RunNowRequest | None = None,
     ) -> dict:
-        store, _, _, _ = _components(request)
+        store, _, _, cfg = _components(request)
         owner_id, _, _ = _resolve_context(request, settings)
         runner = _automation_runner(request)
+        force_local = bool(body.forceLocal) if body else False
+        sched_row = store.get_scheduled_task(owner_id, schedule_id)
+        if sched_row is None:
+            raise HTTPException(status_code=404, detail=f"Расписание «{schedule_id}» не найдено.")
+        _resolve_and_assert_turn_model(
+            request,
+            store,
+            cfg,
+            owner_id,
+            sched_row.get("modelId"),
+            force_local=force_local,
+        )
         try:
             job, sched = await runner.trigger_schedule_now(
                 owner_id,
                 schedule_id,
-                force_local=bool(body.forceLocal) if body else False,
+                force_local=force_local,
             )
             return {
                 "ok": True,
@@ -218,13 +227,10 @@ def register_automation_routes(router: APIRouter, settings: Settings) -> None:
         owner_id, _, _ = _resolve_context(request, settings)
         runner = _automation_runner(request)
         clean_title = body.title.strip() or body.prompt.strip().splitlines()[0][:64]
-        eff_mid = body.modelId
-        if body.modelId:
-            resolved_mid, _, _ = _resolve_and_assert_turn_model(
-                request, store, cfg, owner_id, body.modelId, force_local=body.forceLocal
-            )
-            if resolved_mid is not None:
-                eff_mid = resolved_mid
+        resolved_mid, _, _ = _resolve_and_assert_turn_model(
+            request, store, cfg, owner_id, body.modelId, force_local=body.forceLocal
+        )
+        eff_mid = resolved_mid or body.modelId
         try:
             job = await runner.launch_job(
                 owner_id,

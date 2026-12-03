@@ -399,6 +399,8 @@ class TaskProposalRequest(BaseModel):
     durationMin: int | None = Field(default=None, ge=0, le=600)
     topics: list[dict[str, Any]] | None = None
     homework: dict[str, Any] | bool | None = None
+    model: str | None = Field(default=None, max_length=64)
+    forceLocal: bool = False
 
 
 class ApplyPublishAssignmentRequest(BaseModel):
@@ -626,18 +628,29 @@ def _assert_model_subscription_allowed(
             },
         )
     model_prices = store.get_model_prices_overrides() if hasattr(store, "get_model_prices_overrides") else None
-    if is_model_free_quota(clean_model, price_overrides=model_prices):
+    pricing_settings = store.get_pricing_settings() if hasattr(store, "get_pricing_settings") else None
+    usd_rub_rate = float(pricing_settings["usdRubRate"]) if isinstance(pricing_settings, dict) else None
+    if is_model_free_quota(clean_model, price_overrides=model_prices, usd_rub_rate=usd_rub_rate):
         return
-    overrides = store.get_plan_limits_overrides() if hasattr(store, "get_plan_limits_overrides") else None
-    usage_5h = store.summarize_usage(owner_id, window_hours=5.0)
-    usage_7d = store.summarize_usage(owner_id, window_hours=168.0)
-    quota = build_quota_summary(
-        sub.get("planId"),
-        usage_5h,
-        usage_7d,
-        overrides=overrides,
-        model_prices=model_prices,
-    )
+    if hasattr(store, "get_owner_quota_summary"):
+        quota = store.get_owner_quota_summary(
+            owner_id,
+            sub=sub,
+            model_prices=model_prices,
+            pricing_settings=pricing_settings,
+        )
+    else:
+        overrides = store.get_plan_limits_overrides() if hasattr(store, "get_plan_limits_overrides") else None
+        usage_5h = store.summarize_usage(owner_id, window_hours=5.0)
+        usage_7d = store.summarize_usage(owner_id, window_hours=168.0)
+        quota = build_quota_summary(
+            sub.get("planId"),
+            usage_5h,
+            usage_7d,
+            overrides=overrides,
+            model_prices=model_prices,
+            pricing_settings=pricing_settings,
+        )
     if quota.get("exceeded"):
         win = str(quota.get("exceededWindow") or "7d")
         reset_at_5h = quota.get("resetAt5h")
@@ -772,17 +785,27 @@ def _build_state_payload(
     sub = store.get_subscription(owner_id)
     overrides = store.get_plan_limits_overrides() if hasattr(store, "get_plan_limits_overrides") else None
     model_prices = store.get_model_prices_overrides() if hasattr(store, "get_model_prices_overrides") else None
-    usage_5h = store.summarize_usage(owner_id, window_hours=5.0)
-    usage_7d = store.summarize_usage(owner_id, window_hours=168.0)
-    quota = public_quota_summary(
-        build_quota_summary(
+    pricing_settings = store.get_pricing_settings() if hasattr(store, "get_pricing_settings") else None
+    if hasattr(store, "get_owner_quota_summary"):
+        quota_raw = store.get_owner_quota_summary(
+            owner_id,
+            sub=sub,
+            overrides=overrides,
+            model_prices=model_prices,
+            pricing_settings=pricing_settings,
+        )
+    else:
+        usage_5h = store.summarize_usage(owner_id, window_hours=5.0)
+        usage_7d = store.summarize_usage(owner_id, window_hours=168.0)
+        quota_raw = build_quota_summary(
             sub["planId"],
             usage_5h,
             usage_7d,
             overrides=overrides,
             model_prices=model_prices,
+            pricing_settings=pricing_settings,
         )
-    )
+    quota = public_quota_summary(quota_raw)
     live_cat = _resolve_live_catalog(request, store, cfg, include_disabled=False)
     raw_models = live_cat.public_models()
     available_models = decorate_available_models(
@@ -798,6 +821,13 @@ def _build_state_payload(
     )
     pay_cfg = getattr(settings, "payments", None) if settings is not None else None
     payments_configured, active_prov = _is_payments_configured(pay_cfg)
+    site_notice_rule: dict[str, Any] | None = None
+    if hasattr(store, "get_notification_rule"):
+        try:
+            site_notice_rule = store.get_notification_rule("sub_expiry_24h_site")
+        except Exception:
+            site_notice_rule = None
+
     return {
         "ok": True,
         "ownerId": owner_id,
@@ -850,6 +880,12 @@ def _build_state_payload(
             "paymentProvider": active_prov,
             "supportTelegram": "willagex",
             "enforceSubscriptions": bool(getattr(cfg, "enforce_subscriptions", False)),
+            "expiryNotice": {
+                "enabled": bool(site_notice_rule.get("enabled", True)),
+                "leadHours": float(site_notice_rule.get("leadHours") or 24.0),
+                "titleTemplate": str(site_notice_rule.get("titleTemplate") or ""),
+                "bodyTemplate": str(site_notice_rule.get("bodyTemplate") or ""),
+            } if isinstance(site_notice_rule, dict) else None,
         },
     }
 

@@ -934,6 +934,8 @@ class Settings:
         "192.168.0.0/16",
     )
     public_base_url: str | None = None
+    admin_public_url: str | None = None
+    admin_redirect_url: str | None = None
     realtime_pg_notify_enabled: bool = True
     ai: AIConfig = AIConfig(None, None, None, None, None)
     google: GoogleOAuthConfig = GoogleOAuthConfig(None, None)
@@ -1022,6 +1024,8 @@ def load_settings() -> Settings:
             or ("127.0.0.1/32", "::1/128", "10.0.0.0/8", "100.64.0.0/10", "172.16.0.0/12", "192.168.0.0/16")
         ),
         public_base_url=_resolve_public_base_url(),
+        admin_public_url=os.environ.get("ADMIN_PUBLIC_URL", "").strip().rstrip("/") or None,
+        admin_redirect_url=os.environ.get("ADMIN_REDIRECT_URL", "").strip().rstrip("/") or None,
         realtime_pg_notify_enabled=_bool_env("REALTIME_PG_NOTIFY_ENABLED", True),
         ai=load_ai_config(),
         google=load_google_oauth_config(),

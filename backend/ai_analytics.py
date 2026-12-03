@@ -14,7 +14,7 @@ import httpx
 
 from .ai_key_vault import POOL_LABELS, PROVIDER_LABELS as VAULT_PROVIDER_LABELS, VALID_KEY_POOLS, normalize_pool
 from .llm_gateway import GATEWAY_TELEMETRY, normalize_new_api_root
-from .teacher_agent.dsh_events import _has_price_override, estimate_usage_cost
+from .teacher_agent.dsh_events import _has_price_override, estimate_usage_cost, get_model_price_rub
 from .teacher_agent.subscriptions import build_quota_summary, required_plan_for_model
 
 USD_RUB_DEFAULT = 95.0
@@ -326,6 +326,7 @@ def estimate_smart_key_capacity(
     quota_per_usd: float | None = None,
     vault_keys: list[dict[str, Any]] | None = None,
     vault_pool_summary: dict[str, Any] | None = None,
+    active_catalog_entries: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Умная гибридная оценка доступности API-ключей и оставшейся ёмкости.
 
@@ -912,10 +913,57 @@ def estimate_smart_key_capacity(
         totals_acc["trash"] += p_trash
     pool_summary["totals"] = totals_acc
 
-    models_total = len(by_model_list)
-    redundant_models = sum(1 for mb in by_model_list if int(mb.get("availableKeys") or 0) >= 2)
-    single_route_models = sum(1 for mb in by_model_list if int(mb.get("availableKeys") or 0) == 1)
-    zero_route_models = sum(1 for mb in by_model_list if int(mb.get("availableKeys") or 0) <= 0)
+    enabled_cat = [
+        entry
+        for entry in (active_catalog_entries or [])
+        if isinstance(entry, dict) and entry.get("enabled", True)
+    ]
+    if enabled_cat:
+        models_total = len(enabled_cat)
+        redundant_models = 0
+        single_route_models = 0
+        zero_route_models = 0
+        avail_slot_models: list[set[str]] = []
+        for sl in evaluated_slots:
+            if not sl.get("available"):
+                continue
+            mset: set[str] = set()
+            for raw_m in sl.get("models") or ():
+                ml = str(raw_m or "").strip().lower()
+                if not ml:
+                    continue
+                mset.add(ml)
+                if "/" in ml:
+                    mset.add(ml.split("/")[-1].strip())
+            if mset:
+                avail_slot_models.append(mset)
+        for entry in enabled_cat:
+            id_low = str(entry.get("id") or entry.get("modelId") or "").strip().lower()
+            api_low = str(entry.get("apiModel") or "").strip().lower()
+            cands = {
+                s
+                for s in (
+                    id_low,
+                    api_low,
+                    id_low.split("/")[-1].strip() if "/" in id_low else "",
+                    api_low.split("/")[-1].strip() if "/" in api_low else "",
+                )
+                if s
+            }
+            avail_cnt = sum(1 for mset in avail_slot_models if mset & cands)
+            if avail_cnt >= 2:
+                redundant_models += 1
+            elif avail_cnt == 1:
+                single_route_models += 1
+            else:
+                zero_route_models += 1
+        red_scope = "catalog"
+    else:
+        models_total = len(by_model_list)
+        redundant_models = sum(1 for mb in by_model_list if int(mb.get("availableKeys") or 0) >= 2)
+        single_route_models = sum(1 for mb in by_model_list if int(mb.get("availableKeys") or 0) == 1)
+        zero_route_models = sum(1 for mb in by_model_list if int(mb.get("availableKeys") or 0) <= 0)
+        red_scope = "all"
     redundant_pct = round((redundant_models / models_total) * 100.0, 1) if models_total > 0 else 0.0
     redundancy = {
         "modelsTotal": models_total,
@@ -923,6 +971,7 @@ def estimate_smart_key_capacity(
         "singleRouteModels": single_route_models,
         "zeroRouteModels": zero_route_models,
         "redundantPct": redundant_pct,
+        "scope": red_scope,
     }
 
     return {
@@ -1076,6 +1125,7 @@ async def build_ai_analytics_payload(
     decision_pool_status: dict[str, Any] | None = None,
     vault_keys: list[dict[str, Any]] | None = None,
     vault_pool_summary: dict[str, Any] | None = None,
+    active_catalog_entries: list[dict[str, Any]] | None = None,
     window: str = "24h",
     model_filter: str = "all",
     http_client: httpx.AsyncClient | None = None,
@@ -1095,7 +1145,16 @@ async def build_ai_analytics_payload(
 
     ref_now_utc = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
     now_local = ref_now_utc.astimezone(tz)
-    usd_rub = _env_float("USD_RUB_RATE", USD_RUB_DEFAULT)
+    pricing_settings = (
+        ta_store.get_pricing_settings()
+        if (ta_store is not None and hasattr(ta_store, "get_pricing_settings"))
+        else None
+    )
+    usd_rub = (
+        float(pricing_settings["usdRubRate"])
+        if isinstance(pricing_settings, dict) and float(pricing_settings.get("usdRubRate") or 0.0) > 0.0
+        else _env_float("USD_RUB_RATE", USD_RUB_DEFAULT)
+    )
 
     cutoff_iso: str | None = None
     if window_hours is not None:
@@ -1151,7 +1210,7 @@ async def build_ai_analytics_payload(
         b["calls"] += 1
         if st == "rate_limited":
             b["rateLimitedCalls"] += 1
-        elif st != "ok":
+        elif st not in {"ok", "cancelled"}:
             b["errorCalls"] += 1
         if dur > 0:
             b["latSumMs"] += dur
@@ -1178,7 +1237,10 @@ async def build_ai_analytics_payload(
         tot = max(0, int(r.get("total_tokens") or (inp + cr + cw + out)))
         cusd = max(0.0, float(r.get("cost_usd") or 0.0))
         crub = max(0.0, float(r.get("cost_rub") or 0.0))
-        if price_overrides and tot > 0 and _has_price_override(m, price_overrides):
+        if (
+            (price_overrides and tot > 0 and _has_price_override(m, price_overrides))
+            or (tot > 0 and cusd <= 0.0 and crub <= 0.0)
+        ):
             cusd, crub = estimate_usage_cost(
                 m,
                 {
@@ -1186,13 +1248,15 @@ async def build_ai_analytics_payload(
                     "cacheReadTokens": cr,
                     "cacheWriteTokens": cw,
                     "outputTokens": out,
+                    "totalTokens": tot,
                 },
                 price_overrides=price_overrides,
+                usd_rub_rate=usd_rub,
             )
-        elif cusd > 0 and crub <= 0:
-            crub = cusd * usd_rub
-        elif crub > 0 and cusd <= 0:
-            cusd = crub / usd_rub
+        elif cusd > 0 and usd_rub > 0:
+            crub = round(cusd * usd_rub, 4)
+        elif crub > 0 and cusd <= 0 and usd_rub > 0:
+            cusd = round(crub / usd_rub, 6)
         st = str(r.get("status") or "ok").strip().lower() or "ok"
         parsed_rows.append(
             {
@@ -1218,9 +1282,11 @@ async def build_ai_analytics_payload(
     # Суммарные KPI по выбранному окну и фильтру модели
     total_calls = len(parsed_rows)
     success_calls = sum(1 for r in parsed_rows if r["status"] == "ok")
+    cancelled_calls = sum(1 for r in parsed_rows if r["status"] == "cancelled")
     rate_limited_calls = sum(1 for r in parsed_rows if r["status"] == "rate_limited")
-    error_calls = total_calls - success_calls
-    success_rate_pct = round((success_calls / total_calls) * 100.0, 2) if total_calls > 0 else None
+    error_calls = sum(1 for r in parsed_rows if r["status"] not in {"ok", "cancelled"})
+    sla_denom = success_calls + error_calls
+    success_rate_pct = round((success_calls / sla_denom) * 100.0, 2) if sla_denom > 0 else None
 
     total_inp = sum(r["input_tokens"] for r in parsed_rows)
     total_cr = sum(r["cache_read_tokens"] for r in parsed_rows)
@@ -1348,10 +1414,22 @@ async def build_ai_analytics_payload(
         if avg_daily_usd > 0
         else 0.0
     )
-    # Экономия кэша: приблизительно 90% стоимости кэш-токенов (обычно cacheRead = ~10% от uncached)
+    # Экономия кэша: точная разница стоимости (входная ставка − ставка чтения кэша) по прайсу каждой модели
     avg_1m_usd = (total_usd / (total_tok / 1_000_000.0)) if total_tok > 0 and total_usd > 0 else 0.0
-    cache_saved_usd = round((total_cr / 1_000_000.0) * avg_1m_usd * 0.90, 4) if total_cr > 0 else 0.0
-    cache_saved_rub = round(cache_saved_usd * usd_rub, 2)
+    cache_saved_rub_raw = 0.0
+    for r in parsed_rows:
+        cr_tok = r["cache_read_tokens"]
+        if cr_tok <= 0:
+            continue
+        in_r, cr_r, _ = get_model_price_rub(
+            r["model"],
+            price_overrides=price_overrides,
+            usd_rub_rate=usd_rub,
+        )
+        if in_r > cr_r:
+            cache_saved_rub_raw += (cr_tok * (in_r - cr_r)) / 1_000_000.0
+    cache_saved_rub = round(cache_saved_rub_raw, 2)
+    cache_saved_usd = round(cache_saved_rub_raw / usd_rub, 4) if usd_rub > 0 else 0.0
 
     daily_burn = {
         "avgDailyCostUsd": round(avg_daily_usd, 4),
@@ -1385,8 +1463,13 @@ async def build_ai_analytics_payload(
         model_usage_24h=model_usage_24h,
         vault_keys=vault_keys,
         vault_pool_summary=vault_pool_summary,
+        active_catalog_entries=active_catalog_entries,
     )
-    keys_by_model = {item["model"]: item for item in smart_keys.get("byModel") or []}
+    keys_by_model = {
+        str(item["model"]).strip().lower(): item
+        for item in (smart_keys.get("byModel") or [])
+        if isinstance(item, dict) and item.get("model")
+    }
 
     # Разбивка производительности и квот по моделям
     m_acc: dict[str, dict[str, Any]] = {}
@@ -1397,6 +1480,7 @@ async def build_ai_analytics_payload(
             {
                 "calls": 0,
                 "success": 0,
+                "cancelled": 0,
                 "rateLimited": 0,
                 "errors": 0,
                 "tokens": 0,
@@ -1418,6 +1502,8 @@ async def build_ai_analytics_payload(
             if r["duration_ms"] > 0:
                 b["okOut"] += r["output_tokens"]
                 b["okDurMs"] += r["duration_ms"]
+        elif r["status"] == "cancelled":
+            b["cancelled"] += 1
         elif r["status"] == "rate_limited":
             b["rateLimited"] += 1
             b["errors"] += 1
@@ -1440,19 +1526,21 @@ async def build_ai_analytics_payload(
         sorted(m_acc.items(), key=lambda kv: (-kv[1]["calls"], -kv[1]["costUsd"], kv[0]))
     ):
         c_cnt = b["calls"]
-        sr_pct = round((b["success"] / c_cnt) * 100.0, 2) if c_cnt > 0 else 100.0
+        m_sla_denom = b["success"] + b["errors"]
+        sr_pct = round((b["success"] / m_sla_denom) * 100.0, 2) if m_sla_denom > 0 else 100.0
         avg_lat = round((b["latSum"] / b["latCnt"]) / 1000.0, 2) if b["latCnt"] > 0 else 0.0
         tt_list = b["ttftsMs"]
         m_avg_ttft = round((sum(tt_list) / len(tt_list)) / 1000.0, 3) if tt_list else 0.0
         m_p95_ttft = round(_p95(tt_list) / 1000.0, 3) if tt_list else 0.0
         tps = round(b["okOut"] / (b["okDurMs"] / 1000.0), 1) if b["okDurMs"] > 0 and b["okOut"] > 0 else 0.0
-        km = keys_by_model.get(m_id) or {}
+        km = keys_by_model.get(m_id.lower()) or {}
         perf_models.append(
             {
                 "model": m_id,
                 "color": model_color(m_id, idx),
                 "calls": c_cnt,
                 "successCalls": b["success"],
+                "cancelledCalls": b["cancelled"],
                 "errorCalls": b["errors"],
                 "rateLimitedCalls": b["rateLimited"],
                 "successRatePct": sr_pct,
@@ -1558,102 +1646,54 @@ async def build_ai_analytics_payload(
         if (ta_store is not None and hasattr(ta_store, "get_plan_limits_overrides"))
         else {}
     )
-    u5_by_owner: dict[str, dict[str, Any]] = {}
-    u7_by_owner: dict[str, dict[str, Any]] = {}
-    if ta_store is not None and owner_ids:
-        cutoff_5h_iso = (ref_now_utc - timedelta(hours=5)).isoformat()
-        cutoff_7d_iso = (ref_now_utc - timedelta(hours=168)).isoformat()
-        with ta_store.connection() as conn:
-            q_rows = conn.execute(
-                """
-                SELECT owner_id, model,
-                       COALESCE(SUM(input_tokens), 0) AS inp7,
-                       COALESCE(SUM(cache_read_tokens), 0) AS cr7,
-                       COALESCE(SUM(cache_write_tokens), 0) AS cw7,
-                       COALESCE(SUM(output_tokens), 0) AS out7,
-                       COALESCE(SUM(total_tokens), 0) AS tot7,
-                       COALESCE(SUM(cost_rub), 0.0) AS rub7,
-                       COALESCE(SUM(CASE WHEN created_at >= %s THEN input_tokens ELSE 0 END), 0) AS inp5,
-                       COALESCE(SUM(CASE WHEN created_at >= %s THEN cache_read_tokens ELSE 0 END), 0) AS cr5,
-                       COALESCE(SUM(CASE WHEN created_at >= %s THEN cache_write_tokens ELSE 0 END), 0) AS cw5,
-                       COALESCE(SUM(CASE WHEN created_at >= %s THEN output_tokens ELSE 0 END), 0) AS out5,
-                       COALESCE(SUM(CASE WHEN created_at >= %s THEN total_tokens ELSE 0 END), 0) AS tot5,
-                       COALESCE(SUM(CASE WHEN created_at >= %s THEN cost_rub ELSE 0.0 END), 0.0) AS rub5
-                FROM ta_usage_logs
-                WHERE owner_id = ANY(%s)
-                  AND created_at >= %s
-                  AND NOT (steps = 0 AND COALESCE(status, 'ok') = 'ok')
-                GROUP BY owner_id, model
-                """,
-                (
-                    cutoff_5h_iso,
-                    cutoff_5h_iso,
-                    cutoff_5h_iso,
-                    cutoff_5h_iso,
-                    cutoff_5h_iso,
-                    cutoff_5h_iso,
-                    owner_ids,
-                    cutoff_7d_iso,
-                ),
-            ).fetchall()
-        for qr in q_rows:
-            q_oid = str(qr.get("owner_id") or "").strip() or "demo-teacher"
-            q_mod = str(qr.get("model") or "").strip()
-            u7_by_owner.setdefault(q_oid, {"byModel": []})["byModel"].append(
-                {
-                    "model": q_mod,
-                    "inputTokens": int(qr.get("inp7") or 0),
-                    "cacheReadTokens": int(qr.get("cr7") or 0),
-                    "cacheWriteTokens": int(qr.get("cw7") or 0),
-                    "outputTokens": int(qr.get("out7") or 0),
-                    "totalTokens": int(qr.get("tot7") or 0),
-                    "costRub": float(qr.get("rub7") or 0.0),
-                }
-            )
-            if (
-                int(qr.get("tot5") or 0) > 0
-                or int(qr.get("inp5") or 0) > 0
-                or int(qr.get("out5") or 0) > 0
-                or float(qr.get("rub5") or 0.0) > 0.0
-            ):
-                u5_by_owner.setdefault(q_oid, {"byModel": []})["byModel"].append(
-                    {
-                        "model": q_mod,
-                        "inputTokens": int(qr.get("inp5") or 0),
-                        "cacheReadTokens": int(qr.get("cr5") or 0),
-                        "cacheWriteTokens": int(qr.get("cw5") or 0),
-                        "outputTokens": int(qr.get("out5") or 0),
-                        "totalTokens": int(qr.get("tot5") or 0),
-                        "costRub": float(qr.get("rub5") or 0.0),
-                    }
-                )
-
-    user_analytics: list[dict[str, Any]] = []
-    for oid, ub in sorted(u_acc.items(), key=lambda kv: (-kv[1]["costUsd"], -kv[1]["calls"])):
+    resolved_subs_by_owner: dict[str, dict[str, Any]] = {}
+    for oid in owner_ids:
         uid = uid_by_owner.get(oid)
-        meta = users_meta_by_uid.get(uid, {}) if uid is not None else {}
-        sub = (
+        resolved_subs_by_owner[oid] = (
             subs_by_owner.get(oid)
             or (subs_by_owner.get(f"user-{uid}") if uid is not None else None)
             or (subs_by_owner.get(str(uid)) if uid is not None else None)
             or {"planId": "free", "planName": "Бесплатный", "priceRub": 0}
         )
+
+    quota_by_owner: dict[str, dict[str, Any]] = {}
+    if ta_store is not None and owner_ids and hasattr(ta_store, "get_owners_quota_summaries"):
+        try:
+            quota_by_owner = ta_store.get_owners_quota_summaries(
+                owner_ids,
+                subs_map=resolved_subs_by_owner,
+                overrides=plan_overrides,
+                model_prices=price_overrides,
+                pricing_settings=pricing_settings,
+                now_utc=ref_now_utc,
+            )
+        except Exception:
+            quota_by_owner = {}
+
+    user_analytics: list[dict[str, Any]] = []
+    for oid, ub in sorted(u_acc.items(), key=lambda kv: (-kv[1]["costUsd"], -kv[1]["calls"])):
+        uid = uid_by_owner.get(oid)
+        meta = users_meta_by_uid.get(uid, {}) if uid is not None else {}
+        sub = resolved_subs_by_owner.get(oid) or {"planId": "free", "planName": "Бесплатный", "priceRub": 0}
         plan_price = int(sub.get("priceRub") or 0)
         denom = ub["inputTokens"] + ub["cacheReadTokens"] + ub["cacheWriteTokens"]
         top_m = max(ub["modelCounts"].items(), key=lambda x: x[1])[0] if ub["modelCounts"] else ""
         c_rub = round(ub["costRub"], 2)
         plan_id_str = str(sub.get("planId") or "free")
-        q_user = build_quota_summary(
-            plan_id_str,
-            u5_by_owner.get(oid),
-            u7_by_owner.get(oid),
-            overrides=plan_overrides,
-            model_prices=price_overrides,
-            now_utc=ref_now_utc,
-        )
+        q_user = quota_by_owner.get(oid)
+        if q_user is None:
+            q_user = build_quota_summary(
+                plan_id_str,
+                None,
+                None,
+                overrides=plan_overrides,
+                model_prices=price_overrides,
+                now_utc=ref_now_utc,
+            )
         user_analytics.append(
             {
                 "ownerId": oid,
+                "userId": uid,
                 "displayName": meta.get("displayName") or ("Демо-учитель" if oid == "demo-teacher" else oid),
                 "username": meta.get("username") or "",
                 "phone": meta.get("phone") or "",
@@ -1673,10 +1713,21 @@ async def build_ai_analytics_payload(
                     "has5hLimit": bool(q_user["has5hLimit"]),
                     "used5hRub": round(float(q_user["used5hRub"]), 2),
                     "limit5hRub": float(q_user["limit5hRub"]),
+                    "remaining5hRub": round(float(q_user.get("remaining5hRub") or 0.0), 2),
                     "remaining5hPct": int(q_user["remaining5hPct"]),
                     "used7dRub": round(float(q_user["used7dRub"]), 2),
                     "limit7dRub": float(q_user["limit7dRub"]),
+                    "remaining7dRub": round(float(q_user.get("remaining7dRub") or 0.0), 2),
                     "remaining7dPct": int(q_user["remaining7dPct"]),
+                    "defaultHas5hLimit": bool(q_user.get("defaultHas5hLimit", q_user["has5hLimit"])),
+                    "defaultLimit5hRub": float(q_user.get("defaultLimit5hRub") or 0.0),
+                    "defaultLimit7dRub": float(q_user.get("defaultLimit7dRub") or 0.0),
+                    "isCustomQuota": bool(q_user.get("isCustomQuota")),
+                    "quotaResetAt": q_user.get("quotaResetAt"),
+                    "resetAt5h": q_user.get("resetAt5h"),
+                    "resetAt7d": q_user.get("resetAt7d"),
+                    "resetIn5hSec": q_user.get("resetIn5hSec"),
+                    "resetIn7dSec": q_user.get("resetIn7dSec"),
                     "exceeded": bool(q_user["exceeded"]),
                     "exceededWindow": q_user["exceededWindow"],
                 },
@@ -1726,6 +1777,7 @@ async def build_ai_analytics_payload(
         "summary": {
             "totalCalls": total_calls,
             "successCalls": success_calls,
+            "cancelledCalls": cancelled_calls,
             "errorCalls": error_calls,
             "rateLimitedCalls": rate_limited_calls,
             "successRatePct": success_rate_pct,

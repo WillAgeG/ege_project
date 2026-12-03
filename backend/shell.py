@@ -348,7 +348,7 @@ def render_index_html(
             )
         else:
             raw = admin_css + "\n" + raw
-        admin_js = '<script src="/views/admin-ai.js"></script>\n<script src="/views/admin.js"></script>'
+        admin_js = '<script src="/views/admin-ai.js"></script>\n<script src="/views/admin-notifications.js"></script>\n<script src="/views/admin.js"></script>'
         if '<script src="app.js"></script>' in raw:
             raw = raw.replace('<script src="app.js"></script>', admin_js + '\n<script src="app.js"></script>', 1)
         else:
@@ -362,6 +362,212 @@ def render_index_html(
             head_part, body_part = raw.split(body_marker, 1)
             return SHELL_HEAD_OPEN + "\n" + head_part + "</head><body>\n" + body_marker + body_part + dev_script + BODY_CLOSE
     return SHELL_PREFIX + raw + dev_script + BODY_CLOSE
+
+
+def _analytics_kwargs_for(eff: Settings) -> dict[str, Any]:
+    acfg = getattr(eff, "analytics", None)
+    out: dict[str, Any] = {
+        "dev_live_reload": _is_dev_live_reload_enabled(eff),
+    }
+    if acfg:
+        out["yandex_metrika_id"] = getattr(acfg, "yandex_metrika_id", None)
+        out["yandex_metrika_webvisor"] = bool(getattr(acfg, "yandex_metrika_webvisor", False))
+    return out
+
+
+def _register_static_asset_routes(
+    app: FastAPI,
+    frontend_dir: Path,
+    ux_ui_dir: Path,
+    preza_dir: Path,
+    root_dir: Path,
+    eff_settings_fn: Any,
+    *,
+    include_preza: bool = True,
+) -> None:
+    @app.get("/favicon.ico")
+    async def favicon_ico() -> FileResponse:
+        ico = (frontend_dir / "assets" / "favicon.ico").resolve()
+        if not ico.is_file():
+            raise HTTPException(status_code=404, detail="Not found")
+        return FileResponse(
+            ico,
+            media_type="image/x-icon",
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
+
+    @app.get("/apple-touch-icon.png")
+    async def apple_touch_icon() -> FileResponse:
+        png = (frontend_dir / "assets" / "apple-touch-icon.png").resolve()
+        if not png.is_file():
+            raise HTTPException(status_code=404, detail="Not found")
+        return FileResponse(
+            png,
+            media_type="image/png",
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
+
+    if _is_dev_live_reload_enabled(eff_settings_fn()):
+
+        @app.get("/__dev__/rev")
+        async def dev_live_reload_rev() -> Response:
+            css_rev, app_rev = _compute_dev_asset_revs(root_dir)
+            payload = json.dumps({"boot": _DEV_BOOT_ID, "css": css_rev, "app": app_rev}, ensure_ascii=False)
+            return Response(
+                content=payload,
+                media_type="application/json; charset=utf-8",
+                headers={"Cache-Control": "no-store"},
+            )
+
+        @app.get("/__dev__/live-reload.js")
+        async def dev_live_reload_script() -> Response:
+            return Response(
+                content=_DEV_LIVE_RELOAD_JS,
+                media_type="application/javascript; charset=utf-8",
+                headers={"Cache-Control": "no-store"},
+            )
+
+    if include_preza:
+
+        @app.get("/preza")
+        async def preza_redirect(request: Request) -> RedirectResponse:
+            qs = request.url.query
+            target = f"/preza/?{qs}" if qs else "/preza/"
+            return RedirectResponse(url=target, status_code=302, headers={"Cache-Control": "no-store"})
+
+        @app.get("/preza/", response_class=HTMLResponse)
+        @app.get("/preza/index.html", response_class=HTMLResponse)
+        async def preza_page() -> HTMLResponse:
+            base_dir = preza_dir.resolve()
+            index_file = (base_dir / "index.html").resolve()
+            if not index_file.is_relative_to(base_dir) or not index_file.is_file():
+                raise HTTPException(status_code=404, detail="Not found")
+            html = _apply_preza_cache_busting(index_file.read_text(encoding="utf-8"), preza_dir)
+            return HTMLResponse(content=html, headers={"Cache-Control": "no-store"})
+
+    @app.get("/{asset_path:path}")
+    async def static_assets(asset_path: str, request: Request) -> FileResponse:
+        clean = asset_path.strip("/")
+        media_type = "application/javascript; charset=utf-8"
+
+        if clean.startswith("preza/"):
+            if not include_preza:
+                raise HTTPException(status_code=404, detail="Not found")
+            rest = clean[len("preza/"):]
+            if ".." in Path(rest).parts:
+                raise HTTPException(status_code=404, detail="Not found")
+            if rest.startswith("styles/") and rest.endswith(".css"):
+                target = (preza_dir / rest).resolve()
+                allowed_dir = (preza_dir / "styles").resolve()
+                media_type = "text/css; charset=utf-8"
+            elif rest.startswith("scripts/") and rest.endswith(".js"):
+                target = (preza_dir / rest).resolve()
+                allowed_dir = (preza_dir / "scripts").resolve()
+            elif rest.startswith("vendor/") and rest.endswith((".css", ".js")):
+                target = (preza_dir / rest).resolve()
+                allowed_dir = (preza_dir / "vendor").resolve()
+                if target.suffix.lower() == ".css":
+                    media_type = "text/css; charset=utf-8"
+            elif rest.startswith("assets/") and Path(rest).suffix.lower() in _IMAGE_MEDIA_TYPES:
+                target = (preza_dir / rest).resolve()
+                allowed_dir = (preza_dir / "assets").resolve()
+                media_type = _IMAGE_MEDIA_TYPES[target.suffix.lower()]
+            else:
+                raise HTTPException(status_code=404, detail="Not found")
+        elif clean.startswith("ux-ui/"):
+            rest = clean[len("ux-ui/"):]
+            if rest.startswith("styles/") and rest.endswith(".css"):
+                target = (ux_ui_dir / rest).resolve()
+                allowed_dir = (ux_ui_dir / "styles").resolve()
+                media_type = "text/css; charset=utf-8"
+            elif rest.startswith(("components/", "brandbook/")) and rest.endswith(".js"):
+                sub = rest.split("/", 1)[0]
+                target = (ux_ui_dir / rest).resolve()
+                allowed_dir = (ux_ui_dir / sub).resolve()
+            elif rest.startswith("assets/") and rest.lower().endswith((".svg", ".png", ".jpg", ".jpeg", ".webp")):
+                target = (ux_ui_dir / rest).resolve()
+                allowed_dir = (ux_ui_dir / "assets").resolve()
+                media_type = "image/svg+xml; charset=utf-8" if target.suffix.lower() == ".svg" else "application/octet-stream"
+            else:
+                raise HTTPException(status_code=404, detail="Not found")
+        elif clean in {"app.js", "bank-core.js"}:
+            target = (frontend_dir / clean).resolve()
+            allowed_dir = frontend_dir.resolve()
+        elif clean.startswith("styles/") and clean.endswith(".css"):
+            target = (frontend_dir / clean).resolve()
+            allowed_dir = (frontend_dir / "styles").resolve()
+            media_type = "text/css; charset=utf-8"
+        elif clean.startswith(("core/", "views/", "data/", "subjects/")) and clean.endswith(".js"):
+            top = clean.split("/", 1)[0]
+            target = (frontend_dir / clean).resolve()
+            allowed_dir = (frontend_dir / top).resolve()
+        elif clean.startswith("assets/") and Path(clean).suffix.lower() in _IMAGE_MEDIA_TYPES:
+            target = (frontend_dir / clean).resolve()
+            allowed_dir = (frontend_dir / "assets").resolve()
+            media_type = _IMAGE_MEDIA_TYPES[target.suffix.lower()]
+        else:
+            raise HTTPException(status_code=404, detail="Not found")
+
+        if not target.is_relative_to(allowed_dir) or not target.is_file():
+            raise HTTPException(status_code=404, detail="Not found")
+        req_v = (request.query_params.get("v") or "").strip()
+        cur_v = _file_version_hash(target) if req_v else None
+        cache_hdr = (
+            "public, max-age=31536000, immutable"
+            if (req_v and cur_v and req_v == cur_v)
+            else "no-cache"
+        )
+        return FileResponse(
+            target,
+            media_type=media_type,
+            headers={"Cache-Control": cache_hdr},
+        )
+
+
+def register_admin_shell_routes(
+    app: FastAPI,
+    root_dir: Path = ROOT_DIR,
+    settings: Settings | None = None,
+) -> None:
+    """Регистрирует изолированную SSR-оболочку админки (без пользовательских страниц)."""
+    frontend_dir = root_dir / "frontend"
+    ux_ui_dir = root_dir / "ux-ui"
+    preza_dir = root_dir / "preza"
+
+    def _eff_settings() -> Settings:
+        return settings or getattr(app.state, "settings", None) or load_settings()
+
+    @app.get("/robots.txt", response_class=PlainTextResponse)
+    async def admin_robots_txt() -> PlainTextResponse:
+        return PlainTextResponse(
+            content="User-agent: *\nDisallow: /\n",
+            media_type="text/plain; charset=utf-8",
+            headers={"Cache-Control": "public, max-age=3600"},
+        )
+
+    @app.get("/", response_class=HTMLResponse)
+    @app.get("/admin", response_class=HTMLResponse)
+    @app.get("/admin/", response_class=HTMLResponse)
+    async def standalone_admin_page() -> HTMLResponse:
+        return HTMLResponse(
+            content=render_index_html(
+                root_dir,
+                site="admin",
+                dev_demo_mode=False,
+                **_analytics_kwargs_for(_eff_settings()),
+            ),
+            headers={"Cache-Control": "no-store"},
+        )
+
+    _register_static_asset_routes(
+        app,
+        frontend_dir,
+        ux_ui_dir,
+        preza_dir,
+        root_dir,
+        _eff_settings,
+        include_preza=False,
+    )
 
 
 def register_shell_routes(
@@ -380,15 +586,7 @@ def register_shell_routes(
         return False
 
     def _analytics_kwargs() -> dict[str, Any]:
-        eff = _eff_settings()
-        acfg = getattr(eff, "analytics", None)
-        out: dict[str, Any] = {
-            "dev_live_reload": _is_dev_live_reload_enabled(eff),
-        }
-        if acfg:
-            out["yandex_metrika_id"] = getattr(acfg, "yandex_metrika_id", None)
-            out["yandex_metrika_webvisor"] = bool(getattr(acfg, "yandex_metrika_webvisor", False))
-        return out
+        return _analytics_kwargs_for(_eff_settings())
 
     @app.get("/robots.txt", response_class=PlainTextResponse)
     async def robots_txt(request: Request) -> PlainTextResponse:
@@ -507,7 +705,14 @@ def register_shell_routes(
         )
 
     @app.get("/admin", response_class=HTMLResponse)
-    async def admin_page() -> HTMLResponse:
+    @app.get("/admin/", response_class=HTMLResponse)
+    async def admin_page(request: Request) -> Response:
+        eff_redir = (getattr(_eff_settings(), "admin_redirect_url", None) or "").strip().rstrip("/")
+        if eff_redir:
+            base_target = eff_redir if eff_redir.endswith("/admin") else f"{eff_redir}/admin"
+            qs = request.url.query
+            target = f"{base_target}?{qs}" if qs else base_target
+            return RedirectResponse(url=target, status_code=302, headers={"Cache-Control": "no-store"})
         return HTMLResponse(
             content=render_index_html(root_dir, site="admin", dev_demo_mode=_demo_flag(), **_analytics_kwargs()),
             headers={"Cache-Control": "no-store"},
@@ -584,136 +789,12 @@ def register_shell_routes(
     async def refunds_page() -> HTMLResponse:
         return HTMLResponse(content=render_refunds_html(), headers={"Cache-Control": "no-cache"})
 
-    @app.get("/favicon.ico")
-    async def favicon_ico() -> FileResponse:
-        ico = (frontend_dir / "assets" / "favicon.ico").resolve()
-        if not ico.is_file():
-            raise HTTPException(status_code=404, detail="Not found")
-        return FileResponse(
-            ico,
-            media_type="image/x-icon",
-            headers={"Cache-Control": "public, max-age=86400"},
-        )
-
-    @app.get("/apple-touch-icon.png")
-    async def apple_touch_icon() -> FileResponse:
-        png = (frontend_dir / "assets" / "apple-touch-icon.png").resolve()
-        if not png.is_file():
-            raise HTTPException(status_code=404, detail="Not found")
-        return FileResponse(
-            png,
-            media_type="image/png",
-            headers={"Cache-Control": "public, max-age=86400"},
-        )
-
-    if _is_dev_live_reload_enabled(_eff_settings()):
-
-        @app.get("/__dev__/rev")
-        async def dev_live_reload_rev() -> Response:
-            css_rev, app_rev = _compute_dev_asset_revs(root_dir)
-            payload = json.dumps({"boot": _DEV_BOOT_ID, "css": css_rev, "app": app_rev}, ensure_ascii=False)
-            return Response(
-                content=payload,
-                media_type="application/json; charset=utf-8",
-                headers={"Cache-Control": "no-store"},
-            )
-
-        @app.get("/__dev__/live-reload.js")
-        async def dev_live_reload_script() -> Response:
-            return Response(
-                content=_DEV_LIVE_RELOAD_JS,
-                media_type="application/javascript; charset=utf-8",
-                headers={"Cache-Control": "no-store"},
-            )
-
-    @app.get("/preza")
-    async def preza_redirect(request: Request) -> RedirectResponse:
-        qs = request.url.query
-        target = f"/preza/?{qs}" if qs else "/preza/"
-        return RedirectResponse(url=target, status_code=302, headers={"Cache-Control": "no-store"})
-
-    @app.get("/preza/", response_class=HTMLResponse)
-    @app.get("/preza/index.html", response_class=HTMLResponse)
-    async def preza_page() -> HTMLResponse:
-        base_dir = preza_dir.resolve()
-        index_file = (base_dir / "index.html").resolve()
-        if not index_file.is_relative_to(base_dir) or not index_file.is_file():
-            raise HTTPException(status_code=404, detail="Not found")
-        html = _apply_preza_cache_busting(index_file.read_text(encoding="utf-8"), preza_dir)
-        return HTMLResponse(content=html, headers={"Cache-Control": "no-store"})
-
-    @app.get("/{asset_path:path}")
-    async def static_assets(asset_path: str, request: Request) -> FileResponse:
-        clean = asset_path.strip("/")
-        media_type = "application/javascript; charset=utf-8"
-
-        if clean.startswith("preza/"):
-            rest = clean[len("preza/"):]
-            if ".." in Path(rest).parts:
-                raise HTTPException(status_code=404, detail="Not found")
-            if rest.startswith("styles/") and rest.endswith(".css"):
-                target = (preza_dir / rest).resolve()
-                allowed_dir = (preza_dir / "styles").resolve()
-                media_type = "text/css; charset=utf-8"
-            elif rest.startswith("scripts/") and rest.endswith(".js"):
-                target = (preza_dir / rest).resolve()
-                allowed_dir = (preza_dir / "scripts").resolve()
-            elif rest.startswith("vendor/") and rest.endswith((".css", ".js")):
-                target = (preza_dir / rest).resolve()
-                allowed_dir = (preza_dir / "vendor").resolve()
-                if target.suffix.lower() == ".css":
-                    media_type = "text/css; charset=utf-8"
-            elif rest.startswith("assets/") and Path(rest).suffix.lower() in _IMAGE_MEDIA_TYPES:
-                target = (preza_dir / rest).resolve()
-                allowed_dir = (preza_dir / "assets").resolve()
-                media_type = _IMAGE_MEDIA_TYPES[target.suffix.lower()]
-            else:
-                raise HTTPException(status_code=404, detail="Not found")
-        elif clean.startswith("ux-ui/"):
-            rest = clean[len("ux-ui/"):]
-            if rest.startswith("styles/") and rest.endswith(".css"):
-                target = (ux_ui_dir / rest).resolve()
-                allowed_dir = (ux_ui_dir / "styles").resolve()
-                media_type = "text/css; charset=utf-8"
-            elif rest.startswith(("components/", "brandbook/")) and rest.endswith(".js"):
-                sub = rest.split("/", 1)[0]
-                target = (ux_ui_dir / rest).resolve()
-                allowed_dir = (ux_ui_dir / sub).resolve()
-            elif rest.startswith("assets/") and rest.lower().endswith((".svg", ".png", ".jpg", ".jpeg", ".webp")):
-                target = (ux_ui_dir / rest).resolve()
-                allowed_dir = (ux_ui_dir / "assets").resolve()
-                media_type = "image/svg+xml; charset=utf-8" if target.suffix.lower() == ".svg" else "application/octet-stream"
-            else:
-                raise HTTPException(status_code=404, detail="Not found")
-        elif clean in {"app.js", "bank-core.js"}:
-            target = (frontend_dir / clean).resolve()
-            allowed_dir = frontend_dir.resolve()
-        elif clean.startswith("styles/") and clean.endswith(".css"):
-            target = (frontend_dir / clean).resolve()
-            allowed_dir = (frontend_dir / "styles").resolve()
-            media_type = "text/css; charset=utf-8"
-        elif clean.startswith(("core/", "views/", "data/", "subjects/")) and clean.endswith(".js"):
-            top = clean.split("/", 1)[0]
-            target = (frontend_dir / clean).resolve()
-            allowed_dir = (frontend_dir / top).resolve()
-        elif clean.startswith("assets/") and Path(clean).suffix.lower() in _IMAGE_MEDIA_TYPES:
-            target = (frontend_dir / clean).resolve()
-            allowed_dir = (frontend_dir / "assets").resolve()
-            media_type = _IMAGE_MEDIA_TYPES[target.suffix.lower()]
-        else:
-            raise HTTPException(status_code=404, detail="Not found")
-
-        if not target.is_relative_to(allowed_dir) or not target.is_file():
-            raise HTTPException(status_code=404, detail="Not found")
-        req_v = (request.query_params.get("v") or "").strip()
-        cur_v = _file_version_hash(target) if req_v else None
-        cache_hdr = (
-            "public, max-age=31536000, immutable"
-            if (req_v and cur_v and req_v == cur_v)
-            else "no-cache"
-        )
-        return FileResponse(
-            target,
-            media_type=media_type,
-            headers={"Cache-Control": cache_hdr},
-        )
+    _register_static_asset_routes(
+        app,
+        frontend_dir,
+        ux_ui_dir,
+        preza_dir,
+        root_dir,
+        _eff_settings,
+        include_preza=True,
+    )

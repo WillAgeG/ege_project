@@ -12,21 +12,20 @@ import httpx
 
 logger = logging.getLogger("vektor.telegram")
 
+SUPPORT_TELEGRAM_HANDLE = "@willagex"
+SUPPORT_TELEGRAM_URL = "https://t.me/willagex"
+
 BOT_COMMANDS = [
-    {"command": "start", "description": "Запуск и привязка аккаунта Вектор"},
-    {"command": "bookings", "description": "Мои заявки и входящие ставки"},
-    {"command": "tutors", "description": "Найти репетитора (можно /tutors химия)"},
-    {"command": "balance", "description": "Баланс эскроу и выплаты"},
-    {"command": "notify", "description": "Включить или выключить уведомления"},
-    {"command": "unlink", "description": "Отвязать Telegram от аккаунта"},
-    {"command": "help", "description": "Список команд бота"},
+    {"command": "start", "description": "Открыть меню Вектор"},
+    {"command": "notify", "description": "Управлять уведомлениями"},
+    {"command": "site", "description": "Открыть сайт Вектор"},
+    {"command": "help", "description": "Помощь и поддержка"},
 ]
 
 MAIN_REPLY_KEYBOARD = {
     "keyboard": [
-        [{"text": "📚 Мои заявки"}, {"text": "🔎 Репетиторы"}],
-        [{"text": "💳 Баланс"}, {"text": "🔔 Уведомления"}],
-        [{"text": "❓ Помощь"}],
+        [{"text": "🔔 Уведомления"}],
+        [{"text": "🌐 Сайт"}, {"text": "❓ Помощь"}],
     ],
     "resize_keyboard": True,
 }

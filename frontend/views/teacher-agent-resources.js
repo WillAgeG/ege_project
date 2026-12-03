@@ -233,6 +233,7 @@
 
   function renderResTriggerBtnHTML() {
     ensureResState();
+    if (state.mainMode !== "work") return "";
     const count = Array.isArray(state.mcpResources.resources) ? state.mcpResources.resources.length : 0;
     const cls = `ta-res-toggle-btn${state.resModalOpen ? " is-open" : ""}`;
     return `<button type="button" class="${cls}" id="ta-res-toggle" data-a="ta-res-open" aria-expanded="${state.resModalOpen}" title="Проводник read-only ресурсов MCP (vektor://)">
@@ -244,7 +245,7 @@
 
   function renderResModalHTML() {
     ensureResState();
-    if (!state.resModalOpen) return "";
+    if (state.mainMode !== "work" || !state.resModalOpen) return "";
     const cats = Array.isArray(state.mcpResources.categories) && state.mcpResources.categories.length
       ? state.mcpResources.categories
       : DEFAULT_CATEGORIES;
@@ -313,6 +314,7 @@
 
     ACTIONS["ta-res-open"] = () => {
       ensureResState();
+      if (state.mainMode !== "work") return;
       state.resModalOpen = true;
       state.resMobileDetail = false;
       renderApp();

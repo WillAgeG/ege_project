@@ -55,10 +55,10 @@ def test_alembic_upgrade_downgrade_and_status(tmp_path: Path, pg_blank_url: str,
     st_head = get_migration_status(settings)
     assert st_head["configured"] is True
     assert st_head["dialect"] == "postgresql"
-    assert st_head["headRevision"] == "20261202_0022"
-    assert st_head["currentRevision"] == "20261202_0022"
+    assert st_head["headRevision"] == "20261203_0023"
+    assert st_head["currentRevision"] == "20261203_0023"
     assert st_head["upToDate"] is True
-    assert st_head["revisionsCount"] >= 22
+    assert st_head["revisionsCount"] >= 23
 
     fresh_parity_db = PostgresDatabase(pg_empty_url, seed_demo=False, min_size=1, max_size=2)
     try:
@@ -211,6 +211,17 @@ def test_alembic_upgrade_downgrade_and_status(tmp_path: Path, pg_blank_url: str,
                     (tbl,),
                 ).fetchall()
             }
+
+    r_down_23 = subprocess.run(
+        [*alembic_cmd, "-x", f"url={db_url}", "downgrade", "-1"],
+        cwd=ROOT_DIR,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_down_23.returncode == 0, r_down_23.stderr
+    assert get_migration_status(settings)["currentRevision"] == "20261202_0022"
+    assert "notifications_muted_until" not in _pg_cols("telegram_bindings")
 
     r_down_22 = subprocess.run(
         [*alembic_cmd, "-x", f"url={db_url}", "downgrade", "-1"],

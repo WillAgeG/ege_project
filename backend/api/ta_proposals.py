@@ -83,6 +83,7 @@ from .ta_common import (
     _components,
     _dsh_worker,
     _is_subscription_demo_allowed,
+    _resolve_and_assert_turn_model,
     _resolve_context,
     _safe_att_list,
     _translate_store_err,
@@ -111,7 +112,7 @@ def register_proposal_routes(router: APIRouter, settings: Settings) -> None:
 
     @router.post("/task-proposal")
     async def task_proposal_route(request: Request, payload: TaskProposalRequest) -> dict[str, Any]:
-        store, _, orch, _ = _components(request)
+        store, _, orch, cfg = _components(request)
         owner_id, _, _ = _resolve_context(request, settings)
         eff_duration = payload.durationMin
         eff_topics = payload.topics
@@ -119,6 +120,7 @@ def register_proposal_routes(router: APIRouter, settings: Settings) -> None:
         if (
             not eff_topics
             and orch is not None
+            and not payload.forceLocal
             and (
                 orch._assignment_generator_enabled()
                 if hasattr(orch, "_assignment_generator_enabled")
@@ -126,6 +128,14 @@ def register_proposal_routes(router: APIRouter, settings: Settings) -> None:
             )
             and getattr(orch.config, "enabled", False)
         ):
+            eff_mid, _, _ = _resolve_and_assert_turn_model(
+                request,
+                store,
+                cfg,
+                owner_id,
+                payload.model,
+                force_local=bool(payload.forceLocal),
+            )
             expanded = await orch.maybe_expand_assignment_args(
                 {
                     "query": payload.query,
@@ -135,6 +145,8 @@ def register_proposal_routes(router: APIRouter, settings: Settings) -> None:
                 },
                 owner_id=owner_id,
                 message=payload.query,
+                model_id=eff_mid,
+                force_local=bool(payload.forceLocal),
             )
             eff_duration = expanded.get("duration_min", eff_duration)
             eff_topics = expanded.get("topics", eff_topics)

@@ -25,6 +25,14 @@
   --bg: #000000;
   --surface: #16181d;
   --surface-2: #22252e;
+  --surface-aura:
+    radial-gradient(circle at 12% 18%, color-mix(in srgb, var(--accent) 12%, transparent) 0, transparent 58%),
+    radial-gradient(circle at 88% 82%, color-mix(in srgb, var(--notif) 10%, transparent) 0, transparent 54%),
+    var(--surface);
+  --surface-aura-soft:
+    radial-gradient(circle at 12% 18%, color-mix(in srgb, var(--accent) 7%, transparent) 0, transparent 56%),
+    radial-gradient(circle at 88% 82%, color-mix(in srgb, var(--notif) 6%, transparent) 0, transparent 52%),
+    var(--surface);
   --ink: #ffffff;
   --ink-2: #d4d8e2;
   --muted: #8b909d;
@@ -82,6 +90,14 @@
   --bg: #f4f5f7;
   --surface: #ffffff;
   --surface-2: #f2f3f6;
+  --surface-aura:
+    radial-gradient(circle at 12% 18%, color-mix(in srgb, var(--accent) 8%, transparent) 0, transparent 58%),
+    radial-gradient(circle at 88% 82%, color-mix(in srgb, var(--notif) 8%, transparent) 0, transparent 54%),
+    var(--surface);
+  --surface-aura-soft:
+    radial-gradient(circle at 12% 18%, color-mix(in srgb, var(--accent) 5%, transparent) 0, transparent 56%),
+    radial-gradient(circle at 88% 82%, color-mix(in srgb, var(--notif) 5%, transparent) 0, transparent 52%),
+    var(--surface);
   --ink: #141517;
   --ink-2: #3d424d;
   --muted: #7c828e;
@@ -132,6 +148,14 @@
   --bg: #000000;
   --surface: #16181d;
   --surface-2: #22252e;
+  --surface-aura:
+    radial-gradient(circle at 12% 18%, color-mix(in srgb, var(--accent) 12%, transparent) 0, transparent 58%),
+    radial-gradient(circle at 88% 82%, color-mix(in srgb, var(--notif) 10%, transparent) 0, transparent 54%),
+    var(--surface);
+  --surface-aura-soft:
+    radial-gradient(circle at 12% 18%, color-mix(in srgb, var(--accent) 7%, transparent) 0, transparent 56%),
+    radial-gradient(circle at 88% 82%, color-mix(in srgb, var(--notif) 6%, transparent) 0, transparent 52%),
+    var(--surface);
   --ink: #ffffff;
   --ink-2: #d4d8e2;
   --muted: #8b909d;
@@ -285,11 +309,11 @@
           </div>
         </div>
       </div>
-      <button type="button" class="side-collapse-btn" id="side-collapse-btn" data-a="side-collapse-toggle" aria-label="Свернуть боковую панель" aria-expanded="true" title="Свернуть панель">
-        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3.2" stroke="currentColor" stroke-width="2"/><path d="M6.2 4H9.5V20H6.2C4.43 20 3 18.57 3 16.8V7.2C3 5.43 4.43 4 6.2 4Z" fill="currentColor"/></svg>
-      </button>
     </div>
-    <nav class="nav" id="side-nav" aria-label="Основные разделы"></nav>
+    <div class="side-body">
+      <nav class="nav" id="side-nav" aria-label="Основные разделы"></nav>
+      <div class="side-ta-slot" id="side-ta-slot" hidden></div>
+    </div>
     <div class="side-foot" id="side-foot"></div>
   </aside>
   <div class="side-resizer" id="side-resizer" role="separator" aria-orientation="vertical" aria-label="Изменить ширину боковой панели" aria-valuemin="204" aria-valuemax="380" aria-valuenow="256" tabindex="0" title="Потяните, чтобы изменить ширину (двойной клик — сбросить)"></div>
@@ -298,6 +322,10 @@
   </button>
 
   <header class="topbar">
+    <button class="icon-btn mobile-drawer-btn" type="button" data-a="mob-drawer-toggle" id="mobile-drawer-open" aria-label="Открыть меню и чаты" aria-expanded="false" title="Меню и чаты">
+      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><line x1="5" y1="9" x2="19" y2="9"/><line x1="5" y1="15" x2="13.5" y2="15"/></svg>
+    </button>
+    <div class="top-ta-mode" id="top-ta-mode" hidden></div>
     <div class="brand-lockup" id="top-brand-lockup" data-a="brand-go-tutors" role="button" tabindex="0">
       <span class="brand-mark" aria-hidden="true"></span>
       <div class="brand-text">
@@ -325,6 +353,9 @@
   </header>
 
   <main class="main" id="main" tabindex="-1"></main>
+
+  <div class="mob-drawer-backdrop" id="mobile-drawer-backdrop" data-a="mob-drawer-close" aria-hidden="true"></div>
+  <aside class="mob-drawer" id="mobile-drawer" aria-label="Разделы и чаты" aria-hidden="true"></aside>
 
   <nav class="tabbar" id="tabbar" aria-label="Разделы"></nav>
 </div>

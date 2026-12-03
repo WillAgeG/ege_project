@@ -1130,6 +1130,7 @@ class DshSandboxWorker:
             ta_cfg, self.config, model_id, model_spec_override=model_spec_override
         )
         active_spec = model_spec_override or (ta_cfg.resolve_model_spec(model_id) if ta_cfg is not None else None)
+        canonical_model = (active_spec.id if active_spec is not None and getattr(active_spec, "id", None) else api_model) or api_model
         eff_reasoning = normalize_reasoning_effort(reasoning_effort, active_spec)
         if not api_key:
             return {"ok": False, "error": f"Не задан API-ключ для модели {api_model}."}
@@ -1220,7 +1221,7 @@ class DshSandboxWorker:
 
         dur = int(raw.get("durationMs") or int(round((time.monotonic() - t0) * 1000)))
         usage_stats = _normalize_usage_dict(raw.get("usage"))
-        cost_usd, cost_rub = estimate_usage_cost(api_model, usage_stats)
+        cost_usd, cost_rub = estimate_usage_cost(canonical_model, usage_stats)
         final_ws_files = self.list_session_workspace_files(owner_id, session_id) or staged_files
         created_files = collect_created_workspace_files(workspace, before_ws_snapshot)
         return {
@@ -1231,6 +1232,7 @@ class DshSandboxWorker:
             "durationMs": dur,
             "provider": dsh_provider,
             "model": api_model,
+            "canonicalModel": canonical_model,
             "workspaceFiles": final_ws_files,
             "createdFiles": created_files,
             "eventsCount": int(raw.get("eventsCount") or 0),

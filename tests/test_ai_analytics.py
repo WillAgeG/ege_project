@@ -272,3 +272,112 @@ def test_admin_ai_analytics_endpoint_and_daily_burn(tmp_path: Path) -> None:
         assert resp_empty.status_code == 200
         assert resp_empty.json()["summary"]["totalCalls"] == 0
         assert resp_empty.json()["summary"]["successRatePct"] is None
+
+
+def test_ai_analytics_catalog_redundancy_cancelled_sla_and_exact_cache_savings(tmp_path: Path) -> None:
+    from backend.teacher_agent.store import TeacherAgentStore
+
+    # 1. active_catalog_entries ограничивает redundancy только активными моделями каталога
+    vault_keys = [
+        {
+            "id": "vk-1",
+            "pool": "paid",
+            "label": "Teamo",
+            "provider": "teamorouter",
+            "models": ["claude-sonnet-5-5", "deprecated-model-x"],
+            "keyMasked": "sk-t...1111",
+            "status": "active",
+            "requests": 5,
+            "successCount": 5,
+            "rateLimitedCount": 0,
+        },
+        {
+            "id": "vk-2",
+            "pool": "paid",
+            "label": "OneKey",
+            "provider": "onekey",
+            "models": ["anthropic/claude-sonnet-5-5"],
+            "keyMasked": "sk-o...2222",
+            "status": "active",
+            "requests": 5,
+            "successCount": 5,
+            "rateLimitedCount": 0,
+        },
+    ]
+    channels_summary = {
+        "configured": True,
+        "ok": True,
+        "channels": [
+            {"id": 99, "name": "dead-newapi", "type": 1, "status": 3, "models": [f"unused-m-{i}" for i in range(40)], "balance": 0, "usedQuota": 0},
+        ],
+    }
+    catalog_entries = [
+        {"id": "claude-sonnet-5-5", "apiModel": "anthropic/claude-sonnet-5-5", "enabled": True},
+        {"id": "gpt-6-astra", "apiModel": "gpt-6-astra", "enabled": True},
+        {"id": "hidden-model", "apiModel": "hidden-model", "enabled": False},
+    ]
+    cap = estimate_smart_key_capacity(
+        channels_summary=channels_summary,
+        decision_pool_status={"slots": []},
+        vault_keys=vault_keys,
+        active_catalog_entries=catalog_entries,
+    )
+    red = cap["redundancy"]
+    assert red["scope"] == "catalog"
+    assert red["modelsTotal"] == 2
+    assert red["redundantModels"] == 1
+    assert red["singleRouteModels"] == 0
+    assert red["zeroRouteModels"] == 1
+    assert red["redundantPct"] == 50.0
+
+    # 2. cancelled-вызовы НЕ портят SLA/ошибки, но учитываются в токенах и стоимости;
+    #    cacheSavedRub/Usd считается точно по прайсу каждой модели ((inputRub - cacheReadRub) * cacheReadTokens / 1M).
+    store = TeacherAgentStore(get_test_pg_url(tmp_path / "ai_analytics_exact_cache"), data_dir=tmp_path)
+    try:
+        # GigaChat (0 ₽): кэш не должен давать фейковую рублёвую экономию
+        store.record_usage_log(
+            owner_id="u-1",
+            model="gigachat3",
+            usage={"steps": 1, "inputTokens": 100_000, "cacheReadTokens": 500_000, "outputTokens": 20_000, "totalTokens": 620_000},
+            status="ok",
+        )
+        # Claude Sonnet 5.5 (190 ₽ вход / 9.5 ₽ кэш / 950 ₽ выход):
+        # 1_000_000 cacheReadTokens -> экономия ровно (190 - 9.5) * 1.0 = 180.5 ₽
+        store.record_usage_log(
+            owner_id="u-1",
+            model="claude-sonnet-5-5",
+            usage={"steps": 1, "inputTokens": 10_000, "cacheReadTokens": 1_000_000, "outputTokens": 1_000, "totalTokens": 1_011_000},
+            status="ok",
+        )
+        # Отмена пользователем: 20_000 токенов списаны в стоимость, но НЕ считаются ошибкой SLA
+        store.record_usage_log(
+            owner_id="u-1",
+            model="claude-sonnet-5-5",
+            usage={"steps": 1, "inputTokens": 10_000, "cacheReadTokens": 0, "outputTokens": 10_000, "totalTokens": 20_000},
+            status="cancelled",
+            error_code="client_cancelled",
+        )
+
+        import asyncio
+        payload = asyncio.run(
+            build_ai_analytics_payload(
+                ta_store=store,
+                window="24h",
+                active_catalog_entries=catalog_entries,
+            )
+        )
+        s = payload["summary"]
+        assert s["totalCalls"] == 3
+        assert s["successCalls"] == 2
+        assert s["cancelledCalls"] == 1
+        assert s["errorCalls"] == 0
+        assert s["successRatePct"] == 100.0
+        assert payload["dailyBurn"]["cacheSavedRub"] == 180.5
+        assert payload["dailyBurn"]["cacheSavedUsd"] == round(180.5 / payload["usdRubRate"], 4)
+
+        perf_by_id = {row["model"]: row for row in payload["performanceByModel"]}
+        assert perf_by_id["claude-sonnet-5-5"]["cancelledCalls"] == 1
+        assert perf_by_id["claude-sonnet-5-5"]["errorCalls"] == 0
+        assert perf_by_id["claude-sonnet-5-5"]["successRatePct"] == 100.0
+    finally:
+        store.close()

@@ -6,7 +6,12 @@ from typing import Any
 
 from databases.common import StorageError
 
-from .telegram_bot_client import CONTACT_REQUEST_KEYBOARD, MAIN_REPLY_KEYBOARD
+from .telegram_bot_client import (
+    CONTACT_REQUEST_KEYBOARD,
+    MAIN_REPLY_KEYBOARD,
+    SUPPORT_TELEGRAM_HANDLE,
+    SUPPORT_TELEGRAM_URL,
+)
 
 
 class TelegramBotHandlersMixin:
@@ -245,10 +250,7 @@ class TelegramBotHandlersMixin:
             chat_id,
             (
                 f"🎉 <b>Telegram привязан к аккаунту «{uname}»!</b>\n\n"
-                "Теперь вы будете получать:\n"
-                "• мгновенные уведомления о новых ставках и подтверждениях;\n"
-                "• кнопки подтверждения уроков прямо здесь;\n"
-                "• коды входа без СМС."
+                "Теперь сюда будут приходить коды входа и уведомления Вектор."
             ),
             reply_markup=MAIN_REPLY_KEYBOARD,
         )
@@ -303,7 +305,7 @@ class TelegramBotHandlersMixin:
             kb = {
                 "keyboard": [
                     [{"text": "📱 Поделиться телефоном", "request_contact": True}],
-                    [{"text": "🔎 Репетиторы"}, {"text": "❓ Помощь"}],
+                    [{"text": "🔔 Уведомления"}, {"text": "🌐 Сайт"}, {"text": "❓ Помощь"}],
                 ],
                 "resize_keyboard": True,
             }
@@ -311,9 +313,9 @@ class TelegramBotHandlersMixin:
                 chat_id,
                 (
                     "👋 Привет! Это официальный бот <b>Вектор</b>.\n\n"
-                    "Чтобы получать коды входа и пуши по занятиям:\n"
+                    "Чтобы получать коды входа и уведомления:\n"
                     "1. Нажмите <b>«📱 Поделиться телефоном»</b> ниже, или\n"
-                    f"2. Откройте <a href=\"{self._esc(self._site_url())}/student\">профиль на сайте</a> → «Привязать Telegram»."
+                    f"2. Откройте <a href=\"{self._esc(self._site_url())}/student\">сайт Вектор</a> → «Привязать Telegram»."
                 ),
                 reply_markup=kb,
             )
@@ -364,18 +366,14 @@ class TelegramBotHandlersMixin:
                 first_name=first_name,
             )
 
-        if cmd == "/bookings" or raw_text == "📚 Мои заявки":
-            return await self._cmd_bookings(chat_id)
-
-        if cmd == "/tutors" or raw_text == "🔎 Репетиторы":
-            query = raw_text[len(raw_text.split()[0]):].strip() if cmd == "/tutors" else ""
-            return await self._cmd_tutors(chat_id, query)
-
-        if cmd == "/balance" or raw_text == "💳 Баланс":
-            return await self._cmd_balance(chat_id)
-
-        if cmd == "/notify" or raw_text == "🔔 Уведомления":
+        if cmd == "/notify" or raw_text in ("🔔 Уведомления", "🔕 Уведомления"):
             return await self._cmd_notify(chat_id)
+
+        if cmd == "/site" or raw_text in ("🌐 Сайт", "🌐 Открыть сайт"):
+            return await self._cmd_site(chat_id)
+
+        if cmd == "/help" or raw_text == "❓ Помощь":
+            return await self._cmd_help(chat_id)
 
         if cmd == "/unlink":
             removed = self.db.unlink_telegram_chat(chat_id)
@@ -387,140 +385,31 @@ class TelegramBotHandlersMixin:
             await self._safe_send(chat_id, msg_out, reply_markup={"remove_keyboard": True})
             return {"handled": True, "kind": "unlink", "unlinked": removed}
 
-        await self._cmd_help(chat_id)
-        return {"handled": True, "kind": "help"}
+        return await self._cmd_menu(chat_id)
 
-    async def _require_bound_user(self, chat_id: str) -> tuple[dict[str, Any], Any] | tuple[None, None]:
-        binding = self.db.get_telegram_binding_by_chat(chat_id)
-        if not binding or binding.get("userId") is None:
-            await self._safe_send(
-                chat_id,
-                (
-                    "🔗 Аккаунт ещё не привязан.\n"
-                    f"Откройте <a href=\"{self._esc(self._site_url())}/student\">Настройки профиля</a> → «Подключить бота», "
-                    "или поделитесь номером телефона через /start."
-                ),
-            )
-            return None, None
-        user = self.db.get_user_by_id(int(binding["userId"]))
-        if not user:
-            await self._safe_send(chat_id, "⚠️ Привязанный пользователь не найден. Подключите Telegram заново в профиле.")
-            return None, None
-        return binding, user
+    async def _cmd_menu(self, chat_id: str) -> dict[str, Any]:
+        text = (
+            "Меню бота <b>Вектор</b> обновилось. Доступные разделы:\n"
+            "• <b>🔔 Уведомления</b> — включить или отключить уведомления\n"
+            "• <b>🌐 Сайт</b> — перейти на сайт Вектор\n"
+            f"• <b>❓ Помощь</b> — поддержка ({SUPPORT_TELEGRAM_HANDLE})"
+        )
+        await self._safe_send(chat_id, text, reply_markup=MAIN_REPLY_KEYBOARD)
+        return {"handled": True, "kind": "menu"}
 
-    async def _cmd_bookings(self, chat_id: str) -> dict[str, Any]:
-        binding, user = await self._require_bound_user(chat_id)
-        if not binding or not user:
-            return {"handled": True, "kind": "bookings_unlinked"}
-
-        stu_list = self.db.list_bookings(user.id, scope="student", limit=5)
-        tut_list = self.db.list_bookings(user.id, scope="tutor", limit=5)
-
-        if not stu_list and not tut_list:
-            kb = {"inline_keyboard": [[{"text": "Подобрать репетитора", "url": f"{self._site_url()}/student#market"}]]}
-            await self._safe_send(chat_id, "📭 У вас пока нет активных заявок на занятия.", reply_markup=kb)
-            return {"handled": True, "kind": "bookings_empty"}
-
-        status_ru = {
-            "pending": "⏳ На рассмотрении",
-            "countered": "💬 Встречная ставка",
-            "accepted": "✅ Подтверждено",
-            "completed": "🎓 Завершено",
-            "declined": "❌ Отклонено",
-            "cancelled": "🚫 Отменено",
-            "refunded": "↩️ Возврат",
-        }
-
-        if tut_list:
-            for bk in tut_list[:5]:
-                st = str(bk.get("status") or "pending")
-                bid = str(bk["id"])
-                line = (
-                    f"📥 <b>Заявка от ученика {self._esc(bk.get('studentName'))}</b>\n"
-                    f"{self._esc(bk.get('subjectName'))} · {self._esc(bk.get('dayLabel'))}, {self._esc(bk.get('hour'))}\n"
-                    f"Ставка: <b>{self._fmt_rub(bk.get('offerPrice'))}/ч</b> · {status_ru.get(st, st)}"
-                )
-                kb = None
-                if st in ("pending", "countered"):
-                    kb = {
-                        "inline_keyboard": [
-                            [
-                                {"text": "✅ Подтвердить", "callback_data": f"bk:accept:{bid}"},
-                                {"text": "❌ Отклонить", "callback_data": f"bk:decline:{bid}"},
-                            ]
-                        ]
-                    }
-                await self._safe_send(chat_id, line, reply_markup=kb)
-
-        if stu_list:
-            lines = ["📚 <b>Ваши отклики репетиторам:</b>"]
-            for bk in stu_list[:5]:
-                st = str(bk.get("status") or "pending")
-                price = self._fmt_rub(bk.get("finalPrice") or bk.get("counterPrice") or bk.get("offerPrice") or 0)
-                lines.append(
-                    f"• <b>{self._esc(bk.get('tutorName'))}</b> ({self._esc(bk.get('subjectName'))}) — "
-                    f"{self._esc(bk.get('dayLabel'))}, {self._esc(bk.get('hour'))} · {price} · {status_ru.get(st, st)}"
-                )
-            kb = {"inline_keyboard": [[{"text": "Открыть на сайте", "url": f"{self._site_url()}/student"}]]}
-            await self._safe_send(chat_id, "\n".join(lines), reply_markup=kb)
-
-        return {"handled": True, "kind": "bookings"}
-
-    async def _cmd_tutors(self, chat_id: str, query: str) -> dict[str, Any]:
-        tutors = self.db.list_tutors(subject=query or None, limit=5)
-        if not tutors and query:
-            # Мягкий фильтр по всем загруженным карточкам
-            all_tutors = self.db.list_tutors(limit=50)
-            ql = query.lower()
-            tutors = [
-                t for t in all_tutors
-                if ql in str(t.get("subject") or "").lower()
-                or ql in str(t.get("name") or "").lower()
-                or ql in str(t.get("city") or "").lower()
-            ][:5]
-        if not tutors:
-            await self._safe_send(chat_id, f"🔎 По запросу «{self._esc(query)}» репетиторов не найдено.")
-            return {"handled": True, "kind": "tutors_empty"}
-
-        lines = [f"🎓 <b>Репетиторы Вектор{f' · {self._esc(query)}' if query else ''}:</b>"]
-        for t in tutors:
-            name = self._esc(t.get("name") or t.get("fullName"))
-            subj = self._esc(t.get("subjectName") or t.get("subject"))
-            city = self._esc(t.get("city") or "Якутск")
-            rate = self._fmt_rub(t.get("price") or t.get("baseRateRub") or 0)
-            rating = t.get("rating", 4.9)
-            lines.append(f"• <b>{name}</b> — {subj} ({city})\n  ★ {rating} · от {rate}/ч")
-        kb = {"inline_keyboard": [[{"text": "Предложить свою ставку", "url": f"{self._site_url()}/student#market"}]]}
-        await self._safe_send(chat_id, "\n".join(lines), reply_markup=kb)
-        return {"handled": True, "kind": "tutors", "count": len(tutors)}
-
-    async def _cmd_balance(self, chat_id: str) -> dict[str, Any]:
-        binding, user = await self._require_bound_user(chat_id)
-        if not binding or not user:
-            return {"handled": True, "kind": "balance_unlinked"}
-
-        wallet = self.db.get_wallet(user.id)
-        lines = [
-            "💳 <b>Кошелёк Вектор</b>",
-            f"Доступный баланс: <b>{self._fmt_rub(wallet.get('balanceRub'))}</b>",
-            f"Тариф: <code>{self._esc(wallet.get('planId') or 'trial5k')}</code>",
-        ]
-        try:
-            tut = self.db.get_tutor_wallet_summary(user.id)
-            if tut and (tut.get("availableRub") or tut.get("escrowFrozenRub") or tut.get("grossEarnedRub")):
-                lines.extend(
-                    [
-                        "",
-                        "🧑‍🏫 <b>Кабинет преподавателя:</b>",
-                        f"К выводу (94%): <b>{self._fmt_rub(tut.get('availableRub'))}</b>",
-                        f"В эскроу: <b>{self._fmt_rub(tut.get('escrowFrozenRub'))}</b>",
-                    ]
-                )
-        except Exception:
-            pass
-        kb = {"inline_keyboard": [[{"text": "Управлять балансом", "url": f"{self._site_url()}/student"}]]}
-        await self._safe_send(chat_id, "\n".join(lines), reply_markup=kb)
-        return {"handled": True, "kind": "balance"}
+    async def _cmd_site(self, chat_id: str) -> dict[str, Any]:
+        site_url = self._site_url()
+        kb = (
+            {"inline_keyboard": [[{"text": "🌐 Открыть сайт Вектор", "url": site_url}]]}
+            if site_url.startswith("https://")
+            else MAIN_REPLY_KEYBOARD
+        )
+        await self._safe_send(
+            chat_id,
+            f"🌐 Сайт платформы <b>Вектор</b>:\n{self._esc(site_url)}",
+            reply_markup=kb,
+        )
+        return {"handled": True, "kind": "site"}
 
     async def _cmd_notify(self, chat_id: str) -> dict[str, Any]:
         binding = self.db.get_telegram_binding_by_chat(chat_id)
@@ -529,29 +418,28 @@ class TelegramBotHandlersMixin:
         enabled = bool(binding.get("notificationsEnabled", True))
         state_txt = "🔔 <b>включены</b>" if enabled else "🔕 <b>выключены</b>"
         btn = (
-            {"text": "🔕 Выключить уведомления", "callback_data": "tg:notify:off"}
+            {"text": "🔕 Отключить уведомления", "callback_data": "tg:notify:off"}
             if enabled
             else {"text": "🔔 Включить уведомления", "callback_data": "tg:notify:on"}
         )
         await self._safe_send(
             chat_id,
-            f"Уведомления о заявках и уроках сейчас {state_txt}.",
+            f"Уведомления сейчас {state_txt}.",
             reply_markup={"inline_keyboard": [[btn]]},
         )
         return {"handled": True, "kind": "notify"}
 
-    async def _cmd_help(self, chat_id: str) -> None:
+    async def _cmd_help(self, chat_id: str) -> dict[str, Any]:
         text = (
-            "🤖 <b>Команды бота Вектор</b>\n\n"
-            "/start — привязать аккаунт или телефон\n"
-            "/bookings — мои заявки и входящие ставки\n"
-            "/tutors [предмет] — каталог репетиторов\n"
-            "/balance — баланс кошелька и эскроу\n"
-            "/notify — вкл/выкл пуш-уведомлений\n"
-            "/unlink — отвязать Telegram от аккаунта\n"
-            "/help — эта справка"
+            "❓ <b>Помощь и поддержка Вектор</b>\n\n"
+            f"По любым вопросам напишите в Telegram: <a href=\"{SUPPORT_TELEGRAM_URL}\">{SUPPORT_TELEGRAM_HANDLE}</a>\n\n"
+            "Доступные действия в боте:\n"
+            "• <b>🔔 Уведомления</b> — включить или отключить уведомления\n"
+            "• <b>🌐 Сайт</b> — ссылка на платформу Вектор"
         )
-        await self._safe_send(chat_id, text, reply_markup=MAIN_REPLY_KEYBOARD)
+        kb = {"inline_keyboard": [[{"text": f"💬 Написать {SUPPORT_TELEGRAM_HANDLE}", "url": SUPPORT_TELEGRAM_URL}]]}
+        await self._safe_send(chat_id, text, reply_markup=kb)
+        return {"handled": True, "kind": "help"}
 
     async def _answer_cb_safe(self, cb_id: str, text: str = "", *, show_alert: bool = False) -> None:
         if self.client.enabled and cb_id:
@@ -569,10 +457,12 @@ class TelegramBotHandlersMixin:
 
         if data in ("tg:notify:on", "tg:notify:off"):
             enabled = data.endswith(":on")
-            self.db.set_telegram_notifications(chat_id, enabled, by_user=False)
+            updated = self.db.set_telegram_notifications(chat_id, enabled, by_user=False)
+            if updated is None and chat_id:
+                self.db.upsert_telegram_binding(chat_id, notifications_enabled=enabled)
             state_txt = "🔔 <b>включены</b>" if enabled else "🔕 <b>выключены</b>"
             next_btn = (
-                {"text": "🔕 Выключить уведомления", "callback_data": "tg:notify:off"}
+                {"text": "🔕 Отключить уведомления", "callback_data": "tg:notify:off"}
                 if enabled
                 else {"text": "🔔 Включить уведомления", "callback_data": "tg:notify:on"}
             )
@@ -583,7 +473,7 @@ class TelegramBotHandlersMixin:
                         await self.client.edit_message_text(
                             chat_id,
                             int(message_id),
-                            f"Уведомления о заявках и уроках сейчас {state_txt}.",
+                            f"Уведомления сейчас {state_txt}.",
                             reply_markup={"inline_keyboard": [[next_btn]]},
                         )
                     except Exception:

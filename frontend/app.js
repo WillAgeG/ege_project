@@ -1501,7 +1501,7 @@
   }
   const HOST_SITE = resolveHostSite();
   const IS_ADMIN_SITE = HOST_SITE === "admin";
-  const ADMIN_VIEWS = ["admin-overview", "admin-ai", "admin-disputes", "admin-finance", "admin-users", "admin-system"];
+  const ADMIN_VIEWS = ["admin-overview", "admin-ai", "admin-disputes", "admin-finance", "admin-users", "admin-notifications", "admin-system"];
   const ROLE_LS = "vektor-ege:role";
   const WORKSPACE_MODE_LS = "vektor-ege:workspace-mode";
   function normalizeWorkspaceMode(raw) {
@@ -1645,9 +1645,7 @@
         document.body.classList.toggle("is-side-collapsed", collapsed);
       }
       if (typeof document !== "undefined" && typeof document.getElementById === "function") {
-        const cBtn = document.getElementById("side-collapse-btn");
         const eBtn = document.getElementById("side-expand-btn");
-        if (cBtn && typeof cBtn.setAttribute === "function") cBtn.setAttribute("aria-expanded", collapsed ? "false" : "true");
         if (eBtn && typeof eBtn.setAttribute === "function") eBtn.setAttribute("aria-expanded", collapsed ? "true" : "false");
       }
       if (typeof localStorage !== "undefined") {
@@ -1894,6 +1892,11 @@
     notifModal: false,
     mobileTabPage: 0,
     mobileTabAnim: "",
+    mobileDrawerOpen: false,
+    mobileDrawerMoreOpen: false,
+    sideNavMoreOpen: false,
+    mobileDrawerSearchOpen: false,
+    mobileDrawerSearch: "",
     notifications: [],
     booking: null,
     balanceModal: null,
@@ -2017,7 +2020,7 @@
     if (IS_ADMIN_SITE) {
       if (["admin-overview", "admin-disputes", "admin-users", "teacher-agent"].includes(v)) {
         ui.mobileTabPage = 0;
-      } else if (opts.fromNav && ["admin-ai", "admin-finance", "tutor-comm", "tutor-calendar", "admin-system"].includes(v)) {
+      } else if (opts.fromNav && ["admin-ai", "admin-finance", "admin-notifications", "tutor-comm", "tutor-calendar", "admin-system"].includes(v)) {
         ui.mobileTabPage = 1;
       }
     } else if (["tutor-requests", "tutor-calendar", "tutor-students", "tutor-comm", "tutor-chat", "teacher-agent"].includes(v) || (v === "cabinet" && opts.fromNav)) {
@@ -2065,6 +2068,7 @@
     if (["home", "market", "study", "profile"].includes(ui.view) && ["tests", "subject", "topic", "quiz", "essay", "plan", "stats"].includes(v)) {
       ui.lastMainView = ui.view;
     }
+    if (ui.mobileDrawerOpen) setMobileDrawerOpen(false);
     ui.view = v;
     ui.confirm = null; ui.confirmDel = null; ui.exportText = ""; ui.auth.error = "";
     if (IS_ADMIN_SITE && ADMIN_VIEWS.includes(v) && EGE.views.admin && typeof EGE.views.admin.loadActiveTab === "function") {
@@ -2276,7 +2280,7 @@
     renderQueued = true;
     Promise.resolve().then(() => { renderQueued = false; render(); });
   }
-  const VIEWS = { home: viewHome, tests: viewTests, study: viewStudy, subject: viewSubject, topic: viewTopic, quiz: viewQuiz, essay: viewEssay, plan: viewPlan, stats: viewStats, cabinet: viewCabinet, "teacher-agent": () => viewTeacherAgent({ inside: true }), "tutor-courses": () => (EGE.views.teacherAgent && typeof EGE.views.teacherAgent.viewCourseBuilder === "function" ? EGE.views.teacherAgent.viewCourseBuilder() : viewCabinet()), "tutor-homework": () => (EGE.views.homeworkReview && typeof EGE.views.homeworkReview.viewHomeworkReview === "function" ? EGE.views.homeworkReview.viewHomeworkReview() : viewCabinet()), market: () => viewMarket({ inside: true }), landing: viewLanding, brandbook: () => viewBrandbook({ inside: true }), fees: () => viewFees({ inside: true }), profile: viewProfile, "admin-overview": () => (EGE.views.admin ? EGE.views.admin.view("admin-overview") : ""), "admin-ai": () => (EGE.views.admin ? EGE.views.admin.view("admin-ai") : ""), "admin-disputes": () => (EGE.views.admin ? EGE.views.admin.view("admin-disputes") : ""), "admin-tutors": () => (EGE.views.admin ? EGE.views.admin.view("admin-users") : ""), "admin-finance": () => (EGE.views.admin ? EGE.views.admin.view("admin-finance") : ""), "admin-users": () => (EGE.views.admin ? EGE.views.admin.view("admin-users") : ""), "admin-system": () => (EGE.views.admin ? EGE.views.admin.view("admin-system") : "") };
+  const VIEWS = { home: viewHome, tests: viewTests, study: viewStudy, subject: viewSubject, topic: viewTopic, quiz: viewQuiz, essay: viewEssay, plan: viewPlan, stats: viewStats, cabinet: viewCabinet, "teacher-agent": () => viewTeacherAgent({ inside: true }), "tutor-courses": () => (EGE.views.teacherAgent && typeof EGE.views.teacherAgent.viewCourseBuilder === "function" ? EGE.views.teacherAgent.viewCourseBuilder() : viewCabinet()), "tutor-homework": () => (EGE.views.homeworkReview && typeof EGE.views.homeworkReview.viewHomeworkReview === "function" ? EGE.views.homeworkReview.viewHomeworkReview() : viewCabinet()), market: () => viewMarket({ inside: true }), landing: viewLanding, brandbook: () => viewBrandbook({ inside: true }), fees: () => viewFees({ inside: true }), profile: viewProfile, "admin-overview": () => (EGE.views.admin ? EGE.views.admin.view("admin-overview") : ""), "admin-ai": () => (EGE.views.admin ? EGE.views.admin.view("admin-ai") : ""), "admin-disputes": () => (EGE.views.admin ? EGE.views.admin.view("admin-disputes") : ""), "admin-tutors": () => (EGE.views.admin ? EGE.views.admin.view("admin-users") : ""), "admin-finance": () => (EGE.views.admin ? EGE.views.admin.view("admin-finance") : ""), "admin-users": () => (EGE.views.admin ? EGE.views.admin.view("admin-users") : ""), "admin-notifications": () => (EGE.views.admin ? EGE.views.admin.view("admin-notifications") : ""), "admin-system": () => (EGE.views.admin ? EGE.views.admin.view("admin-system") : "") };
   function setAuthLayout(on) {
     try {
       if (document.body && document.body.dataset) {
@@ -2524,7 +2528,7 @@
   const FEEDBACK_MAX_BYTES = 20 * 1024 * 1024;
   const FEEDBACK_MAX_FILES = 5;
   const FEEDBACK_ALLOWED_MIME = new Set(["image/jpeg", "image/png", "image/webp", "image/gif", "application/pdf"]);
-  const VIEW_LABELS = { home: "Общение", tests: "Курсы", study: "Календарь", subject: "Предмет", topic: "Тема", quiz: "Тест", plan: "План поступления", stats: "Показатели", cabinet: "Кабинет преподавателя", "teacher-agent": "ИИ", "tutor-courses": "Курсы", "tutor-homework": "Проверка", essay: "Сочинение", market: "Поиск", landing: "О сервисе и тарифы", brandbook: "Брендбук и UI Kit", fees: "Оплата и сервисный сбор", profile: "Профиль", "admin-overview": "Админ · Обзор", "admin-ai": "Админ · ИИ-аналитика", "admin-disputes": "Админ · Споры", "admin-tutors": "Админ · Пользователи", "admin-finance": "Админ · Выплаты", "admin-users": "Админ · Пользователи", "admin-system": "Админ · Система" };
+  const VIEW_LABELS = { home: "Общение", tests: "Курсы", study: "Календарь", subject: "Предмет", topic: "Тема", quiz: "Тест", plan: "План поступления", stats: "Показатели", cabinet: "Кабинет преподавателя", "teacher-agent": "ИИ", "tutor-courses": "Курсы", "tutor-homework": "Проверка", essay: "Сочинение", market: "Поиск", landing: "О сервисе и тарифы", brandbook: "Брендбук и UI Kit", fees: "Оплата и сервисный сбор", profile: "Профиль", "admin-overview": "Админ · Обзор", "admin-ai": "Админ · ИИ-аналитика", "admin-disputes": "Админ · Споры", "admin-tutors": "Админ · Пользователи", "admin-finance": "Админ · Выплаты", "admin-users": "Админ · Пользователи", "admin-notifications": "Админ · Уведомления", "admin-system": "Админ · Система" };
   function bugMailtoHref(bug) {
     return `mailto:${BUG_EMAIL}?subject=${encodeURIComponent(bug.subject)}&body=${encodeURIComponent(bug.body)}`;
   }
@@ -3316,6 +3320,113 @@
     const prof = profile();
     return Boolean(store.ready && (!prof.exists || prof.prepSetupPending) && store.error !== "readonly" && (!store.backend || store.user));
   }
+  const EDIT_SQUARE_SVG = '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.375 2.625a2.121 2.121 0 1 1 3 3L12 15l-4 1 1-4Z"/></svg>';
+  const CHEVRON_DOWN_SVG = '<svg class="mob-drawer-chev" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>';
+  const SIDE_CHEVRON_DOWN_SVG = '<svg class="side-nav-chev" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>';
+  const CLOSE_SM_SVG = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>';
+  function syncMobileDrawerDom() {
+    const open = !!ui.mobileDrawerOpen;
+    try {
+      if (typeof document === "undefined") return;
+      if (document.body && document.body.classList && typeof document.body.classList.toggle === "function") {
+        document.body.classList.toggle("is-mob-drawer-open", open);
+      }
+      if (typeof document.getElementById !== "function") return;
+      const drawer = document.getElementById("mobile-drawer");
+      const backdrop = document.getElementById("mobile-drawer-backdrop");
+      const toggleBtn = document.getElementById("mobile-drawer-open");
+      if (drawer) {
+        if (drawer.classList && typeof drawer.classList.toggle === "function") drawer.classList.toggle("is-open", open);
+        if (typeof drawer.setAttribute === "function") drawer.setAttribute("aria-hidden", open ? "false" : "true");
+      }
+      if (backdrop) {
+        if (backdrop.classList && typeof backdrop.classList.toggle === "function") backdrop.classList.toggle("is-open", open);
+        if (typeof backdrop.setAttribute === "function") backdrop.setAttribute("aria-hidden", open ? "false" : "true");
+      }
+      if (toggleBtn && typeof toggleBtn.setAttribute === "function") {
+        toggleBtn.setAttribute("aria-expanded", open ? "true" : "false");
+      }
+    } catch (_e) { /* игнор */ }
+  }
+  function setMobileDrawerOpen(flag) {
+    const next = !!flag;
+    ui.mobileDrawerOpen = next;
+    if (!next) {
+      ui.mobileDrawerMoreOpen = false;
+      ui.mobileDrawerSearchOpen = false;
+      ui.mobileDrawerSearch = "";
+    } else {
+      try {
+        const active = typeof document !== "undefined" ? document.activeElement : null;
+        if (isTextInputEl(active) && typeof active.blur === "function") active.blur();
+        clearKbBlurTimer();
+        setKbOpen(false);
+      } catch (_e) { /* игнор */ }
+      const canLoadDrawerTa = IS_ADMIN_SITE
+        ? Boolean(EGE.views.admin && typeof EGE.views.admin.isAuthenticated === "function" && EGE.views.admin.isAuthenticated())
+        : true;
+      if (canLoadDrawerTa && EGE.views.teacherAgent && typeof EGE.views.teacherAgent.ensureDrawerLoaded === "function") {
+        EGE.views.teacherAgent.ensureDrawerLoaded();
+      }
+    }
+    syncMobileDrawerDom();
+  }
+  function renderMobileDrawer(sideNav, ctx) {
+    const drawer = typeof document !== "undefined" && typeof document.getElementById === "function"
+      ? document.getElementById("mobile-drawer")
+      : null;
+    if (!drawer) return;
+    const isTutorRole = !!(ctx && ctx.isTutor);
+    const dark = !!(ctx && ctx.dark);
+    const themeLabel = (ctx && ctx.themeLabel) || (dark ? "Светлая тема" : "Тёмная тема");
+    const profileTarget = (ctx && ctx.profileTarget) || (isTutorRole ? "tutor-profile" : "profile");
+    const renderNavBtn = ([v, l, ic, cur, badge]) => {
+      if (v === null) return `<div class="mob-drawer-sec-lbl">${esc(l)}</div>`;
+      const chipTone = (isTutorRole || v === "profile" || v === "home") ? "notif" : "accent";
+      return `<button type="button" class="mob-drawer-nav-item${cur ? " is-active" : ""}" data-a="go" data-v="${v}"${cur ? ' aria-current="page"' : ""}>${icon(ic)}<span class="mob-drawer-nav-lbl">${esc(l)}</span>${badge ? `<span class="chip ${chipTone} num">${badge}</span>` : ""}</button>`;
+    };
+    const items = (Array.isArray(sideNav) ? sideNav : []).filter((it) => it && it[0] !== null && it[0] !== "teacher-agent");
+    const calItem = items.find((it) => it[0] === "tutor-calendar" || it[0] === "study");
+    const commItem = items.find((it) => it[0] === "tutor-comm" || it[0] === "home");
+    const primaryItems = [calItem, commItem].filter(Boolean);
+    const primaryKeys = new Set(primaryItems.map((it) => it[0]));
+    const extraItems = items.filter((it) => !primaryKeys.has(it[0]));
+    const extraHasActive = extraItems.some((it) => Boolean(it[3]));
+    const extraBadgeTotal = extraItems.reduce((sum, it) => sum + (parseInt(String(it[4] || "").replace(/\D+/g, ""), 10) || 0), 0);
+    const moreOpen = !!ui.mobileDrawerMoreOpen;
+    const toggleBtnHtml = extraItems.length
+      ? `<button type="button" class="mob-drawer-nav-item mob-drawer-more-btn${moreOpen ? " is-open" : ""}${!moreOpen && extraHasActive ? " is-active" : ""}" data-a="mob-drawer-more-toggle" aria-expanded="${moreOpen ? "true" : "false"}">${icon("moreGrid")}<span class="mob-drawer-nav-lbl">${moreOpen ? "Свернуть" : "Ещё"}</span>${!moreOpen && extraBadgeTotal > 0 ? `<span class="chip notif num">${extraBadgeTotal > 99 ? "99+" : extraBadgeTotal}</span>` : ""}${CHEVRON_DOWN_SVG}</button>`
+      : "";
+    const extraListHtml = (extraItems.length && moreOpen)
+      ? `<div class="mob-drawer-more-list" id="mob-drawer-more-list">${extraItems.map(renderNavBtn).join("")}</div>`
+      : "";
+    const navItemsHtml = primaryItems.map(renderNavBtn).join("") + (moreOpen ? (extraListHtml + toggleBtnHtml) : toggleBtnHtml);
+    const hasTaDrawer = Boolean(EGE.views.teacherAgent && typeof EGE.views.teacherAgent.renderMobileDrawerSectionHTML === "function");
+    const chatsBlockHtml = hasTaDrawer
+      ? `<div class="mob-drawer-divider"></div>
+         ${ui.mobileDrawerSearchOpen ? `<div class="mob-drawer-search-wrap"><div class="mob-drawer-search-box"><span class="mob-drawer-search-ico" aria-hidden="true">${icon("search")}</span><input type="search" class="mob-drawer-search-inp" id="mob-drawer-search-inp" data-a="mob-drawer-search" value="${esc(ui.mobileDrawerSearch || "")}" placeholder="Поиск чатов…" aria-label="Поиск чатов"><button type="button" class="mob-drawer-search-clear" data-a="mob-drawer-search-clear" aria-label="Очистить или закрыть поиск">${CLOSE_SM_SVG}</button></div></div>` : ""}
+         <div class="mob-drawer-chats" id="mob-drawer-chats">${EGE.views.teacherAgent.renderMobileDrawerSectionHTML({ searchQuery: ui.mobileDrawerSearch })}</div>`
+      : "";
+    const guestLoginHtml = (!IS_ADMIN_SITE && store.backend && !isUserAuthenticated())
+      ? `<div class="mob-drawer-guest"><button type="button" class="mob-drawer-login-btn" data-a="auth-modal-open"><span>Войти в аккаунт</span></button></div>`
+      : "";
+    const newChatBtnHtml = `<button type="button" class="mob-drawer-new-btn" id="mob-drawer-new-chat" data-a="mob-drawer-new-chat">${EDIT_SQUARE_SVG}<span>Новый чат</span></button>`;
+    const toolsHtml = `<div class="mob-drawer-tools">
+      ${hasTaDrawer ? `<button type="button" class="mob-drawer-tool-btn${ui.mobileDrawerSearchOpen ? " is-active" : ""}" data-a="mob-drawer-search-toggle" aria-label="Поиск чатов" title="Поиск чатов">${icon("search")}</button>` : ""}
+      <button type="button" class="mob-drawer-tool-btn" data-a="theme-toggle" aria-label="${esc(themeLabel)}" title="${esc(themeLabel)}">${icon(dark ? "sun" : "moon")}</button>
+      ${IS_ADMIN_SITE
+        ? `<button type="button" class="mob-drawer-tool-btn" data-a="admin-auth-logout" aria-label="Выйти из админки" title="Выйти">${icon("logout")}</button>`
+        : `<button type="button" class="mob-drawer-tool-btn" data-a="go" data-v="${profileTarget}" aria-label="Настройки и профиль" title="Настройки и профиль">${icon("gear")}</button>`}
+    </div>`;
+    const nextHtml = `<div class="mob-drawer-scroll">
+        <nav class="mob-drawer-nav" aria-label="Основные разделы">${navItemsHtml}</nav>
+        ${chatsBlockHtml}
+      </div>
+      ${guestLoginHtml}
+      <div class="mob-drawer-foot">${newChatBtnHtml}${toolsHtml}</div>`;
+    if (drawer.innerHTML !== nextHtml) drawer.innerHTML = nextHtml;
+    syncMobileDrawerDom();
+  }
   function renderChrome() {
     const isTutor = ui.role === "tutor";
     const isAiUser = !IS_ADMIN_SITE && !isTutor && activeWorkspaceMode() === "ai";
@@ -3370,6 +3481,7 @@
           ["admin-disputes", "Споры и уроки", "alert", ui.view === "admin-disputes", admBadges.disputes || 0, ""],
           ["admin-finance", "Выплаты и платежи", "wallet", ui.view === "admin-finance", admBadges.finance || 0, ""],
           ["admin-users", "Пользователи", "users", ui.view === "admin-users", admBadges.users || 0, ""],
+          ["admin-notifications", "Уведомления", "bell", ui.view === "admin-notifications", 0, ""],
           ["admin-system", "Система", "sliders", ui.view === "admin-system", 0, ""],
           [null, "Рабочее пространство"],
           ["teacher-agent", "ИИ", "spark", ui.view === "teacher-agent", 0, ""],
@@ -3400,7 +3512,7 @@
           ["tutor-courses", "Курсы", "video", ui.view === "tutor-courses" || inLearn, 0, ""],
           ["study", "Календарь", "cal", inCalendar, acceptedBadge, ""]
         ];
-    $("#side-nav").innerHTML = sideNav.map(([v, l, ic, cur, badge, badgeAct]) => {
+    const renderSideNavBtn = ([v, l, ic, cur, badge, badgeAct]) => {
       if (v === null) return `<div class="adm-nav-sep">${esc(l)}</div>`;
       const chipTone = (isTutor || v === "profile" || v === "home") ? "notif" : "accent";
       const btn = `<button type="button" class="nav-btn" data-a="go" data-v="${v}"${cur ? ' aria-current="page"' : ""}>${icon(ic)}<span style="flex:1">${l}</span>${badge && !badgeAct ? `<span class="chip ${chipTone} num">${badge}</span>` : ""}</button>`;
@@ -3408,7 +3520,53 @@
         return `<div class="nav-row${cur ? " is-cur" : ""}">${btn}<button type="button" class="chip ${isTutor ? "notif" : "accent"} num side-badge-jump" data-a="${badgeAct}" title="Перейти к ожидающим заявкам (${badge})" aria-label="Открыть ожидающие заявки (${badge})">${badge}</button></div>`;
       }
       return btn;
-    }).join("");
+    };
+    const sideNavEl = $("#side-nav");
+    const sideBodyEl = sideNavEl && sideNavEl.parentNode && sideNavEl.parentNode.classList && sideNavEl.parentNode.classList.contains("side-body")
+      ? sideNavEl.parentNode
+      : null;
+    const savedSideBodyTop = sideBodyEl ? sideBodyEl.scrollTop : 0;
+    const sideTaSlot = $("#side-ta-slot");
+    const prevSideTaScrollEl = sideTaSlot && typeof sideTaSlot.querySelector === "function" ? sideTaSlot.querySelector(".ta-rail-scroll") : null;
+    const savedSideTaScrollTop = prevSideTaScrollEl ? prevSideTaScrollEl.scrollTop : 0;
+    const items = sideNav.filter((it) => it && it[0] !== null && it[0] !== "teacher-agent");
+    const calItem = items.find((it) => it[0] === "tutor-calendar" || it[0] === "study");
+    const commItem = items.find((it) => it[0] === "tutor-comm" || it[0] === "home");
+    const primaryItems = [calItem, commItem].filter(Boolean);
+    const primaryKeys = new Set(primaryItems.map((it) => it[0]));
+    const extraItems = items.filter((it) => !primaryKeys.has(it[0]));
+    const extraHasActive = extraItems.some((it) => Boolean(it[3]));
+    const extraBadgeTotal = extraItems.reduce((sum, it) => sum + (parseInt(String(it[4] || "").replace(/\D+/g, ""), 10) || 0), 0);
+    const moreOpen = !!ui.sideNavMoreOpen;
+    const toggleBtnHtml = extraItems.length
+      ? `<button type="button" class="nav-btn side-nav-more-btn${moreOpen ? " is-open" : ""}${!moreOpen && extraHasActive ? " is-active" : ""}" id="side-nav-more-btn" data-a="side-nav-more-toggle" aria-expanded="${moreOpen ? "true" : "false"}">${icon("moreGrid")}<span style="flex:1">${moreOpen ? "Свернуть" : "Ещё"}</span>${!moreOpen && extraBadgeTotal > 0 ? `<span class="chip notif num">${extraBadgeTotal > 99 ? "99+" : extraBadgeTotal}</span>` : ""}${SIDE_CHEVRON_DOWN_SVG}</button>`
+      : "";
+    const extraListHtml = (extraItems.length && moreOpen)
+      ? `<div class="side-nav-more-list" id="side-nav-more-list">${extraItems.map(renderSideNavBtn).join("")}</div>`
+      : "";
+    const nextSideNavHtml = primaryItems.map(renderSideNavBtn).join("") + (moreOpen ? (extraListHtml + toggleBtnHtml) : toggleBtnHtml);
+    if (sideNavEl && sideNavEl.innerHTML !== nextSideNavHtml) sideNavEl.innerHTML = nextSideNavHtml;
+    if (sideTaSlot) {
+      if (EGE.views.teacherAgent && typeof EGE.views.teacherAgent.renderDesktopSideSectionHTML === "function") {
+        const canAutoLoadTa = IS_ADMIN_SITE
+          ? Boolean(EGE.views.admin && typeof EGE.views.admin.isAuthenticated === "function" && EGE.views.admin.isAuthenticated())
+          : (!store.backend || isUserAuthenticated());
+        if (canAutoLoadTa && typeof window !== "undefined" && Number(window.innerWidth) >= 900 && typeof EGE.views.teacherAgent.ensureDrawerLoaded === "function") {
+          EGE.views.teacherAgent.ensureDrawerLoaded();
+        }
+        const nextSideTaHtml = EGE.views.teacherAgent.renderDesktopSideSectionHTML();
+        sideTaSlot.hidden = false;
+        if (sideTaSlot.innerHTML !== nextSideTaHtml) sideTaSlot.innerHTML = nextSideTaHtml;
+        if (savedSideTaScrollTop) {
+          const nextSideTaScrollEl = typeof sideTaSlot.querySelector === "function" ? sideTaSlot.querySelector(".ta-rail-scroll") : null;
+          if (nextSideTaScrollEl) nextSideTaScrollEl.scrollTop = savedSideTaScrollTop;
+        }
+      } else {
+        sideTaSlot.hidden = true;
+        if (sideTaSlot.innerHTML) sideTaSlot.innerHTML = "";
+      }
+    }
+    if (sideBodyEl && savedSideBodyTop) sideBodyEl.scrollTop = savedSideBodyTop;
     const me = store.me, prof = profile();
     const subjWrap = $("#side-subjects-wrap");
     if (subjWrap) subjWrap.hidden = true;
@@ -3526,7 +3684,7 @@
       tutorDock.hidden = true;
       tutorDock.innerHTML = "";
     }
-    const inAdminMore = ["admin-ai", "admin-finance", "admin-system"].includes(ui.view) || (ui.view === "cabinet" && (tcTab === "comm" || inTutorCalTab));
+    const inAdminMore = ["admin-ai", "admin-finance", "admin-notifications", "admin-system"].includes(ui.view) || (ui.view === "cabinet" && (tcTab === "comm" || inTutorCalTab));
     const inTutorMore = ui.view === "tutor-homework" || ui.view === "tutor-courses" || ui.view === "market" || (inTutorCalTab && tcSubView === "list");
     const showTutorMorePage = (isTutor || IS_ADMIN_SITE) && ui.mobileTabPage === 1;
     const mobileNav = IS_ADMIN_SITE
@@ -3537,6 +3695,7 @@
             ["admin-finance", "Выплаты", "wallet", ui.view === "admin-finance", admBadges.finance || 0],
             ["tutor-comm", "Чаты", "chat", ui.view === "cabinet" && tcTab === "comm", adminCommBadge],
             ["tutor-calendar", "Календ.", "cal", inTutorCalTab && tcSubView !== "list", 0],
+            ["admin-notifications", "Уведомл.", "bell", ui.view === "admin-notifications", 0],
             ["admin-system", "Система", "sliders", ui.view === "admin-system", 0]
           ]
         : [
@@ -3581,6 +3740,23 @@
       return `<button type="button" class="tab-btn" data-a="go" data-v="${v}"${cur ? ' aria-current="page"' : ""}>${icon(ic)}<span>${esc(l)}</span>${badge ? `<i class="tab-badge">${badge}</i>` : ""}</button>`;
     }).join("");
     if (tabbarEl && tabbarEl.innerHTML !== nextTabHtml) tabbarEl.innerHTML = nextTabHtml;
+    const topTaMode = $("#top-ta-mode");
+    if (topTaMode) {
+      const taModChrome = EGE.views.teacherAgent;
+      const showTaMode = Boolean(ui.view === "teacher-agent" && taModChrome && taModChrome._state);
+      topTaMode.hidden = !showTaMode;
+      if (showTaMode) {
+        const isWork = taModChrome._state.mainMode === "work";
+        const nextTaModeHtml = `<div class="top-ta-mode-seg" role="tablist" aria-label="Режим ИИ">
+          <button type="button" class="top-ta-mode-pill${!isWork ? " is-active" : ""}" data-a="mob-drawer-ta-mode" data-mode="chat" aria-pressed="${!isWork}">Чаты</button>
+          <button type="button" class="top-ta-mode-pill${isWork ? " is-active" : ""}" data-a="mob-drawer-ta-mode" data-mode="work" aria-pressed="${isWork}">Проекты</button>
+        </div>`;
+        if (topTaMode.innerHTML !== nextTaModeHtml) topTaMode.innerHTML = nextTaModeHtml;
+      } else if (topTaMode.innerHTML) {
+        topTaMode.innerHTML = "";
+      }
+    }
+    renderMobileDrawer(sideNav, { isTutor, dark, themeLabel, notifCnt, profileTarget });
     renderSync();
   }
 
@@ -4768,8 +4944,74 @@
       go("market");
     },
     "toast-close": () => { dismissSideToast(); },
-    "notif-open": () => { ui.notifModal = true; renderModal(); },
+    "notif-open": () => { if (ui.mobileDrawerOpen) setMobileDrawerOpen(false); ui.notifModal = true; renderModal(); },
     "notif-close": () => { ui.notifModal = false; renderModal(); },
+    "mob-drawer-toggle": () => { setMobileDrawerOpen(!ui.mobileDrawerOpen); renderChrome(); },
+    "mob-drawer-close": () => { setMobileDrawerOpen(false); renderChrome(); },
+    "mob-drawer-more-toggle": () => { ui.mobileDrawerMoreOpen = !ui.mobileDrawerMoreOpen; renderChrome(); },
+    "side-nav-more-toggle": () => { ui.sideNavMoreOpen = !ui.sideNavMoreOpen; renderChrome(); },
+    "mob-drawer-search-toggle": () => {
+      ui.mobileDrawerSearchOpen = !ui.mobileDrawerSearchOpen;
+      if (!ui.mobileDrawerSearchOpen) ui.mobileDrawerSearch = "";
+      renderChrome();
+      if (ui.mobileDrawerSearchOpen && typeof document !== "undefined" && typeof document.getElementById === "function") {
+        const inp = document.getElementById("mob-drawer-search-inp");
+        if (inp && typeof inp.focus === "function") inp.focus();
+      }
+    },
+    "mob-drawer-search-clear": () => {
+      if (ui.mobileDrawerSearch) {
+        ui.mobileDrawerSearch = "";
+        const inp = typeof document !== "undefined" && typeof document.getElementById === "function"
+          ? document.getElementById("mob-drawer-search-inp")
+          : null;
+        if (inp) {
+          inp.value = "";
+          if (typeof inp.focus === "function") inp.focus();
+        }
+        const chatsBox = typeof document !== "undefined" && typeof document.getElementById === "function"
+          ? document.getElementById("mob-drawer-chats")
+          : null;
+        if (chatsBox && EGE.views.teacherAgent && typeof EGE.views.teacherAgent.renderMobileDrawerSectionHTML === "function") {
+          chatsBox.innerHTML = EGE.views.teacherAgent.renderMobileDrawerSectionHTML({ searchQuery: "" });
+        } else {
+          renderChrome();
+        }
+      } else {
+        ui.mobileDrawerSearchOpen = false;
+        renderChrome();
+      }
+    },
+    "mob-drawer-ta-mode": (el) => {
+      if (ACTIONS["ta-main-mode"]) ACTIONS["ta-main-mode"](el);
+      else renderChrome();
+    },
+    "mob-drawer-open-chat": (el) => {
+      const sid = (el && el.dataset && el.dataset.id) || "";
+      const targetMode = (el && el.dataset && el.dataset.mode === "work") ? "work" : "chat";
+      setMobileDrawerOpen(false);
+      const taMod = EGE.views.teacherAgent;
+      const curMode = (taMod && taMod._state && taMod._state.mainMode) || "chat";
+      if (curMode !== targetMode && ACTIONS["ta-main-mode"]) {
+        ACTIONS["ta-main-mode"]({ dataset: { mode: targetMode } });
+      }
+      if (ui.view !== "teacher-agent") go("teacher-agent");
+      if (ui.view !== "teacher-agent") return;
+      if (sid && ACTIONS["ta-select-session"]) ACTIONS["ta-select-session"]({ dataset: { id: sid } });
+      else renderChrome();
+    },
+    "mob-drawer-new-chat": () => {
+      setMobileDrawerOpen(false);
+      const taMod = EGE.views.teacherAgent;
+      const curMode = (taMod && taMod._state && taMod._state.mainMode) || "chat";
+      if (curMode !== "chat" && ACTIONS["ta-main-mode"]) {
+        ACTIONS["ta-main-mode"]({ dataset: { mode: "chat" } });
+      }
+      if (ui.view !== "teacher-agent") go("teacher-agent");
+      if (ui.view !== "teacher-agent") return;
+      if (ACTIONS["ta-new-session"]) ACTIONS["ta-new-session"]();
+      else renderChrome();
+    },
     "mobile-more-toggle": () => { if (ui.mobileTabPage !== 1) ui.mobileTabAnim = "fwd"; ui.mobileTabPage = 1; renderChrome(); },
     "mobile-more-back": () => { if (ui.mobileTabPage !== 0) ui.mobileTabAnim = "back"; ui.mobileTabPage = 0; renderChrome(); },
     "mobile-more-close": () => { ui.mobileTabAnim = ""; ui.mobileTabPage = 0; renderChrome(); },
@@ -6575,6 +6817,9 @@
   });
   document.addEventListener("focusin", (e) => {
     _pp().handlePhoneScopeFocus(e && e.target);
+    if (e && e.target && e.target.id === "ta-chat-input" && EGE.views.teacherAgent && typeof EGE.views.teacherAgent.onComposerFocus === "function") {
+      EGE.views.teacherAgent.onComposerFocus(e.target);
+    }
     if (isTextInputEl(e && e.target)) {
       clearKbBlurTimer();
       setKbOpen(true);
@@ -6590,6 +6835,16 @@
     }
     if (_pp().handlePhoneScopeInput(el)) return;
     const inpAct = (el && el.dataset && el.dataset.a) || "";
+    if (inpAct === "mob-drawer-search" || (el && el.id === "mob-drawer-search-inp")) {
+      ui.mobileDrawerSearch = el.value || "";
+      const chatsBox = typeof document !== "undefined" && typeof document.getElementById === "function"
+        ? document.getElementById("mob-drawer-chats")
+        : null;
+      if (chatsBox && EGE.views.teacherAgent && typeof EGE.views.teacherAgent.renderMobileDrawerSectionHTML === "function") {
+        chatsBox.innerHTML = EGE.views.teacherAgent.renderMobileDrawerSectionHTML({ searchQuery: ui.mobileDrawerSearch });
+      }
+      return;
+    }
     if (inpAct && inpAct.indexOf("tc-") === 0 && EGE.views.tutorCabinet && typeof EGE.views.tutorCabinet.handleInput === "function") {
       if (EGE.views.tutorCabinet.handleInput(el)) return;
     }
@@ -7073,6 +7328,12 @@
       }
       return;
     }
+    if (e.key === "Escape" && ui.mobileDrawerOpen) {
+      e.preventDefault();
+      setMobileDrawerOpen(false);
+      renderChrome();
+      return;
+    }
     if (e.key === "Escape" && closeSelectMenus(null)) {
       scheduleRender();
     }
@@ -7241,7 +7502,7 @@
     MOTION_PRESETS, QUIZ_SIZE, SUBJ, SUBJECTS, SUBJECT_META, SUBJECT_NAME, ALL_STUDY_SUBJECTS, STUDY_SUBJ_MAP, TDATA, TOPIC_QUIZ, TOPICS, QS,
     accountCard, ai, avatarHTML, caps, clearActiveQuiz, cloud, codeLabel, completePlanFromQuiz,
     defaultMarketState, defaultName, draft, dueQs, findPlanItem, firstSubject, formatAvg,
-    getThemeMode: () => themeMode, go, hash, heroMotionMeta, localNotice, markPlanPrep,
+    getThemeMode: () => themeMode, go, hash, heroMotionMeta, isAdminSite: IS_ADMIN_SITE, localNotice, markPlanPrep,
     minutesByDay, mistakeQs, mkt, mocks, needsPrepSetup, nextExam, notifySide, patchDoc, patchHeroMotionDOM,
     patchSavingsDOM, phoneFieldHTML, planDoc, planItems, profile, prog, pushNotification, clearNotificationsForThread, questionAttemptBreakdown, renderModal,
     isUserAuthenticated, requireAuthForBid, isDevDemoMode, isDemoPaymentsAllowed, selectedStudySubjects, selectedContentSubjects,
@@ -7343,10 +7604,51 @@
     EGE.views.admin.registerActions(ACTIONS);
     EGE.views.admin.registerForms(FORMS);
   }
+  const _adminNoticeSeenMem = new Set();
+  function markAndCheckAdminNoticeSeen(key) {
+    const k = String(key || "").trim();
+    if (!k) return false;
+    if (_adminNoticeSeenMem.has(k)) return true;
+    _adminNoticeSeenMem.add(k);
+    try {
+      const storageKey = "vektor:admin_notice_seen";
+      const raw = typeof localStorage !== "undefined" ? localStorage.getItem(storageKey) : "";
+      const list = raw ? JSON.parse(raw) : [];
+      const arr = Array.isArray(list) ? list : [];
+      if (arr.includes(k)) return true;
+      arr.push(k);
+      if (typeof localStorage !== "undefined") {
+        localStorage.setItem(storageKey, JSON.stringify(arr.slice(-80)));
+      }
+    } catch (e) { /* игнор */ }
+    return false;
+  }
   if (EGE.realtime && typeof EGE.realtime.onEvent === "function") {
     EGE.realtime.onEvent((evt) => {
-      if (evt && (evt.eventType === "chat.message" || evt.eventType === "chat.read" || evt.eventType === "market.telemost.updated" || evt.eventType === "support.message") && EGE.views.messenger && typeof EGE.views.messenger.onRealtimeEvent === "function") {
-        EGE.views.messenger.onRealtimeEvent(evt);
+      if (!evt) return;
+      if (evt.eventType === "chat.message" || evt.eventType === "chat.read" || evt.eventType === "market.telemost.updated" || evt.eventType === "support.message") {
+        if (EGE.views.messenger && typeof EGE.views.messenger.onRealtimeEvent === "function") {
+          EGE.views.messenger.onRealtimeEvent(evt);
+        }
+        return;
+      }
+      if (evt.eventType === "admin.notice") {
+        const p = (evt.payload && typeof evt.payload === "object") ? evt.payload : {};
+        const dedupId = p.campaignId || evt.id;
+        if (markAndCheckAdminNoticeSeen(dedupId)) return;
+        const rawUrl = typeof p.buttonUrl === "string" ? p.buttonUrl.trim() : "";
+        const actionUrl = /^https?:\/\//i.test(rawUrl) ? rawUrl : "";
+        const actionLabel = typeof p.buttonText === "string" && p.buttonText.trim() ? p.buttonText.trim() : "";
+        notifySide(
+          evt.title || p.title || "Уведомление Вектор",
+          evt.message || p.message || "",
+          {
+            inbox: true,
+            kind: "admin-notice",
+            actionUrl,
+            actionLabel
+          }
+        );
       }
     });
   }

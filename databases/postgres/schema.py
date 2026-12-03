@@ -803,10 +803,14 @@ class PgSchemaMixin:
                         phone_digits TEXT NOT NULL DEFAULT '',
                         first_name TEXT NOT NULL DEFAULT '',
                         notifications_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+                        notifications_muted_until TIMESTAMPTZ,
                         linked_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                     )
                     """
+                )
+                conn.execute(
+                    "ALTER TABLE IF EXISTS oltp.telegram_bindings ADD COLUMN IF NOT EXISTS notifications_muted_until TIMESTAMPTZ"
                 )
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_oltp_tg_bindings_user ON oltp.telegram_bindings(user_id)"

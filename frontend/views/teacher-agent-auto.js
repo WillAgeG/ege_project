@@ -206,6 +206,7 @@
 
   function renderAutoTriggerBtnHTML() {
     ensureAutoState();
+    if (state.mainMode !== "work") return "";
     const s = state.automations.summary || {};
     const running = Number(s.runningJobs || 0);
     const active = Number(s.activeSchedules || 0);
@@ -222,7 +223,7 @@
   }
 
   function renderAutoChatCtaHTML(msg) {
-    if (!msg || !msg.automationsChanged) return "";
+    if (state.mainMode !== "work" || !msg || !msg.automationsChanged) return "";
     return `<div class="ta-auto-chat-cta-wrap">
       <button type="button" class="ta-auto-chat-cta" data-a="ta-auto-open">
         ${svgClockBolt()}
@@ -484,7 +485,7 @@
 
   function renderAutoModalHTML() {
     ensureAutoState();
-    if (!state.autoModalOpen) return "";
+    if (state.mainMode !== "work" || !state.autoModalOpen) return "";
     const s = state.automations.summary || {};
     const schedCnt = (state.automations.schedules || []).length || Number(s.totalSchedules || 0);
     const jobsCnt = (state.automations.jobs || []).length || Number(s.totalJobs || 0);
@@ -580,6 +581,7 @@
     if (ACTIONS) {
       ACTIONS["ta-auto-open"] = () => {
         ensureAutoState();
+        if (state.mainMode !== "work") return;
         state.autoModalOpen = true;
         renderApp();
         refreshAutomations(false);

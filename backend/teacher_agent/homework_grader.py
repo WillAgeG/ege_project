@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 from datetime import datetime, timezone
+import json
 from pathlib import Path
 import re
 import time
@@ -14,6 +15,7 @@ import httpx
 from ..ai import AIError, complete_ai_json, extract_json
 from ..config import AIConfig
 from .config import TeacherAgentConfig
+from .dsh_events import parse_raw_llm_usage
 from .sql_review import analyze_submission
 
 DEFAULT_AUTO_REVIEW_MODEL_ID = "gigachat3"
@@ -652,6 +654,7 @@ async def run_homework_autocheck(
         )
 
         llm_parsed: Any = None
+        live_usage_meta: dict[str, Any] | None = None
         try:
             if model["id"] == "gigachat3" and ta_cfg and ta_cfg.enabled:
                 headers = {
@@ -670,10 +673,27 @@ async def run_homework_autocheck(
                 async with httpx.AsyncClient(timeout=min(ta_cfg.timeout_sec, 25.0)) as client:
                     resp = await client.post(f"{ta_cfg.base_url}/chat/completions", headers=headers, json=payload)
                     if resp.status_code == 200:
-                        choices = resp.json().get("choices") or []
+                        resp_json = resp.json()
+                        choices = (resp_json.get("choices") or []) if isinstance(resp_json, dict) else []
                         txt = ((choices[0].get("message") or {}).get("content") or "") if choices else ""
                         if txt.strip():
                             llm_parsed = extract_json(txt)
+                            live_u = parse_raw_llm_usage(resp_json.get("usage") if isinstance(resp_json, dict) else None)
+                            if live_u["totalTokens"] <= 0:
+                                est_in = max(1, (len(sys_prompt) + len(user_prompt)) // 4)
+                                est_out = max(1, len(txt) // 4)
+                                live_u = {
+                                    "inputTokens": est_in,
+                                    "cacheReadTokens": 0,
+                                    "cacheWriteTokens": 0,
+                                    "outputTokens": est_out,
+                                    "totalTokens": est_in + est_out,
+                                }
+                            live_usage_meta = {
+                                "provider": str(model.get("provider") or "gigachat"),
+                                "model": str(model["id"]),
+                                "usage": {"steps": 1, **live_u},
+                            }
             elif ai_cfg and ai_cfg.enabled:
                 tier = "complex" if model["id"] in {"gemini-pro", "gpt-4o", "claude-sonnet"} else "fast"
                 async with httpx.AsyncClient(timeout=25.0) as client:
@@ -683,6 +703,21 @@ async def run_homework_autocheck(
                         [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_prompt}],
                         model_tier=tier,
                     )
+                if llm_parsed is not None:
+                    est_in = max(1, (len(sys_prompt) + len(user_prompt)) // 4)
+                    est_out = max(1, len(json.dumps(llm_parsed, ensure_ascii=False)) // 4)
+                    live_usage_meta = {
+                        "provider": str(model.get("provider") or getattr(ai_cfg, "provider", "") or ""),
+                        "model": str(model["id"]),
+                        "usage": {
+                            "steps": 1,
+                            "inputTokens": est_in,
+                            "cacheReadTokens": 0,
+                            "cacheWriteTokens": 0,
+                            "outputTokens": est_out,
+                            "totalTokens": est_in + est_out,
+                        },
+                    }
         except (AIError, httpx.HTTPError, ValueError, KeyError, TypeError):
             llm_parsed = None
 
@@ -690,6 +725,8 @@ async def run_homework_autocheck(
         if merged is not None:
             final_result = merged
             execution_mode = "live_llm"
+            if dsh_meta is None and live_usage_meta is not None:
+                dsh_meta = live_usage_meta
 
     if execution_mode == "local_hybrid":
         style_hint = {

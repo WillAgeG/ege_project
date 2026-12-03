@@ -607,7 +607,8 @@ class _StoreHomeworkUsageMixin:
         cread = max(0, int(u.get("cacheReadTokens") or u.get("cache_read_tokens") or 0))
         cwrite = max(0, int(u.get("cacheWriteTokens") or u.get("cache_write_tokens") or 0))
         out = max(0, int(u.get("outputTokens") or u.get("output_tokens") or 0))
-        tot = max(0, int(u.get("totalTokens") or u.get("total_tokens") or (inp + cread + cwrite + out)))
+        raw_tot = max(0, int(u.get("totalTokens") or u.get("total_tokens") or 0))
+        tot = max(raw_tot, inp + cread + cwrite + out)
         raw_steps = u.get("steps")
         steps = max(0, int(raw_steps if raw_steps is not None else (1 if tot > 0 else 0)))
         eff_usd = float(cost_usd or 0.0)
@@ -617,6 +618,7 @@ class _StoreHomeworkUsageMixin:
                 from .dsh_events import _has_price_override, estimate_usage_cost
 
                 price_overrides = self.get_model_prices_overrides()
+                usd_rub = self.get_effective_usd_rub_rate()
                 has_custom_price = _has_price_override(model, price_overrides)
                 if (eff_usd <= 0.0 and eff_rub <= 0.0) or has_custom_price:
                     eff_usd, eff_rub = estimate_usage_cost(
@@ -626,9 +628,16 @@ class _StoreHomeworkUsageMixin:
                             "cacheReadTokens": cread,
                             "cacheWriteTokens": cwrite,
                             "outputTokens": out,
+                            "totalTokens": tot,
                         },
                         price_overrides=price_overrides,
+                        usd_rub_rate=usd_rub,
                     )
+                else:
+                    if eff_usd > 0.0 and usd_rub > 0.0:
+                        eff_rub = round(eff_usd * usd_rub, 4)
+                    elif eff_usd <= 0.0 and eff_rub > 0.0 and usd_rub > 0.0:
+                        eff_usd = round(eff_rub / usd_rub, 6)
             except Exception:
                 pass
         clean_status = str(status or "ok").strip().lower()[:24] or "ok"
@@ -690,42 +699,54 @@ class _StoreHomeworkUsageMixin:
             "createdAt": now_iso,
         }
 
+    @staticmethod
+    def _parse_usage_dt(raw: Any) -> datetime | None:
+        txt = str(raw or "").strip()
+        if not txt:
+            return None
+        norm = txt[:-1] + "+00:00" if txt.endswith("Z") else txt
+        try:
+            dt = datetime.fromisoformat(norm)
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+
     def summarize_usage(
         self,
         owner_id: str,
         *,
         window_hours: float | None = None,
+        since_iso: str | None = None,
     ) -> dict[str, Any]:
+        win_dt = (
+            datetime.now(timezone.utc) - timedelta(hours=float(window_hours))
+            if (window_hours is not None and window_hours > 0)
+            else None
+        )
+        since_dt = self._parse_usage_dt(since_iso)
+        eff_dt: datetime | None = win_dt
+        if since_dt is not None and (eff_dt is None or since_dt > eff_dt):
+            eff_dt = since_dt
+
         sql = """
-            SELECT model, COUNT(*) AS reqs,
-                   COALESCE(SUM(steps), 0) AS steps,
-                   COALESCE(SUM(input_tokens), 0) AS inp,
-                   COALESCE(SUM(cache_read_tokens), 0) AS cread,
-                   COALESCE(SUM(cache_write_tokens), 0) AS cwrite,
-                   COALESCE(SUM(output_tokens), 0) AS outp,
-                   COALESCE(SUM(total_tokens), 0) AS tot,
-                   COALESCE(SUM(cost_usd), 0.0) AS cusd,
-                   COALESCE(SUM(cost_rub), 0.0) AS crub,
-                   MIN(CASE WHEN COALESCE(total_tokens, 0) > 0
-                              OR COALESCE(input_tokens, 0) > 0
-                              OR COALESCE(output_tokens, 0) > 0
-                              OR COALESCE(cache_read_tokens, 0) > 0
-                              OR COALESCE(cache_write_tokens, 0) > 0
-                            THEN created_at END) AS oldest_tok_at,
-                   MIN(created_at) AS oldest_any_at
+            SELECT model, steps, input_tokens, cache_read_tokens, cache_write_tokens,
+                   output_tokens, total_tokens, cost_usd, cost_rub, created_at
             FROM ta_usage_logs
             WHERE owner_id = %s
               AND NOT (steps = 0 AND COALESCE(status, 'ok') = 'ok')
         """
         params: list[Any] = [str(owner_id or "demo-teacher")]
-        if window_hours is not None and window_hours > 0:
-            cutoff = (datetime.now(timezone.utc) - timedelta(hours=float(window_hours))).isoformat()
+        if eff_dt is not None:
+            coarse_iso = (eff_dt - timedelta(days=1)).isoformat()
             sql += " AND created_at >= %s"
-            params.append(cutoff)
-        sql += " GROUP BY model ORDER BY cusd DESC, tot DESC"
+            params.append(coarse_iso)
+        sql += " ORDER BY created_at ASC"
         with self.connection() as conn:
             rows = conn.execute(sql, params).fetchall()
 
+        by_model_acc: dict[str, dict[str, Any]] = {}
         total_reqs = 0
         total_steps = 0
         total_inp = 0
@@ -737,58 +758,61 @@ class _StoreHomeworkUsageMixin:
         total_rub = 0.0
         oldest_tok_dt: datetime | None = None
         oldest_any_dt: datetime | None = None
-        by_model: list[dict[str, Any]] = []
-        for r in rows:
-            row_oldest_tok_dt: datetime | None = None
-            row_oldest_any_dt: datetime | None = None
-            for cand_raw, is_tok in ((r.get("oldest_tok_at"), True), (r.get("oldest_any_at"), False)):
-                raw_ts = str(cand_raw or "").strip()
-                if not raw_ts:
-                    continue
-                norm_ts = raw_ts[:-1] + "+00:00" if raw_ts.endswith("Z") else raw_ts
-                try:
-                    parsed_dt = datetime.fromisoformat(norm_ts)
-                except ValueError:
-                    continue
-                dt_utc = parsed_dt.replace(tzinfo=timezone.utc) if parsed_dt.tzinfo is None else parsed_dt.astimezone(timezone.utc)
-                if is_tok:
-                    row_oldest_tok_dt = dt_utc
-                    if oldest_tok_dt is None or dt_utc < oldest_tok_dt:
-                        oldest_tok_dt = dt_utc
-                else:
-                    row_oldest_any_dt = dt_utc
-                    if oldest_any_dt is None or dt_utc < oldest_any_dt:
-                        oldest_any_dt = dt_utc
 
-            reqs = int(r["reqs"] or 0)
-            steps = int(r["steps"] or 0)
-            inp = int(r["inp"] or 0)
-            cread = int(r["cread"] or 0)
-            cwrite = int(r["cwrite"] or 0)
-            outp = int(r["outp"] or 0)
-            tot = int(r["tot"] or 0)
-            cusd = float(r["cusd"] or 0.0)
-            crub = float(r["crub"] or 0.0)
-            denom = inp + cread + cwrite
-            has_row_tokens = tot > 0 or (inp + cread + cwrite + outp) > 0
-            row_oldest_dt = row_oldest_tok_dt or (row_oldest_any_dt if has_row_tokens else None)
-            by_model.append(
-                {
-                    "model": str(r["model"] or ""),
-                    "requests": reqs,
-                    "steps": steps,
-                    "inputTokens": inp,
-                    "cacheReadTokens": cread,
-                    "cacheWriteTokens": cwrite,
-                    "outputTokens": outp,
-                    "totalTokens": tot,
-                    "cacheHitPct": round((cread / denom) * 100.0, 1) if denom > 0 else 0.0,
-                    "costUsd": round(cusd, 6),
-                    "costRub": round(crub, 4),
-                    "oldestCreatedAt": row_oldest_dt.isoformat() if row_oldest_dt is not None else None,
+        for r in rows:
+            dt_utc = self._parse_usage_dt(r.get("created_at"))
+            if eff_dt is not None:
+                if dt_utc is None or dt_utc < eff_dt:
+                    continue
+            mod = str(r.get("model") or "")
+            acc = by_model_acc.get(mod)
+            if acc is None:
+                acc = {
+                    "model": mod,
+                    "requests": 0,
+                    "steps": 0,
+                    "inputTokens": 0,
+                    "cacheReadTokens": 0,
+                    "cacheWriteTokens": 0,
+                    "outputTokens": 0,
+                    "totalTokens": 0,
+                    "costUsd": 0.0,
+                    "costRub": 0.0,
+                    "oldest_tok_dt": None,
+                    "oldest_any_dt": None,
                 }
-            )
-            total_reqs += reqs
+                by_model_acc[mod] = acc
+
+            steps = int(r.get("steps") or 0)
+            inp = int(r.get("input_tokens") or 0)
+            cread = int(r.get("cache_read_tokens") or 0)
+            cwrite = int(r.get("cache_write_tokens") or 0)
+            outp = int(r.get("output_tokens") or 0)
+            tot = int(r.get("total_tokens") or 0)
+            cusd = float(r.get("cost_usd") or 0.0)
+            crub = float(r.get("cost_rub") or 0.0)
+            has_row_tokens = tot > 0 or (inp + cread + cwrite + outp) > 0
+
+            acc["requests"] += 1
+            acc["steps"] += steps
+            acc["inputTokens"] += inp
+            acc["cacheReadTokens"] += cread
+            acc["cacheWriteTokens"] += cwrite
+            acc["outputTokens"] += outp
+            acc["totalTokens"] += tot
+            acc["costUsd"] += cusd
+            acc["costRub"] += crub
+            if dt_utc is not None:
+                if acc["oldest_any_dt"] is None or dt_utc < acc["oldest_any_dt"]:
+                    acc["oldest_any_dt"] = dt_utc
+                if has_row_tokens and (acc["oldest_tok_dt"] is None or dt_utc < acc["oldest_tok_dt"]):
+                    acc["oldest_tok_dt"] = dt_utc
+                if oldest_any_dt is None or dt_utc < oldest_any_dt:
+                    oldest_any_dt = dt_utc
+                if has_row_tokens and (oldest_tok_dt is None or dt_utc < oldest_tok_dt):
+                    oldest_tok_dt = dt_utc
+
+            total_reqs += 1
             total_steps += steps
             total_inp += inp
             total_cread += cread
@@ -797,6 +821,28 @@ class _StoreHomeworkUsageMixin:
             total_tok += tot
             total_usd += cusd
             total_rub += crub
+
+        by_model: list[dict[str, Any]] = []
+        for acc in sorted(by_model_acc.values(), key=lambda x: (-x["costUsd"], -x["totalTokens"], x["model"])):
+            denom = acc["inputTokens"] + acc["cacheReadTokens"] + acc["cacheWriteTokens"]
+            has_acc_tok = acc["totalTokens"] > 0 or (denom + acc["outputTokens"]) > 0
+            row_oldest_dt = acc["oldest_tok_dt"] or (acc["oldest_any_dt"] if has_acc_tok else None)
+            by_model.append(
+                {
+                    "model": acc["model"],
+                    "requests": acc["requests"],
+                    "steps": acc["steps"],
+                    "inputTokens": acc["inputTokens"],
+                    "cacheReadTokens": acc["cacheReadTokens"],
+                    "cacheWriteTokens": acc["cacheWriteTokens"],
+                    "outputTokens": acc["outputTokens"],
+                    "totalTokens": acc["totalTokens"],
+                    "cacheHitPct": round((acc["cacheReadTokens"] / denom) * 100.0, 1) if denom > 0 else 0.0,
+                    "costUsd": round(acc["costUsd"], 6),
+                    "costRub": round(acc["costRub"], 4),
+                    "oldestCreatedAt": row_oldest_dt.isoformat() if row_oldest_dt is not None else None,
+                }
+            )
 
         tot_denom = total_inp + total_cread + total_cwrite
         eff_oldest_dt = oldest_tok_dt or oldest_any_dt
@@ -822,7 +868,7 @@ class _StoreHomeworkUsageMixin:
                 """
                 SELECT id, owner_id, session_id, request_id, agent_mode, provider, model,
                        steps, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens,
-                       total_tokens, cost_usd, cost_rub, duration_ms, created_at
+                       total_tokens, cost_usd, cost_rub, duration_ms, status, error_code, created_at
                 FROM ta_usage_logs
                 WHERE owner_id = %s
                 ORDER BY created_at DESC, id DESC
@@ -855,6 +901,8 @@ class _StoreHomeworkUsageMixin:
                     "costUsd": round(float(r["cost_usd"] or 0.0), 6),
                     "costRub": round(float(r["cost_rub"] or 0.0), 4),
                     "durationMs": int(r["duration_ms"] or 0),
+                    "status": str(r["status"] or "ok"),
+                    "errorCode": str(r["error_code"] or ""),
                     "createdAt": str(r["created_at"]),
                 }
             )
@@ -1638,13 +1686,343 @@ class _StoreHomeworkUsageMixin:
             )
         return self.get_subscription(owner_id)
 
+    def get_pricing_settings(self) -> dict[str, Any]:
+        """Возвращает сохранённые настройки скидки подписки (%), режима и официального курса ЦБ РФ."""
+        from .subscriptions import normalize_pricing_settings
+
+        with self.connection() as conn:
+            row = conn.execute(
+                """
+                SELECT discount_pct, usd_rub_rate, rate_mode, cbr_usd_rub_rate,
+                       cbr_rate_date, cbr_fetched_at, updated_by, updated_at
+                FROM ta_pricing_settings
+                WHERE id = 'default'
+                """
+            ).fetchone()
+        if row is None:
+            return normalize_pricing_settings(None)
+        man_rate = row.get("usd_rub_rate")
+        raw_mode = str(row.get("rate_mode") or "").strip().lower()
+        eff_mode = "manual" if (raw_mode == "manual" or (raw_mode != "cbr" and man_rate is not None)) else "cbr"
+        return normalize_pricing_settings(
+            {
+                "discountPct": row.get("discount_pct"),
+                "rateMode": eff_mode,
+                "manualUsdRubRate": float(man_rate) if (eff_mode == "manual" and man_rate is not None) else None,
+                "cbrUsdRubRate": float(row["cbr_usd_rub_rate"]) if row.get("cbr_usd_rub_rate") is not None else None,
+                "cbrRateDate": str(row.get("cbr_rate_date") or ""),
+                "cbrFetchedAt": str(row.get("cbr_fetched_at") or ""),
+                "updatedBy": str(row.get("updated_by") or ""),
+                "updatedAt": str(row.get("updated_at") or ""),
+            }
+        )
+
+    def get_effective_usd_rub_rate(self) -> float:
+        return float(self.get_pricing_settings()["usdRubRate"])
+
+    @staticmethod
+    def _sync_usd_model_prices_locked(conn: Any, eff_rate: float) -> None:
+        safe_rate = float(eff_rate)
+        if safe_rate <= 0.0:
+            return
+        conn.execute(
+            """
+            UPDATE ta_model_prices
+            SET input_rub = ROUND((COALESCE(input_usd, 0.0) * %s)::numeric, 4)::double precision,
+                cache_read_rub = ROUND((COALESCE(cache_read_usd, 0.0) * %s)::numeric, 4)::double precision,
+                output_rub = ROUND((COALESCE(output_usd, 0.0) * %s)::numeric, 4)::double precision
+            WHERE price_currency = 'usd'
+              AND input_usd IS NOT NULL
+            """,
+            (safe_rate, safe_rate, safe_rate),
+        )
+
+    @staticmethod
+    def _sync_percent_plan_limits_locked(conn: Any, pricing: dict[str, Any]) -> None:
+        from .subscriptions import SUBSCRIPTION_PLANS, get_plan
+
+        rows = conn.execute(
+            """
+            SELECT plan_id, has_5h_limit, base_weekly_norm_rub, weekly_usage_pct, window_5h_pct, use_percent_mode
+            FROM ta_plan_limits
+            """
+        ).fetchall()
+        disc_mult = float(pricing.get("discountMultiplier") or 1.0)
+        for r in rows:
+            if not bool(int(r.get("use_percent_mode") or 0)):
+                continue
+            pid = str(r.get("plan_id") or "").strip().lower()
+            if pid not in SUBSCRIPTION_PLANS:
+                continue
+            has5 = bool(int(r.get("has_5h_limit") or 0))
+            base_disc = get_plan(pid, overrides=None, pricing_settings=pricing)
+            eff_base = (
+                max(0.0, float(r["base_weekly_norm_rub"]))
+                if r.get("base_weekly_norm_rub") is not None
+                else float(base_disc.get("baseWeeklyNormRub") or 0.0)
+            )
+            disc_norm_rub = round(eff_base * disc_mult, 2)
+            w_pct = float(
+                r.get("weekly_usage_pct")
+                if r.get("weekly_usage_pct") is not None
+                else (base_disc.get("weeklyUsagePct") or 0.0)
+            )
+            h5_pct = float(
+                r.get("window_5h_pct")
+                if r.get("window_5h_pct") is not None
+                else (base_disc.get("window5hPct") or 0.0)
+            )
+            rub7 = round(disc_norm_rub * (w_pct / 100.0), 2) if disc_norm_rub > 0.0 else 0.0
+            rub5 = round(rub7 * (h5_pct / 100.0), 2) if (has5 and rub7 > 0.0) else 0.0
+            conn.execute(
+                "UPDATE ta_plan_limits SET limit_5h_rub = %s, limit_7d_rub = %s WHERE plan_id = %s",
+                (rub5, rub7, pid),
+            )
+
+    def upsert_pricing_settings(
+        self,
+        *,
+        discount_pct: float | None = None,
+        usd_rub_rate: float | None = None,
+        rate_mode: str | None = None,
+        updated_by: str = "admin",
+    ) -> dict[str, Any]:
+        import math
+        from .subscriptions import normalize_pricing_settings
+
+        cur = self.get_pricing_settings()
+        eff_disc = float(cur["discountPct"]) if discount_pct is None else float(discount_pct)
+        if not math.isfinite(eff_disc) or eff_disc < 0.0 or eff_disc > 95.0:
+            raise ValueError("Скидка на API должна быть от 0 до 95%.")
+        eff_disc = round(eff_disc, 4)
+
+        req_mode: str | None = None
+        if rate_mode is not None:
+            clean_mode = str(rate_mode).strip().lower()
+            if clean_mode not in {"cbr", "manual"}:
+                raise ValueError("Режим курса должен быть 'cbr' или 'manual'.")
+            req_mode = clean_mode
+
+        cand_manual: float | None = None
+        if usd_rub_rate is not None:
+            cand_rate = float(usd_rub_rate)
+            if not math.isfinite(cand_rate) or cand_rate < 10.0 or cand_rate > 500.0:
+                raise ValueError("Курс USD/RUB должен быть от 10 до 500 ₽.")
+            cand_manual = round(cand_rate, 4)
+
+        clean_actor = str(updated_by or "admin").strip()[:64] or "admin"
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        with self.transaction() as conn:
+            existing_row = conn.execute(
+                """
+                SELECT usd_rub_rate, rate_mode, cbr_usd_rub_rate, cbr_rate_date, cbr_fetched_at
+                FROM ta_pricing_settings
+                WHERE id = 'default'
+                """
+            ).fetchone()
+            cur_man_col = existing_row.get("usd_rub_rate") if existing_row else None
+            cbr_rate_col = existing_row.get("cbr_usd_rub_rate") if existing_row else None
+            cbr_date_col = str((existing_row.get("cbr_rate_date") if existing_row else "") or "")
+            cbr_fetched_col = str((existing_row.get("cbr_fetched_at") if existing_row else "") or "")
+
+            if req_mode == "cbr":
+                eff_mode = "cbr"
+                eff_man_col = None
+            elif cand_manual is not None:
+                eff_mode = "manual"
+                eff_man_col = cand_manual
+            elif req_mode == "manual":
+                eff_mode = "manual"
+                eff_man_col = float(cur_man_col) if cur_man_col is not None else round(float(cur["usdRubRate"]), 4)
+            else:
+                eff_mode = str(cur.get("rateMode") or "cbr")
+                eff_man_col = float(cur_man_col) if cur_man_col is not None else None
+
+            next_pricing = normalize_pricing_settings(
+                {
+                    "discountPct": eff_disc,
+                    "rateMode": eff_mode,
+                    "manualUsdRubRate": eff_man_col,
+                    "cbrUsdRubRate": float(cbr_rate_col) if cbr_rate_col is not None else None,
+                    "cbrRateDate": cbr_date_col,
+                    "cbrFetchedAt": cbr_fetched_col,
+                    "updatedBy": clean_actor,
+                    "updatedAt": now_iso,
+                }
+            )
+            conn.execute(
+                """
+                INSERT INTO ta_pricing_settings (
+                    id, discount_pct, usd_rub_rate, rate_mode,
+                    cbr_usd_rub_rate, cbr_rate_date, cbr_fetched_at,
+                    updated_by, updated_at
+                )
+                VALUES ('default', %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (id) DO UPDATE SET
+                    discount_pct = EXCLUDED.discount_pct,
+                    usd_rub_rate = EXCLUDED.usd_rub_rate,
+                    rate_mode = EXCLUDED.rate_mode,
+                    cbr_usd_rub_rate = EXCLUDED.cbr_usd_rub_rate,
+                    cbr_rate_date = EXCLUDED.cbr_rate_date,
+                    cbr_fetched_at = EXCLUDED.cbr_fetched_at,
+                    updated_by = EXCLUDED.updated_by,
+                    updated_at = EXCLUDED.updated_at
+                """,
+                (
+                    eff_disc,
+                    eff_man_col,
+                    eff_mode,
+                    cbr_rate_col,
+                    cbr_date_col,
+                    cbr_fetched_col,
+                    clean_actor,
+                    now_iso,
+                ),
+            )
+            self._sync_percent_plan_limits_locked(conn, next_pricing)
+            self._sync_usd_model_prices_locked(conn, float(next_pricing["usdRubRate"]))
+        return self.get_pricing_settings()
+
+    def save_cbr_usd_rate(
+        self,
+        *,
+        rate: float,
+        rate_date: str = "",
+        fetched_at: str = "",
+        switch_to_cbr: bool = False,
+        updated_by: str = "cbr",
+    ) -> dict[str, Any]:
+        import math
+        from .subscriptions import normalize_pricing_settings
+
+        cand = float(rate)
+        if not math.isfinite(cand) or cand < 10.0 or cand > 500.0:
+            raise ValueError("Курс ЦБ РФ должен быть от 10 до 500 ₽.")
+        clean_rate = round(cand, 4)
+        clean_date = str(rate_date or "").strip()[:32]
+        now_iso = datetime.now(timezone.utc).isoformat()
+        clean_fetched = str(fetched_at or now_iso).strip()[:64] or now_iso
+        clean_actor = str(updated_by or "cbr").strip()[:64] or "cbr"
+
+        with self.transaction() as conn:
+            existing_row = conn.execute(
+                """
+                SELECT discount_pct, usd_rub_rate, rate_mode
+                FROM ta_pricing_settings
+                WHERE id = 'default'
+                """
+            ).fetchone()
+            disc = round(max(0.0, min(95.0, float((existing_row.get("discount_pct") if existing_row else 0.0) or 0.0))), 4)
+            cur_man = existing_row.get("usd_rub_rate") if existing_row else None
+            cur_mode = str((existing_row.get("rate_mode") if existing_row else "cbr") or "cbr").strip().lower()
+            if switch_to_cbr:
+                eff_mode = "cbr"
+                eff_man = None
+            elif cur_mode == "manual" or (cur_mode != "cbr" and cur_man is not None):
+                eff_mode = "manual"
+                eff_man = float(cur_man) if cur_man is not None else clean_rate
+            else:
+                eff_mode = "cbr"
+                eff_man = None
+
+            next_pricing = normalize_pricing_settings(
+                {
+                    "discountPct": disc,
+                    "rateMode": eff_mode,
+                    "manualUsdRubRate": eff_man,
+                    "cbrUsdRubRate": clean_rate,
+                    "cbrRateDate": clean_date,
+                    "cbrFetchedAt": clean_fetched,
+                    "updatedBy": clean_actor,
+                    "updatedAt": now_iso,
+                }
+            )
+            conn.execute(
+                """
+                INSERT INTO ta_pricing_settings (
+                    id, discount_pct, usd_rub_rate, rate_mode,
+                    cbr_usd_rub_rate, cbr_rate_date, cbr_fetched_at,
+                    updated_by, updated_at
+                )
+                VALUES ('default', %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (id) DO UPDATE SET
+                    discount_pct = EXCLUDED.discount_pct,
+                    usd_rub_rate = EXCLUDED.usd_rub_rate,
+                    rate_mode = EXCLUDED.rate_mode,
+                    cbr_usd_rub_rate = EXCLUDED.cbr_usd_rub_rate,
+                    cbr_rate_date = EXCLUDED.cbr_rate_date,
+                    cbr_fetched_at = EXCLUDED.cbr_fetched_at,
+                    updated_by = EXCLUDED.updated_by,
+                    updated_at = EXCLUDED.updated_at
+                """,
+                (
+                    disc,
+                    eff_man,
+                    eff_mode,
+                    clean_rate,
+                    clean_date,
+                    clean_fetched,
+                    clean_actor,
+                    now_iso,
+                ),
+            )
+            self._sync_percent_plan_limits_locked(conn, next_pricing)
+            self._sync_usd_model_prices_locked(conn, float(next_pricing["usdRubRate"]))
+        return self.get_pricing_settings()
+
+    def reset_pricing_settings(self) -> dict[str, Any]:
+        from .subscriptions import normalize_pricing_settings
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self.transaction() as conn:
+            existing_row = conn.execute(
+                """
+                SELECT cbr_usd_rub_rate, cbr_rate_date, cbr_fetched_at
+                FROM ta_pricing_settings
+                WHERE id = 'default'
+                """
+            ).fetchone()
+            cbr_rate = existing_row.get("cbr_usd_rub_rate") if existing_row else None
+            if cbr_rate is not None:
+                cbr_date = str(existing_row.get("cbr_rate_date") or "")
+                cbr_fetched = str(existing_row.get("cbr_fetched_at") or "")
+                conn.execute(
+                    """
+                    UPDATE ta_pricing_settings
+                    SET discount_pct = 0.0,
+                        usd_rub_rate = NULL,
+                        rate_mode = 'cbr',
+                        updated_by = 'admin',
+                        updated_at = %s
+                    WHERE id = 'default'
+                    """,
+                    (now_iso,),
+                )
+                next_pricing = normalize_pricing_settings(
+                    {
+                        "discountPct": 0.0,
+                        "rateMode": "cbr",
+                        "cbrUsdRubRate": float(cbr_rate),
+                        "cbrRateDate": cbr_date,
+                        "cbrFetchedAt": cbr_fetched,
+                    }
+                )
+            else:
+                conn.execute("DELETE FROM ta_pricing_settings WHERE id = 'default'")
+                next_pricing = normalize_pricing_settings(None)
+            self._sync_percent_plan_limits_locked(conn, next_pricing)
+            self._sync_usd_model_prices_locked(conn, float(next_pricing["usdRubRate"]))
+        return self.get_pricing_settings()
+
     def get_plan_limits_overrides(self) -> dict[str, dict[str, Any]]:
         """Возвращает сохранённые админом переопределения лимитов тарифов из PostgreSQL."""
         with self.connection() as conn:
             rows = conn.execute(
                 """
                 SELECT plan_id, has_5h_limit, limit_5h_tokens, limit_7d_tokens,
-                       limit_5h_rub, limit_7d_rub, cache_read_weight, updated_by, updated_at
+                       limit_5h_rub, limit_7d_rub, base_weekly_norm_rub, weekly_usage_pct, window_5h_pct,
+                       use_percent_mode, cache_read_weight, updated_by, updated_at
                 FROM ta_plan_limits
                 """
             ).fetchall()
@@ -1653,12 +2031,19 @@ class _StoreHomeworkUsageMixin:
             pid = str(r["plan_id"] or "").strip().lower()
             if not pid:
                 continue
+            b_raw = r.get("base_weekly_norm_rub")
+            w_raw = r.get("weekly_usage_pct")
+            h5_raw = r.get("window_5h_pct")
             out[pid] = {
                 "has5hLimit": bool(r["has_5h_limit"]),
                 "limit5hTokens": max(0, int(r["limit_5h_tokens"] or 0)),
                 "limit7dTokens": max(0, int(r["limit_7d_tokens"] or 0)),
                 "limit5hRub": max(0.0, float(r["limit_5h_rub"] or 0.0)),
                 "limit7dRub": max(0.0, float(r["limit_7d_rub"] or 0.0)),
+                "baseWeeklyNormRub": max(0.0, float(b_raw)) if b_raw is not None else None,
+                "weeklyUsagePct": max(0.0, float(w_raw)) if w_raw is not None else None,
+                "window5hPct": max(0.0, float(h5_raw)) if h5_raw is not None else None,
+                "usePercentMode": bool(int(r.get("use_percent_mode") or 0)),
                 "cacheReadWeight": max(0.0, min(1.0, float(r["cache_read_weight"] if r["cache_read_weight"] is not None else 0.10))),
                 "updatedBy": str(r["updated_by"] or ""),
                 "updatedAt": str(r["updated_at"] or ""),
@@ -1668,7 +2053,10 @@ class _StoreHomeworkUsageMixin:
     def list_plan_limits(self) -> list[dict[str, Any]]:
         from .subscriptions import list_plan_limits_config
 
-        return list_plan_limits_config(self.get_plan_limits_overrides())
+        return list_plan_limits_config(
+            self.get_plan_limits_overrides(),
+            pricing_settings=self.get_pricing_settings(),
+        )
 
     def upsert_plan_limit(
         self,
@@ -1679,6 +2067,9 @@ class _StoreHomeworkUsageMixin:
         limit_7d_tokens: int | None = None,
         limit_5h_rub: float | None = None,
         limit_7d_rub: float | None = None,
+        base_weekly_norm_rub: float | None = None,
+        weekly_usage_pct: float | None = None,
+        window_5h_pct: float | None = None,
         cache_read_weight: float | None = None,
         updated_by: str = "admin",
     ) -> dict[str, Any]:
@@ -1688,19 +2079,71 @@ class _StoreHomeworkUsageMixin:
         clean_plan = str(plan_id or "").strip().lower()
         if clean_plan not in SUBSCRIPTION_PLANS:
             raise ValueError("Допустимые тарифы: free, start, pro, ultra.")
-        cur = get_plan(clean_plan, overrides=self.get_plan_limits_overrides())
+        pricing = self.get_pricing_settings()
+        overrides = self.get_plan_limits_overrides()
+        cur = get_plan(clean_plan, overrides=overrides, pricing_settings=pricing)
+        base_disc = get_plan(clean_plan, overrides=None, pricing_settings=pricing)
+        existing_ov = overrides.get(clean_plan) if isinstance(overrides.get(clean_plan), dict) else {}
+
+        if base_weekly_norm_rub is not None:
+            cand_base = float(base_weekly_norm_rub)
+            if not (math.isfinite(cand_base) and 0.0 <= cand_base <= 1_000_000.0):
+                raise ValueError("Базовая недельная норма (100%) должна быть от 0 до 1 000 000 ₽.")
+            stored_base_col: float | None = round(cand_base, 2)
+        else:
+            stored_base_col = existing_ov.get("baseWeeklyNormRub")
+
+        eff_base_norm = (
+            float(stored_base_col)
+            if stored_base_col is not None
+            else float(base_disc.get("baseWeeklyNormRub") or 0.0)
+        )
+        disc_norm_rub = round(eff_base_norm * float(pricing.get("discountMultiplier") or 1.0), 2)
         has5 = bool(has_5h_limit) if has_5h_limit is not None else bool(cur.get("has5hLimit", True))
-        raw_rub5 = limit_5h_rub if limit_5h_rub is not None else cur.get("limit5hRub", 0.0)
-        raw_rub7 = limit_7d_rub if limit_7d_rub is not None else cur.get("limit7dRub", 0.0)
         del limit_5h_tokens, limit_7d_tokens, cache_read_weight
-        val_rub5 = float(raw_rub5 or 0.0)
-        val_rub7 = float(raw_rub7 or 0.0)
-        if not (math.isfinite(val_rub5) and math.isfinite(val_rub7)):
-            raise ValueError("Лимит бюджета должен быть конечным числом.")
+
+        if base_weekly_norm_rub is not None or weekly_usage_pct is not None or window_5h_pct is not None:
+            w_pct = float(weekly_usage_pct if weekly_usage_pct is not None else cur.get("weeklyUsagePct", 100.0))
+            default_h5 = cur.get("window5hPct") or base_disc.get("window5hPct") or 20.0
+            h5_pct = float(window_5h_pct if window_5h_pct is not None else default_h5) if has5 else 0.0
+            if not (math.isfinite(w_pct) and 0.0 <= w_pct <= 500.0):
+                raise ValueError("Процент от недельной нормы должен быть от 0 до 500%.")
+            if not (math.isfinite(h5_pct) and 0.0 <= h5_pct <= 100.0):
+                raise ValueError("Процент 5ч окна от недельного лимита должен быть от 0 до 100%.")
+            w_pct = round(w_pct, 2)
+            h5_pct = round(h5_pct, 2) if has5 else 0.0
+            rub7 = round(disc_norm_rub * (w_pct / 100.0), 2) if disc_norm_rub > 0.0 else 0.0
+            rub5 = round(rub7 * (h5_pct / 100.0), 2) if (has5 and rub7 > 0.0) else 0.0
+            use_pct_mode = 1
+        elif limit_5h_rub is not None or limit_7d_rub is not None:
+            raw_rub5 = limit_5h_rub if limit_5h_rub is not None else cur.get("limit5hRub", 0.0)
+            raw_rub7 = limit_7d_rub if limit_7d_rub is not None else cur.get("limit7dRub", 0.0)
+            val_rub5 = float(raw_rub5 or 0.0)
+            val_rub7 = float(raw_rub7 or 0.0)
+            if not (math.isfinite(val_rub5) and math.isfinite(val_rub7)):
+                raise ValueError("Лимит бюджета должен быть конечным числом.")
+            rub5 = round(max(0.0, min(1_000_000.0, val_rub5)), 2)
+            rub7 = round(max(0.0, min(10_000_000.0, val_rub7)), 2)
+            w_pct = round((rub7 / disc_norm_rub) * 100.0, 2) if disc_norm_rub > 0.0 else 0.0
+            h5_pct = round((rub5 / rub7) * 100.0, 2) if (has5 and rub7 > 0.0) else 0.0
+            use_pct_mode = 0
+        else:
+            if bool(cur.get("usePercentMode", True)):
+                w_pct = round(float(cur.get("weeklyUsagePct") or 0.0), 2)
+                default_h5 = cur.get("window5hPct") or base_disc.get("window5hPct") or 20.0
+                h5_pct = round(float(default_h5), 2) if has5 else 0.0
+                rub7 = round(disc_norm_rub * (w_pct / 100.0), 2) if disc_norm_rub > 0.0 else 0.0
+                rub5 = round(rub7 * (h5_pct / 100.0), 2) if (has5 and rub7 > 0.0) else 0.0
+                use_pct_mode = 1
+            else:
+                rub7 = round(float(cur.get("limit7dRub") or 0.0), 2)
+                rub5 = round(float(cur.get("limit5hRub") or 0.0), 2) if has5 else 0.0
+                w_pct = round((rub7 / disc_norm_rub) * 100.0, 2) if disc_norm_rub > 0.0 else 0.0
+                h5_pct = round((rub5 / rub7) * 100.0, 2) if (has5 and rub7 > 0.0) else 0.0
+                use_pct_mode = 0
+
         tok5 = 0
         tok7 = 0
-        rub5 = round(max(0.0, min(1_000_000.0, val_rub5)), 2)
-        rub7 = round(max(0.0, min(10_000_000.0, val_rub7)), 2)
         crw = 0.10
         clean_actor = str(updated_by or "admin").strip()[:64] or "admin"
         now_iso = datetime.now(timezone.utc).isoformat()
@@ -1710,19 +2153,24 @@ class _StoreHomeworkUsageMixin:
                 """
                 INSERT INTO ta_plan_limits (
                     plan_id, has_5h_limit, limit_5h_tokens, limit_7d_tokens,
-                    limit_5h_rub, limit_7d_rub, cache_read_weight, updated_by, updated_at
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    limit_5h_rub, limit_7d_rub, base_weekly_norm_rub, weekly_usage_pct, window_5h_pct,
+                    use_percent_mode, cache_read_weight, updated_by, updated_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (plan_id) DO UPDATE SET
                     has_5h_limit = EXCLUDED.has_5h_limit,
                     limit_5h_tokens = EXCLUDED.limit_5h_tokens,
                     limit_7d_tokens = EXCLUDED.limit_7d_tokens,
                     limit_5h_rub = EXCLUDED.limit_5h_rub,
                     limit_7d_rub = EXCLUDED.limit_7d_rub,
+                    base_weekly_norm_rub = EXCLUDED.base_weekly_norm_rub,
+                    weekly_usage_pct = EXCLUDED.weekly_usage_pct,
+                    window_5h_pct = EXCLUDED.window_5h_pct,
+                    use_percent_mode = EXCLUDED.use_percent_mode,
                     cache_read_weight = EXCLUDED.cache_read_weight,
                     updated_by = EXCLUDED.updated_by,
                     updated_at = EXCLUDED.updated_at
                 """,
-                (clean_plan, 1 if has5 else 0, tok5, tok7, rub5, rub7, crw, clean_actor, now_iso),
+                (clean_plan, 1 if has5 else 0, tok5, tok7, rub5, rub7, stored_base_col, w_pct, h5_pct, use_pct_mode, crw, clean_actor, now_iso),
             )
         items = self.list_plan_limits()
         return next(it for it in items if it["planId"] == clean_plan)
@@ -1741,13 +2189,15 @@ class _StoreHomeworkUsageMixin:
         return self.list_plan_limits()
 
     def get_model_prices_overrides(self) -> dict[str, dict[str, Any]]:
-        """Возвращает сохранённые админом цены моделей (₽ за 1M) из PostgreSQL."""
+        """Возвращает сохранённые админом цены моделей ($ или ₽ за 1M) из PostgreSQL."""
         from .dsh_events import normalize_model_price_id
 
         with self.connection() as conn:
             rows = conn.execute(
                 """
-                SELECT model_id, input_rub, cache_read_rub, output_rub, updated_by, updated_at
+                SELECT model_id, input_rub, cache_read_rub, output_rub,
+                       input_usd, cache_read_usd, output_usd, price_currency,
+                       updated_by, updated_at
                 FROM ta_model_prices
                 """
             ).fetchall()
@@ -1756,10 +2206,20 @@ class _StoreHomeworkUsageMixin:
             mid = normalize_model_price_id(r.get("model_id"))
             if not mid:
                 continue
+            in_u = r.get("input_usd")
+            cr_u = r.get("cache_read_usd")
+            out_u = r.get("output_usd")
+            cur_tag = str(r.get("price_currency") or ("usd" if in_u is not None else "rub")).strip().lower()
+            if cur_tag not in {"usd", "rub"}:
+                cur_tag = "usd" if in_u is not None else "rub"
             out[mid] = {
                 "inputRub": max(0.0, min(100_000.0, float(r.get("input_rub") or 0.0))),
                 "cacheReadRub": max(0.0, min(100_000.0, float(r.get("cache_read_rub") or 0.0))),
                 "outputRub": max(0.0, min(500_000.0, float(r.get("output_rub") or 0.0))),
+                "inputUsd": max(0.0, min(5_000.0, float(in_u))) if in_u is not None else None,
+                "cacheReadUsd": max(0.0, min(5_000.0, float(cr_u))) if cr_u is not None else None,
+                "outputUsd": max(0.0, min(20_000.0, float(out_u))) if out_u is not None else None,
+                "priceCurrency": cur_tag,
                 "updatedBy": str(r.get("updated_by") or ""),
                 "updatedAt": str(r.get("updated_at") or ""),
             }
@@ -1777,6 +2237,7 @@ class _StoreHomeworkUsageMixin:
             self.get_model_prices_overrides(),
             extra_models=extra_models,
             plan_overrides=plan_overrides,
+            usd_rub_rate=self.get_effective_usd_rub_rate(),
         )
 
     def _sync_usage_logs_for_model(
@@ -1788,7 +2249,7 @@ class _StoreHomeworkUsageMixin:
         out_r: float,
         usd_rub: float,
     ) -> None:
-        from .dsh_events import _MODEL_PRICE_ALIASES, DEFAULT_USD_RUB_RATE
+        from .dsh_events import _MODEL_PRICE_ALIASES, DEFAULT_USD_RUB_RATE, get_cache_write_multiplier
 
         clean_mid = str(canonical_model_id or "").strip().lower()
         if not clean_mid:
@@ -1802,19 +2263,40 @@ class _StoreHomeworkUsageMixin:
             model_where = f"LOWER(model) IN ({placeholders})"
             model_params = tuple(aliases)
         safe_rate = float(usd_rub) if float(usd_rub or 0.0) > 0.0 else DEFAULT_USD_RUB_RATE
+        cw_mult = float(get_cache_write_multiplier(clean_mid))
         conn.execute(
             f"""
             UPDATE ta_usage_logs
             SET cost_rub = ROUND(
-                    ((((COALESCE(input_tokens, 0) + COALESCE(cache_write_tokens, 0)) * %s)
-                      + (COALESCE(cache_read_tokens, 0) * %s)
-                      + (COALESCE(output_tokens, 0) * %s)) / 1000000.0)::numeric,
+                    ((CASE WHEN (
+                        COALESCE(input_tokens, 0)
+                        + COALESCE(cache_read_tokens, 0)
+                        + COALESCE(cache_write_tokens, 0)
+                        + COALESCE(output_tokens, 0)
+                    ) > 0
+                    THEN (
+                        ((COALESCE(input_tokens, 0) + COALESCE(cache_write_tokens, 0) * %s) * %s)
+                        + (COALESCE(cache_read_tokens, 0) * %s)
+                        + (COALESCE(output_tokens, 0) * %s)
+                    )
+                    ELSE COALESCE(total_tokens, 0) * %s
+                    END) / 1000000.0)::numeric,
                     4
                 )::double precision,
                 cost_usd = ROUND(
-                    (((((COALESCE(input_tokens, 0) + COALESCE(cache_write_tokens, 0)) * %s)
-                       + (COALESCE(cache_read_tokens, 0) * %s)
-                       + (COALESCE(output_tokens, 0) * %s)) / 1000000.0) / %s)::numeric,
+                    (((CASE WHEN (
+                        COALESCE(input_tokens, 0)
+                        + COALESCE(cache_read_tokens, 0)
+                        + COALESCE(cache_write_tokens, 0)
+                        + COALESCE(output_tokens, 0)
+                    ) > 0
+                    THEN (
+                        ((COALESCE(input_tokens, 0) + COALESCE(cache_write_tokens, 0) * %s) * %s)
+                        + (COALESCE(cache_read_tokens, 0) * %s)
+                        + (COALESCE(output_tokens, 0) * %s)
+                    )
+                    ELSE COALESCE(total_tokens, 0) * %s
+                    END) / 1000000.0) / %s)::numeric,
                     6
                 )::double precision
             WHERE {model_where}
@@ -1824,54 +2306,107 @@ class _StoreHomeworkUsageMixin:
                   + COALESCE(cache_read_tokens, 0)
                   + COALESCE(cache_write_tokens, 0)
                   + COALESCE(output_tokens, 0)
+                  + COALESCE(total_tokens, 0)
               ) > 0
             """,
-            (float(in_r), float(cr_r), float(out_r), float(in_r), float(cr_r), float(out_r), safe_rate, *model_params),
+            (
+                cw_mult,
+                float(in_r),
+                float(cr_r),
+                float(out_r),
+                float(in_r),
+                cw_mult,
+                float(in_r),
+                float(cr_r),
+                float(out_r),
+                float(in_r),
+                safe_rate,
+                *model_params,
+            ),
         )
 
     def upsert_model_price(
         self,
         model_id: str,
         *,
-        input_rub: float,
-        cache_read_rub: float,
-        output_rub: float,
+        input_rub: float | None = None,
+        cache_read_rub: float | None = None,
+        output_rub: float | None = None,
+        input_usd: float | None = None,
+        cache_read_usd: float | None = None,
+        output_usd: float | None = None,
         updated_by: str = "admin",
     ) -> dict[str, Any]:
         import math
-        from .dsh_events import get_usd_rub_rate, normalize_model_price_id
+        from .dsh_events import normalize_model_price_id
 
         clean_id = normalize_model_price_id(model_id)
         if not clean_id or len(clean_id) > 96:
             raise ValueError("Укажите корректный идентификатор модели.")
-        in_r = float(input_rub)
-        cr_r = float(cache_read_rub)
-        out_r = float(output_rub)
-        if not (math.isfinite(in_r) and 0.0 <= in_r <= 100_000.0):
-            raise ValueError("Цена входа должна быть от 0 до 100 000 ₽.")
-        if not (math.isfinite(cr_r) and 0.0 <= cr_r <= 100_000.0):
-            raise ValueError("Цена чтения кэша должна быть от 0 до 100 000 ₽.")
-        if not (math.isfinite(out_r) and 0.0 <= out_r <= 500_000.0):
-            raise ValueError("Цена выхода должна быть от 0 до 500 000 ₽.")
-        eff_in = round(in_r, 4)
-        eff_cr = round(cr_r, 4)
-        eff_out = round(out_r, 4)
+
         clean_actor = str(updated_by or "admin").strip()[:64] or "admin"
         now_iso = datetime.now(timezone.utc).isoformat()
+        eff_rate = self.get_effective_usd_rub_rate()
+
+        has_usd_args = any(v is not None for v in (input_usd, cache_read_usd, output_usd))
+        has_rub_args = any(v is not None for v in (input_rub, cache_read_rub, output_rub))
+        if has_usd_args:
+            in_u = float(input_usd if input_usd is not None else 0.0)
+            cr_u = float(cache_read_usd if cache_read_usd is not None else 0.0)
+            out_u = float(output_usd if output_usd is not None else 0.0)
+            if not (math.isfinite(in_u) and 0.0 <= in_u <= 5_000.0):
+                raise ValueError("Цена входа должна быть от 0 до 5 000 $.")
+            if not (math.isfinite(cr_u) and 0.0 <= cr_u <= 5_000.0):
+                raise ValueError("Цена чтения кэша должна быть от 0 до 5 000 $.")
+            if not (math.isfinite(out_u) and 0.0 <= out_u <= 20_000.0):
+                raise ValueError("Цена выхода должна быть от 0 до 20 000 $.")
+            eff_in_u: float | None = round(in_u, 4)
+            eff_cr_u: float | None = round(cr_u, 4)
+            eff_out_u: float | None = round(out_u, 4)
+            eff_in = round(float(eff_in_u) * eff_rate, 4)
+            eff_cr = round(float(eff_cr_u) * eff_rate, 4)
+            eff_out = round(float(eff_out_u) * eff_rate, 4)
+            price_currency = "usd"
+        elif has_rub_args:
+            in_r = float(input_rub if input_rub is not None else 0.0)
+            cr_r = float(cache_read_rub if cache_read_rub is not None else 0.0)
+            out_r = float(output_rub if output_rub is not None else 0.0)
+            if not (math.isfinite(in_r) and 0.0 <= in_r <= 100_000.0):
+                raise ValueError("Цена входа должна быть от 0 до 100 000 ₽.")
+            if not (math.isfinite(cr_r) and 0.0 <= cr_r <= 100_000.0):
+                raise ValueError("Цена чтения кэша должна быть от 0 до 100 000 ₽.")
+            if not (math.isfinite(out_r) and 0.0 <= out_r <= 500_000.0):
+                raise ValueError("Цена выхода должна быть от 0 до 500 000 ₽.")
+            eff_in_u = None
+            eff_cr_u = None
+            eff_out_u = None
+            eff_in = round(in_r, 4)
+            eff_cr = round(cr_r, 4)
+            eff_out = round(out_r, 4)
+            price_currency = "rub"
+        else:
+            raise ValueError("Укажите цены модели в $ или ₽ за 1M токенов.")
+
         with self.transaction() as conn:
             conn.execute(
                 """
                 INSERT INTO ta_model_prices (
-                    model_id, input_rub, cache_read_rub, output_rub, updated_by, updated_at
-                ) VALUES (%s, %s, %s, %s, %s, %s)
+                    model_id, input_rub, cache_read_rub, output_rub,
+                    input_usd, cache_read_usd, output_usd, price_currency,
+                    updated_by, updated_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (model_id) DO UPDATE SET
                     input_rub = EXCLUDED.input_rub,
                     cache_read_rub = EXCLUDED.cache_read_rub,
                     output_rub = EXCLUDED.output_rub,
+                    input_usd = EXCLUDED.input_usd,
+                    cache_read_usd = EXCLUDED.cache_read_usd,
+                    output_usd = EXCLUDED.output_usd,
+                    price_currency = EXCLUDED.price_currency,
                     updated_by = EXCLUDED.updated_by,
                     updated_at = EXCLUDED.updated_at
                 """,
-                (clean_id, eff_in, eff_cr, eff_out, clean_actor, now_iso),
+                (clean_id, eff_in, eff_cr, eff_out, eff_in_u, eff_cr_u, eff_out_u, price_currency, clean_actor, now_iso),
             )
             self._sync_usage_logs_for_model(
                 conn,
@@ -1879,16 +2414,16 @@ class _StoreHomeworkUsageMixin:
                 eff_in,
                 eff_cr,
                 eff_out,
-                get_usd_rub_rate(),
+                eff_rate,
             )
         items = self.list_model_prices()
         return next(it for it in items if it["modelId"] == clean_id)
 
     def reset_model_price(self, model_id: str | None = None) -> list[dict[str, Any]]:
-        from .dsh_events import get_model_price_rub, get_usd_rub_rate, normalize_model_price_id
+        from .dsh_events import get_model_price_rub, normalize_model_price_id
 
         clean = str(model_id or "").strip().lower()
-        usd_rub = get_usd_rub_rate()
+        usd_rub = self.get_effective_usd_rub_rate()
         with self.transaction() as conn:
             if not clean or clean == "all":
                 rows = conn.execute("SELECT model_id FROM ta_model_prices").fetchall()
@@ -1899,14 +2434,14 @@ class _StoreHomeworkUsageMixin:
                         affected.append(mid)
                 conn.execute("DELETE FROM ta_model_prices")
                 for mid in affected:
-                    def_in, def_cr, def_out = get_model_price_rub(mid)
+                    def_in, def_cr, def_out = get_model_price_rub(mid, usd_rub_rate=usd_rub)
                     self._sync_usage_logs_for_model(conn, mid, def_in, def_cr, def_out, usd_rub)
             else:
                 canon = normalize_model_price_id(clean)
                 if not canon:
                     raise ValueError("Укажите корректный идентификатор модели.")
                 conn.execute("DELETE FROM ta_model_prices WHERE model_id = %s", (canon,))
-                def_in, def_cr, def_out = get_model_price_rub(canon)
+                def_in, def_cr, def_out = get_model_price_rub(canon, usd_rub_rate=usd_rub)
                 self._sync_usage_logs_for_model(conn, canon, def_in, def_cr, def_out, usd_rub)
         return self.list_model_prices()
 
@@ -2228,3 +2763,387 @@ class _StoreHomeworkUsageMixin:
                 (clean_low,),
             )
         return bool(cur.rowcount and cur.rowcount > 0)
+
+    @staticmethod
+    def _canonical_quota_owner(owner_id: str | None) -> str:
+        raw = str(owner_id or "").strip()
+        if not raw:
+            return ""
+        if raw.startswith("user-") and raw[5:].isdigit():
+            return raw
+        if raw.isdigit():
+            return f"user-{raw}"
+        if raw.startswith("u:") and raw[2:].isdigit():
+            return f"user-{raw[2:]}"
+        return raw
+
+    @staticmethod
+    def _serialize_user_quota_override_row(row: Any) -> dict[str, Any]:
+        h5_raw = row.get("has_5h_limit")
+        l5_raw = row.get("limit_5h_rub")
+        l7_raw = row.get("limit_7d_rub")
+        return {
+            "ownerId": str(row.get("owner_id") or "").strip(),
+            "has5hLimit": (bool(int(h5_raw)) if h5_raw is not None else None),
+            "limit5hRub": (round(max(0.0, float(l5_raw)), 2) if l5_raw is not None else None),
+            "limit7dRub": (round(max(0.0, float(l7_raw)), 2) if l7_raw is not None else None),
+            "quotaResetAt": str(row.get("quota_reset_at") or "").strip(),
+            "updatedBy": str(row.get("updated_by") or ""),
+            "updatedAt": str(row.get("updated_at") or ""),
+        }
+
+    def get_user_quota_override(self, owner_id: str) -> dict[str, Any] | None:
+        clean_owner = self._canonical_quota_owner(owner_id) or str(owner_id or "").strip()
+        if not clean_owner:
+            return None
+        with self.connection() as conn:
+            row = conn.execute(
+                """
+                SELECT owner_id, has_5h_limit, limit_5h_rub, limit_7d_rub, quota_reset_at, updated_by, updated_at
+                FROM ta_user_quota_overrides
+                WHERE owner_id = %s
+                """,
+                (clean_owner,),
+            ).fetchone()
+        return self._serialize_user_quota_override_row(row) if row else None
+
+    def list_user_quota_overrides(self, owner_ids: list[str] | None = None) -> dict[str, dict[str, Any]]:
+        if owner_ids is not None:
+            keys: list[str] = []
+            for raw in owner_ids:
+                s = str(raw or "").strip()
+                if s and s not in keys:
+                    keys.append(s)
+                c = self._canonical_quota_owner(s)
+                if c and c not in keys:
+                    keys.append(c)
+            if not keys:
+                return {}
+            with self.connection() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT owner_id, has_5h_limit, limit_5h_rub, limit_7d_rub, quota_reset_at, updated_by, updated_at
+                    FROM ta_user_quota_overrides
+                    WHERE owner_id = ANY(%s)
+                    """,
+                    (keys,),
+                ).fetchall()
+        else:
+            with self.connection() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT owner_id, has_5h_limit, limit_5h_rub, limit_7d_rub, quota_reset_at, updated_by, updated_at
+                    FROM ta_user_quota_overrides
+                    """
+                ).fetchall()
+        out: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            item = self._serialize_user_quota_override_row(r)
+            if item["ownerId"]:
+                out[item["ownerId"]] = item
+        return out
+
+    def upsert_user_quota_override(
+        self,
+        owner_id: str,
+        *,
+        has_5h_limit: bool | None = None,
+        limit_5h_rub: float | None = None,
+        limit_7d_rub: float | None = None,
+        reset_usage_now: bool = False,
+        clear_limits: bool = False,
+        updated_by: str = "admin",
+    ) -> dict[str, Any] | None:
+        import math
+
+        clean_owner = self._canonical_quota_owner(owner_id) or str(owner_id or "").strip()
+        if not clean_owner:
+            raise ValueError("Не указан владелец квоты.")
+        if limit_5h_rub is not None:
+            v5 = float(limit_5h_rub)
+            if not math.isfinite(v5) or v5 < 0.0:
+                raise ValueError("5-часовой бюджет должен быть неотрицательным числом.")
+        if limit_7d_rub is not None:
+            v7 = float(limit_7d_rub)
+            if not math.isfinite(v7) or v7 < 0.0:
+                raise ValueError("Недельный бюджет должен быть неотрицательным числом.")
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        clean_actor = str(updated_by or "admin").strip()[:64] or "admin"
+        with self.transaction() as conn:
+            existing = conn.execute(
+                """
+                SELECT owner_id, has_5h_limit, limit_5h_rub, limit_7d_rub, quota_reset_at, updated_by, updated_at
+                FROM ta_user_quota_overrides
+                WHERE owner_id = %s FOR UPDATE
+                """,
+                (clean_owner,),
+            ).fetchone()
+            if clear_limits:
+                next_has5: int | None = None
+                next_l5: float | None = None
+                next_l7: float | None = None
+            else:
+                if has_5h_limit is not None:
+                    next_has5 = 1 if has_5h_limit else 0
+                elif existing is not None:
+                    next_has5 = existing.get("has_5h_limit")
+                else:
+                    next_has5 = None
+
+                if limit_5h_rub is not None:
+                    next_l5 = round(max(0.0, min(1_000_000.0, float(limit_5h_rub))), 2)
+                elif existing is not None:
+                    next_l5 = existing.get("limit_5h_rub")
+                else:
+                    next_l5 = None
+
+                if limit_7d_rub is not None:
+                    next_l7 = round(max(0.0, min(10_000_000.0, float(limit_7d_rub))), 2)
+                elif existing is not None:
+                    next_l7 = existing.get("limit_7d_rub")
+                else:
+                    next_l7 = None
+
+            next_reset = now_iso if reset_usage_now else (str(existing.get("quota_reset_at") or "").strip() if existing else "")
+
+            if next_has5 is None and next_l5 is None and next_l7 is None and not next_reset:
+                conn.execute("DELETE FROM ta_user_quota_overrides WHERE owner_id = %s", (clean_owner,))
+                return None
+
+            conn.execute(
+                """
+                INSERT INTO ta_user_quota_overrides (
+                    owner_id, has_5h_limit, limit_5h_rub, limit_7d_rub, quota_reset_at, updated_by, updated_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (owner_id) DO UPDATE SET
+                    has_5h_limit = EXCLUDED.has_5h_limit,
+                    limit_5h_rub = EXCLUDED.limit_5h_rub,
+                    limit_7d_rub = EXCLUDED.limit_7d_rub,
+                    quota_reset_at = EXCLUDED.quota_reset_at,
+                    updated_by = EXCLUDED.updated_by,
+                    updated_at = EXCLUDED.updated_at
+                """,
+                (clean_owner, next_has5, next_l5, next_l7, next_reset, clean_actor, now_iso),
+            )
+            saved = conn.execute(
+                """
+                SELECT owner_id, has_5h_limit, limit_5h_rub, limit_7d_rub, quota_reset_at, updated_by, updated_at
+                FROM ta_user_quota_overrides
+                WHERE owner_id = %s
+                """,
+                (clean_owner,),
+            ).fetchone()
+        return self._serialize_user_quota_override_row(saved) if saved else None
+
+    def delete_user_quota_override(self, owner_id: str) -> bool:
+        clean_owner = self._canonical_quota_owner(owner_id) or str(owner_id or "").strip()
+        if not clean_owner:
+            return False
+        with self.transaction() as conn:
+            cur = conn.execute("DELETE FROM ta_user_quota_overrides WHERE owner_id = %s", (clean_owner,))
+        return bool(cur.rowcount and cur.rowcount > 0)
+
+    def get_owner_quota_summary(
+        self,
+        owner_id: str,
+        *,
+        sub: dict[str, Any] | None = None,
+        overrides: dict[str, dict[str, Any]] | None = None,
+        model_prices: dict[str, Any] | None = None,
+        pricing_settings: dict[str, Any] | None = None,
+        now_utc: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Единая точка расчёта живой квоты (5ч и 7д) с учётом тарифа, прайса и индивидуальных лимитов."""
+        from .subscriptions import build_quota_summary
+
+        clean_owner = str(owner_id or "demo-teacher").strip() or "demo-teacher"
+        eff_sub = sub if isinstance(sub, dict) else self.get_subscription(clean_owner)
+        eff_ov = overrides if overrides is not None else self.get_plan_limits_overrides()
+        eff_mp = model_prices if model_prices is not None else self.get_model_prices_overrides()
+        eff_ps = pricing_settings if pricing_settings is not None else self.get_pricing_settings()
+        user_ov = self.get_user_quota_override(clean_owner)
+        since_iso = user_ov.get("quotaResetAt") if isinstance(user_ov, dict) else None
+        u5 = self.summarize_usage(clean_owner, window_hours=5.0, since_iso=since_iso)
+        u7 = self.summarize_usage(clean_owner, window_hours=168.0, since_iso=since_iso)
+        return build_quota_summary(
+            eff_sub.get("planId"),
+            u5,
+            u7,
+            overrides=eff_ov,
+            model_prices=eff_mp,
+            pricing_settings=eff_ps,
+            user_override=user_ov,
+            now_utc=now_utc,
+        )
+
+    def get_owners_quota_summaries(
+        self,
+        owner_ids: list[str],
+        *,
+        subs_map: dict[str, dict[str, Any]] | None = None,
+        overrides: dict[str, dict[str, Any]] | None = None,
+        model_prices: dict[str, Any] | None = None,
+        pricing_settings: dict[str, Any] | None = None,
+        now_utc: datetime | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Батч-расчёт живой квоты (5ч и 7д) для списка пользователей/owner_id за 1 SQL по логам."""
+        from .subscriptions import build_quota_summary
+
+        clean_owners: list[str] = []
+        for raw in owner_ids:
+            s = str(raw or "").strip()
+            if s and s not in clean_owners:
+                clean_owners.append(s)
+        if not clean_owners:
+            return {}
+
+        if now_utc is None:
+            now_dt = datetime.now(timezone.utc)
+        elif now_utc.tzinfo is None:
+            now_dt = now_utc.replace(tzinfo=timezone.utc)
+        else:
+            now_dt = now_utc.astimezone(timezone.utc)
+
+        eff_ov = overrides if overrides is not None else self.get_plan_limits_overrides()
+        eff_mp = model_prices if model_prices is not None else self.get_model_prices_overrides()
+        eff_ps = pricing_settings if pricing_settings is not None else self.get_pricing_settings()
+        user_overrides = self.list_user_quota_overrides(clean_owners)
+        eff_subs = subs_map if isinstance(subs_map, dict) else self.list_subscriptions_for_owners(clean_owners)
+
+        cutoff_7d_dt = now_dt - timedelta(hours=168)
+        cutoff_5h_dt = now_dt - timedelta(hours=5)
+        coarse_sql_iso = (cutoff_7d_dt - timedelta(days=1)).isoformat()
+
+        with self.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT owner_id, model, input_tokens, cache_read_tokens, cache_write_tokens,
+                       output_tokens, total_tokens, cost_usd, cost_rub, created_at
+                FROM ta_usage_logs
+                WHERE owner_id = ANY(%s)
+                  AND created_at >= %s
+                  AND NOT (steps = 0 AND COALESCE(status, 'ok') = 'ok')
+                """,
+                (clean_owners, coarse_sql_iso),
+            ).fetchall()
+
+        def _get_user_ov(oid: str) -> dict[str, Any] | None:
+            if oid in user_overrides:
+                return user_overrides[oid]
+            canon = self._canonical_quota_owner(oid)
+            return user_overrides.get(canon) if canon else None
+
+        reset_dt_by_owner: dict[str, datetime | None] = {}
+        for oid in clean_owners:
+            uov = _get_user_ov(oid)
+            reset_dt_by_owner[oid] = self._parse_usage_dt(uov.get("quotaResetAt")) if uov else None
+
+        def _new_win_acc() -> dict[str, Any]:
+            return {"requests": 0, "inp": 0, "cread": 0, "cwrite": 0, "models": {}}
+
+        w5_acc: dict[str, dict[str, Any]] = {}
+        w7_acc: dict[str, dict[str, Any]] = {}
+
+        def _push_row(acc_map: dict[str, dict[str, Any]], oid: str, mod: str, r: dict[str, Any], dt_utc: datetime) -> None:
+            o_acc = acc_map.setdefault(oid, _new_win_acc())
+            inp = max(0, int(r.get("input_tokens") or 0))
+            cread = max(0, int(r.get("cache_read_tokens") or 0))
+            cwrite = max(0, int(r.get("cache_write_tokens") or 0))
+            outp = max(0, int(r.get("output_tokens") or 0))
+            tot = max(0, int(r.get("total_tokens") or 0))
+            crub = max(0.0, float(r.get("cost_rub") or 0.0))
+            has_tok = tot > 0 or (inp + cread + cwrite + outp) > 0
+
+            o_acc["requests"] += 1
+            o_acc["inp"] += inp
+            o_acc["cread"] += cread
+            o_acc["cwrite"] += cwrite
+            m_acc = o_acc["models"].setdefault(
+                mod,
+                {
+                    "model": mod,
+                    "inputTokens": 0,
+                    "cacheReadTokens": 0,
+                    "cacheWriteTokens": 0,
+                    "outputTokens": 0,
+                    "totalTokens": 0,
+                    "costRub": 0.0,
+                    "oldest_tok_dt": None,
+                    "oldest_any_dt": None,
+                },
+            )
+            m_acc["inputTokens"] += inp
+            m_acc["cacheReadTokens"] += cread
+            m_acc["cacheWriteTokens"] += cwrite
+            m_acc["outputTokens"] += outp
+            m_acc["totalTokens"] += tot
+            m_acc["costRub"] += crub
+            if m_acc["oldest_any_dt"] is None or dt_utc < m_acc["oldest_any_dt"]:
+                m_acc["oldest_any_dt"] = dt_utc
+            if has_tok and (m_acc["oldest_tok_dt"] is None or dt_utc < m_acc["oldest_tok_dt"]):
+                m_acc["oldest_tok_dt"] = dt_utc
+
+        for r in rows:
+            oid = str(r.get("owner_id") or "").strip() or "demo-teacher"
+            if oid not in reset_dt_by_owner:
+                continue
+            dt_utc = self._parse_usage_dt(r.get("created_at"))
+            if dt_utc is None:
+                continue
+            rst_dt = reset_dt_by_owner.get(oid)
+            eff_7d = max(cutoff_7d_dt, rst_dt) if rst_dt is not None else cutoff_7d_dt
+            if dt_utc < eff_7d:
+                continue
+            mod = str(r.get("model") or "").strip()
+            _push_row(w7_acc, oid, mod, r, dt_utc)
+            eff_5h = max(cutoff_5h_dt, rst_dt) if rst_dt is not None else cutoff_5h_dt
+            if dt_utc >= eff_5h:
+                _push_row(w5_acc, oid, mod, r, dt_utc)
+
+        def _finalize_win(o_acc: dict[str, Any] | None) -> dict[str, Any] | None:
+            if o_acc is None:
+                return None
+            denom = o_acc["inp"] + o_acc["cread"] + o_acc["cwrite"]
+            by_model: list[dict[str, Any]] = []
+            for m_acc in o_acc["models"].values():
+                has_tok = m_acc["totalTokens"] > 0 or (
+                    m_acc["inputTokens"] + m_acc["cacheReadTokens"] + m_acc["cacheWriteTokens"] + m_acc["outputTokens"]
+                ) > 0
+                odt = m_acc["oldest_tok_dt"] or (m_acc["oldest_any_dt"] if has_tok else None)
+                by_model.append(
+                    {
+                        "model": m_acc["model"],
+                        "inputTokens": m_acc["inputTokens"],
+                        "cacheReadTokens": m_acc["cacheReadTokens"],
+                        "cacheWriteTokens": m_acc["cacheWriteTokens"],
+                        "outputTokens": m_acc["outputTokens"],
+                        "totalTokens": m_acc["totalTokens"],
+                        "costRub": m_acc["costRub"],
+                        "oldestCreatedAt": odt.isoformat() if odt is not None else None,
+                    }
+                )
+            return {
+                "requests": o_acc["requests"],
+                "cacheHitPct": round((o_acc["cread"] / denom) * 100.0, 1) if denom > 0 else 0.0,
+                "byModel": by_model,
+            }
+
+        out: dict[str, dict[str, Any]] = {}
+        for oid in clean_owners:
+            sub = eff_subs.get(oid)
+            if sub is None:
+                canon = self._canonical_quota_owner(oid)
+                sub = eff_subs.get(canon) if canon else None
+            plan_id = str((sub or {}).get("planId") or "free")
+            out[oid] = build_quota_summary(
+                plan_id,
+                _finalize_win(w5_acc.get(oid)),
+                _finalize_win(w7_acc.get(oid)),
+                overrides=eff_ov,
+                model_prices=eff_mp,
+                pricing_settings=eff_ps,
+                user_override=_get_user_ov(oid),
+                now_utc=now_dt,
+            )
+        return out

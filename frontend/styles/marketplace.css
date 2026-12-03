@@ -9080,7 +9080,10 @@ body.is-comm-resizing .comm-chat-resizer {
     flex: none;
   }
   body.is-kb-open .shell:has(#comm-chat-workspace, #tc-comm-groups, #tc-tg-shell) > .tabbar {
-    display: none;
+    display: grid;
+    transform: none;
+    opacity: 1;
+    pointer-events: auto;
   }
   .main:has(#comm-chat-workspace, #tc-comm-groups, #tc-tg-shell) > .page > .head {
     padding: 10px 14px 8px;

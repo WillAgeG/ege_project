@@ -955,6 +955,35 @@
   }
 
 
+  function resolveWelcomeFirstName() {
+    const ctx = typeof getCtx === "function" ? getCtx() : null;
+    const prof = (ctx && typeof ctx.profile === "function") ? ctx.profile() : null;
+    const ctxStore = (ctx && ctx.store) || {};
+    const ctxUi = (ctx && ctx.ui) || {};
+    const isTutorRole = ctxUi.role === "tutor";
+    const tcMod = EGE.views && EGE.views.tutorCabinet;
+    const tcProf = (isTutorRole && tcMod && typeof tcMod.tState === "function") ? tcMod.tState().profile : null;
+    const usr = (typeof currentCtxUser === "function" ? currentCtxUser() : null) || ctxStore.user || null;
+    const meObj = ctxStore.me || null;
+    const generic = new Set(["гость", "этот браузер", "преподаватель", "ученик", "администратор", "admin", "tutor", "student", "user"]);
+    const candidates = [
+      prof && prof.name,
+      tcProf && tcProf.name,
+      usr && usr.displayName,
+      usr && usr.name,
+      meObj && meObj.name
+    ];
+    for (const raw of candidates) {
+      const cleaned = String(raw || "").trim();
+      if (!cleaned) continue;
+      const firstWord = cleaned.split(/\s+/)[0].replace(/[,.;:!?]+$/, "");
+      if (!firstWord || /^[+\d]/.test(firstWord) || !/[А-Яа-яЁёA-Za-z]/.test(firstWord)) continue;
+      if (generic.has(firstWord.toLowerCase()) || generic.has(cleaned.toLowerCase())) continue;
+      return firstWord;
+    }
+    return "";
+  }
+
   function viewTeacherAgent(opts) {
     ensureRailResizerListeners();
     ensureTaDropListeners();
@@ -1468,14 +1497,33 @@
             ${traceHTML}
             ${dshMetaHTML}
             ${bodyHTML}
-            ${uiBlocksHTML}${taskReqsHTML}${taskAskHTML}${goCourseHTML}${toolsHTML}${srcHTML}${choicesHTML}${handoffHTML}${draftJumpHTML}${typeof TA.renderAutoChatCtaHTML === "function" ? TA.renderAutoChatCtaHTML(m) : ""}${retryHTML}${aiBarHTML}
+            ${uiBlocksHTML}${taskReqsHTML}${taskAskHTML}${goCourseHTML}${toolsHTML}${srcHTML}${choicesHTML}${handoffHTML}${draftJumpHTML}${isWorkMode && typeof TA.renderAutoChatCtaHTML === "function" ? TA.renderAutoChatCtaHTML(m) : ""}${retryHTML}${aiBarHTML}
           </div>`;
         }).join("") + streamMsgHTML
-      : `<div class="ta-welcome">
-          <div class="ta-welcome-ico" aria-hidden="true">${sparkSvg}</div>
-          <b>${isWorkMode ? "Какую задачу выполнить?" : "Чем помочь сегодня?"}</b>
-          <span class="ta-welcome-sub">${isWorkMode ? "Черновики ДЗ, презентации PPTX, проверка работ и публикации" : "Вопросы, идеи и поиск по материалам"}</span>
-        </div>`;
+      : (() => {
+          const welcomeName = resolveWelcomeFirstName();
+          const welcomeStarD = (EGE.ui && EGE.ui.VEKTOR_STAR_D)
+            || "M32.00 4.40C33.25 4.40 35.57 16.51 39.60 18.84C43.63 21.16 55.28 17.12 55.90 18.20C56.53 19.28 47.20 27.35 47.20 32.00C47.20 36.65 56.53 44.72 55.90 45.80C55.28 46.88 43.63 42.84 39.60 45.16C35.57 47.49 33.25 59.60 32.00 59.60C30.75 59.60 28.43 47.49 24.40 45.16C20.37 42.84 8.72 46.88 8.10 45.80C7.47 44.72 16.80 36.65 16.80 32.00C16.80 27.35 7.47 19.28 8.10 18.20C8.72 17.12 20.37 21.16 24.40 18.84C28.43 16.51 30.75 4.40 32.00 4.40Z";
+          const welcomeAction = isWorkMode ? "Что сделаем сегодня?" : "Чем помочь сегодня?";
+          const welcomeTitle = welcomeName
+            ? `С возвращением, ${esc(welcomeName)}. ${welcomeAction}`
+            : welcomeAction;
+          return `<div class="ta-welcome">
+            <div class="ta-welcome-logo" aria-hidden="true">
+              <svg viewBox="0 0 64 64" fill="none">
+                <defs>
+                  <linearGradient id="ta-welcome-logo-grad" x1="32" y1="6" x2="32" y2="58" gradientUnits="userSpaceOnUse">
+                    <stop class="ta-wm-s1" offset="0%"/>
+                    <stop class="ta-wm-s2" offset="56%"/>
+                    <stop class="ta-wm-s3" offset="100%"/>
+                  </linearGradient>
+                </defs>
+                <path d="${welcomeStarD}" fill="url(#ta-welcome-logo-grad)"/>
+              </svg>
+            </div>
+            <div class="ta-welcome-title">${welcomeTitle}</div>
+          </div>`;
+        })();
 
     const tabContent = state.rightTab === "schedule"
       ? renderScheduleTabHTML()
@@ -1859,7 +1907,12 @@
       : "";
 
     const curSessBusy = isSessionBusy(isWorkMode ? "work" : "chat", activeSessId);
-    const hasComposerContent = Boolean(String(state.chatInput || "").trim() || state.pendingFiles.length || state.pendingFile);
+    const hasComposerContent = Boolean(
+      String(state.chatInput || "").trim() ||
+      String(state.voiceInterim || "").trim() ||
+      state.pendingFiles.length ||
+      state.pendingFile
+    );
     const sendBtnAria = state.listening
       ? "Остановить и отправить"
       : (curSessBusy ? "Добавить в очередь" : "Отправить");
@@ -1868,12 +1921,20 @@
       : "";
     const queueTrayHTML = renderQueueTrayHTML(activeQueueKey());
 
-    const composerFormHTML = `<form class="ta-ag-composer" data-f="ta-chat-form">
+    const isMobileComposerOpen = Boolean(
+      state.mobileComposerExpanded ||
+      state.modelMenuOpen ||
+      state.permMenuOpen ||
+      state.mentionMenuOpen ||
+      state.listening ||
+      hasComposerContent
+    );
+    const composerFormHTML = `<form class="ta-ag-composer${isMobileComposerOpen ? " is-mobile-expanded" : ""}${hasComposerContent ? " has-content" : ""}" data-f="ta-chat-form">
         <div id="ta-cmd-hint-slot">${renderMentionHintHTML(state.chatInput)}</div>
         ${pendingRowHTML}
         <div class="ta-input-stage${hasInterim ? " has-interim" : ""}" id="ta-voice-stage">
           <div class="ta-input-mirror" id="ta-voice-mirror" aria-hidden="true">${hasInterim ? buildVoiceMirrorInnerHTML(state.chatInput, state.voiceInterim) : ""}</div>
-          <textarea class="ta-ag-input" id="ta-chat-input" data-ta-input="chatInput" rows="1" placeholder="${chatInputPlaceholder(hasInterim)}">${esc(state.chatInput)}</textarea>
+          <textarea class="ta-ag-input" id="ta-chat-input" data-ta-input="chatInput" rows="1" enterkeyhint="send" placeholder="${chatInputPlaceholder(hasInterim)}">${esc(state.chatInput)}</textarea>
         </div>
         <div class="ta-ag-bar">
           ${modelPopoverHTML}
@@ -1916,35 +1977,30 @@
       ? `<div class="ta-top-row"><button type="button" class="btn ghost sm ta-back-cab-btn" data-a="go" data-v="cabinet">← В кабинет</button></div>`
       : "";
 
-    const workStatusLabel = activeSessObj
-      ? (activeSessObj.status === "awaiting_approval"
-        ? "Ждёт подтверждения"
-        : (activeSessObj.status === "completed" ? "Завершена" : "Активна"))
-      : "Агент";
-    const statusBadgeHTML = isWorkMode
-      ? `<span class="ta-session-badge${activeSessObj && activeSessObj.status === "awaiting_approval" ? " is-warn" : ""}">${esc(workStatusLabel)}</span>`
-      : "";
+    const useUnifiedSide = true;
     const railToggleLabel = isWorkMode ? "Проекты" : "Чаты";
     const railToggleSvg = railSvgs.panel;
     const isMobileVp = typeof window !== "undefined" && window.innerWidth < 960;
     const railIsOpen = isMobileVp ? !!state.mobileRailOpen : !state.railCollapsed;
-    const railHTML = isWorkMode
-      ? renderProjectsRailHTML(sessionsList, activeSessId, modeSegHTML)
-      : renderChatsRailHTML(sessionsList, activeSessId, modeSegHTML);
+    const railHTML = useUnifiedSide
+      ? ""
+      : (isWorkMode
+        ? renderProjectsRailHTML(sessionsList, activeSessId, modeSegHTML)
+        : renderChatsRailHTML(sessionsList, activeSessId, modeSegHTML));
 
     const sessionBarHTML = `<div class="ta-session-bar">
       <div class="ta-session-bar-left">
-        <button type="button" class="ta-rail-toggle-btn${railIsOpen ? " is-open" : ""}" id="ta-rail-toggle" data-a="ta-rail-toggle" aria-expanded="${railIsOpen}" aria-label="${esc(railToggleLabel)}" title="${isWorkMode ? "Показать или скрыть проекты" : "Показать или скрыть чаты"}">
+        ${useUnifiedSide ? "" : `<button type="button" class="ta-rail-toggle-btn${railIsOpen ? " is-open" : ""}" id="ta-rail-toggle" data-a="ta-rail-toggle" aria-expanded="${railIsOpen}" aria-label="${esc(railToggleLabel)}" title="${isWorkMode ? "Показать или скрыть проекты" : "Показать или скрыть чаты"}">
           ${railToggleSvg}
           <span class="ta-rail-toggle-label">${railToggleLabel}</span>
         </button>
-        ${inlineModeSegHTML}
+        ${inlineModeSegHTML}`}
       </div>
       <div class="ta-session-bar-right">
-        ${typeof TA.renderResTriggerBtnHTML === "function" ? TA.renderResTriggerBtnHTML() : ""}
-        ${typeof TA.renderAutoTriggerBtnHTML === "function" ? TA.renderAutoTriggerBtnHTML() : ""}
+        ${isWorkMode && typeof TA.renderResTriggerBtnHTML === "function" ? TA.renderResTriggerBtnHTML() : ""}
+        ${isWorkMode && typeof TA.renderAutoTriggerBtnHTML === "function" ? TA.renderAutoTriggerBtnHTML() : ""}
         ${effScope === "demo" ? `<button type="button" class="ta-stand-toggle-btn${state.workToolOpen === "stand" ? " is-open" : ""}" id="ta-stand-toggle" data-a="ta-stand-toggle" aria-expanded="${state.workToolOpen === "stand"}" title="Панель демо-стенда Кейса №3">Стенд</button>` : ""}
-        ${statusBadgeHTML}
+        ${useUnifiedSide ? modeSegHTML : ""}
       </div>
     </div>`;
 
@@ -2023,12 +2079,9 @@
           <div class="ta-sub-modal" id="ta-sub-modal" role="dialog" aria-modal="true" aria-labelledby="ta-sub-modal-title" data-a="ta-sub-stay">
             <div class="ta-sub-head">
               <div class="ta-sub-title-wrap">
-                <div class="ta-sub-kickers">
-                  <span class="ta-sub-kicker">${globeSvg}<span>Работает в РФ из браузера</span></span>
-                  ${paymentsConfigured
-                    ? `<span class="ta-sub-kicker">${cardSvg}<span>Прямая оплата по СБП и картой РФ (МИР)</span></span>`
-                    : `<span class="ta-sub-kicker">${tgPlaneSvg}<span>Подключение вручную в Telegram @${esc(OWNER_TG_HANDLE)}</span></span>`}
-                </div>
+                ${paymentsConfigured
+                  ? `<div class="ta-sub-kickers"><span class="ta-sub-kicker">${cardSvg}<span>Прямая оплата по СБП и картой РФ (МИР)</span></span></div>`
+                  : ""}
                 <h2 id="ta-sub-modal-title">Выберите подписку на «Вектор ИИ»</h2>
                 <p class="ta-sub-sub">Доступ ко всем ИИ-моделям платформы на 30 дней с расширенными квотами за счёт умного кэширования контекста.</p>
                 ${activePlanId !== "free"
@@ -2177,12 +2230,12 @@
       ${topNavHTML}
       ${standBar}
       ${workDrawerHTML}
-      <div class="ta-workspace-body${state.railCollapsed ? " is-collapsed" : ""}" id="ta-workspace-body" style="--ta-rail-w:${railW}px">
-        <div class="ta-rail-backdrop${state.mobileRailOpen ? " is-open" : ""}" data-a="ta-rail-close"></div>
+      <div class="ta-workspace-body${useUnifiedSide ? " is-unified-side" : (state.railCollapsed ? " is-collapsed" : "")}" id="ta-workspace-body"${useUnifiedSide ? "" : ` style="--ta-rail-w:${railW}px"`}>
+        ${useUnifiedSide ? "" : `<div class="ta-rail-backdrop${state.mobileRailOpen ? " is-open" : ""}" data-a="ta-rail-close"></div>
         <aside class="ta-entity-rail${state.mobileRailOpen ? " is-open" : ""}" id="ta-entity-rail" aria-label="${railToggleLabel}">
           ${railHTML}
         </aside>
-        <div class="ta-rail-resizer" id="ta-rail-resizer" role="separator" aria-orientation="vertical" aria-label="Изменить ширину панели чатов и проектов" aria-valuemin="216" aria-valuemax="460" aria-valuenow="${railW}" tabindex="0" title="Потяните, чтобы изменить ширину (двойной клик — сбросить)"></div>
+        <div class="ta-rail-resizer" id="ta-rail-resizer" role="separator" aria-orientation="vertical" aria-label="Изменить ширину панели чатов и проектов" aria-valuemin="216" aria-valuemax="460" aria-valuenow="${railW}" tabindex="0" title="Потяните, чтобы изменить ширину (двойной клик — сбросить)"></div>`}
         <section class="ta-open-chat" aria-label="Чат с ИИ-агентом">
           ${sessionBarHTML}
           ${(!isAiMode && state.selectedCourse) ? `<div class="ta-course-pill-row"><span class="ta-pill is-accent">Курс: ${esc(state.selectedCourse)}</span></div>` : ""}
@@ -2192,8 +2245,8 @@
       </div>
       ${subModalHTML}
       ${renderSourcePreviewModalHTML()}
-      ${typeof TA.renderAutoModalHTML === "function" ? TA.renderAutoModalHTML() : ""}
-      ${typeof TA.renderResModalHTML === "function" ? TA.renderResModalHTML() : ""}
+      ${isWorkMode && typeof TA.renderAutoModalHTML === "function" ? TA.renderAutoModalHTML() : ""}
+      ${isWorkMode && typeof TA.renderResModalHTML === "function" ? TA.renderResModalHTML() : ""}
       ${renderDocLightboxHTML()}
     </section>`;
   }
@@ -2399,6 +2452,10 @@
     return ensureActiveTurns()[key] || null;
   }
 
+  function isLegacyManualStreamMsg(msg) {
+    return Boolean(msg && typeof msg === "object" && !msg._turnOwned);
+  }
+
   function isSessionBusy(modeOverride, sidOverride) {
     const mode = modeOverride || activeSessionMode();
     const isW = mode === "work";
@@ -2411,20 +2468,14 @@
       if (ensureActiveTurns()[key]) return true;
     }
     const entries = activeTurnEntries();
-    if (entries.length === 0) {
-      if (state.streamMsg) {
-        return state.streamMsg.mode === mode
-          && (activeSid
-            ? (!state.streamMsg.sessionId || state.streamMsg.sessionId === activeSid)
-            : (!isBlankNew && (!state.streamMsg.sessionId || state.streamMsg.sessionId === "new")));
-      }
-      return Boolean(state.busy);
-    }
-    if (state.streamMsg && !entries.some((t) => t && t.streamMsg === state.streamMsg)) {
+    if (isLegacyManualStreamMsg(state.streamMsg) && !entries.some((t) => t && t.streamMsg === state.streamMsg)) {
       return state.streamMsg.mode === mode
         && (activeSid
           ? (!state.streamMsg.sessionId || state.streamMsg.sessionId === activeSid)
           : (!isBlankNew && (!state.streamMsg.sessionId || state.streamMsg.sessionId === "new")));
+    }
+    if (entries.length === 0) {
+      return Boolean(state.busy);
     }
     return false;
   }
@@ -2445,7 +2496,7 @@
       if (turn && turn.streamMsg) return turn.streamMsg;
     }
     const entries = activeTurnEntries();
-    if (state.streamMsg && !entries.some((t) => t && t.streamMsg === state.streamMsg)) {
+    if (isLegacyManualStreamMsg(state.streamMsg) && !entries.some((t) => t && t.streamMsg === state.streamMsg)) {
       if (
         state.streamMsg.mode === mode &&
         (activeSid
@@ -2459,8 +2510,12 @@
   }
 
   function syncLegacyBusyMirror() {
-    state.busy = activeTurnEntries().length > 0;
-    state.streamMsg = getActiveStreamMsg();
+    const entries = activeTurnEntries();
+    state.busy = entries.length > 0;
+    const curTurn = getTurnForSession();
+    state.streamMsg = (curTurn && curTurn.streamMsg)
+      ? curTurn.streamMsg
+      : (isLegacyManualStreamMsg(state.streamMsg) ? state.streamMsg : null);
   }
 
   function isViewingTurn(turnObj) {
@@ -2601,7 +2656,7 @@
     </div>`;
   }
   function hasAnyStreamingTurn() {
-    return activeTurnEntries().some((t) => Boolean(t && t.streamMsg)) || Boolean(state.streamMsg);
+    return activeTurnEntries().some((t) => Boolean(t && t.streamMsg)) || isLegacyManualStreamMsg(state.streamMsg);
   }
   function stopStreamTimer() {
     if (_streamTimerId && typeof clearInterval === "function") {
@@ -2739,19 +2794,30 @@
         throw new Error((obj && obj.error) || "Ошибка потоковой генерации.");
       }
     };
-    while (true) {
-      const step = await reader.read();
-      if (step.done) break;
-      buf += decoder.decode(step.value, { stream: true });
-      let match;
-      while ((match = /\r?\n\r?\n/.exec(buf)) !== null) {
-        const frame = buf.slice(0, match.index);
-        buf = buf.slice(match.index + match[0].length);
-        if (frame.trim()) handleFrame(frame);
+    try {
+      while (true) {
+        const step = await reader.read();
+        if (step.done) break;
+        buf += decoder.decode(step.value, { stream: true });
+        let match;
+        while ((match = /\r?\n\r?\n/.exec(buf)) !== null) {
+          const frame = buf.slice(0, match.index);
+          buf = buf.slice(match.index + match[0].length);
+          if (frame.trim()) handleFrame(frame);
+          if (donePayload !== null) break;
+        }
+        if (donePayload !== null) break;
       }
+    } catch (err) {
+      if (typeof reader.cancel === "function") Promise.resolve(reader.cancel()).catch(() => {});
+      throw err;
     }
-    buf += decoder.decode();
-    if (buf.trim()) handleFrame(buf);
+    if (donePayload !== null) {
+      if (typeof reader.cancel === "function") Promise.resolve(reader.cancel()).catch(() => {});
+    } else {
+      buf += decoder.decode();
+      if (buf.trim()) handleFrame(buf);
+    }
     return donePayload;
   }
 
@@ -2855,6 +2921,7 @@
     state.mentionIdx = 0;
     state.permMenuOpen = false;
     state.sessionMenuOpen = false;
+    state.mobileComposerExpanded = false;
     closeWorkPopovers();
 
     const detCmd = detectAutoCommand(clean, pendingList.length > 0);
@@ -3048,6 +3115,7 @@
 
     const turnStream = canStreamTurn
       ? {
+          _turnOwned: true,
           mode: turnMode,
           sessionId: sid,
           pendingTitle: String(shown || "").trim().slice(0, 60) || "Новый чат",
@@ -3109,7 +3177,6 @@
           turn.sessionId = nextSid;
           mapNow[turn.key] = turn;
           if (turnStream) turnStream.sessionId = nextSid;
-          syncLegacyBusyMirror();
           const stubTitle = (turnStream && turnStream.pendingTitle) || turn.pendingTitle || "Новый чат";
           let insertedStub = false;
           if (isWork) {
@@ -3146,6 +3213,7 @@
               insertedStub = true;
             }
           }
+          syncLegacyBusyMirror();
           if (insertedStub) renderApp();
         }
       };
@@ -3332,7 +3400,9 @@
       }
 
       if (ensureActiveTurns()[turn.key] === turn) delete ensureActiveTurns()[turn.key];
+      if (turnStream && state.streamMsg === turnStream) state.streamMsg = null;
       syncLegacyBusyMirror();
+      cancelPendingStreamPaint();
       if (res && res.modelFallbackFrom && res.effectiveModel) {
         const effId = String(res.effectiveModel).trim();
         const fromId = String(res.modelFallbackFrom).trim();
@@ -3514,6 +3584,7 @@
       if (ensureActiveTurns()[turn.key] === turn) {
         delete ensureActiveTurns()[turn.key];
       }
+      if (turnStream && state.streamMsg === turnStream) state.streamMsg = null;
       const abortReason = turn.abortReason;
       const forcedItem = turn.pendingForceQueueItem;
       turn.pendingForceQueueItem = null;
@@ -3586,7 +3657,8 @@
       !state.ctxFilesMenuOpen &&
       !state.openProjMenuId &&
       !state.openWorkMenuId &&
-      !state.projCourseMenuOpen
+      !state.projCourseMenuOpen &&
+      !state.mobileComposerExpanded
     ) return false;
     const actEl = target && typeof target.closest === "function" ? target.closest("[data-a]") : null;
     const act = String((actEl && actEl.dataset && actEl.dataset.a) || (target && target.dataset && target.dataset.a) || "");
@@ -3772,6 +3844,35 @@
       }
     }
 
+    if (state.mobileComposerExpanded) {
+      const keepComposer = inside(".ta-ag-composer")
+        || inside(".ta-ag-composer-wrap")
+        || inside("#ta-model-popover")
+        || inside("#ta-perm-popover")
+        || inside("#ta-mention-popover")
+        || inside("#ta-thinking-popover")
+        || ["ta-model-menu-toggle", "ta-model-pick", "ta-perm-menu-toggle", "ta-perm-pick", "ta-voice-toggle"].includes(act);
+      const hasAnyContent = Boolean(
+        String(state.chatInput || "").trim() ||
+        state.pendingFiles.length ||
+        state.pendingFile ||
+        state.listening ||
+        state.modelMenuOpen ||
+        state.permMenuOpen ||
+        state.mentionMenuOpen
+      );
+      if (!keepComposer && !hasAnyContent) {
+        state.mobileComposerExpanded = false;
+        if (typeof document !== "undefined" && typeof document.querySelector === "function") {
+          const compEl = document.querySelector("#ta-workspace .ta-ag-composer");
+          if (compEl && compEl.classList && typeof compEl.classList.remove === "function") {
+            compEl.classList.remove("is-mobile-expanded");
+          }
+        }
+        onlyComposerClosedByDom = true;
+      }
+    }
+
     if (onlyComposerClosedByDom && !changed) return false;
     return changed;
   }
@@ -3785,12 +3886,29 @@
       state.sessionMenuOpen = false;
       const popClosed = closeComposerPopovers(true);
       if (state.voiceInterim) syncVoiceMirrorDom();
-      if (isSessionBusy() && typeof document !== "undefined" && typeof document.getElementById === "function") {
-        const sb = document.getElementById("ta-send-btn");
-        if (sb) {
-          const hasC = Boolean(String(val || "").trim() || state.pendingFiles.length || state.pendingFile);
-          sb.disabled = !hasC;
-          if (sb.classList) sb.classList.toggle("is-empty", !hasC);
+      const hasC = Boolean(
+        String(val || "").trim() ||
+        String(state.voiceInterim || "").trim() ||
+        state.pendingFiles.length ||
+        state.pendingFile
+      );
+      if (hasC) state.mobileComposerExpanded = true;
+      if (typeof document !== "undefined") {
+        if (typeof document.querySelector === "function") {
+          const compEl = document.querySelector("#ta-workspace .ta-ag-composer");
+          if (compEl && compEl.classList) {
+            if (typeof compEl.classList.toggle === "function") compEl.classList.toggle("has-content", hasC);
+            else if (hasC && typeof compEl.classList.add === "function") compEl.classList.add("has-content");
+            else if (!hasC && typeof compEl.classList.remove === "function") compEl.classList.remove("has-content");
+            if (hasC && typeof compEl.classList.add === "function") compEl.classList.add("is-mobile-expanded");
+          }
+        }
+        if (isSessionBusy() && typeof document.getElementById === "function") {
+          const sb = document.getElementById("ta-send-btn");
+          if (sb) {
+            sb.disabled = !hasC;
+            if (sb.classList) sb.classList.toggle("is-empty", !hasC);
+          }
         }
       }
       const mentionChanged = syncMentionFromInput(val);
@@ -4347,6 +4465,136 @@
   TA.syncChatScrollUi = syncChatScrollUi;
   TA.commitRailDrop = commitRailDrop;
 
+  function ensureDrawerLoaded() {
+    syncUserSession();
+    ensureLoaded(false);
+  }
+
+  function onComposerFocus(el) {
+    state.mobileComposerExpanded = true;
+    try {
+      const compEl = (el && typeof el.closest === "function" && el.closest(".ta-ag-composer"))
+        || (typeof document !== "undefined" && typeof document.querySelector === "function"
+          ? document.querySelector("#ta-workspace .ta-ag-composer")
+          : null);
+      if (compEl && compEl.classList && typeof compEl.classList.add === "function") {
+        compEl.classList.add("is-mobile-expanded");
+      }
+    } catch (_e) { /* игнор */ }
+  }
+
+  function renderMobileDrawerSectionHTML(opts) {
+    const o = opts || {};
+    const query = String(o.searchQuery || "").trim().toLowerCase();
+    const isWorkMode = activeSessionMode() === "work";
+    const sortFn = typeof TA.sortPinnedFirst === "function"
+      ? TA.sortPinnedFirst
+      : (arr) => (Array.isArray(arr) ? arr.slice() : []);
+    const busyInfo = typeof TA.getBusySessionsInfo === "function"
+      ? TA.getBusySessionsInfo(isWorkMode ? "work" : "chat")
+      : { ids: new Set(), ephemeral: [] };
+    const unreadMap = (state.unreadSessions && typeof state.unreadSessions === "object") ? state.unreadSessions : {};
+    const activeSid = isWorkMode ? state.activeWorkSessionId : state.activeChatSessionId;
+
+    const renderSessionBtn = (s, modeKey) => {
+      if (!s) return "";
+      const isAct = s.id === activeSid;
+      const isBusy = busyInfo.ids && typeof busyInfo.ids.has === "function" && busyInfo.ids.has(s.id);
+      const isUnread = !isBusy && !isAct && Boolean(unreadMap[s.id]);
+      return `<button type="button" class="mob-drawer-chat-item${isAct ? " is-active" : ""}" data-a="mob-drawer-open-chat" data-mode="${modeKey}" data-id="${esc(s.id)}">
+        <span class="mob-drawer-chat-title">${esc(s.title || "Без названия")}</span>
+        ${isBusy ? '<i class="mob-drawer-dot is-busy" aria-label="Отвечает"></i>' : (isUnread ? '<i class="mob-drawer-dot is-unread" aria-label="Новый ответ"></i>' : "")}
+      </button>`;
+    };
+
+    if (state.loading && !(state.data.chatSessions || []).length && !(state.data.workSessions || []).length) {
+      return `<div class="mob-drawer-empty">Загружаем чаты…</div>`;
+    }
+
+    if (isWorkMode) {
+      const projects = sortFn(state.data.workProjects || []);
+      const workSessions = sortFn(state.data.workSessions || []);
+      const byProj = {};
+      projects.forEach((p) => { if (p && p.id) byProj[p.id] = []; });
+      const ungrouped = [];
+      workSessions.forEach((s) => {
+        if (!s) return;
+        if (s.projectId && byProj[s.projectId]) byProj[s.projectId].push(s);
+        else ungrouped.push(s);
+      });
+      const blocks = [];
+      projects.forEach((p) => {
+        const list = byProj[p.id] || [];
+        const pMatch = !query || String(p.title || "").toLowerCase().indexOf(query) !== -1;
+        const rows = pMatch
+          ? list
+          : list.filter((s) => `${s.title || ""} ${s.lastMessagePreview || ""}`.toLowerCase().indexOf(query) !== -1);
+        if (!rows.length && query && !pMatch) return;
+        blocks.push(`<div class="mob-drawer-sec-lbl">${esc(p.title || "Проект")}</div>`);
+        if (rows.length) {
+          blocks.push(`<div class="mob-drawer-chat-list">${rows.map((s) => renderSessionBtn(s, "work")).join("")}</div>`);
+        }
+      });
+      const visUngrouped = query
+        ? ungrouped.filter((s) => `${s.title || ""} ${s.lastMessagePreview || ""}`.toLowerCase().indexOf(query) !== -1)
+        : ungrouped;
+      if (visUngrouped.length) {
+        blocks.push(`<div class="mob-drawer-sec-lbl">Чаты проектов</div>`);
+        blocks.push(`<div class="mob-drawer-chat-list">${visUngrouped.map((s) => renderSessionBtn(s, "work")).join("")}</div>`);
+      }
+      if (!blocks.length) {
+        return `<div class="mob-drawer-empty">${query ? "Проекты по запросу не найдены" : "Проектов пока нет"}</div>`;
+      }
+      return blocks.join("");
+    }
+
+    const sessions = sortFn(state.data.chatSessions || []);
+    const filtered = query
+      ? sessions.filter((s) => s && `${s.title || ""} ${s.lastMessagePreview || ""}`.toLowerCase().indexOf(query) !== -1)
+      : sessions;
+    const pinned = filtered.filter((s) => s && s.isPinned);
+    const regular = filtered.filter((s) => s && !s.isPinned);
+
+    if (!pinned.length && !regular.length) {
+      return `<div class="mob-drawer-empty">${query ? "Чаты по запросу не найдены" : "Сохранённых чатов пока нет"}</div>`;
+    }
+
+    const parts = [];
+    if (pinned.length) {
+      parts.push(`<div class="mob-drawer-sec-lbl">Закреплённое</div>`);
+      parts.push(`<div class="mob-drawer-chat-list">${pinned.map((s) => renderSessionBtn(s, "chat")).join("")}</div>`);
+    }
+    if (regular.length) {
+      parts.push(`<div class="mob-drawer-sec-lbl">Чаты</div>`);
+      parts.push(`<div class="mob-drawer-chat-list">${regular.map((s) => renderSessionBtn(s, "chat")).join("")}</div>`);
+    }
+    return parts.join("");
+  }
+
+  function renderDesktopSideSectionHTML() {
+    ensureRailDragReorderListeners();
+    const isWorkMode = activeSessionMode() === "work";
+    const sessionsList = isWorkMode ? (state.data.workSessions || []) : (state.data.chatSessions || []);
+    const activeSessId = isWorkMode ? state.activeWorkSessionId : state.activeChatSessionId;
+    if (state.loading && !state.loaded && !sessionsList.length && !(state.data.workProjects || []).length) {
+      return `<div class="side-ta-divider" aria-hidden="true"></div>
+      <div class="side-ta-panel">
+        <div class="ta-rail-body">
+          <button type="button" class="ta-rail-new-btn" id="${isWorkMode ? "ta-new-work-btn" : "ta-new-chat-btn"}" data-a="ta-new-session">
+            ${railSvgs.plus}
+            <span>Новый чат</span>
+          </button>
+          <div class="ta-rail-empty">Загружаем чаты…</div>
+        </div>
+      </div>`;
+    }
+    const innerHTML = isWorkMode
+      ? renderProjectsRailHTML(sessionsList, activeSessId, "", { unifiedSide: true })
+      : renderChatsRailHTML(sessionsList, activeSessId, "", { unifiedSide: true });
+    return `<div class="side-ta-divider" aria-hidden="true"></div>
+      <div class="side-ta-panel">${innerHTML}</div>`;
+  }
+
   function syncChatLayoutAfterRender(el) {
     if (typeof syncChatInputHeight === "function") syncChatInputHeight(el);
     syncChatScrollUi();
@@ -4359,6 +4607,10 @@
   EGE.views.teacherAgent = {
     configure,
     ensureLoaded,
+    ensureDrawerLoaded,
+    renderMobileDrawerSectionHTML,
+    renderDesktopSideSectionHTML,
+    onComposerFocus,
     resetClientState,
     getLessonsForDay,
     displayGroupName,
