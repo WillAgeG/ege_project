@@ -163,6 +163,10 @@
     return "text";
   }
 
+  const _HL_TAG_RE = /<\/?([a-zA-Z][a-zA-Z0-9:-]*)/y;
+  const _HL_NUM_RE = /(?:0[xXbBoO][0-9a-fA-F_]+|[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)/y;
+  const _HL_ID_RE = /[A-Za-z_$@][A-Za-z0-9_$-]*/y;
+
   function highlightCodeHTML(rawCode, lang) {
     const src = String(rawCode == null ? "" : rawCode);
     if (!src) return "";
@@ -182,14 +186,15 @@
       const next = i + 1 < n ? src[i + 1] : "";
 
       if (isHtml && ch === "<") {
-        if (src.slice(i, i + 4) === "<!--") {
+        if (src.startsWith("<!--", i)) {
           const end = src.indexOf("-->", i + 4);
           const closeIdx = end === -1 ? n : end + 3;
           out += `<span class="hl-cm">${esc(src.slice(i, closeIdx))}</span>`;
           i = closeIdx;
           continue;
         }
-        const tagMatch = /^<\/?([a-zA-Z][a-zA-Z0-9:-]*)/.exec(src.slice(i));
+        _HL_TAG_RE.lastIndex = i;
+        const tagMatch = _HL_TAG_RE.exec(src);
         if (tagMatch) {
           out += `${esc(src.slice(i, i + (src[i + 1] === "/" ? 2 : 1)))}<span class="hl-kw">${esc(tagMatch[1])}</span>`;
           i += (src[i + 1] === "/" ? 2 : 1) + tagMatch[1].length;
@@ -237,10 +242,11 @@
         continue;
       }
 
-      if (/[0-9]/.test(ch)) {
+      if (ch >= "0" && ch <= "9") {
         const prev = i > 0 ? src[i - 1] : "";
         if (!/[A-Za-z0-9_$]/.test(prev)) {
-          const numMatch = /^(?:0[xXbBoO][0-9a-fA-F_]+|[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)/.exec(src.slice(i));
+          _HL_NUM_RE.lastIndex = i;
+          const numMatch = _HL_NUM_RE.exec(src);
           if (numMatch) {
             out += `<span class="hl-num">${esc(numMatch[0])}</span>`;
             i += numMatch[0].length;
@@ -249,8 +255,9 @@
         }
       }
 
-      if (/[A-Za-z_$@]/.test(ch)) {
-        const idMatch = /^[A-Za-z_$@][A-Za-z0-9_$-]*/.exec(src.slice(i));
+      if ((ch >= "A" && ch <= "Z") || (ch >= "a" && ch <= "z") || ch === "_" || ch === "$" || ch === "@") {
+        _HL_ID_RE.lastIndex = i;
+        const idMatch = _HL_ID_RE.exec(src);
         if (idMatch) {
           const word = idMatch[0];
           const upper = isSql ? word.toUpperCase() : word;

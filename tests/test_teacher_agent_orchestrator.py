@@ -939,3 +939,58 @@ def test_prepare_assignment_proposal_adaptive_plan_via_llm_with_and_without_hw(t
     finally:
         store.close()
 
+
+def test_429_propagates_exact_upstream_reason_and_redacts_secrets(tmp_path: Path) -> None:
+    from backend.teacher_agent.orchestrator_helpers import _format_rate_limit_error
+
+    case = {"mode": "contest_ru"}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if case["mode"] == "contest_ru":
+            return httpx.Response(429, json={"error": "Недостаточно токенов для запроса и ответа"})
+        if case["mode"] == "openai_quota":
+            return httpx.Response(429, json={"error": {"message": "You exceeded your current quota"}})
+        if case["mode"] == "secret_leak":
+            return httpx.Response(
+                429,
+                json={"error": "Quota exceeded for rk_secret_team_key and sk-testkey1234567890"},
+            )
+        return httpx.Response(429, text="<!DOCTYPE html><html><body>429 Too Many Requests</body></html>")
+
+    store, _tools, orch = _make_orchestrator(
+        tmp_path,
+        api_key="rk_secret_team_key",
+        transport=httpx.MockTransport(handler),
+    )
+    try:
+        r_ru = asyncio.run(orch.handle_message(message="Подготовь практику по JOIN", owner_id=DEMO_OWNER_ID))
+        assert r_ru["ok"] is False
+        assert "429" in r_ru["error"]
+        assert "Недостаточно токенов для запроса и ответа" in r_ru["error"]
+
+        case["mode"] = "openai_quota"
+        r_en = asyncio.run(orch.handle_message(message="Подготовь практику по JOIN", owner_id=DEMO_OWNER_ID))
+        assert r_en["ok"] is False
+        assert "Недостаточно токенов на шлюзе" in r_en["error"]
+        assert "You exceeded your current quota" in r_en["error"]
+        assert "429" in r_en["error"]
+
+        case["mode"] = "secret_leak"
+        r_sec = asyncio.run(orch.handle_message(message="Ещё вопрос", owner_id=DEMO_OWNER_ID))
+        assert r_sec["ok"] is False
+        assert "[redacted]" in r_sec["error"]
+        assert "rk_secret_team_key" not in r_sec["error"]
+        assert "sk-testkey1234567890" not in r_sec["error"]
+
+        case["mode"] = "html"
+        r_html = asyncio.run(orch.handle_message(message="Ещё вопрос", owner_id=DEMO_OWNER_ID))
+        assert r_html["ok"] is False
+        assert "429" in r_html["error"]
+        assert "<html" not in r_html["error"].lower()
+
+        generic_msg = _format_rate_limit_error("GigaChat", '{"error": "rate limit"}')
+        assert generic_msg == "Превышен лимит запросов или квоты токенов GigaChat (429)."
+    finally:
+        store.close()
+
+

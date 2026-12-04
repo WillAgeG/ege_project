@@ -681,6 +681,12 @@
       if (typeof TA.clearSessionUnread === "function") TA.clearSessionUnread(sid);
       const isWork = activeSessionMode() === "work";
       const targetMode = isWork ? "work" : "chat";
+      const prevSid = isWork ? state.activeWorkSessionId : state.activeChatSessionId;
+      const prevMsgs = isWork ? state.workMessages : state.chatMessages;
+      if (prevSid && prevSid !== sid && Array.isArray(prevMsgs) && prevMsgs.length && typeof TA.cacheSessionMessages === "function") {
+        TA.cacheSessionMessages(targetMode, prevSid, prevMsgs);
+      }
+      if (typeof TA.cancelPendingStreamPaint === "function") TA.cancelPendingStreamPaint();
       state.sessionMenuOpen = false;
       state.mobileRailOpen = false;
       if (isWork) {
@@ -691,12 +697,44 @@
       } else {
         state.renamingChatId = "";
       }
+      const cachedMsgs = typeof TA.getCachedSessionMessages === "function"
+        ? TA.getCachedSessionMessages(targetMode, sid)
+        : null;
+      const optimisticMsgs = Array.isArray(cachedMsgs) ? cachedMsgs.slice() : [];
+      const liveTurnEarly = typeof TA.getTurnForSession === "function"
+        ? TA.getTurnForSession(targetMode, sid)
+        : null;
+      if (liveTurnEarly && liveTurnEarly.userMsg) {
+        const lastOpt = optimisticMsgs.length ? optimisticMsgs[optimisticMsgs.length - 1] : null;
+        if (!lastOpt || lastOpt.role !== "user" || String(lastOpt.content || "") !== String(liveTurnEarly.userMsg.content || "")) {
+          optimisticMsgs.push(liveTurnEarly.userMsg);
+        }
+      }
+      if (isWork) {
+        state.activeWorkSessionId = sid;
+        state.workNewBlank = false;
+        state.workMessages = optimisticMsgs;
+        state.messages = state.workMessages;
+      } else {
+        state.activeChatSessionId = sid;
+        state.chatNewBlank = false;
+        state.chatMessages = optimisticMsgs;
+        state.messages = state.chatMessages;
+      }
+      state.sessionLoadingId = (!cachedMsgs && !optimisticMsgs.length && !liveTurnEarly) ? sid : "";
+      syncTurnsMirrorIfNeeded();
+      if (optimisticMsgs.length) state.pendingChatScroll = "bottom";
+      renderApp();
       try {
         const res = await apiCall(`/api/teacher-agent/${isWork ? "work-sessions" : "chat-sessions"}/${encodeURIComponent(sid)}`);
         if (reqSeq !== _selectSessionSeq) return;
+        if (state.sessionLoadingId === sid) state.sessionLoadingId = "";
         if (res && res.session) {
           if (typeof TA.clearSessionUnread === "function") TA.clearSessionUnread(res.session.id);
           const mapped = Array.isArray(res.messages) ? res.messages.map(mapServerMsgToUi) : [];
+          if (typeof TA.cacheSessionMessages === "function") {
+            TA.cacheSessionMessages(targetMode, res.session.id, mapped);
+          }
           const liveTurn = typeof TA.getTurnForSession === "function"
             ? TA.getTurnForSession(targetMode, res.session.id)
             : null;
@@ -726,7 +764,13 @@
           if (mapped.length) state.pendingChatScroll = "bottom";
           renderApp();
         }
-      } catch (e) { notify(e.message); }
+      } catch (e) {
+        if (reqSeq === _selectSessionSeq && state.sessionLoadingId === sid) {
+          state.sessionLoadingId = "";
+          renderApp();
+        }
+        notify(e.message);
+      }
     };
     ACTIONS["ta-delete-session"] = async (el) => {
       const sid = el && el.dataset ? el.dataset.id : "";

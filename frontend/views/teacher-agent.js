@@ -92,6 +92,8 @@
     formatGeneratedFileTitle,
     fileCardIconSVG,
     renderActivityTraceHTML,
+    renderStreamMetaHTML,
+    renderStreamAnswerHTML,
     renderStreamBubbleInnerHTML,
     ensureProjectFormState,
     renderProjCourseMenuItemsHTML,
@@ -1514,6 +1516,10 @@
           </div>`;
         }).join("") + streamMsgHTML
       : (() => {
+          const curActiveSid = isWorkMode ? state.activeWorkSessionId : state.activeChatSessionId;
+          if (state.sessionLoadingId && curActiveSid && state.sessionLoadingId === curActiveSid) {
+            return `<div class="ta-chat-loading" role="status" aria-live="polite" style="padding:32px 16px;text-align:center;color:var(--muted);font-size:13.5px;">Загружаю чат…</div>`;
+          }
           const welcomeName = resolveWelcomeFirstName();
           const welcomeStarD = (EGE.ui && EGE.ui.VEKTOR_STAR_D)
             || "M32.00 4.40C33.25 4.40 35.57 16.51 39.60 18.84C43.63 21.16 55.28 17.12 55.90 18.20C56.53 19.28 47.20 27.35 47.20 32.00C47.20 36.65 56.53 44.72 55.90 45.80C55.28 46.88 43.63 42.84 39.60 45.16C35.57 47.49 33.25 59.60 32.00 59.60C30.75 59.60 28.43 47.49 24.40 45.16C20.37 42.84 8.72 46.88 8.10 45.80C7.47 44.72 16.80 36.65 16.80 32.00C16.80 27.35 7.47 19.28 8.10 18.20C8.72 17.12 20.37 21.16 24.40 18.84C28.43 16.51 30.75 4.40 32.00 4.40Z";
@@ -2443,11 +2449,20 @@
   }
 
 
+  const STREAM_PAINT_INTERVAL_MS = 85;
   let _streamPaintRaf = 0;
+  let _streamPaintTimer = 0;
+  let _streamLastPaintAt = 0;
+  let _streamDirtyMeta = false;
+  let _streamDirtyAnswer = false;
   let _streamPendingStick = false;
   let _streamTimerId = 0;
   let _turnSeq = 0;
   let _queueSeq = 0;
+
+  function isTeacherAgentMounted() {
+    return typeof TA.isTeacherAgentMounted === "function" ? TA.isTeacherAgentMounted() : true;
+  }
 
   function ensureActiveTurns() {
     if (!state.activeTurns || typeof state.activeTurns !== "object") {
@@ -2711,16 +2726,28 @@
   }
   function cancelPendingStreamPaint() {
     if (!hasAnyStreamingTurn()) stopStreamTimer();
+    if (_streamPaintTimer && typeof clearTimeout === "function") {
+      clearTimeout(_streamPaintTimer);
+    }
+    _streamPaintTimer = 0;
     if (_streamPaintRaf && typeof cancelAnimationFrame === "function") {
       cancelAnimationFrame(_streamPaintRaf);
     }
     _streamPaintRaf = 0;
+    _streamDirtyMeta = false;
+    _streamDirtyAnswer = false;
     _streamPendingStick = false;
   }
   function flushStreamBubbleDom() {
     _streamPaintRaf = 0;
+    _streamPaintTimer = 0;
+    _streamLastPaintAt = Date.now();
     const stick = _streamPendingStick;
+    const dirtyMeta = _streamDirtyMeta;
+    const dirtyAnswer = _streamDirtyAnswer;
     _streamPendingStick = false;
+    _streamDirtyMeta = false;
+    _streamDirtyAnswer = false;
     if (typeof document === "undefined" || typeof document.getElementById !== "function") return;
     const bodyEl = document.getElementById("ta-stream-msg-body");
     const curStream = getActiveStreamMsg();
@@ -2729,20 +2756,56 @@
     const wasNearBottom = logEl
       ? ((Number(logEl.scrollHeight) || 0) - (Number(logEl.clientHeight) || 0) - (Number(logEl.scrollTop) || 0)) <= 96
       : false;
-    bodyEl.innerHTML = renderStreamBubbleInnerHTML(curStream);
+    const metaEl = typeof bodyEl.querySelector === "function" ? bodyEl.querySelector("#ta-stream-meta") : null;
+    const ansEl = typeof bodyEl.querySelector === "function" ? bodyEl.querySelector("#ta-stream-answer") : null;
+    if (metaEl && ansEl && typeof renderStreamMetaHTML === "function" && typeof renderStreamAnswerHTML === "function") {
+      if (dirtyMeta || (!dirtyMeta && !dirtyAnswer)) {
+        metaEl.innerHTML = renderStreamMetaHTML(curStream);
+      }
+      if (dirtyAnswer || (!dirtyMeta && !dirtyAnswer)) {
+        const ansHTML = renderStreamAnswerHTML(curStream);
+        ansEl.innerHTML = ansHTML;
+        ansEl.hidden = !ansHTML;
+      }
+    } else {
+      bodyEl.innerHTML = renderStreamBubbleInnerHTML(curStream);
+    }
     if (logEl && (stick || wasNearBottom)) {
       logEl.scrollTop = Number(logEl.scrollHeight) || 0;
     }
     if (logEl) syncChatScrollUi(logEl);
   }
-  function patchStreamBubbleDom(shouldStickBottom, immediate) {
+  function patchStreamBubbleDom(shouldStickBottom, immediate, part) {
     if (shouldStickBottom) _streamPendingStick = true;
-    if (immediate || typeof requestAnimationFrame !== "function") {
+    const p = part || "both";
+    if (p === "meta" || p === "both") _streamDirtyMeta = true;
+    if (p === "answer" || p === "both") _streamDirtyAnswer = true;
+    if (typeof requestAnimationFrame !== "function") {
       flushStreamBubbleDom();
       return;
     }
-    if (!_streamPaintRaf) {
+    if (immediate) {
+      if (_streamPaintTimer && typeof clearTimeout === "function") {
+        clearTimeout(_streamPaintTimer);
+        _streamPaintTimer = 0;
+      }
+      if (!_streamPaintRaf) {
+        _streamPaintRaf = requestAnimationFrame(flushStreamBubbleDom);
+      }
+      return;
+    }
+    if (_streamPaintRaf || _streamPaintTimer) return;
+    const elapsed = Date.now() - _streamLastPaintAt;
+    const waitMs = STREAM_PAINT_INTERVAL_MS - elapsed;
+    if (waitMs <= 0 || typeof setTimeout !== "function") {
       _streamPaintRaf = requestAnimationFrame(flushStreamBubbleDom);
+    } else {
+      _streamPaintTimer = setTimeout(() => {
+        _streamPaintTimer = 0;
+        if (!_streamPaintRaf) {
+          _streamPaintRaf = requestAnimationFrame(flushStreamBubbleDom);
+        }
+      }, waitMs);
     }
   }
 
@@ -3277,14 +3340,14 @@
             }
           }
           syncLegacyBusyMirror();
-          if (insertedStub) renderApp();
+          if (insertedStub && isTeacherAgentMounted()) renderApp();
         }
       };
       const onStreamStatus = (ev) => {
         if (!turnStream) return;
         if (ev && ev.label) turnStream.statusLabel = String(ev.label);
         syncStreamSessId(ev);
-        if (isViewingTurn(turn)) patchStreamBubbleDom(false, true);
+        if (isViewingTurn(turn)) patchStreamBubbleDom(false, true, "meta");
       };
       const onStreamStep = (ev) => {
         if (!turnStream) return;
@@ -3304,14 +3367,14 @@
           const dk = `stream:${stId}`;
           if (!(dk in state.traceDiffOpenMap)) state.traceDiffOpenMap[dk] = true;
         }
-        if (isViewingTurn(turn)) patchStreamBubbleDom(false, true);
+        if (isViewingTurn(turn)) patchStreamBubbleDom(false, true, "meta");
       };
       const onStreamChecklist = (ev) => {
         if (!turnStream) return;
         syncStreamSessId(ev);
         if (ev && Array.isArray(ev.items)) {
           turnStream.checklist = ev.items.slice(0, 12);
-          if (isViewingTurn(turn)) patchStreamBubbleDom(false, true);
+          if (isViewingTurn(turn)) patchStreamBubbleDom(false, true, "meta");
         }
       };
       const onStreamApprovalRequest = (ev) => {
@@ -3324,7 +3387,7 @@
         if (idx >= 0) list[idx] = ap;
         else list.push(ap);
         turnStream.statusLabel = "Жду подтверждения команды…";
-        if (isViewingTurn(turn)) patchStreamBubbleDom(false, true);
+        if (isViewingTurn(turn)) patchStreamBubbleDom(false, true, "meta");
       };
       const onStreamApprovalResolved = (ev) => {
         if (!turnStream) return;
@@ -3336,7 +3399,7 @@
         const idx = list.findIndex((x) => x && x.approvalId === ap.approvalId);
         if (idx >= 0) list[idx] = ap;
         else list.push(ap);
-        if (isViewingTurn(turn)) patchStreamBubbleDom(false, true);
+        if (isViewingTurn(turn)) patchStreamBubbleDom(false, true, "meta");
       };
       const onStreamUserQuestion = (ev) => {
         if (!turnStream) return;
@@ -3348,7 +3411,7 @@
         if (idx >= 0) list[idx] = qb;
         else list.push(qb);
         turnStream.statusLabel = "Жду ответа преподавателя…";
-        if (isViewingTurn(turn)) patchStreamBubbleDom(false, true);
+        if (isViewingTurn(turn)) patchStreamBubbleDom(false, true, "meta");
       };
       const onStreamUserQuestionResolved = (ev) => {
         if (!turnStream) return;
@@ -3361,14 +3424,14 @@
         const idx = list.findIndex((x) => x && x.questionId === qb.questionId);
         if (idx >= 0) list[idx] = qb;
         else list.push(qb);
-        if (isViewingTurn(turn)) patchStreamBubbleDom(false, true);
+        if (isViewingTurn(turn)) patchStreamBubbleDom(false, true, "meta");
       };
       const onStreamDelta = (ev) => {
         if (!turnStream) return;
         const piece = ev && ev.text != null ? String(ev.text) : "";
         if (!piece) return;
         turnStream.content = String(turnStream.content || "") + piece;
-        if (isViewingTurn(turn)) patchStreamBubbleDom(false, false);
+        if (isViewingTurn(turn)) patchStreamBubbleDom(false, false, "answer");
       };
       if (isWork) {
         if (useLegacyWorkUpload) {
@@ -3516,6 +3579,9 @@
           state.chatNewBlank = false;
         }
       }
+      if (finishedSid && res && Array.isArray(res.messages) && typeof TA.cacheSessionMessages === "function") {
+        TA.cacheSessionMessages(turnMode, finishedSid, res.messages.map(mapServerMsgToUi));
+      }
       if (stillViewingThisSession) {
         if (finishedSid) clearSessionUnread(finishedSid);
         if (res && Array.isArray(res.messages)) {
@@ -3589,8 +3655,8 @@
       if (stillViewingThisSession && wasNearBottomDone) {
         state.pendingChatScroll = "bottom";
       }
-      renderApp();
-      await refreshState();
+      if (isTeacherAgentMounted()) renderApp();
+      await refreshState({ ifMounted: true });
       if (stillViewingThisSession && state.voiceAutoSpeak) {
         const refreshedList = getActiveMessages();
         const lastMsg = refreshedList.length ? refreshedList[refreshedList.length - 1] : null;
@@ -3660,7 +3726,7 @@
       turn.pendingForceQueueItem = null;
       syncLegacyBusyMirror();
       cancelPendingStreamPaint();
-      renderApp();
+      if (isTeacherAgentMounted()) renderApp();
       const targetDrainSid = (resolvedSid && resolvedSid !== "new")
         ? resolvedSid
         : (turn.sessionId && turn.sessionId !== "new" ? turn.sessionId : "");

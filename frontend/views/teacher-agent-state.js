@@ -921,6 +921,8 @@
     activeWorkSessionId: "",
     chatMessages: [],
     workMessages: [],
+    sessionMsgCache: {},
+    sessionLoadingId: "",
     chatNewBlank: false,
     workNewBlank: false,
     unreadSessions: readUnreadSessions(),
@@ -1427,6 +1429,8 @@
     }
     state.activeTurns = {};
     state.streamMsg = null;
+    state.sessionMsgCache = {};
+    state.sessionLoadingId = "";
     state.traceOpenMap = {};
     state.traceDiffOpenMap = {};
     state.sessionMenuOpen = false;
@@ -1784,11 +1788,48 @@
     return _loadPromise;
   }
 
-  async function refreshState() {
+  function cacheSessionMessages(mode, sid, msgs) {
+    const cleanSid = String(sid || "").trim();
+    if (!cleanSid || cleanSid === "new" || !Array.isArray(msgs)) return;
+    if (!state.sessionMsgCache || typeof state.sessionMsgCache !== "object") {
+      state.sessionMsgCache = {};
+    }
+    const key = `${mode === "work" ? "work" : "chat"}:${cleanSid}`;
+    delete state.sessionMsgCache[key];
+    state.sessionMsgCache[key] = msgs.slice();
+    const keys = Object.keys(state.sessionMsgCache);
+    while (keys.length > 30) {
+      const oldest = keys.shift();
+      if (oldest) delete state.sessionMsgCache[oldest];
+    }
+  }
+
+  function getCachedSessionMessages(mode, sid) {
+    const cleanSid = String(sid || "").trim();
+    if (!cleanSid || cleanSid === "new" || !state.sessionMsgCache || typeof state.sessionMsgCache !== "object") {
+      return null;
+    }
+    const key = `${mode === "work" ? "work" : "chat"}:${cleanSid}`;
+    const list = state.sessionMsgCache[key];
+    return Array.isArray(list) ? list.slice() : null;
+  }
+
+  function isTeacherAgentMounted() {
+    if (typeof document === "undefined" || typeof document.getElementById !== "function") return true;
+    if (document.getElementById("ta-workspace")) return true;
+    if (typeof Node !== "undefined" && typeof document.createElement === "function") return false;
+    const mainEl = document.getElementById("main");
+    return Boolean(mainEl && typeof mainEl.innerHTML === "string" && mainEl.innerHTML.includes('id="ta-workspace"'));
+  }
+
+  async function refreshState(opts) {
     try {
       const res = await apiCall("/api/teacher-agent/state");
       applyServerState(res);
     } catch (e) { /* игнор при офлайн-смоке */ }
+    if (opts && opts.ifMounted && !isTeacherAgentMounted()) {
+      return;
+    }
     renderApp();
   }
 
@@ -1992,6 +2033,9 @@
     isSubExpiringSoon,
     checkSubscriptionExpiryNotice,
     markSessionUnread,
-    clearSessionUnread
+    clearSessionUnread,
+    cacheSessionMessages,
+    getCachedSessionMessages,
+    isTeacherAgentMounted
   });
 })();

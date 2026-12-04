@@ -286,13 +286,15 @@ def _build_sse_response(
                 trace = collector.finalize(ok=bool(res.get("ok", True)))
                 if trace is not None:
                     res["activityTrace"] = trace
-            payload = finalize(res)
+            payload = await asyncio.to_thread(finalize, res)
             reply_text = str(payload.get("reply") or payload.get("error") or "")
             already_streamed = "".join(streamed_parts)
             if not already_streamed:
                 chunks, _ = _iter_word_chunks(reply_text)
-                for chunk in chunks:
+                for chunk_idx, chunk in enumerate(chunks):
                     yield _format_sse("delta", {"text": chunk})
+                    if chunk_idx > 0 and chunk_idx % 16 == 0:
+                        await asyncio.sleep(0)
             elif reply_text.startswith(already_streamed):
                 tail = reply_text[len(already_streamed) :]
                 if tail:
@@ -645,7 +647,8 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
     async def list_chat_sessions(request: Request) -> dict[str, Any]:
         store, _, _, _ = _components(request)
         owner_id, _, _ = _resolve_context(request, settings)
-        return {"ok": True, "sessions": store.list_chat_sessions(owner_id=owner_id)}
+        sessions = await asyncio.to_thread(store.list_chat_sessions, owner_id=owner_id)
+        return {"ok": True, "sessions": sessions}
 
     @router.post("/chat-sessions")
     async def create_chat_session(request: Request, body: CreateChatSessionRequest) -> dict[str, Any]:
@@ -672,11 +675,14 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
     async def get_chat_session(request: Request, session_id: str) -> dict[str, Any]:
         store, _, _, _ = _components(request)
         owner_id, _, _ = _resolve_context(request, settings)
-        try:
+        def _load() -> tuple[dict[str, Any], list[dict[str, Any]]]:
             sess = store.get_chat_session(session_id, owner_id=owner_id)
             if not sess:
                 raise LookupError(f"Чат «{session_id}» не найден.")
             msgs = store.list_chat_messages(session_id, owner_id=owner_id)
+            return sess, msgs
+        try:
+            sess, msgs = await asyncio.to_thread(_load)
             return {"ok": True, "session": sess, "messages": msgs}
         except (LookupError, PermissionError, ValueError) as exc:
             raise _translate_store_err(exc) from exc
@@ -944,8 +950,8 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
         _check_ta_rate_limit(request, owner_id, bucket="chat")
         release_slot = _acquire_ta_inflight(request, owner_id, bucket="chat")
         try:
-            sess, history, session_mem, user_text, norm_images, eff_chat_model, fallback_from = _prepare_chat_turn(
-                request, store, cfg, owner_id, session_id, body
+            sess, history, session_mem, user_text, norm_images, eff_chat_model, fallback_from = await asyncio.to_thread(
+                _prepare_chat_turn, request, store, cfg, owner_id, session_id, body
             )
             return _build_sse_response(
                 sid=sess["id"],
@@ -1037,7 +1043,8 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
     ) -> dict[str, Any]:
         store, _, _, _ = _components(request)
         owner_id, _, _ = _resolve_context(request, settings)
-        return {"ok": True, "sessions": store.list_work_sessions(owner_id=owner_id, project_id=project_id)}
+        sessions = await asyncio.to_thread(store.list_work_sessions, owner_id=owner_id, project_id=project_id)
+        return {"ok": True, "sessions": sessions}
 
     @router.post("/work-sessions")
     async def create_work_session(request: Request, body: CreateWorkSessionRequest) -> dict[str, Any]:
@@ -1092,12 +1099,16 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
     async def get_work_session(request: Request, session_id: str) -> dict[str, Any]:
         store, _, _, _ = _components(request)
         owner_id, _, _ = _resolve_context(request, settings)
-        try:
+        worker = _dsh_worker(request, settings)
+        def _load() -> tuple[dict[str, Any], list[dict[str, Any]]]:
             sess = store.get_work_session(session_id, owner_id=owner_id)
             if not sess:
                 raise LookupError(f"Рабочая задача «{session_id}» не найдена.")
-            _attach_workspace_files(sess, owner_id, _dsh_worker(request, settings))
+            _attach_workspace_files(sess, owner_id, worker)
             msgs = store.list_work_messages(session_id, owner_id=owner_id)
+            return sess, msgs
+        try:
+            sess, msgs = await asyncio.to_thread(_load)
             return {"ok": True, "session": sess, "messages": msgs}
         except (LookupError, PermissionError, ValueError) as exc:
             raise _translate_store_err(exc) from exc
@@ -1368,8 +1379,8 @@ def register_session_routes(router: APIRouter, settings: Settings) -> None:
         _check_ta_rate_limit(request, owner_id, bucket="chat")
         release_slot = _acquire_ta_inflight(request, owner_id, bucket="chat")
         try:
-            sess, eff_perm, proj_ctx, history, session_mem, user_text, eff_model, fallback_from, norm_images = _prepare_work_turn(
-                request, store, cfg, owner_id, session_id, body
+            sess, eff_perm, proj_ctx, history, session_mem, user_text, eff_model, fallback_from, norm_images = await asyncio.to_thread(
+                _prepare_work_turn, request, store, cfg, owner_id, session_id, body
             )
             worker = _dsh_worker(request, settings)
             return _build_sse_response(

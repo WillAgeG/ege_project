@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import date
 import mimetypes
 from pathlib import Path
@@ -59,6 +60,7 @@ from .orchestrator_helpers import (
     _extract_assistant_reply_text,
     _extract_deadline,
     _format_project_context_prompt,
+    _format_rate_limit_error,
     _format_requirements_reply,
     _format_session_memory_prompt,
     _guess_artifact_mime,
@@ -106,7 +108,7 @@ class _OrchestratorDshMixin:
         """Единый контур выполнения запросов через `deepseek-harness` (MCP Вектора + песочница)."""
         from .dsh_mcp_bridge import DshTurnContext
 
-        live_cat = self._resolve_live_catalog()
+        live_cat = await asyncio.to_thread(self._resolve_live_catalog)
         spec = live_cat.resolve_spec(model_id)
         if spec is not None:
             llm_base, llm_model = spec.base_url, spec.api_model
@@ -388,7 +390,13 @@ class _OrchestratorDshMixin:
         if not dsh_res.get("ok"):
             err_txt = str(dsh_res.get("error") or "")
             low_err = err_txt.lower()
-            is_rate = "429" in low_err or "rate_limit" in low_err or "rate limit" in low_err or "quota" in low_err
+            is_rate = (
+                "429" in low_err
+                or "rate_limit" in low_err
+                or "rate limit" in low_err
+                or "quota" in low_err
+                or "недостаточно токенов" in low_err
+            )
             dur_ms = int(dsh_res.get("durationMs") or 0)
             is_turn_timeout = (
                 dsh_res.get("finishReason") == "timeout"
@@ -466,6 +474,7 @@ class _OrchestratorDshMixin:
                     duration_ms=int(dsh_res.get("durationMs") or 1),
                 )
                 _record_dsh_error_usage("rate_limited", "dsh_rate_limited")
+                dsh_gw_label = spec.name if spec is not None and getattr(spec, "name", None) else "модели"
                 return {
                     "ok": False,
                     "mode": "dsh_harness",
@@ -473,7 +482,11 @@ class _OrchestratorDshMixin:
                     "modelUsed": llm_model,
                     "requestId": request_id,
                     "traceId": trace_id,
-                    "error": "Превышен лимит запросов или квоты модели (429). Выберите другую модель или повторите позже.",
+                    "error": _format_rate_limit_error(
+                        dsh_gw_label,
+                        err_txt,
+                        suffix="Выберите другую модель или повторите позже.",
+                    ),
                     **artifacts,
                 }
             is_gigachat_direct = bool((spec is None or spec.provider == "gigachat") and not via_gw)

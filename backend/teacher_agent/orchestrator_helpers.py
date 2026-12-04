@@ -766,3 +766,104 @@ def _apply_temporal_args_to_schedule(
     return out
 
 
+_UPSTREAM_SECRET_RE = re.compile(
+    r"(?:Bearer\s+\S+|\b(?:sk|rk|tvly|gsk|pk|key)[-_][A-Za-z0-9._-]{8,}\b|\bAIza[0-9A-Za-z_-]{16,}\b)",
+    re.IGNORECASE,
+)
+_GENERIC_429_DETAILS = frozenset(
+    {
+        "rate limit",
+        "rate_limit",
+        "rate limit exceeded",
+        "too many requests",
+        "429",
+        "429 rate_limit",
+        "429 too many requests",
+    }
+)
+_QUOTA_429_MARKERS = (
+    "недостаточно токенов",
+    "insufficient_quota",
+    "insufficient quota",
+    "exceeded your current quota",
+    "quota exceeded",
+    "not enough tokens",
+    "token quota",
+    "insufficient balance",
+    "out of credits",
+    "квота",
+    "баланс",
+)
+
+
+def _extract_upstream_error_detail(raw: Any, *, max_len: int = 180) -> str:
+    """Извлекает короткое безопасное описание ошибки от upstream-шлюза без секретов и HTML."""
+    raw_txt = ""
+    if isinstance(raw, httpx.Response):
+        try:
+            raw_txt = str(raw.text or "")
+        except Exception:
+            raw_txt = ""
+    elif isinstance(raw, (bytes, bytearray)):
+        raw_txt = bytes(raw).decode("utf-8", errors="replace")
+    elif raw is not None:
+        raw_txt = str(raw)
+
+    raw_txt = raw_txt.strip()
+    if not raw_txt:
+        return ""
+
+    candidate = ""
+    if raw_txt.startswith("{"):
+        try:
+            obj = json.loads(raw_txt)
+        except Exception:
+            obj = None
+        if isinstance(obj, dict):
+            err_val = obj.get("error")
+            if isinstance(err_val, str):
+                candidate = err_val
+            elif isinstance(err_val, dict):
+                candidate = str(err_val.get("message") or err_val.get("detail") or err_val.get("error") or "")
+            if not candidate:
+                det_val = obj.get("detail")
+                if isinstance(det_val, str):
+                    candidate = det_val
+                elif isinstance(det_val, dict):
+                    candidate = str(det_val.get("message") or det_val.get("error") or "")
+            if not candidate:
+                msg_val = obj.get("message")
+                if isinstance(msg_val, str):
+                    candidate = msg_val
+    else:
+        low_raw = raw_txt.lower()
+        if not low_raw.startswith(("<!doctype", "<html", "<head", "<body")):
+            candidate = raw_txt
+
+    candidate = re.sub(r"\s+", " ", candidate or "").strip()
+    if not candidate:
+        return ""
+    candidate = _UPSTREAM_SECRET_RE.sub("[redacted]", candidate)
+    candidate = candidate.rstrip(" .")
+    if len(candidate) > max_len:
+        candidate = candidate[: max(1, max_len - 1)].rstrip() + "…"
+    return candidate
+
+
+def _format_rate_limit_error(gateway_label: str, raw: Any, *, suffix: str = "") -> str:
+    """Формирует понятное сообщение об ошибке HTTP 429 с точной причиной шлюза."""
+    detail = _extract_upstream_error_detail(raw)
+    low = detail.lower()
+    if not detail or low in _GENERIC_429_DETAILS:
+        base = f"Превышен лимит запросов или квоты токенов {gateway_label} (429)."
+    elif any(m in low for m in _QUOTA_429_MARKERS):
+        if re.search(r"[А-Яа-яЁё]", detail):
+            base = f"Шлюз {gateway_label} (429): {detail}."
+        else:
+            base = f"Недостаточно токенов на шлюзе {gateway_label} (429): {detail}."
+    else:
+        base = f"Превышен лимит запросов {gateway_label} (429): {detail}."
+    return f"{base} {suffix}".strip() if suffix else base
+
+
+

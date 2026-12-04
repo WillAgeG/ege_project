@@ -94,6 +94,7 @@ from .orchestrator_helpers import (
     _extract_assistant_reply_text,
     _extract_deadline,
     _format_project_context_prompt,
+    _format_rate_limit_error,
     _format_requirements_reply,
     _format_session_memory_prompt,
     _guess_artifact_mime,
@@ -1281,7 +1282,9 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
                 except ValueError:
                     pass
 
-        spec, llm_base, llm_key, eff_model, _, live_cat = self._resolve_live_spec_and_endpoint(model_id)
+        spec, llm_base, llm_key, eff_model, _, live_cat = await asyncio.to_thread(
+            self._resolve_live_spec_and_endpoint, model_id
+        )
         via_gw = bool(spec and getattr(spec, "via_gateway", False))
         has_vault_key = False
         if self.key_vault is not None:
@@ -1341,7 +1344,8 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
                         except Exception:
                             pass
                 else:
-                    return self._run_local_fallback(
+                    return await asyncio.to_thread(
+                        self._run_local_fallback,
                         message=clean_msg,
                         owner_id=owner_id,
                         active_draft_id=active_draft_id,
@@ -1430,7 +1434,8 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
             )
             return res
 
-        return self._run_local_fallback(
+        return await asyncio.to_thread(
+            self._run_local_fallback,
             message=clean_msg,
             owner_id=owner_id,
             active_draft_id=active_draft_id,
@@ -1601,7 +1606,9 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
         precomputed_decision: tuple[RouteDecision, TurnDecision] | None = None,
         on_event: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
-        spec, llm_base, llm_key, llm_model, spec_name, live_cat = self._resolve_live_spec_and_endpoint(model_id)
+        spec, llm_base, llm_key, llm_model, spec_name, live_cat = await asyncio.to_thread(
+            self._resolve_live_spec_and_endpoint, model_id
+        )
         if not llm_model and model_id:
             llm_model = str(model_id).strip()
         base_llm_base, base_llm_key = llm_base, llm_key
@@ -2533,7 +2540,7 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
                             "mode": "gigachat",
                             "requestId": request_id,
                             "traceId": trace_id,
-                            "error": f"Превышен лимит запросов или квоты токенов {gateway_label} (429).",
+                            "error": _format_rate_limit_error(gateway_label, resp),
                             **artifacts,
                         }
                     if resp.status_code >= 500:

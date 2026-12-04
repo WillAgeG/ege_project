@@ -17154,9 +17154,21 @@
         "expected c-1 turn active with Stop button while viewing c-1"
       );
 
-      // 2. Переключаемся в c-2 пока c-1 генерирует — c-2 свободен!
+      // 2. Переключаемся в c-2 пока c-1 генерирует — c-2 переключается мгновенно (оптимистично) и свободен!
       clickAction(envMulti, { a: "ta-select-session", id: "c-2" });
+      assert(
+        stM.activeChatSessionId === "c-2" && stM.chatNewBlank === false,
+        "expected ta-select-session to switch activeChatSessionId synchronously before fetch resolves"
+      );
       await flushMicrotasks(8);
+      const hlCheck = globalThis.EGE.utils.richBlocks("```sql\nSELECT id, count(1) FROM users WHERE id = 42;\n```\n```python\ndef f(x):\n    return x + 1\n```");
+      assert(
+        hlCheck.includes('<span class="hl-kw">SELECT</span>') &&
+        hlCheck.includes('<span class="hl-num">42</span>') &&
+        hlCheck.includes('<span class="hl-kw">def</span>') &&
+        hlCheck.includes('<span class="hl-fn">f</span>'),
+        "expected sticky-regex highlightCodeHTML to highlight SQL and Python code accurately"
+      );
       const htmlInC2 = envMulti.elements.get("main").innerHTML;
       const sideInC2 = envMulti.elements.get("side-ta-slot").innerHTML;
       assert(

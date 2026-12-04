@@ -1717,7 +1717,7 @@
     }).join("")}</div>`;
   }
 
-  function renderStreamBubbleInnerHTML(sm) {
+  function renderStreamMetaHTML(sm) {
     if (!sm) return "";
     const panelHTML = renderActivityTraceHTML(
       { steps: sm.steps || [], checklist: sm.checklist || [] },
@@ -1730,11 +1730,21 @@
     );
     const approvalsHTML = renderStreamApprovalsHTML(sm);
     const questionsHTML = renderStreamQuestionsHTML(sm);
-    const text = String(sm.content || "");
-    if (text) {
-      return `${panelHTML}${approvalsHTML}${questionsHTML}<div class="ta-tr-stream-answer">${TA.renderAssistantMarkdownHTML(text)}<span class="ta-stream-caret" aria-hidden="true"></span></div>`;
-    }
     return `${panelHTML}${approvalsHTML}${questionsHTML}`;
+  }
+
+  function renderStreamAnswerHTML(sm) {
+    if (!sm) return "";
+    const text = String(sm.content || "");
+    if (!text) return "";
+    return `${TA.renderAssistantMarkdownHTML(text)}<span class="ta-stream-caret" aria-hidden="true"></span>`;
+  }
+
+  function renderStreamBubbleInnerHTML(sm) {
+    if (!sm) return "";
+    const metaHTML = renderStreamMetaHTML(sm);
+    const ansHTML = renderStreamAnswerHTML(sm);
+    return `<div class="ta-stream-meta" id="ta-stream-meta">${metaHTML}</div><div class="ta-tr-stream-answer" id="ta-stream-answer"${ansHTML ? "" : " hidden"}>${ansHTML}</div>`;
   }
 
 
@@ -1774,5 +1784,7 @@
   TA.renderActivityTraceHTML = renderActivityTraceHTML;
   TA.renderStreamApprovalsHTML = renderStreamApprovalsHTML;
   TA.renderStreamQuestionsHTML = renderStreamQuestionsHTML;
+  TA.renderStreamMetaHTML = renderStreamMetaHTML;
+  TA.renderStreamAnswerHTML = renderStreamAnswerHTML;
   TA.renderStreamBubbleInnerHTML = renderStreamBubbleInnerHTML;
 })();
