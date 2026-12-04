@@ -662,7 +662,7 @@ def _assert_model_subscription_allowed(
                 "code": "subscription_required",
                 "message": (
                     f"Модель доступна на тарифе «{req['name']}» ({req['priceFormatted']}/мес). "
-                    "Бесплатно работает GigaChat 3."
+                    "Бесплатно работают модели GigaChat."
                 ),
                 "requiredPlan": req["id"],
                 "requiredPlanName": req["name"],

@@ -435,6 +435,16 @@ def test_gigachat3_is_first_default_and_only_free_when_enabled(
     assert key_giga == "giga-secret-value"
     assert mod_giga == "ai-sage/GigaChat3-10B-A1.8B"
 
+    for mid, expected_api_model in (
+        ("gigachat3-pro", "GigaChat/GigaChat-3-Pro"),
+        ("gigachat3.5-432b", "ai-sage/GigaChat3.5-432B-A28B"),
+        ("gigachat4-37b", "GigaChat/GigaChat-4-37B-A3"),
+    ):
+        b_u, k_u, m_u, _ = cfg.resolve_model_endpoint(mid)
+        assert b_u == "https://contest.ctai.dev/v1"
+        assert k_u == "giga-secret-value"
+        assert m_u == expected_api_model
+
     base_c, key_c, mod_c, _ = cfg.resolve_model_endpoint("claude-sonnet-5-5")
     assert base_c == "https://api.onekey-ai.lol/v1"
     assert key_c == "sk-onekey-secret-value"
@@ -453,11 +463,17 @@ def test_gigachat3_is_first_default_and_only_free_when_enabled(
         cfg_json = st_resp.json()["config"]
         assert cfg_json["defaultModelId"] == "gigachat3"
         avail = cfg_json["availableModels"]
-        assert avail[0]["id"] == "gigachat3"
-        assert avail[0]["badge"] == "Бесплатно"
-        assert avail[1]["id"] == "claude-opus-5-5"
-        assert avail[1]["badge"] == "Рекомендуем"
-        for item in avail[1:]:
+        assert [m["id"] for m in avail[:4]] == [
+            "gigachat3",
+            "gigachat3-pro",
+            "gigachat3.5-432b",
+            "gigachat4-37b",
+        ]
+        for item in avail[:4]:
+            assert item["badge"] == "Бесплатно"
+        assert avail[4]["id"] == "claude-opus-5-5"
+        assert avail[4]["badge"] == "Рекомендуем"
+        for item in avail[4:]:
             assert item.get("badge") not in {"Free", "Бесплатно"}
 
 
@@ -889,18 +905,20 @@ def test_subscription_tiers_lock_paid_models_and_demo_checkout(
         assert [p["id"] for p in plans] == ["start", "pro", "ultra"]
 
         by_id0 = {m["id"]: m for m in d0["config"]["availableModels"]}
-        assert by_id0["gigachat3"]["locked"] is False
-        assert by_id0["gigachat3"]["contextWindow"] == 128_000
+        free_giga_ids = {"gigachat3", "gigachat3-pro", "gigachat3.5-432b", "gigachat4-37b"}
+        for g_mid in free_giga_ids:
+            assert by_id0[g_mid]["locked"] is False
+            assert by_id0[g_mid]["contextWindow"] == 128_000
+            assert by_id0[g_mid]["badge"] == "Бесплатно"
+            assert by_id0[g_mid]["hasThinking"] is False
+            assert by_id0[g_mid]["thinkingLevels"] == []
         assert by_id0["claude-fable-5-2"]["contextWindow"] == 1_000_000
-        assert by_id0["gigachat3"]["badge"] == "Бесплатно"
-        assert by_id0["gigachat3"]["hasThinking"] is False
-        assert by_id0["gigachat3"]["thinkingLevels"] == []
         assert by_id0["claude-fable-5-2"]["thinkingLevels"] == ["Low", "Medium", "High", "XHigh", "Max"]
         assert by_id0["claude-opus-5-5"]["thinkingLevels"] == ["Low", "Medium", "High", "XHigh", "Max"]
         assert by_id0["claude-sonnet-5-5"]["thinkingLevels"] == ["Low", "Medium", "High", "XHigh"]
         assert by_id0["deepseek-flash"]["thinkingLevels"] == ["Low", "Medium", "High"]
         for mid, mdl in by_id0.items():
-            if mid != "gigachat3":
+            if mid not in free_giga_ids:
                 assert mdl["locked"] is True, f"Ожидалась блокировка {mid} на тарифе free"
 
         # На тарифе free при TA_ENFORCE_SUBSCRIPTION=1:

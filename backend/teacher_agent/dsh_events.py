@@ -23,8 +23,21 @@ DEFAULT_USD_RUB_RATE: float = 95.0
 DEFAULT_FALLBACK_PRICE_USD: tuple[float, float, float] = (0.50, 0.05, 1.50)
 DEFAULT_FALLBACK_PRICE_RUB: tuple[float, float, float] = (47.5, 4.75, 142.5)
 
+_GIGACHAT_CANONICAL_IDS: frozenset[str] = frozenset({
+    "gigachat3",
+    "gigachat3-pro",
+    "gigachat3.5-432b",
+    "gigachat4-37b",
+})
+
 _MODEL_PRICE_ALIASES: dict[str, str] = {
     "ai-sage/gigachat3-10b-a1.8b": "gigachat3",
+    "gigachat/gigachat-3-pro": "gigachat3-pro",
+    "gigachat-3-pro": "gigachat3-pro",
+    "ai-sage/gigachat3.5-432b-a28b": "gigachat3.5-432b",
+    "gigachat3.5-432b-a28b": "gigachat3.5-432b",
+    "gigachat/gigachat-4-37b-a3": "gigachat4-37b",
+    "gigachat-4-37b-a3": "gigachat4-37b",
     "deepseek-harness": "deepseek-v4-pro",
 }
 
@@ -32,6 +45,12 @@ MODEL_PRICE_PER_1M_USD: dict[str, tuple[float, float, float]] = {
     # (uncached_input_usd, cache_read_usd, output_usd)
     "gigachat3": (0.0, 0.0, 0.0),
     "ai-sage/gigachat3-10b-a1.8b": (0.0, 0.0, 0.0),
+    "gigachat3-pro": (0.0, 0.0, 0.0),
+    "gigachat/gigachat-3-pro": (0.0, 0.0, 0.0),
+    "gigachat3.5-432b": (0.0, 0.0, 0.0),
+    "ai-sage/gigachat3.5-432b-a28b": (0.0, 0.0, 0.0),
+    "gigachat4-37b": (0.0, 0.0, 0.0),
+    "gigachat/gigachat-4-37b-a3": (0.0, 0.0, 0.0),
     "deepseek-flash": (0.225, 0.0045, 0.90),
     "deepseek-v4-pro": (0.99, 0.033, 2.97),
     "claude-haiku-5-5": (0.10, 0.01, 0.50),
@@ -55,6 +74,12 @@ MODEL_PRICE_PER_1M_USD: dict[str, tuple[float, float, float]] = {
 MODEL_PRICE_PER_1M_RUB: dict[str, tuple[float, float, float]] = {
     "gigachat3": (0.0, 0.0, 0.0),
     "ai-sage/gigachat3-10b-a1.8b": (0.0, 0.0, 0.0),
+    "gigachat3-pro": (0.0, 0.0, 0.0),
+    "gigachat/gigachat-3-pro": (0.0, 0.0, 0.0),
+    "gigachat3.5-432b": (0.0, 0.0, 0.0),
+    "ai-sage/gigachat3.5-432b-a28b": (0.0, 0.0, 0.0),
+    "gigachat4-37b": (0.0, 0.0, 0.0),
+    "gigachat/gigachat-4-37b-a3": (0.0, 0.0, 0.0),
     "gemma-4-31b-it": (9.5, 4.75, 32.3),
     "claude-haiku-5-5": (9.5, 0.95, 47.5),
     "gpt-6-luna": (9.5, 0.95, 47.5),
@@ -92,6 +117,8 @@ def normalize_model_price_id(model_id: str | None) -> str:
         return ""
     if clean in _MODEL_PRICE_ALIASES:
         return _MODEL_PRICE_ALIASES[clean]
+    if clean in _GIGACHAT_CANONICAL_IDS:
+        return clean
     if clean.startswith("gigachat") or clean.startswith("ai-sage/gigachat"):
         return "gigachat3"
     return clean
@@ -179,7 +206,7 @@ def get_model_price_usd(
                 round(cr_r / eff_rate, 6),
                 round(out_r / eff_rate, 6),
             )
-    if any(k.endswith(":free") for k in keys) or canon == "gigachat3":
+    if any(k.endswith(":free") for k in keys) or canon in _GIGACHAT_CANONICAL_IDS:
         return (0.0, 0.0, 0.0)
     for key in keys:
         if key in MODEL_PRICE_PER_1M_USD:
@@ -233,7 +260,7 @@ def get_model_price_rub(
                     except (TypeError, ValueError):
                         pass
 
-    if any(k.endswith(":free") for k in keys) or canon == "gigachat3":
+    if any(k.endswith(":free") for k in keys) or canon in _GIGACHAT_CANONICAL_IDS:
         return (0.0, 0.0, 0.0)
 
     usd_rub = _effective_usd_rub_rate(usd_rub_rate)

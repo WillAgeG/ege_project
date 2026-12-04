@@ -5563,6 +5563,8 @@
       taCss.includes(".ta-ag-composer.is-mobile-expanded") &&
       taCss.includes("#ta-cmd-hint-slot:empty") &&
       taCss.includes(':root:not([data-theme="light"]) .ta-msg.is-user') &&
+      /\.ta-user-turn\s+\.ta-msg\.is-user\s*\{[^}]*align-self:\s*flex-end;[^}]*width:\s*fit-content;/.test(taCss) &&
+      !/\.ta-user-turn\s+\.ta-msg\.is-user\s*\{[^}]*align-self:\s*stretch/.test(taCss) &&
       !taCss.includes("#ta-workspace .ta-ag-composer {") &&
       taRailCss.includes("#ta-workspace .ta-session-bar-right .ta-res-toggle-btn") &&
       /\.ta-open-chat\s*>\s*\.ta-session-bar\s*\{[^}]*border-bottom:\s*0;/.test(taRailCss) &&

@@ -279,42 +279,50 @@ def load_teacher_agent_config(settings: Any = None) -> TeacherAgentConfig:
         gemini_decision_enabled = not in_pytest
 
     specs: list[ModelEndpointSpec] = []
+    gigachat_catalog = (
+        ("gigachat3", "GigaChat 3", "10B-A1.8B", gigachat_model),
+        ("gigachat3-pro", "GigaChat 3 Pro", "Сбер", "GigaChat/GigaChat-3-Pro"),
+        ("gigachat3.5-432b", "GigaChat 3.5", "432B-A28B", "ai-sage/GigaChat3.5-432B-A28B"),
+        ("gigachat4-37b", "GigaChat 4", "37B-A3", "GigaChat/GigaChat-4-37B-A3"),
+    )
     if gigachat_enabled and (gigachat_via_new_api and new_api_enabled):
-        specs.append(
-            ModelEndpointSpec(
-                id="gigachat3",
-                name="GigaChat 3",
-                sub="10B-A1.8B",
-                badge="Бесплатно",
-                provider="gigachat",
-                api_model=gigachat_model,
-                base_url=new_api_base or gigachat_base,
-                api_key=new_api_key or "",
-                tone="emerald",
-                thinking_levels=(),
-                default_effort="",
-                context_window=128_000,
-                via_gateway=True,
+        for gc_id, gc_name, gc_sub, gc_api_model in gigachat_catalog:
+            specs.append(
+                ModelEndpointSpec(
+                    id=gc_id,
+                    name=gc_name,
+                    sub=gc_sub,
+                    badge="Бесплатно",
+                    provider="gigachat",
+                    api_model=gc_api_model,
+                    base_url=new_api_base or gigachat_base,
+                    api_key=new_api_key or "",
+                    tone="emerald",
+                    thinking_levels=(),
+                    default_effort="",
+                    context_window=128_000,
+                    via_gateway=True,
+                )
             )
-        )
     elif gigachat_key and gigachat_enabled:
-        specs.append(
-            ModelEndpointSpec(
-                id="gigachat3",
-                name="GigaChat 3",
-                sub="10B-A1.8B",
-                badge="Бесплатно",
-                provider="gigachat",
-                api_model=gigachat_model,
-                base_url=gigachat_base,
-                api_key=gigachat_key,
-                tone="emerald",
-                thinking_levels=(),
-                default_effort="",
-                context_window=128_000,
-                via_gateway=False,
+        for gc_id, gc_name, gc_sub, gc_api_model in gigachat_catalog:
+            specs.append(
+                ModelEndpointSpec(
+                    id=gc_id,
+                    name=gc_name,
+                    sub=gc_sub,
+                    badge="Бесплатно",
+                    provider="gigachat",
+                    api_model=gc_api_model,
+                    base_url=gigachat_base,
+                    api_key=gigachat_key,
+                    tone="emerald",
+                    thinking_levels=(),
+                    default_effort="",
+                    context_window=128_000,
+                    via_gateway=False,
+                )
             )
-        )
 
     _std_levels = ("Low", "Medium", "High")
     _mid_levels = ("Low", "Medium", "High", "XHigh")

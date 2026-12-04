@@ -197,9 +197,19 @@ def infer_model_metadata(model_id: str) -> dict[str, Any]:
         }
 
     if "gigachat" in full_low:
+        if "gigachat3-pro" in low or "gigachat-3-pro" in low:
+            gc_name = "GigaChat 3 Pro"
+        elif "gigachat3.5" in low:
+            gc_name = "GigaChat 3.5"
+        elif "gigachat4-37b" in low or "gigachat-4-37b" in low:
+            gc_name = "GigaChat 4"
+        elif "gigachat3" in low:
+            gc_name = "GigaChat 3"
+        else:
+            gc_name = _format_human_model_name(core, "gigachat")
         return {
             "id": raw,
-            "name": "GigaChat 3" if "gigachat3" in low else _format_human_model_name(core, "gigachat"),
+            "name": gc_name,
             "sub": "Сбер",
             "badge": "Бесплатно",
             "provider": "gigachat",

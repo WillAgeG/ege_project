@@ -480,6 +480,7 @@ def _route_for_spec(spec: ModelEndpointSpec) -> tuple[str, str, str, str, str, s
             {"timeoutMs": 60000},
         )
     if prov == "gigachat":
+        gc_timeout_ms = 10000 if str(spec.id or "").strip().lower() == "gigachat3" else 30000
         return (
             "vektor-gigachat",
             "openai-completions",
@@ -488,7 +489,7 @@ def _route_for_spec(spec: ModelEndpointSpec) -> tuple[str, str, str, str, str, s
             spec.api_key,
             spec.api_model,
             {
-                "timeoutMs": 10000,
+                "timeoutMs": gc_timeout_ms,
                 "maxRetries": 0,
                 "compat": {
                     "supportsStore": False,

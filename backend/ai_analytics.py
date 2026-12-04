@@ -59,6 +59,9 @@ _PINNED_MODEL_COLORS: dict[str, str] = {
     "deepseek-flash": "#0284c7",
     "deepseek-v4-pro": "#0d9488",
     "gigachat3": "#c59b5f",
+    "gigachat3-pro": "#b08a4e",
+    "gigachat3.5-432b": "#059669",
+    "gigachat4-37b": "#10b981",
 }
 
 _PROVIDER_LABELS: dict[str, str] = {

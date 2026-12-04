@@ -59,7 +59,7 @@ _DECISION_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 
 _POOL_DEFAULT_MODELS: dict[tuple[str, str], tuple[str, ...]] = {
     ("decision", "gemini"): ("gemini-decision-1",),
-    ("free", "gigachat"): ("gigachat3",),
+    ("free", "gigachat"): ("gigachat3", "gigachat3-pro", "gigachat3.5-432b", "gigachat4-37b"),
     ("free", "gemini"): ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemma-4-31b-it"),
     ("paid", "onekey"): (
         "claude-opus-5-5",

@@ -572,7 +572,10 @@
   };
 
   const AI_MODELS = [
-    { id: "gigachat3", name: "GigaChat 3", sub: "10B-A1.8B", badge: "Бесплатно", hasThinking: false, thinkingLevels: [], contextWindow: 128000 },
+    { id: "gigachat3", name: "GigaChat 3", sub: "10B-A1.8B", badge: "Бесплатно", tone: "emerald", hasThinking: false, thinkingLevels: [], contextWindow: 128000 },
+    { id: "gigachat3-pro", name: "GigaChat 3 Pro", sub: "Сбер", badge: "Бесплатно", tone: "emerald", hasThinking: false, thinkingLevels: [], contextWindow: 128000 },
+    { id: "gigachat3.5-432b", name: "GigaChat 3.5", sub: "432B-A28B", badge: "Бесплатно", tone: "emerald", hasThinking: false, thinkingLevels: [], contextWindow: 128000 },
+    { id: "gigachat4-37b", name: "GigaChat 4", sub: "37B-A3", badge: "Бесплатно", tone: "emerald", hasThinking: false, thinkingLevels: [], contextWindow: 128000 },
     { id: "gemini4-neon", name: "Gemini 4 Neon", sub: "", badge: "New", hasThinking: true, thinkingLevels: ["Low", "Medium", "High", "Extra High"], contextWindow: 1000000 },
     { id: "orchestrator", name: "Orchestrator", sub: "Gemini 4 Neon High", badge: "New", hasThinking: true, thinkingLevels: ["Low", "Medium", "High", "Extra High"], contextWindow: 1000000 },
     { id: "deepseek-harness", name: "DeepSeek Harness", sub: "Sandbox", badge: "Worker", hasThinking: false, thinkingLevels: [], contextWindow: 128000 }

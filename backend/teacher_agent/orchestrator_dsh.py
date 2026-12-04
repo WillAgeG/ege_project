@@ -477,7 +477,8 @@ class _OrchestratorDshMixin:
                     **artifacts,
                 }
             is_gigachat_direct = bool((spec is None or spec.provider == "gigachat") and not via_gw)
-            is_gigachat_outage = bool(
+            is_gigachat_http_5xx = any(tok in low_err for tok in ("500", "502", "503", "504"))
+            is_gigachat_host_outage = bool(
                 is_turn_timeout
                 or is_long_turn_timeout
                 or any(
@@ -496,19 +497,19 @@ class _OrchestratorDshMixin:
                         "socket",
                         "fetch failed",
                         "abort",
-                        "500",
-                        "502",
-                        "503",
-                        "504",
                         "network",
                         "unavailable",
                     )
                 )
             )
+            is_gigachat_outage = is_gigachat_host_outage or is_gigachat_http_5xx
             if is_gigachat_direct and not is_fallback_retry and is_gigachat_outage:
                 reserve = self._pick_gigachat_gateway_reserve(live_cat)
                 if reserve is not None:
-                    self._llm_backoff_by_base[llm_base] = time.monotonic() + 180.0
+                    src_id = (spec.id if spec else None) or str(model_id or "gigachat3")
+                    src_name = (spec.name if spec else None) or "GigaChat 3"
+                    if is_gigachat_host_outage and not is_gigachat_http_5xx:
+                        self._llm_backoff_by_base[llm_base] = time.monotonic() + 180.0
                     self.tools.store.record_trace(
                         owner_id=owner_id,
                         request_id=request_id,
@@ -523,7 +524,7 @@ class _OrchestratorDshMixin:
                             on_event({
                                 "type": "status",
                                 "stage": "thinking",
-                                "label": f"GigaChat 3 недоступен — переключаюсь на {reserve.name}…",
+                                "label": f"{src_name} недоступен — переключаюсь на {reserve.name}…",
                             })
                         except Exception:
                             pass
@@ -551,7 +552,7 @@ class _OrchestratorDshMixin:
                         on_event=on_event,
                     )
                     if isinstance(fb_res, dict) and fb_res.get("ok"):
-                        fb_res["fallbackFrom"] = "gigachat3"
+                        fb_res["fallbackFrom"] = src_id
                         fb_res["fallbackTo"] = reserve.id
                         fb_res["fallbackModelName"] = reserve.name
                     return fb_res

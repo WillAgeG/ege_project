@@ -112,7 +112,14 @@ def build_auto_review_models(
                     "desc": f"Проверка кода и отчётов по критериям курса через {engine_hint}",
                 }
             )
-        if dsh_ready and not any(m["id"] == "deepseek-harness" for m in items) and len(ta_cfg.model_specs) == 1:
+        if (
+            dsh_ready
+            and not any(m["id"] == "deepseek-harness" for m in items)
+            and (
+                len(ta_cfg.model_specs) == 1
+                or all(getattr(sp, "provider", "") == "gigachat" for sp in ta_cfg.model_specs)
+            )
+        ):
             items.append(dict(_MODEL_BY_ID["deepseek-harness"]))
         items.append(dict(_MODEL_BY_ID["rust-ast-hybrid"]))
         return items
@@ -656,13 +663,18 @@ async def run_homework_autocheck(
         llm_parsed: Any = None
         live_usage_meta: dict[str, Any] | None = None
         try:
-            if model["id"] == "gigachat3" and ta_cfg and ta_cfg.enabled:
+            is_gc_model = (
+                model["id"] == "gigachat3"
+                or str(model.get("provider") or "").strip().lower() == "gigachat"
+            )
+            if is_gc_model and ta_cfg and ta_cfg.enabled:
+                gc_base, gc_key, gc_api_model, _ = ta_cfg.resolve_model_endpoint(model["id"])
                 headers = {
-                    "Authorization": f"Bearer {ta_cfg.api_key}",
+                    "Authorization": f"Bearer {gc_key or ta_cfg.api_key}",
                     "Content-Type": "application/json",
                 }
                 payload = {
-                    "model": ta_cfg.model,
+                    "model": gc_api_model or ta_cfg.model,
                     "messages": [
                         {"role": "system", "content": sys_prompt},
                         {"role": "user", "content": user_prompt},
@@ -671,7 +683,11 @@ async def run_homework_autocheck(
                     "max_tokens": 1100,
                 }
                 async with httpx.AsyncClient(timeout=min(ta_cfg.timeout_sec, 25.0)) as client:
-                    resp = await client.post(f"{ta_cfg.base_url}/chat/completions", headers=headers, json=payload)
+                    resp = await client.post(
+                        f"{(gc_base or ta_cfg.base_url).rstrip('/')}/chat/completions",
+                        headers=headers,
+                        json=payload,
+                    )
                     if resp.status_code == 200:
                         resp_json = resp.json()
                         choices = (resp_json.get("choices") or []) if isinstance(resp_json, dict) else []
@@ -735,6 +751,9 @@ async def run_homework_autocheck(
             "gpt-4o": "Структурная оценка решения",
             "gemini-flash": "Экспресс-разбор",
             "gigachat3": "Профиль преподавателя Вектор",
+            "gigachat3-pro": "Профиль преподавателя Вектор",
+            "gigachat3.5-432b": "Профиль преподавателя Вектор",
+            "gigachat4-37b": "Профиль преподавателя Вектор",
             "deepseek-harness": "Фоллбэк песочницы DSH (офлайн AST)",
         }.get(model["id"], "Нейросетевой профиль")
         final_result["summary"] = f"[{model['name']} · {style_hint}] {final_result['summary']}"

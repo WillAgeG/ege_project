@@ -126,6 +126,12 @@ PAID_PLAN_ORDER: tuple[str, ...] = ("start", "pro", "ultra")
 MODEL_REQUIRED_PLAN: dict[str, str] = {
     "gigachat3": "free",
     "ai-sage/gigachat3-10b-a1.8b": "free",
+    "gigachat3-pro": "free",
+    "gigachat/gigachat-3-pro": "free",
+    "gigachat3.5-432b": "free",
+    "ai-sage/gigachat3.5-432b-a28b": "free",
+    "gigachat4-37b": "free",
+    "gigachat/gigachat-4-37b-a3": "free",
     "deepseek-harness": "start",
     "deepseek-flash": "start",
     "deepseek-v4-pro": "start",
@@ -146,6 +152,9 @@ MODEL_REQUIRED_PLAN: dict[str, str] = {
 
 MODEL_PRICE_CATALOG: tuple[dict[str, Any], ...] = (
     {"id": "gigachat3", "name": "GigaChat 3", "provider": "Сбер"},
+    {"id": "gigachat3-pro", "name": "GigaChat 3 Pro", "provider": "Сбер"},
+    {"id": "gigachat3.5-432b", "name": "GigaChat 3.5", "provider": "Сбер"},
+    {"id": "gigachat4-37b", "name": "GigaChat 4", "provider": "Сбер"},
     {"id": "gemma-4-31b-it", "name": "Gemma 4 31B", "provider": "Google Open"},
     {"id": "claude-haiku-5-5", "name": "Claude Haiku 5.5", "provider": "Anthropic"},
     {"id": "gpt-6-luna", "name": "GPT-6 Luna", "provider": "OpenAI"},

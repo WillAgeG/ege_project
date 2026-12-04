@@ -1090,7 +1090,7 @@
             return `<div class="ta-user-turn">
               <div class="ta-msg is-user">
                 ${attHTML}
-                <div class="ta-msg-body">${esc(m.content)}</div>
+                <div class="ta-msg-body">${esc(String(m.content || "").trim())}</div>
               </div>
               <div class="ta-user-msg-bar">
                 ${relTime ? `<span class="ta-user-msg-time" data-ta-rel-ts="${esc(m.createdAt || "")}">${esc(relTime)}</span>` : ""}
@@ -2193,7 +2193,7 @@
               }).join("")}
             </div>`}
             <div class="ta-sub-foot">
-              <span>Бесплатно навсегда: <b>только GigaChat 3 (0 ₽)</b> — безлимитно, сразу в браузере.</span>
+              <span>Бесплатно навсегда: <b>модели GigaChat (0 ₽)</b> — безлимитно, сразу в браузере.</span>
               ${(subDemoEnabled && activePlanId !== "free")
                 ? `<button type="button" class="ta-sub-free-reset" data-a="ta-sub-buy" data-plan="free"${state.subBusyPlanId ? " disabled" : ""}>Вернуться на Бесплатный (демо)</button>`
                 : ""}

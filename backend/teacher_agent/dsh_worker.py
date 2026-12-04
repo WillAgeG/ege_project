@@ -1596,12 +1596,13 @@ class DshSandboxWorker:
                 "compacted": False,
                 "message": "История DeepSeek Harness в этой сессии пока пуста — сжимать нечего.",
             }
-        # Для /compact в реальном едином режиме используем выбранную модель или fallback-модель (если gigachat3 недоступен)
+        # Для /compact в реальном едином режиме используем выбранную модель или fallback-модель (если GigaChat недоступен)
         if ta_cfg is not None and ta_cfg.model_specs and self._runner_fn is None:
             compact_model = str(model_id or ta_cfg.default_model_id or "").strip()
-            if compact_model == "gigachat3":
+            compact_spec = next((sp for sp in ta_cfg.model_specs if sp.id == compact_model), None)
+            if compact_model == "gigachat3" or (compact_spec is not None and compact_spec.provider == "gigachat"):
                 for sp in ta_cfg.model_specs:
-                    if sp.id != "gigachat3":
+                    if sp.provider != "gigachat" and sp.id != "gigachat3":
                         compact_model = sp.id
                         break
             res = await self.run_agent_turn(

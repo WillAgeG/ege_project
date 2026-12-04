@@ -280,13 +280,13 @@ def test_admin_plan_limits_api_roundtrip(tmp_path: Path) -> None:
         body = r_list.json()
         assert body["ok"] is True
         assert [it["planId"] for it in body["items"]] == ["free", "start", "pro", "ultra"]
-        assert "modelPrices" in body and len(body["modelPrices"]) == 16
+        assert "modelPrices" in body and len(body["modelPrices"]) == 19
 
         # ai-analytics также включает planLimits и modelPrices
         r_ai = client.get("/api/admin/ai-analytics", headers=hdr)
         assert r_ai.status_code == 200
         assert [it["planId"] for it in r_ai.json()["planLimits"]] == ["free", "start", "pro", "ultra"]
-        assert len(r_ai.json()["modelPrices"]) == 16
+        assert len(r_ai.json()["modelPrices"]) == 19
 
         # Неизвестный тариф -> 400
         assert (
@@ -531,7 +531,7 @@ def test_quota_exceeded_429_includes_reset_timestamps_and_retry_after(tmp_path: 
 
 
 def test_model_prices_proportional_burn_and_free_gigachat(tmp_path: Path) -> None:
-    assert len(MODEL_PRICE_CATALOG) == 16
+    assert len(MODEL_PRICE_CATALOG) == 19
     assert is_model_free_quota("gigachat3") is True
     assert is_model_free_quota("ai-sage/gigachat3-10b-a1.8b") is True
     assert is_model_free_quota("claude-opus-5-5") is False
@@ -630,8 +630,16 @@ def test_admin_model_prices_persistence_api_convergence_and_user_opacity(
         r_list = client.get("/api/admin/model-prices", headers=hdr)
         assert r_list.status_code == 200
         items = r_list.json()["items"]
-        assert len(items) == 16
-        assert items[0]["modelId"] == "gigachat3" and items[0]["inputRub"] == pytest.approx(0.0)
+        assert len(items) == 19
+        assert [it["modelId"] for it in items[:4]] == [
+            "gigachat3",
+            "gigachat3-pro",
+            "gigachat3.5-432b",
+            "gigachat4-37b",
+        ]
+        for it in items[:4]:
+            assert it["inputRub"] == pytest.approx(0.0)
+            assert it["outputRub"] == pytest.approx(0.0)
         assert items[-1]["modelId"] == "gpt-6-astra" and items[-1]["outputRub"] == pytest.approx(4750.0)
         assert all(it["isCustom"] is False for it in items)
 

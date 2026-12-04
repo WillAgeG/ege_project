@@ -2256,12 +2256,8 @@ class _StoreHomeworkUsageMixin:
             return
         aliases = [clean_mid] + [a for a, t in _MODEL_PRICE_ALIASES.items() if t == clean_mid]
         placeholders = ", ".join(["%s"] * len(aliases))
-        if clean_mid == "gigachat3":
-            model_where = f"(LOWER(model) IN ({placeholders}) OR LOWER(model) LIKE %s OR LOWER(model) LIKE %s)"
-            model_params: tuple[Any, ...] = (*aliases, "gigachat%", "ai-sage/gigachat%")
-        else:
-            model_where = f"LOWER(model) IN ({placeholders})"
-            model_params = tuple(aliases)
+        model_where = f"LOWER(model) IN ({placeholders})"
+        model_params: tuple[Any, ...] = tuple(aliases)
         safe_rate = float(usd_rub) if float(usd_rub or 0.0) > 0.0 else DEFAULT_USD_RUB_RATE
         cw_mult = float(get_cache_write_multiplier(clean_mid))
         conn.execute(

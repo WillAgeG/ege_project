@@ -1318,6 +1318,8 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
                     else None
                 )
                 if reserve is not None:
+                    src_id = (spec.id if spec else None) or str(eff_model_id or "gigachat3")
+                    src_name = (spec.name if spec else None) or "GigaChat 3"
                     eff_model_id = reserve.id
                     spec = reserve
                     llm_base = reserve.base_url
@@ -1325,7 +1327,7 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
                     eff_model = reserve.api_model
                     via_gw = True
                     gigachat_failover_meta = {
-                        "fallbackFrom": "gigachat3",
+                        "fallbackFrom": src_id,
                         "fallbackTo": reserve.id,
                         "fallbackModelName": reserve.name,
                     }
@@ -1334,7 +1336,7 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
                             on_event({
                                 "type": "status",
                                 "stage": "thinking",
-                                "label": f"GigaChat 3 недоступен — использую {reserve.name}…",
+                                "label": f"{src_name} недоступен — использую {reserve.name}…",
                             })
                         except Exception:
                             pass
@@ -2081,7 +2083,9 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
             reserve = self._pick_gigachat_gateway_reserve(live_cat)
             if reserve is None:
                 return None
-            if self._http_transport is None:
+            src_id = (spec.id if spec else None) or str(model_id or "gigachat3")
+            src_name = (spec.name if spec else None) or "GigaChat 3"
+            if self._http_transport is None and not str(reason or "").startswith("http_5"):
                 self._llm_backoff_by_base[llm_base] = time.monotonic() + 180.0
             self.tools.store.record_trace(
                 owner_id=owner_id,
@@ -2096,7 +2100,7 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
                     on_event({
                         "type": "status",
                         "stage": "thinking",
-                        "label": f"GigaChat 3 недоступен — переключаюсь на {reserve.name}…",
+                        "label": f"{src_name} недоступен — переключаюсь на {reserve.name}…",
                     })
                 except Exception:
                     pass
@@ -2124,7 +2128,7 @@ class TeacherAgentOrchestrator(_OrchestratorDshMixin, _OrchestratorLocalFallback
                 on_event=on_event,
             )
             if isinstance(fb_res, dict) and fb_res.get("ok"):
-                fb_res["fallbackFrom"] = "gigachat3"
+                fb_res["fallbackFrom"] = src_id
                 fb_res["fallbackTo"] = reserve.id
                 fb_res["fallbackModelName"] = reserve.name
             return fb_res

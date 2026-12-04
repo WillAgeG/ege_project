@@ -552,3 +552,122 @@ def test_export_presentation_rich_slides_spec_schema_course_and_standalone(tmp_p
     assert p2["courseId"] == "custom"
     assert p2["slideCount"] == 3
     assert Path(p2["filePath"]).is_file()
+
+
+def test_all_four_free_gigachat_models_pricing_normalization_and_unlock() -> None:
+    """Все 4 модели линейки GigaChat имеют отдельные канонические ID, цену 0 и открыты на тарифе free."""
+    from backend.teacher_agent.dsh_events import (
+        get_model_price_rub,
+        get_model_price_usd,
+        normalize_model_price_id,
+    )
+    from backend.teacher_agent.model_catalog import infer_model_metadata
+    from backend.teacher_agent.subscriptions import is_model_free_quota, is_model_unlocked
+
+    pairs = [
+        ("gigachat3", "ai-sage/GigaChat3-10B-A1.8B", "GigaChat 3"),
+        ("gigachat3-pro", "GigaChat/GigaChat-3-Pro", "GigaChat 3 Pro"),
+        ("gigachat3.5-432b", "ai-sage/GigaChat3.5-432B-A28B", "GigaChat 3.5"),
+        ("gigachat4-37b", "GigaChat/GigaChat-4-37B-A3", "GigaChat 4"),
+    ]
+    for canon_id, api_model, expected_name in pairs:
+        assert normalize_model_price_id(canon_id) == canon_id
+        assert normalize_model_price_id(api_model) == canon_id
+        assert get_model_price_usd(canon_id) == (0.0, 0.0, 0.0)
+        assert get_model_price_usd(api_model) == (0.0, 0.0, 0.0)
+        assert get_model_price_rub(canon_id) == (0.0, 0.0, 0.0)
+        assert get_model_price_rub(api_model) == (0.0, 0.0, 0.0)
+        assert is_model_unlocked(canon_id, "free") is True
+        assert is_model_unlocked(api_model, "free") is True
+        assert is_model_free_quota(canon_id) is True
+        assert is_model_free_quota(api_model) is True
+        meta = infer_model_metadata(canon_id)
+        assert meta["provider"] == "gigachat"
+        assert meta["badge"] == "Бесплатно"
+        assert meta["required_plan"] == "free"
+        assert meta["name"] == expected_name
+
+
+def test_gigachat3_pro_http_502_failover_preserves_source_id_and_does_not_poison_host_backoff(
+    tmp_path: Path,
+) -> None:
+    """HTTP 502 на GigaChat 3 Pro переключает ход на резерв с fallbackFrom='gigachat3-pro' без блокировки всего хоста."""
+    base_cfg = _make_gateway_cfg(tmp_path, with_gateway_reserves=True)
+    extra_specs = (
+        base_cfg.model_specs[0],
+        ModelEndpointSpec(
+            id="gigachat3-pro",
+            name="GigaChat 3 Pro",
+            sub="Сбер",
+            badge="Бесплатно",
+            provider="gigachat",
+            api_model="GigaChat/GigaChat-3-Pro",
+            base_url="https://contest.ctai.dev/v1",
+            api_key="test-giga-key",
+            tone="emerald",
+            thinking_levels=(),
+            default_effort="",
+            context_window=128_000,
+            via_gateway=False,
+        ),
+        *base_cfg.model_specs[1:],
+    )
+    cfg = TeacherAgentConfig(
+        **{**base_cfg.__dict__, "model_specs": extra_specs},
+    )
+    store = TeacherAgentStore(cfg.database_url, data_dir=cfg.data_dir)
+    track_closeable(store)
+    seed_demo_stand(store, reset=True, presentations_dir=cfg.presentations_dir)
+    tools = TeacherAgentTools(store, cfg)
+
+    calls: list[tuple[str, str]] = []
+    status_labels: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path.endswith("/chat/completions"):
+            body = json.loads(req.content.decode("utf-8"))
+            host = req.url.host
+            model = str(body.get("model") or "")
+            calls.append((host, model))
+            if host == "contest.ctai.dev" and model == "GigaChat/GigaChat-3-Pro":
+                return httpx.Response(502, json={"error": "bad gateway"})
+            if host == "new-api.internal":
+                return httpx.Response(
+                    200,
+                    json={
+                        "choices": [
+                            {
+                                "index": 0,
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "Резерв для GigaChat 3 Pro сработал.",
+                                },
+                            }
+                        ],
+                        "usage": {"prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70},
+                    },
+                )
+        return httpx.Response(404)
+
+    orch = TeacherAgentOrchestrator(
+        tools,
+        cfg,
+        http_transport=httpx.MockTransport(handler),
+        enable_semantic_router=False,
+    )
+    res = asyncio.run(
+        orch.handle_message(
+            message="Кратко объясни что такое нормализация БД",
+            owner_id=DEMO_OWNER_ID,
+            agent_mode="chat",
+            model_id="gigachat3-pro",
+            on_event=lambda ev: status_labels.append(str(ev.get("label") or "")) if ev.get("type") == "status" else None,
+        )
+    )
+    assert res["ok"] is True
+    assert res["fallbackFrom"] == "gigachat3-pro"
+    assert res["fallbackTo"] == "deepseek-flash"
+    assert ("contest.ctai.dev", "GigaChat/GigaChat-3-Pro") in calls
+    assert ("new-api.internal", "deepseek-flash") in calls
+    assert any("GigaChat 3 Pro" in lbl and "DeepSeek Flash" in lbl for lbl in status_labels)
+    assert "https://contest.ctai.dev/v1" not in orch._llm_backoff_by_base
